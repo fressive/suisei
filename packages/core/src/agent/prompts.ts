@@ -1,0 +1,150 @@
+import type { Fact, Goal, Possibility } from "../types.ts";
+import type { AssembledContext } from "../context/context.ts";
+
+/**
+ * Prompt construction (spec §5.1).
+ *
+ * A Subagent receives three parts: scope, delta, directive. The directive
+ * states what the agent is chasing; the scope and delta tell it what it
+ * already knows. It never receives the whole graph.
+ */
+
+export interface PromptInput {
+	possibility: Possibility;
+	context: AssembledContext;
+	goals: Goal[];
+	assets: Array<{ id: string; name: string; kind: string; state: string }>;
+	/** Names of checkers this agent may call, and how. */
+	checkerHints?: string;
+	/** Path prefix used to group the facts this agent produces. */
+	defaultPath?: string;
+	/** Progress log location, so the agent can append to it. */
+	progressLogPath?: string;
+	/** Workspace directory. */
+	workspace: string;
+}
+
+export function buildDiscoveryPrompt(input: PromptInput): string {
+	const parts: string[] = [];
+
+	parts.push(
+		[
+			"你是一个渗透测试探索 Agent。你在一个隔离的工作目录中工作。",
+			"",
+			"## 你的任务",
+			"",
+			input.possibility.description,
+			"",
+			`工作目录: ${input.workspace}`,
+		].join("\n"),
+	);
+
+	// Goals — the agent knows what it is looking for, but has no authority to
+	// declare success (spec §3.3, `intent.md`).
+	if (input.goals.length > 0) {
+		parts.push(
+			[
+				"## 目标 (Goal)",
+				"",
+				...input.goals.map(
+					(goal) =>
+						`- [${goal.id}] ${goal.description}${
+							goal.criteria ? `\n  判定标准: ${goal.criteria}` : ""
+						}`,
+				),
+				"",
+				"你可以获得 Goal，但**无权宣布达成**。只有主 Agent 会调用 checker 封口。",
+				input.checkerHints
+					? `\nchecker 调用方式:\n${input.checkerHints}`
+					: "",
+			].join("\n"),
+		);
+	}
+
+	// Scope.
+	if (input.context.scope.length > 0) {
+		parts.push(
+			[
+				"## 已知事实 (作用域)",
+				"",
+				...input.context.scope.map(renderFact),
+			].join("\n"),
+		);
+	}
+
+	// Delta.
+	if (input.context.delta.length > 0) {
+		parts.push(
+			[
+				"## 新增事实 (增量)",
+				"",
+				...input.context.delta.map(renderFact),
+			].join("\n"),
+		);
+	}
+
+	if (input.assets.length > 0) {
+		parts.push(
+			[
+				"## 资产 (Asset)",
+				"",
+				...input.assets.map(
+					(asset) => `- [${asset.id}] ${asset.kind} ${asset.name} (${asset.state})`,
+				),
+			].join("\n"),
+		);
+	}
+
+	parts.push(
+		[
+			"## 过程记录",
+			"",
+			"你必须实时记录进度。调用 `record_progress` 工具写入进度文件（追加式，每轮一块）。",
+			input.progressLogPath
+				? `\n进度文件: ${input.progressLogPath}`
+				: "",
+			"",
+			"`record_progress` 的参数:",
+			"- `phase`: 当前阶段 / 正在推进的探索线，例如 recon/host-a",
+			"- `goal`: 本轮正在确认什么",
+			"- `excluded`: 已排除的方向及原因（可选）",
+			"- `evidence`: 原始输出的位置，例如 artifacts/scan.txt（可选）",
+			"- `next`: 下一步打算做什么（可选）",
+			"",
+			"进度文件是过程记录，**不是事实**。",
+			"大结果写入 artifacts/ 目录，Fact 里只放结论和引用。",
+		].join("\n"),
+	);
+
+	parts.push(
+		[
+			"## 规则",
+			"",
+			"- 只有能被独立复核的结论才作为 Fact 汇报。过程中的观察、未验证的猜测一律不汇报。",
+			"- 每条 Fact 必须是客观陈述，不是建议或计划。",
+			"- `path` 是分类标签 (如 `recon/host-a`、`cred/db`、`lateral`)，显式指定，不要从因果推导。",
+			"- Possibility 是待验证的假设，`from` 引用已有事实 id。",
+			"- 你的最终回复必须是下面格式的 JSON，且**只包含 JSON**：",
+			"",
+			"```json",
+			"{",
+			'  "facts": [',
+			'    { "content": "host-A 存在可利用的 Web 服务", "path": "recon/host-a", "asset": "asset_id" }',
+			"  ],",
+			'  "possibilities": [',
+			'    { "from": ["fact_id"], "description": "尝试用 Web 服务拿到 shell", "path": "lateral/host-b" }',
+			"  ]",
+			"}",
+			"```",
+			"",
+			"如果本次探索没有产生任何结论，`facts` 和 `possibilities` 都返回空数组。",
+		].join("\n"),
+	);
+
+	return parts.join("\n\n");
+}
+
+function renderFact(fact: Fact): string {
+	const asset = fact.assetId ? ` [asset:${fact.assetId}]` : "";
+	return `- \`${fact.id.slice(0, 8)}\` (${fact.path})${asset}: ${fact.content}`;
+}

@@ -1,0 +1,42 @@
+@import "tailwindcss";
+
+/*
+ * Suisei UI theme.
+ *
+ * Dark by default — this is an operator console, often open next to a
+ * terminal.
+ */
+
+@theme {
+	--color-bg: oklch(0.16 0.01 260);
+	--color-panel: oklch(0.2 0.012 260);
+	--color-panel-2: oklch(0.24 0.014 260);
+	--color-border: oklch(0.3 0.016 260);
+	--color-text: oklch(0.93 0.005 260);
+	--color-muted: oklch(0.65 0.015 260);
+	--color-accent: oklch(0.72 0.16 200);
+	--color-ok: oklch(0.75 0.17 150);
+	--color-warn: oklch(0.8 0.15 85);
+	--color-danger: oklch(0.68 0.19 20);
+	--font-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, monospace;
+}
+
+html,
+body,
+#root {
+	height: 100%;
+	margin: 0;
+}
+
+body {
+	background: var(--color-bg);
+	color: var(--color-text);
+	font-family:
+		Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+	font-size: 14px;
+	-webkit-font-smoothing: antialiased;
+}
+
+* {
+	box-sizing: border-box;
+}

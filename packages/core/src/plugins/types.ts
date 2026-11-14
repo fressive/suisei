@@ -1,0 +1,143 @@
+import type { Asset, AssetKind, Fact, Task } from "../types.ts";
+import type { GoalChecker } from "../checker/types.ts";
+
+/**
+ * Plugin interfaces (spec §7).
+ *
+ * Plugins expose platform differences only — they never touch the core model.
+ *
+ *   input side  → task fetching, asset discovery (produce Asset + initial Fact)
+ *   output side → flag submission, progress reporting
+ *   checker     → completion judgment (a specialization of the output side)
+ */
+
+// ---------------------------------------------------------------------------
+// Input side
+// ---------------------------------------------------------------------------
+
+/** A task as described by a platform, before it becomes a Task in the graph. */
+export interface TaskSpec {
+	/** Platform-local identifier. */
+	externalId: string;
+	title: string;
+	/** Where the task came from, e.g. a CTF challenge name. */
+	origin: string;
+	goals: Array<{
+		description: string;
+		checkerKind: "programmatic" | "llm" | "manual";
+		checkerName?: string | null;
+		criteria?: string;
+	}>;
+	assets: Array<{
+		kind: AssetKind;
+		name: string;
+		meta?: Record<string, unknown>;
+	}>;
+	/** Free-form attachments (challenge files, etc). */
+	attachments?: string[];
+}
+
+export interface InputPlugin {
+	/** Stable plugin name. */
+	name: string;
+	/** Pull pending tasks. */
+	fetchTasks(): Promise<TaskSpec[]>;
+	/** Resolve a target into assets and initial facts. */
+	discoverAssets?(
+		task: TaskSpec,
+	): Promise<{ assets: TaskSpec["assets"]; facts: FactSpec[] }>;
+}
+
+/** A Fact produced by a plugin, before it is committed to the graph. */
+export interface FactSpec {
+	content: string;
+	path: string;
+	asset?: string | null;
+	origin?: Fact["origin"];
+}
+
+// ---------------------------------------------------------------------------
+// Output side
+// ---------------------------------------------------------------------------
+
+export interface SubmitResult {
+	submitted: boolean;
+	correct?: boolean;
+	message?: string;
+}
+
+export type ProgressEvent =
+	| { type: "task_discovered"; task: TaskSpec }
+	| { type: "task_submitted"; taskId: string; result: SubmitResult }
+	| { type: "log"; level: "info" | "warn" | "error"; message: string };
+
+export interface OutputPlugin {
+	name: string;
+	/** Submit an answer (flag / artifact). */
+	submit(task: Task, candidate: string): Promise<SubmitResult>;
+	/** Report progress for the UI. */
+	report?(event: ProgressEvent): void;
+}
+
+// ---------------------------------------------------------------------------
+// Registry
+// ---------------------------------------------------------------------------
+
+export interface PluginRegistry {
+	inputs: Map<string, InputPlugin>;
+	outputs: Map<string, OutputPlugin>;
+	checkers: Map<string, GoalChecker>;
+}
+
+export function createPluginRegistry(): PluginRegistry {
+	return {
+		inputs: new Map(),
+		outputs: new Map(),
+		checkers: new Map(),
+	};
+}
+
+export function registerInputPlugin(registry: PluginRegistry, plugin: InputPlugin): void {
+	registry.inputs.set(plugin.name, plugin);
+}
+
+export function registerOutputPlugin(
+	registry: PluginRegistry,
+	plugin: OutputPlugin,
+): void {
+	registry.outputs.set(plugin.name, plugin);
+}
+
+export function registerChecker(
+	registry: PluginRegistry,
+	checker: GoalChecker,
+): void {
+	registry.checkers.set(checker.name, checker);
+}
+
+/** Helper for a plugin that doubles as its own checker (submit returns right/wrong). */
+export function checkerFromSubmit(
+	name: string,
+	submit: (candidate: string) => Promise<SubmitResult>,
+): GoalChecker {
+	return {
+		name,
+		async verify(ctx) {
+			const candidate = ctx.candidate ?? "";
+			if (!candidate) {
+				return {
+					passed: false,
+					reason: "没有候选答案可供验证。",
+				};
+			}
+			const result = await submit(candidate);
+			return {
+				passed: result.correct === true,
+				reason:
+					result.message ??
+					(result.correct === true ? "提交被平台接受。" : "提交被平台拒绝。"),
+				...(result.correct === true ? { factContent: `已提交并被接受: ${candidate}` } : {}),
+			};
+		},
+	};
+}

@@ -1,0 +1,30 @@
+node_modules/
+dist/
+build/
+*.tsbuildinfo
+
+# Database files (single-file deployment artifact, never committed)
+*.db
+*.db-shm
+*.db-wal
+data/
+.suisei/
+
+# Dispatch config & credentials
+dispatch.config.json
+.env
+.env.*
+!.env.example
+
+# Build artifacts / caches
+.vite/
+.vp/
+coverage/
+*.log
+!packages/*/progress.log
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json

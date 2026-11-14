@@ -1,0 +1,21 @@
+{
+  "name": "@suisei/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "suisei": "./src/bin.ts"
+  },
+  "scripts": {
+    "dev": "tsc --noEmit -p tsconfig.json",
+    "serve": "node --experimental-strip-types src/bin.ts serve",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@suisei/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.2",
+    "typescript": "^5.9.3"
+  }
+}

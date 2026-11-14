@@ -1,0 +1,96 @@
+import { describe, expect, it } from "vitest";
+import { extractJsonObject, parseSubmission } from "../agent/parse-submission.ts";
+
+/**
+ * Robustness of structured-output parsing is a real risk point (spec §4.3):
+ * LLMs wrap JSON in prose, fence it, or trail an explanation. A parser that
+ * only handles clean JSON loses whole agent runs.
+ */
+describe("extractJsonObject", () => {
+	it("parses clean JSON", () => {
+		expect(extractJsonObject('{"a":1}')).toEqual({ a: 1 });
+	});
+
+	it("parses JSON wrapped in a ```json fence", () => {
+		const text = '```json\n{"facts":[]}\n```';
+		expect(extractJsonObject(text)).toEqual({ facts: [] });
+	});
+
+	it("parses JSON wrapped in a bare fence", () => {
+		expect(extractJsonObject('```\n{"facts":[]}\n```')).toEqual({ facts: [] });
+	});
+
+	it("parses JSON preceded by prose", () => {
+		const text = 'Here is my result:\n{"facts":[{"content":"x"}]}\nHope this helps!';
+		expect(extractJsonObject(text)).toEqual({ facts: [{ content: "x" }] });
+	});
+
+	it("parses JSON that contains nested braces", () => {
+		const text = 'result: {"a":{"b":{"c":1}}}';
+		expect(extractJsonObject(text)).toEqual({ a: { b: { c: 1 } } });
+	});
+
+	it("is not fooled by braces inside strings", () => {
+		const text = '{"content":"a } b { c","facts":[]}';
+		expect(extractJsonObject(text)).toEqual({ content: "a } b { c", facts: [] });
+	});
+
+	it("is not fooled by escaped quotes", () => {
+		const text = '{"content":"say \\"hi\\" }","facts":[]}';
+		expect(extractJsonObject(text)).toEqual({
+			content: 'say "hi" }',
+			facts: [],
+		});
+	});
+
+	it("returns undefined for text with no JSON", () => {
+		expect(extractJsonObject("I could not find anything.")).toBeUndefined();
+	});
+});
+
+describe("parseSubmission", () => {
+	it("parses facts and possibilities", () => {
+		const text = JSON.stringify({
+			facts: [
+				{ content: "host-A 有 root", path: "recon/host-a", asset: "a1" },
+			],
+			possibilities: [
+				{ from: ["f1"], description: "横向移动到 host-B", path: "lateral" },
+			],
+		});
+		const submission = parseSubmission(text);
+		expect(submission).not.toBeNull();
+		expect(submission?.facts).toHaveLength(1);
+		expect(submission?.facts[0]?.content).toBe("host-A 有 root");
+		expect(submission?.possibilities[0]?.from).toEqual(["f1"]);
+	});
+
+	it("drops entries with empty content rather than accepting them", () => {
+		const text = JSON.stringify({
+			facts: [{ content: "  ", path: "x" }, { content: "ok", path: "y" }],
+		});
+		const submission = parseSubmission(text);
+		expect(submission?.facts).toHaveLength(1);
+		expect(submission?.facts[0]?.content).toBe("ok");
+	});
+
+	it("accepts an empty but well-formed submission", () => {
+		const submission = parseSubmission('{"facts":[],"possibilities":[]}');
+		expect(submission).toEqual({ facts: [], possibilities: [] });
+	});
+
+	it("returns null when neither key is present", () => {
+		expect(parseSubmission('{"result":"ok"}')).toBeNull();
+	});
+
+	it("returns null for unparseable text", () => {
+		expect(parseSubmission("no json here")).toBeNull();
+	});
+
+	it("tolerates a single from value given as a string", () => {
+		const submission = parseSubmission(
+			'{"possibilities":[{"from":"f1","description":"d"}]}',
+		);
+		expect(submission?.possibilities[0]?.from).toEqual(["f1"]);
+	});
+});

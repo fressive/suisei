@@ -54,6 +54,12 @@ export class ApiServer {
     this.options = options;
     this.log = options.log ?? (() => undefined);
     this.registerRoutes();
+    // Broadcast every graph event to the SSE clients. Subscribing here —
+    // rather than relying on the caller to wire it — keeps the API correct
+    // however the GraphService was constructed.
+    options.graph.onEvent((event) => {
+      this.emit(event as GraphEvent);
+    });
     this.server = createServer((req, res) => {
       void this.handle(req, res);
     });
@@ -241,7 +247,9 @@ export class ApiServer {
         req,
         res,
       });
-      if (res.writableEnded) return;
+      // A handler that took over the response (the SSE stream) has already
+      // written to it; sending a JSON body on top would throw.
+      if (res.headersSent || res.writableEnded) return;
       this.sendJson(res, 200, result ?? { ok: true });
     } catch (error) {
       if (error instanceof HttpError) {

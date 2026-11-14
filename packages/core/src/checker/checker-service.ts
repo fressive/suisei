@@ -69,6 +69,23 @@ export class CheckerService {
     const task = this.repos.tasks.get(goal.taskId);
     if (!task) throw new Error(`task ${goal.taskId} does not exist`);
 
+    // An already-satisfied Goal is not re-judged: sealing is terminal, and
+    // a second check would try to seal it again. Report the standing
+    // conclusion instead of throwing.
+    if (goal.satisfied) {
+      const sealingFact = goal.satisfiedByFactId
+        ? this.repos.facts.get(goal.satisfiedByFactId)
+        : undefined;
+      return {
+        passed: true,
+        goal,
+        reason: `goal 已在 ${goal.satisfiedAt ?? "更早"} 封口${
+          sealingFact ? `，判定依据: ${sealingFact.content}` : ""
+        }`,
+        fact: sealingFact as Fact,
+      };
+    }
+
     const context: CheckContext = {
       task,
       goal,

@@ -10,7 +10,6 @@ import { LlmPlanner } from "./orchestrator/planner.ts";
 import { WorkspaceManager } from "./orchestrator/workspace.ts";
 import { ApiServer } from "./api/server.ts";
 import { createPluginRegistry, type PluginRegistry } from "./plugins/types.ts";
-import type { GraphEvent } from "./types.ts";
 
 /**
  * Suisei — the application facade.
@@ -64,9 +63,9 @@ export class Suisei {
     this.repos = createSqliteRepositories(this.db);
     this.workspaces = new WorkspaceManager(options.dataRoot);
 
-    this.graph = new GraphService(this.repos, (event) => {
-      this.api?.emit(event as GraphEvent);
-    });
+    // The API server subscribes to the graph's events itself, so the SSE
+    // stream works no matter how the GraphService was constructed.
+    this.graph = new GraphService(this.repos);
     this.checker = new CheckerService(this.graph, this.repos, this.checkerRegistry);
     this.orchestrator = new Orchestrator({
       graph: this.graph,

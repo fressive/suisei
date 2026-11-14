@@ -60,8 +60,9 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     host: process.env["SUISEI_HOST"] ?? DEFAULT_CONFIG.host,
   };
 
-  // A built web app sitting next to the CLI is served automatically.
-  const localWeb = resolve(import.meta.dirname, "../web/dist");
+  // A built web app in the workspace is served automatically. The CLI lives
+  // in `packages/cli`, so the sibling web package is one level up.
+  const localWeb = resolve(import.meta.dirname, "../../web/dist");
   if (!config.webRoot && existsSync(localWeb)) {
     config.webRoot = localWeb;
   }

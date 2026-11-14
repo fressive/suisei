@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { Suisei } from "@suisei/core";
 import { loadConfig } from "./config.ts";
+import { createMentionsChecker } from "./checkers.ts";
 import { registerCtfPlatform } from "./plugins/ctf-platform.ts";
 
 /**
@@ -77,6 +78,13 @@ async function main(): Promise<number> {
     ...(config.provider ? { provider: config.provider } : {}),
     ...(config.webRoot ? { webRoot: config.webRoot } : {}),
   });
+
+  // Register the built-in checkers, so a programmatic Goal works out of the
+  // box. Platform-specific checkers come from plugins.
+  app.checkerRegistry.register(createMentionsChecker("mentions-ssh", "ssh"));
+  app.checkerRegistry.register(
+    createMentionsChecker("mentions-http", "http web 服务器 服务 banner"),
+  );
 
   try {
     switch (command) {

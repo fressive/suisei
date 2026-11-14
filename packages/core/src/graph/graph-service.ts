@@ -36,7 +36,7 @@ import {
  */
 export class GraphService {
   private readonly repos: Repositories;
-  private readonly emit: ((event: GraphEventLike) => void) | undefined;
+  private readonly listeners = new Set<(event: GraphEventLike) => void>();
 
   /**
    * Next Fact insertion sequence. Seeded from the database so that a
@@ -46,9 +46,33 @@ export class GraphService {
 
   constructor(repos: Repositories, emit?: (event: GraphEventLike) => void) {
     this.repos = repos;
-    this.emit = emit;
+    if (emit) this.listeners.add(emit);
     const existing = this.repos.facts.listAllSeq();
     this.seqCounter = existing.length > 0 ? Math.max(...existing) : 0;
+  }
+
+  /**
+   * Subscribe to graph events.
+   *
+   * The API server subscribes to broadcast to SSE clients. Subscribing here
+   * rather than passing a single callback at construction keeps the graph
+   * independent of who is listening.
+   */
+  onEvent(listener: (event: GraphEventLike) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(event: GraphEventLike): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // A failing listener must not break the write that produced the event.
+      }
+    }
   }
 
   // -------------------------------------------------------------------------

@@ -11,31 +11,31 @@ import { existsSync } from "node:fs";
  */
 
 export interface Config {
-	/** SQLite database file. */
-	databasePath: string;
-	/** Root directory for Task workspaces. */
-	dataRoot: string;
-	/** Directory of the built web app, served alongside the API. */
-	webRoot?: string;
-	/** Model used by exploring Subagents. */
-	agentModel?: string;
-	/** Model used by the planner. */
-	plannerModel?: string;
-	/** Model used by LLM judges. Should differ from the exploring model. */
-	judgeModel?: string;
-	/** Provider name for the provider-level concurrency limit. */
-	provider?: string;
-	/** API port. */
-	port: number;
-	/** API host. */
-	host: string;
+  /** SQLite database file. */
+  databasePath: string;
+  /** Root directory for Task workspaces. */
+  dataRoot: string;
+  /** Directory of the built web app, served alongside the API. */
+  webRoot?: string;
+  /** Model used by exploring Subagents. */
+  agentModel?: string;
+  /** Model used by the planner. */
+  plannerModel?: string;
+  /** Model used by LLM judges. Should differ from the exploring model. */
+  judgeModel?: string;
+  /** Provider name for the provider-level concurrency limit. */
+  provider?: string;
+  /** API port. */
+  port: number;
+  /** API host. */
+  host: string;
 }
 
 export const DEFAULT_CONFIG: Config = {
-	databasePath: join(homedir(), ".suisei", "suisei.db"),
-	dataRoot: join(homedir(), ".suisei"),
-	port: 4317,
-	host: "127.0.0.1",
+  databasePath: join(homedir(), ".suisei", "suisei.db"),
+  dataRoot: join(homedir(), ".suisei"),
+  port: 4317,
+  host: "127.0.0.1",
 };
 
 /**
@@ -45,29 +45,26 @@ export const DEFAULT_CONFIG: Config = {
  * environment wants: one directory to mount, one directory to wipe.
  */
 export function loadConfig(overrides: Partial<Config> = {}): Config {
-	const home = process.env["SUISEI_HOME"]
-		? resolve(process.env["SUISEI_HOME"])
-		: undefined;
-	const base = home ?? DEFAULT_CONFIG.dataRoot;
+  const home = process.env["SUISEI_HOME"] ? resolve(process.env["SUISEI_HOME"]) : undefined;
+  const base = home ?? DEFAULT_CONFIG.dataRoot;
 
-	const config: Config = {
-		databasePath:
-			process.env["SUISEI_DB"] ?? join(base, "suisei.db"),
-		dataRoot: base,
-		webRoot: process.env["SUISEI_WEB_ROOT"],
-		agentModel: process.env["SUISEI_AGENT_MODEL"],
-		plannerModel: process.env["SUISEI_PLANNER_MODEL"],
-		judgeModel: process.env["SUISEI_JUDGE_MODEL"],
-		provider: process.env["SUISEI_PROVIDER"],
-		port: Number(process.env["SUISEI_PORT"] ?? DEFAULT_CONFIG.port),
-		host: process.env["SUISEI_HOST"] ?? DEFAULT_CONFIG.host,
-	};
+  const config: Config = {
+    databasePath: process.env["SUISEI_DB"] ?? join(base, "suisei.db"),
+    dataRoot: base,
+    webRoot: process.env["SUISEI_WEB_ROOT"],
+    agentModel: process.env["SUISEI_AGENT_MODEL"],
+    plannerModel: process.env["SUISEI_PLANNER_MODEL"],
+    judgeModel: process.env["SUISEI_JUDGE_MODEL"],
+    provider: process.env["SUISEI_PROVIDER"],
+    port: Number(process.env["SUISEI_PORT"] ?? DEFAULT_CONFIG.port),
+    host: process.env["SUISEI_HOST"] ?? DEFAULT_CONFIG.host,
+  };
 
-	// A built web app sitting next to the CLI is served automatically.
-	const localWeb = resolve(import.meta.dirname, "../web/dist");
-	if (!config.webRoot && existsSync(localWeb)) {
-		config.webRoot = localWeb;
-	}
+  // A built web app sitting next to the CLI is served automatically.
+  const localWeb = resolve(import.meta.dirname, "../web/dist");
+  if (!config.webRoot && existsSync(localWeb)) {
+    config.webRoot = localWeb;
+  }
 
-	return { ...config, ...overrides };
+  return { ...config, ...overrides };
 }

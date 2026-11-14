@@ -9,10 +9,7 @@ import { TaskRunner } from "./orchestrator/task-runner.ts";
 import { LlmPlanner } from "./orchestrator/planner.ts";
 import { WorkspaceManager } from "./orchestrator/workspace.ts";
 import { ApiServer } from "./api/server.ts";
-import {
-	createPluginRegistry,
-	type PluginRegistry,
-} from "./plugins/types.ts";
+import { createPluginRegistry, type PluginRegistry } from "./plugins/types.ts";
 import type { GraphEvent } from "./types.ts";
 
 /**
@@ -30,96 +27,90 @@ import type { GraphEvent } from "./types.ts";
  */
 
 export interface SuiseiOptions {
-	/** Database file path, or ":memory:" for a throwaway instance. */
-	databasePath: string;
-	/** Root directory for Task workspaces. */
-	dataRoot: string;
-	/** Model used by exploring Subagents. */
-	agentModel?: string;
-	/** Provider name, used for the provider-level concurrency limit. */
-	provider?: string;
-	/** Model used by the planner. */
-	plannerModel?: string;
-	/** Model used by LLM judges. Should differ from the exploring model. */
-	judgeModel?: string;
-	/** Serve the built web app from this directory. */
-	webRoot?: string;
-	log?: (level: "info" | "warn" | "error", message: string) => void;
+  /** Database file path, or ":memory:" for a throwaway instance. */
+  databasePath: string;
+  /** Root directory for Task workspaces. */
+  dataRoot: string;
+  /** Model used by exploring Subagents. */
+  agentModel?: string;
+  /** Provider name, used for the provider-level concurrency limit. */
+  provider?: string;
+  /** Model used by the planner. */
+  plannerModel?: string;
+  /** Model used by LLM judges. Should differ from the exploring model. */
+  judgeModel?: string;
+  /** Serve the built web app from this directory. */
+  webRoot?: string;
+  log?: (level: "info" | "warn" | "error", message: string) => void;
 }
 
 export class Suisei {
-	readonly db: Database;
-	readonly repos: Repositories;
-	readonly graph: GraphService;
-	readonly checkerRegistry = new CheckerRegistry();
-	readonly checker: CheckerService;
-	readonly orchestrator: Orchestrator;
-	readonly taskRunner: TaskRunner;
-	readonly workspaces: WorkspaceManager;
-	readonly plugins: PluginRegistry = createPluginRegistry();
-	private readonly api: ApiServer | undefined;
+  readonly db: Database;
+  readonly repos: Repositories;
+  readonly graph: GraphService;
+  readonly checkerRegistry = new CheckerRegistry();
+  readonly checker: CheckerService;
+  readonly orchestrator: Orchestrator;
+  readonly taskRunner: TaskRunner;
+  readonly workspaces: WorkspaceManager;
+  readonly plugins: PluginRegistry = createPluginRegistry();
+  private readonly api: ApiServer | undefined;
 
-	private readonly options: SuiseiOptions;
+  private readonly options: SuiseiOptions;
 
-	constructor(options: SuiseiOptions) {
-		this.options = options;
-		this.db = new Database(options.databasePath);
-		this.repos = createSqliteRepositories(this.db);
-		this.workspaces = new WorkspaceManager(options.dataRoot);
+  constructor(options: SuiseiOptions) {
+    this.options = options;
+    this.db = new Database(options.databasePath);
+    this.repos = createSqliteRepositories(this.db);
+    this.workspaces = new WorkspaceManager(options.dataRoot);
 
-		this.graph = new GraphService(this.repos, (event) => {
-			this.api?.emit(event as GraphEvent);
-		});
-		this.checker = new CheckerService(
-			this.graph,
-			this.repos,
-			this.checkerRegistry,
-		);
-		this.orchestrator = new Orchestrator({
-			graph: this.graph,
-			repos: this.repos,
-			checker: this.checker,
-			workspaces: this.workspaces,
-			...(options.agentModel ? { agentModel: options.agentModel } : {}),
-			...(options.provider ? { provider: options.provider } : {}),
-			...(options.log ? { log: options.log } : {}),
-		});
-		this.taskRunner = new TaskRunner({
-			graph: this.graph,
-			repos: this.repos,
-			checker: this.checker,
-			orchestrator: this.orchestrator,
-			planner: new LlmPlanner(
-				options.plannerModel ? { model: options.plannerModel } : {},
-			),
-			...(options.log ? { log: options.log } : {}),
-		});
+    this.graph = new GraphService(this.repos, (event) => {
+      this.api?.emit(event as GraphEvent);
+    });
+    this.checker = new CheckerService(this.graph, this.repos, this.checkerRegistry);
+    this.orchestrator = new Orchestrator({
+      graph: this.graph,
+      repos: this.repos,
+      checker: this.checker,
+      workspaces: this.workspaces,
+      ...(options.agentModel ? { agentModel: options.agentModel } : {}),
+      ...(options.provider ? { provider: options.provider } : {}),
+      ...(options.log ? { log: options.log } : {}),
+    });
+    this.taskRunner = new TaskRunner({
+      graph: this.graph,
+      repos: this.repos,
+      checker: this.checker,
+      orchestrator: this.orchestrator,
+      planner: new LlmPlanner(options.plannerModel ? { model: options.plannerModel } : {}),
+      ...(options.log ? { log: options.log } : {}),
+    });
 
-		this.api = new ApiServer({
-			graph: this.graph,
-			repos: this.repos,
-			checker: this.checker,
-			...(options.webRoot ? { webRoot: options.webRoot } : {}),
-			...(options.log ? { log: options.log } : {}),
-		});
-	}
+    this.api = new ApiServer({
+      graph: this.graph,
+      repos: this.repos,
+      checker: this.checker,
+      ...(options.webRoot ? { webRoot: options.webRoot } : {}),
+      ...(options.log ? { log: options.log } : {}),
+    });
+  }
 
-	/** Start the HTTP API. */
-	async serve(port?: number, host?: string): Promise<{ port: number }> {
-		return this.api!.listen({
-			...(port !== undefined ? { port } : {}),
-			...(host !== undefined ? { host } : {}),
-		});
-	}
+  /** Start the HTTP API. */
+  async serve(port?: number, host?: string): Promise<{ port: number }> {
+    return this.api!.listen({
+      ...(port !== undefined ? { port } : {}),
+      ...(host !== undefined ? { host } : {}),
+    });
+  }
 
-	/** Stop the HTTP API and close the database. */
-	async close(): Promise<void> {
-		try {
-			await this.api?.close();
-		} catch {
-			// The server may never have been started; closing a stopped
-			// server is not an error worth surfacing.
-		}
-		this.db.close();
-	}
+  /** Stop the HTTP API and close the database. */
+  async close(): Promise<void> {
+    try {
+      await this.api?.close();
+    } catch {
+      // The server may never have been started; closing a stopped
+      // server is not an error worth surfacing.
+    }
+    this.db.close();
+  }
 }

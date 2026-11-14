@@ -13,7 +13,7 @@ import { createHash, randomUUID } from "node:crypto";
  * two independent Facts.
  */
 export function computeFactId(taskId: string, content: string): string {
-	return createHash("sha256").update(taskId).update("\0").update(content).digest("hex");
+  return createHash("sha256").update(taskId).update("\0").update(content).digest("hex");
 }
 
 /**
@@ -21,16 +21,16 @@ export function computeFactId(taskId: string, content: string): string {
  * arriving from Subagents, where the id may have been computed elsewhere.
  */
 export function verifyFactId(taskId: string, content: string, id: string): boolean {
-	return computeFactId(taskId, content) === id;
+  return computeFactId(taskId, content) === id;
 }
 
 /** Random id for entities whose identity is not content-derived. */
 export function newId(prefix?: string): string {
-	const id = randomUUID();
-	return prefix ? `${prefix}_${id.replace(/-/g, "").slice(0, 16)}` : id;
+  const id = randomUUID();
+  return prefix ? `${prefix}_${id.replace(/-/g, "").slice(0, 16)}` : id;
 }
 
 /** Current time as an ISO-8601 string. */
 export function now(): string {
-	return new Date().toISOString();
+  return new Date().toISOString();
 }

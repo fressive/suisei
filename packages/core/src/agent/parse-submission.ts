@@ -15,20 +15,20 @@
  */
 
 export interface CandidateFact {
-	content: string;
-	path: string;
-	asset?: string | null;
+  content: string;
+  path: string;
+  asset?: string | null;
 }
 
 export interface CandidatePossibility {
-	from: string[];
-	description: string;
-	path?: string;
+  from: string[];
+  description: string;
+  path?: string;
 }
 
 export interface AgentSubmission {
-	facts: CandidateFact[];
-	possibilities: CandidatePossibility[];
+  facts: CandidateFact[];
+  possibilities: CandidatePossibility[];
 }
 
 /**
@@ -38,91 +38,91 @@ export interface AgentSubmission {
  * in prose is decoded correctly rather than being truncated at the first
  * internal `}`.
  */
-export function extractJsonObject(text: string): unknown | undefined {
-	const trimmed = text.trim();
-	if (!trimmed) return undefined;
+export function extractJsonObject(text: string): undefined {
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
 
-	// 1. Whole text.
-	try {
-		return JSON.parse(trimmed);
-	} catch {
-		/* fall through */
-	}
+  // 1. Whole text.
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    /* fall through */
+  }
 
-	// 2. ```json fenced block, then 3. any fenced block.
-	const fenced = findFencedBlocks(trimmed);
-	for (const block of fenced) {
-		try {
-			return JSON.parse(block);
-		} catch {
-			/* try the next block */
-		}
-	}
+  // 2. ```json fenced block, then 3. any fenced block.
+  const fenced = findFencedBlocks(trimmed);
+  for (const block of fenced) {
+    try {
+      return JSON.parse(block);
+    } catch {
+      /* try the next block */
+    }
+  }
 
-	// 4. Scan for a decodable object.
-	return scanForJsonObject(trimmed);
+  // 4. Scan for a decodable object.
+  return scanForJsonObject(trimmed);
 }
 
 function findFencedBlocks(text: string): string[] {
-	const blocks: string[] = [];
-	const fence = /```(?:json|JSON)?\s*\n?([\s\S]*?)```/g;
-	let match = fence.exec(text);
-	while (match !== null) {
-		const body = match[1];
-		if (body !== undefined) blocks.push(body.trim());
-		match = fence.exec(text);
-	}
-	return blocks;
+  const blocks: string[] = [];
+  const fence = /```(?:json|JSON)?\s*\n?([\s\S]*?)```/g;
+  let match = fence.exec(text);
+  while (match !== null) {
+    const body = match[1];
+    if (body !== undefined) blocks.push(body.trim());
+    match = fence.exec(text);
+  }
+  return blocks;
 }
 
-function scanForJsonObject(text: string): unknown | undefined {
-	for (let i = 0; i < text.length; i++) {
-		if (text[i] !== "{") continue;
-		const slice = text.slice(i);
-		const decoded = decodeFirst(slice);
-		if (decoded !== undefined) return decoded;
-	}
-	return undefined;
+function scanForJsonObject(text: string): undefined {
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] !== "{") continue;
+    const slice = text.slice(i);
+    const decoded = decodeFirst(slice);
+    if (decoded !== undefined) return decoded;
+  }
+  return undefined;
 }
 
 /** `JSON.parse` with a reviver is not enough — use raw_decode semantics. */
-function decodeFirst(text: string): unknown | undefined {
-	// Node's JSON.parse rejects trailing content. Try progressively shorter
-	// prefixes by tracking brace depth and string state.
-	let depth = 0;
-	let inString = false;
-	let escaped = false;
-	for (let i = 0; i < text.length; i++) {
-		const char = text[i];
-		if (inString) {
-			if (escaped) {
-				escaped = false;
-			} else if (char === "\\") {
-				escaped = true;
-			} else if (char === '"') {
-				inString = false;
-			}
-			continue;
-		}
-		if (char === '"') {
-			inString = true;
-			continue;
-		}
-		if (char === "{") {
-			depth++;
-		} else if (char === "}") {
-			depth--;
-			if (depth === 0) {
-				const candidate = text.slice(0, i + 1);
-				try {
-					return JSON.parse(candidate);
-				} catch {
-					return undefined;
-				}
-			}
-		}
-	}
-	return undefined;
+function decodeFirst(text: string): undefined {
+  // Node's JSON.parse rejects trailing content. Try progressively shorter
+  // prefixes by tracking brace depth and string state.
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (char === "\\") {
+        escaped = true;
+      } else if (char === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      continue;
+    }
+    if (char === "{") {
+      depth++;
+    } else if (char === "}") {
+      depth--;
+      if (depth === 0) {
+        const candidate = text.slice(0, i + 1);
+        try {
+          return JSON.parse(candidate);
+        } catch {
+          return undefined;
+        }
+      }
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -132,67 +132,64 @@ function decodeFirst(text: string): unknown | undefined {
  * the batch (spec §4.3: "any invalid entry discards the whole batch").
  */
 export function parseSubmission(text: string): AgentSubmission | null {
-	const raw = extractJsonObject(text);
-	if (!raw || typeof raw !== "object") return null;
-	const obj = raw as Record<string, unknown>;
+  const raw = extractJsonObject(text);
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
 
-	const facts: CandidateFact[] = [];
-	const rawFacts = obj["facts"];
-	if (Array.isArray(rawFacts)) {
-		for (const entry of rawFacts) {
-			const parsed = parseCandidateFact(entry);
-			if (parsed) facts.push(parsed);
-		}
-	}
+  const facts: CandidateFact[] = [];
+  const rawFacts = obj["facts"];
+  if (Array.isArray(rawFacts)) {
+    for (const entry of rawFacts) {
+      const parsed = parseCandidateFact(entry);
+      if (parsed) facts.push(parsed);
+    }
+  }
 
-	const possibilities: CandidatePossibility[] = [];
-	const rawPossibilities = obj["possibilities"];
-	if (Array.isArray(rawPossibilities)) {
-		for (const entry of rawPossibilities) {
-			const parsed = parseCandidatePossibility(entry);
-			if (parsed) possibilities.push(parsed);
-		}
-	}
+  const possibilities: CandidatePossibility[] = [];
+  const rawPossibilities = obj["possibilities"];
+  if (Array.isArray(rawPossibilities)) {
+    for (const entry of rawPossibilities) {
+      const parsed = parseCandidatePossibility(entry);
+      if (parsed) possibilities.push(parsed);
+    }
+  }
 
-	// An object with neither key is not a submission at all.
-	if (!Array.isArray(rawFacts) && !Array.isArray(rawPossibilities)) {
-		return null;
-	}
-	return { facts, possibilities };
+  // An object with neither key is not a submission at all.
+  if (!Array.isArray(rawFacts) && !Array.isArray(rawPossibilities)) {
+    return null;
+  }
+  return { facts, possibilities };
 }
 
 function parseCandidateFact(entry: unknown): CandidateFact | null {
-	if (!entry || typeof entry !== "object") return null;
-	const obj = entry as Record<string, unknown>;
-	const content = typeof obj["content"] === "string" ? obj["content"].trim() : "";
-	if (!content) return null;
-	const path = typeof obj["path"] === "string" ? obj["path"].trim() : "";
-	const asset =
-		typeof obj["asset"] === "string"
-			? obj["asset"].trim()
-			: typeof obj["assetId"] === "string"
-				? obj["assetId"].trim()
-				: null;
-	return { content, path, asset: asset || null };
+  if (!entry || typeof entry !== "object") return null;
+  const obj = entry as Record<string, unknown>;
+  const content = typeof obj["content"] === "string" ? obj["content"].trim() : "";
+  if (!content) return null;
+  const path = typeof obj["path"] === "string" ? obj["path"].trim() : "";
+  const asset =
+    typeof obj["asset"] === "string"
+      ? obj["asset"].trim()
+      : typeof obj["assetId"] === "string"
+        ? obj["assetId"].trim()
+        : null;
+  return { content, path, asset: asset || null };
 }
 
-function parseCandidatePossibility(
-	entry: unknown,
-): CandidatePossibility | null {
-	if (!entry || typeof entry !== "object") return null;
-	const obj = entry as Record<string, unknown>;
-	const description =
-		typeof obj["description"] === "string" ? obj["description"].trim() : "";
-	if (!description) return null;
+function parseCandidatePossibility(entry: unknown): CandidatePossibility | null {
+  if (!entry || typeof entry !== "object") return null;
+  const obj = entry as Record<string, unknown>;
+  const description = typeof obj["description"] === "string" ? obj["description"].trim() : "";
+  if (!description) return null;
 
-	let from: string[] = [];
-	const rawFrom = obj["from"];
-	if (Array.isArray(rawFrom)) {
-		from = rawFrom.filter((v): v is string => typeof v === "string" && v.length > 0);
-	} else if (typeof rawFrom === "string" && rawFrom.length > 0) {
-		from = [rawFrom];
-	}
+  let from: string[] = [];
+  const rawFrom = obj["from"];
+  if (Array.isArray(rawFrom)) {
+    from = rawFrom.filter((v): v is string => typeof v === "string" && v.length > 0);
+  } else if (typeof rawFrom === "string" && rawFrom.length > 0) {
+    from = [rawFrom];
+  }
 
-	const path = typeof obj["path"] === "string" ? obj["path"].trim() : "";
-	return { from, description, path: path || undefined };
+  const path = typeof obj["path"] === "string" ? obj["path"].trim() : "";
+  return { from, description, path: path || undefined };
 }

@@ -11,297 +11,293 @@ import { GraphService, resolveReferences } from "../graph/graph-service.ts";
  * that mutate, Goals sealed twice, dangling hyperedges.
  */
 describe("graph invariants", () => {
-	let db: Database;
-	let graph: GraphService;
+  let db: Database;
+  let graph: GraphService;
 
-	beforeEach(() => {
-		db = new Database(":memory:");
-		graph = new GraphService(createSqliteRepositories(db));
-	});
+  beforeEach(() => {
+    db = new Database(":memory:");
+    graph = new GraphService(createSqliteRepositories(db));
+  });
 
-	const makeTask = () => {
-		const project = graph.createProject("Test Project");
-		return graph.createTask({
-			projectId: project.id,
-			title: "Test Task",
-			origin: "target 10.0.0.1",
-			goals: [
-				{ description: "拿到 flag", checkerKind: "manual" },
-				{ description: "拿到 root", checkerKind: "manual" },
-			],
-		});
-	};
+  const makeTask = () => {
+    const project = graph.createProject("Test Project");
+    return graph.createTask({
+      projectId: project.id,
+      title: "Test Task",
+      origin: "target 10.0.0.1",
+      goals: [
+        { description: "拿到 flag", checkerKind: "manual" },
+        { description: "拿到 root", checkerKind: "manual" },
+      ],
+    });
+  };
 
-	it("writes an origin Fact and one Fact per Goal at Task creation", () => {
-		const task = makeTask();
-		const facts = graph.listFacts(task.id);
-		const originFacts = facts.filter((f) => f.path === "__origin__");
-		const goalFacts = facts.filter((f) => f.path === "__goal__");
-		expect(originFacts).toHaveLength(1);
-		expect(goalFacts).toHaveLength(2);
-		// Each Goal gets its own Fact, so the ids differ.
-		expect(new Set(goalFacts.map((f) => f.id)).size).toBe(2);
-	});
+  it("writes an origin Fact and one Fact per Goal at Task creation", () => {
+    const task = makeTask();
+    const facts = graph.listFacts(task.id);
+    const originFacts = facts.filter((f) => f.path === "__origin__");
+    const goalFacts = facts.filter((f) => f.path === "__goal__");
+    expect(originFacts).toHaveLength(1);
+    expect(goalFacts).toHaveLength(2);
+    // Each Goal gets its own Fact, so the ids differ.
+    expect(new Set(goalFacts.map((f) => f.id)).size).toBe(2);
+  });
 
-	it("dedups identical Fact content within a Task", () => {
-		const task = makeTask();
-		const first = graph.addFact({
-			taskId: task.id,
-			content: "host-A 开放 22 端口",
-			path: "recon/host-a",
-		});
-		const second = graph.addFact({
-			taskId: task.id,
-			content: "host-A 开放 22 端口",
-			path: "recon/host-a",
-		});
-		expect(first).toBeDefined();
-		// The second write is the same Fact, not a new one.
-		expect(second).toBeUndefined();
-		const matching = graph
-			.listFacts(task.id)
-			.filter((f) => f.content === "host-A 开放 22 端口");
-		expect(matching).toHaveLength(1);
-	});
+  it("dedups identical Fact content within a Task", () => {
+    const task = makeTask();
+    const first = graph.addFact({
+      taskId: task.id,
+      content: "host-A 开放 22 端口",
+      path: "recon/host-a",
+    });
+    const second = graph.addFact({
+      taskId: task.id,
+      content: "host-A 开放 22 端口",
+      path: "recon/host-a",
+    });
+    expect(first).toBeDefined();
+    // The second write is the same Fact, not a new one.
+    expect(second).toBeUndefined();
+    const matching = graph.listFacts(task.id).filter((f) => f.content === "host-A 开放 22 端口");
+    expect(matching).toHaveLength(1);
+  });
 
-	it("keeps identical content in different Tasks as separate Facts", () => {
-		const project = graph.createProject("P");
-		const a = graph.createTask({
-			projectId: project.id,
-			title: "A",
-			origin: "o",
-			goals: [],
-		});
-		const b = graph.createTask({
-			projectId: project.id,
-			title: "B",
-			origin: "o",
-			goals: [],
-		});
-		graph.addFact({ taskId: a.id, content: "same", path: "x" });
-		graph.addFact({ taskId: b.id, content: "same", path: "x" });
-		expect(a.id).not.toBe(b.id);
-		const factA = graph.listFacts(a.id).find((f) => f.content === "same");
-		const factB = graph.listFacts(b.id).find((f) => f.content === "same");
-		expect(factA).toBeDefined();
-		expect(factB).toBeDefined();
-		expect(factA?.id).not.toBe(factB?.id);
-	});
+  it("keeps identical content in different Tasks as separate Facts", () => {
+    const project = graph.createProject("P");
+    const a = graph.createTask({
+      projectId: project.id,
+      title: "A",
+      origin: "o",
+      goals: [],
+    });
+    const b = graph.createTask({
+      projectId: project.id,
+      title: "B",
+      origin: "o",
+      goals: [],
+    });
+    graph.addFact({ taskId: a.id, content: "same", path: "x" });
+    graph.addFact({ taskId: b.id, content: "same", path: "x" });
+    expect(a.id).not.toBe(b.id);
+    const factA = graph.listFacts(a.id).find((f) => f.content === "same");
+    const factB = graph.listFacts(b.id).find((f) => f.content === "same");
+    expect(factA).toBeDefined();
+    expect(factB).toBeDefined();
+    expect(factA?.id).not.toBe(factB?.id);
+  });
 
-	it("requires at least one source Fact for a Possibility", () => {
-		const task = makeTask();
-		expect(() =>
-			graph.declarePossibility({
-				taskId: task.id,
-				description: "空方向",
-				from: [],
-			}),
-		).toThrow(/at least one source/i);
-	});
+  it("requires at least one source Fact for a Possibility", () => {
+    const task = makeTask();
+    expect(() =>
+      graph.declarePossibility({
+        taskId: task.id,
+        description: "空方向",
+        from: [],
+      }),
+    ).toThrow(/at least one source/i);
+  });
 
-	it("refuses a Possibility whose source Fact does not exist", () => {
-		const task = makeTask();
-		expect(() =>
-			graph.declarePossibility({
-				taskId: task.id,
-				description: "悬空方向",
-				from: ["nonexistent"],
-			}),
-		).toThrow(/does not exist/i);
-	});
+  it("refuses a Possibility whose source Fact does not exist", () => {
+    const task = makeTask();
+    expect(() =>
+      graph.declarePossibility({
+        taskId: task.id,
+        description: "悬空方向",
+        from: ["nonexistent"],
+      }),
+    ).toThrow(/does not exist/i);
+  });
 
-	it("resolves a Fact referenced by its short prefix", () => {
-		// Prompts show an 8-character prefix; agents and the planner quote
-		// that prefix back, so it has to resolve.
-		const task = makeTask();
-		const fact = graph.addFact({
-			taskId: task.id,
-			content: "host-A 开放 22 端口",
-			path: "recon/host-a",
-		})!;
-		const possibility = graph.declarePossibility({
-			taskId: task.id,
-			description: "基于前缀的方向",
-			from: [fact.id.slice(0, 8)],
-		});
-		const stored = graph.listPossibilities(task.id).find(
-			(p) => p.id === possibility.id,
-		);
-		expect(stored?.sources).toEqual([fact.id]);
-	});
+  it("resolves a Fact referenced by its short prefix", () => {
+    // Prompts show an 8-character prefix; agents and the planner quote
+    // that prefix back, so it has to resolve.
+    const task = makeTask();
+    const fact = graph.addFact({
+      taskId: task.id,
+      content: "host-A 开放 22 端口",
+      path: "recon/host-a",
+    })!;
+    const possibility = graph.declarePossibility({
+      taskId: task.id,
+      description: "基于前缀的方向",
+      from: [fact.id.slice(0, 8)],
+    });
+    const stored = graph.listPossibilities(task.id).find((p) => p.id === possibility.id);
+    expect(stored?.sources).toEqual([fact.id]);
+  });
 
-	it("rejects an ambiguous Fact prefix rather than guessing", () => {
-		const task = makeTask();
-		const a = graph.addFact({ taskId: task.id, content: "aaa-one", path: "x" })!;
+  it("rejects an ambiguous Fact prefix rather than guessing", () => {
+    const task = makeTask();
+    const a = graph.addFact({ taskId: task.id, content: "aaa-one", path: "x" })!;
 
-		// Real SHA-256 prefixes almost never collide, so an ambiguity cannot
-		// be produced by chance here. Test the resolution rule directly with
-		// synthetic ids that share a prefix.
-		const known = ["abc123def", "abc123xyz", "zzz999"];
-		expect(() => resolveReferences(known, ["abc123"])).toThrow(/ambiguous/i);
-		// A prefix that matches nothing at all.
-		expect(() => resolveReferences(known, ["qqq"])).toThrow(/does not exist/i);
-		// An exact id and a unique prefix both resolve.
-		expect(resolveReferences(known, ["abc123def"])).toEqual(["abc123def"]);
-		expect(resolveReferences(known, ["abc123d"])).toEqual(["abc123def"]);
-		expect(resolveReferences(known, ["zzz999"])).toEqual(["zzz999"]);
+    // Real SHA-256 prefixes almost never collide, so an ambiguity cannot
+    // be produced by chance here. Test the resolution rule directly with
+    // synthetic ids that share a prefix.
+    const known = ["abc123def", "abc123xyz", "zzz999"];
+    expect(() => resolveReferences(known, ["abc123"])).toThrow(/ambiguous/i);
+    // A prefix that matches nothing at all.
+    expect(() => resolveReferences(known, ["qqq"])).toThrow(/does not exist/i);
+    // An exact id and a unique prefix both resolve.
+    expect(resolveReferences(known, ["abc123def"])).toEqual(["abc123def"]);
+    expect(resolveReferences(known, ["abc123d"])).toEqual(["abc123def"]);
+    expect(resolveReferences(known, ["zzz999"])).toEqual(["zzz999"]);
 
-		// And the graph resolves a real short prefix.
-		expect(graph.resolveFactIds(task.id, [a.id.slice(0, 8)])).toEqual([a.id]);
-	});
+    // And the graph resolves a real short prefix.
+    expect(graph.resolveFactIds(task.id, [a.id.slice(0, 8)])).toEqual([a.id]);
+  });
 
-	it("supports a hyperedge: one Possibility from many Facts", () => {
-		const task = makeTask();
-		const f1 = graph.addFact({ taskId: task.id, content: "f1", path: "a" })!;
-		const f2 = graph.addFact({ taskId: task.id, content: "f2", path: "b" })!;
-		const f3 = graph.addFact({ taskId: task.id, content: "f3", path: "c" })!;
-		const possibility = graph.declarePossibility({
-			taskId: task.id,
-			description: "combine",
-			from: [f1.id, f2.id, f3.id],
-		});
-		const stored = graph.listPossibilities(task.id).find((p) => p.id === possibility.id);
-		expect(stored?.sources).toHaveLength(3);
-		expect(new Set(stored?.sources)).toEqual(new Set([f1.id, f2.id, f3.id]));
-	});
+  it("supports a hyperedge: one Possibility from many Facts", () => {
+    const task = makeTask();
+    const f1 = graph.addFact({ taskId: task.id, content: "f1", path: "a" })!;
+    const f2 = graph.addFact({ taskId: task.id, content: "f2", path: "b" })!;
+    const f3 = graph.addFact({ taskId: task.id, content: "f3", path: "c" })!;
+    const possibility = graph.declarePossibility({
+      taskId: task.id,
+      description: "combine",
+      from: [f1.id, f2.id, f3.id],
+    });
+    const stored = graph.listPossibilities(task.id).find((p) => p.id === possibility.id);
+    expect(stored?.sources).toHaveLength(3);
+    expect(new Set(stored?.sources)).toEqual(new Set([f1.id, f2.id, f3.id]));
+  });
 
-	it("makes a concluded Possibility terminal", () => {
-		const task = makeTask();
-		const f1 = graph.addFact({ taskId: task.id, content: "f1", path: "a" })!;
-		const possibility = graph.declarePossibility({
-			taskId: task.id,
-			description: "d",
-			from: [f1.id],
-		});
-		const f2 = graph.addFact({ taskId: task.id, content: "f2", path: "b" })!;
-		graph.concludePossibility({ possibilityId: possibility.id, factId: f2.id });
+  it("makes a concluded Possibility terminal", () => {
+    const task = makeTask();
+    const f1 = graph.addFact({ taskId: task.id, content: "f1", path: "a" })!;
+    const possibility = graph.declarePossibility({
+      taskId: task.id,
+      description: "d",
+      from: [f1.id],
+    });
+    const f2 = graph.addFact({ taskId: task.id, content: "f2", path: "b" })!;
+    graph.concludePossibility({ possibilityId: possibility.id, factId: f2.id });
 
-		// Concluding again must fail — conclusion is terminal.
-		const f3 = graph.addFact({ taskId: task.id, content: "f3", path: "c" })!;
-		expect(() =>
-			graph.concludePossibility({ possibilityId: possibility.id, factId: f3.id }),
-		).toThrow(/already concluded/i);
-	});
+    // Concluding again must fail — conclusion is terminal.
+    const f3 = graph.addFact({ taskId: task.id, content: "f3", path: "c" })!;
+    expect(() =>
+      graph.concludePossibility({ possibilityId: possibility.id, factId: f3.id }),
+    ).toThrow(/already concluded/i);
+  });
 
-	it("refuses to conclude with a Fact that does not exist yet", () => {
-		const task = makeTask();
-		const f1 = graph.addFact({ taskId: task.id, content: "f1", path: "a" })!;
-		const possibility = graph.declarePossibility({
-			taskId: task.id,
-			description: "d",
-			from: [f1.id],
-		});
-		expect(() =>
-			graph.concludePossibility({
-				possibilityId: possibility.id,
-				factId: "ghost",
-			}),
-		).toThrow(/does not exist yet/i);
-	});
+  it("refuses to conclude with a Fact that does not exist yet", () => {
+    const task = makeTask();
+    const f1 = graph.addFact({ taskId: task.id, content: "f1", path: "a" })!;
+    const possibility = graph.declarePossibility({
+      taskId: task.id,
+      description: "d",
+      from: [f1.id],
+    });
+    expect(() =>
+      graph.concludePossibility({
+        possibilityId: possibility.id,
+        factId: "ghost",
+      }),
+    ).toThrow(/does not exist yet/i);
+  });
 
-	it("lets only one agent claim a Possibility", () => {
-		const task = makeTask();
-		const f1 = graph.addFact({ taskId: task.id, content: "f1", path: "a" })!;
-		const possibility = graph.declarePossibility({
-			taskId: task.id,
-			description: "d",
-			from: [f1.id],
-		});
-		expect(graph.claimPossibility(possibility.id, "agent-a")).toBe(true);
-		// A second claim loses the race.
-		expect(graph.claimPossibility(possibility.id, "agent-b")).toBe(false);
-		expect(graph.getPossibility(possibility.id)?.owner).toBe("agent-a");
-	});
+  it("lets only one agent claim a Possibility", () => {
+    const task = makeTask();
+    const f1 = graph.addFact({ taskId: task.id, content: "f1", path: "a" })!;
+    const possibility = graph.declarePossibility({
+      taskId: task.id,
+      description: "d",
+      from: [f1.id],
+    });
+    expect(graph.claimPossibility(possibility.id, "agent-a")).toBe(true);
+    // A second claim loses the race.
+    expect(graph.claimPossibility(possibility.id, "agent-b")).toBe(false);
+    expect(graph.getPossibility(possibility.id)?.owner).toBe("agent-a");
+  });
 
-	it("records ref movements in the reflog", () => {
-		const task = makeTask();
-		const branchA = graph.createBranch({ taskId: task.id, name: "line-a" });
-		const branchB = graph.createBranch({ taskId: task.id, name: "line-b" });
-		graph.moveRef({
-			taskId: task.id,
-			name: "frontier",
-			branchId: branchA.id,
-			reason: "初始",
-		});
-		graph.moveRef({
-			taskId: task.id,
-			name: "frontier",
-			branchId: branchB.id,
-			reason: "改推 host-B",
-		});
-		const reflog = graph.listReflog(task.id);
-		expect(reflog).toHaveLength(2);
-		expect(reflog[0]?.fromBranch).toBeNull();
-		expect(reflog[1]?.fromBranch).toBe(branchA.id);
-		expect(reflog[1]?.toBranch).toBe(branchB.id);
-		expect(reflog[1]?.reason).toBe("改推 host-B");
-		expect(graph.getRef(task.id, "frontier")?.branchId).toBe(branchB.id);
-	});
+  it("records ref movements in the reflog", () => {
+    const task = makeTask();
+    const branchA = graph.createBranch({ taskId: task.id, name: "line-a" });
+    const branchB = graph.createBranch({ taskId: task.id, name: "line-b" });
+    graph.moveRef({
+      taskId: task.id,
+      name: "frontier",
+      branchId: branchA.id,
+      reason: "初始",
+    });
+    graph.moveRef({
+      taskId: task.id,
+      name: "frontier",
+      branchId: branchB.id,
+      reason: "改推 host-B",
+    });
+    const reflog = graph.listReflog(task.id);
+    expect(reflog).toHaveLength(2);
+    expect(reflog[0]?.fromBranch).toBeNull();
+    expect(reflog[1]?.fromBranch).toBe(branchA.id);
+    expect(reflog[1]?.toBranch).toBe(branchB.id);
+    expect(reflog[1]?.reason).toBe("改推 host-B");
+    expect(graph.getRef(task.id, "frontier")?.branchId).toBe(branchB.id);
+  });
 
-	it("seals a Goal at most once", () => {
-		const task = makeTask();
-		const goals = graph.listGoals(task.id);
-		const goal = goals[0]!;
-		const fact = graph.addFact({
-			taskId: task.id,
-			content: "判定: 已拿到 flag",
-			path: `validation/${goal.id}`,
-		})!;
-		graph.sealGoal({ goalId: goal.id, factId: fact.id });
-		expect(graph.getGoal(goal.id)?.satisfied).toBe(true);
-		// Sealing again must fail.
-		expect(() =>
-			graph.sealGoal({ goalId: goal.id, factId: fact.id }),
-		).toThrow(/already satisfied/i);
-	});
+  it("seals a Goal at most once", () => {
+    const task = makeTask();
+    const goals = graph.listGoals(task.id);
+    const goal = goals[0]!;
+    const fact = graph.addFact({
+      taskId: task.id,
+      content: "判定: 已拿到 flag",
+      path: `validation/${goal.id}`,
+    })!;
+    graph.sealGoal({ goalId: goal.id, factId: fact.id });
+    expect(graph.getGoal(goal.id)?.satisfied).toBe(true);
+    // Sealing again must fail.
+    expect(() => graph.sealGoal({ goalId: goal.id, factId: fact.id })).toThrow(
+      /already satisfied/i,
+    );
+  });
 
-	it("completes a Task only when every Goal is satisfied", () => {
-		const task = makeTask();
-		const goals = graph.listGoals(task.id);
-		expect(graph.getTask(task.id)?.status).toBe("active");
+  it("completes a Task only when every Goal is satisfied", () => {
+    const task = makeTask();
+    const goals = graph.listGoals(task.id);
+    expect(graph.getTask(task.id)?.status).toBe("active");
 
-		const fact = graph.addFact({
-			taskId: task.id,
-			content: "判定: 已拿到 flag",
-			path: `validation/${goals[0]!.id}`,
-		})!;
-		graph.sealGoal({ goalId: goals[0]!.id, factId: fact.id });
+    const fact = graph.addFact({
+      taskId: task.id,
+      content: "判定: 已拿到 flag",
+      path: `validation/${goals[0]!.id}`,
+    })!;
+    graph.sealGoal({ goalId: goals[0]!.id, factId: fact.id });
 
-		// One of two Goals done: still active.
-		expect(graph.getTask(task.id)?.status).toBe("active");
+    // One of two Goals done: still active.
+    expect(graph.getTask(task.id)?.status).toBe("active");
 
-		const fact2 = graph.addFact({
-			taskId: task.id,
-			content: "判定: 已拿到 root",
-			path: `validation/${goals[1]!.id}`,
-		})!;
-		graph.sealGoal({ goalId: goals[1]!.id, factId: fact2.id });
+    const fact2 = graph.addFact({
+      taskId: task.id,
+      content: "判定: 已拿到 root",
+      path: `validation/${goals[1]!.id}`,
+    })!;
+    graph.sealGoal({ goalId: goals[1]!.id, factId: fact2.id });
 
-		expect(graph.getTask(task.id)?.status).toBe("completed");
-	});
+    expect(graph.getTask(task.id)?.status).toBe("completed");
+  });
 
-	it("keeps a Goal's sealing Possibility separate from its Fact", () => {
-		const task = makeTask();
-		const goals = graph.listGoals(task.id);
-		const f1 = graph.addFact({ taskId: task.id, content: "f1", path: "a" })!;
-		const possibility = graph.declarePossibility({
-			taskId: task.id,
-			description: "封口方向",
-			from: [f1.id],
-		});
-		const sealingFact = graph.addFact({
-			taskId: task.id,
-			content: "判定: 达成",
-			path: `validation/${goals[0]!.id}`,
-		})!;
-		graph.sealGoal({
-			goalId: goals[0]!.id,
-			factId: sealingFact.id,
-			possibilityId: possibility.id,
-		});
-		const concluded = graph.getPossibility(possibility.id);
-		expect(concluded?.toGoalId).toBe(goals[0]!.id);
-		expect(concluded?.toFactId).toBeNull();
-		expect(concluded?.concludedAt).toBeTruthy();
-	});
+  it("keeps a Goal's sealing Possibility separate from its Fact", () => {
+    const task = makeTask();
+    const goals = graph.listGoals(task.id);
+    const f1 = graph.addFact({ taskId: task.id, content: "f1", path: "a" })!;
+    const possibility = graph.declarePossibility({
+      taskId: task.id,
+      description: "封口方向",
+      from: [f1.id],
+    });
+    const sealingFact = graph.addFact({
+      taskId: task.id,
+      content: "判定: 达成",
+      path: `validation/${goals[0]!.id}`,
+    })!;
+    graph.sealGoal({
+      goalId: goals[0]!.id,
+      factId: sealingFact.id,
+      possibilityId: possibility.id,
+    });
+    const concluded = graph.getPossibility(possibility.id);
+    expect(concluded?.toGoalId).toBe(goals[0]!.id);
+    expect(concluded?.toFactId).toBeNull();
+    expect(concluded?.concludedAt).toBeTruthy();
+  });
 });

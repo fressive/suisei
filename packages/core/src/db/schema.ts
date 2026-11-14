@@ -11,8 +11,8 @@
 export const SCHEMA_VERSION = 1;
 
 export const MIGRATIONS: string[] = [
-	// --- v1: initial schema -------------------------------------------------
-	`
+  // --- v1: initial schema -------------------------------------------------
+  `
 CREATE TABLE projects (
     id            TEXT PRIMARY KEY,
     title         TEXT NOT NULL,

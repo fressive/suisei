@@ -1,19 +1,18 @@
 import type {
-	Asset,
-	AssetKind,
-	AssetState,
-	Branch,
-	CheckerKind,
-	Fact,
-	FactOrigin,
-	Goal,
-	Possibility,
-	PossibilityWithSources,
-	Project,
-	Ref,
-	ReflogEntry,
-	Task,
-	TaskStatus,
+  Asset,
+  AssetKind,
+  AssetState,
+  Branch,
+  CheckerKind,
+  Fact,
+  Goal,
+  Possibility,
+  PossibilityWithSources,
+  Project,
+  Ref,
+  ReflogEntry,
+  Task,
+  TaskStatus,
 } from "../types.ts";
 
 /**
@@ -29,17 +28,17 @@ import type {
 // ---------------------------------------------------------------------------
 
 export interface ProjectRepository {
-	create(project: Project): void;
-	get(id: string): Project | undefined;
-	list(): Project[];
+  create(project: Project): void;
+  get(id: string): Project | undefined;
+  list(): Project[];
 }
 
 export interface TaskRepository {
-	create(task: Task): void;
-	get(id: string): Task | undefined;
-	listByProject(projectId: string): Task[];
-	list(): Task[];
-	updateStatus(id: string, status: TaskStatus): void;
+  create(task: Task): void;
+  get(id: string): Task | undefined;
+  listByProject(projectId: string): Task[];
+  list(): Task[];
+  updateStatus(id: string, status: TaskStatus): void;
 }
 
 // ---------------------------------------------------------------------------
@@ -47,11 +46,11 @@ export interface TaskRepository {
 // ---------------------------------------------------------------------------
 
 export interface GoalRepository {
-	create(goal: Goal): void;
-	get(id: string): Goal | undefined;
-	listByTask(taskId: string): Goal[];
-	/** Mark a Goal satisfied. Does not write the sealing Fact — see GraphService. */
-	markSatisfied(id: string, factId: string, at: string): void;
+  create(goal: Goal): void;
+  get(id: string): Goal | undefined;
+  listByTask(taskId: string): Goal[];
+  /** Mark a Goal satisfied. Does not write the sealing Fact — see GraphService. */
+  markSatisfied(id: string, factId: string, at: string): void;
 }
 
 // ---------------------------------------------------------------------------
@@ -59,12 +58,12 @@ export interface GoalRepository {
 // ---------------------------------------------------------------------------
 
 export interface AssetRepository {
-	create(asset: Asset): void;
-	get(id: string): Asset | undefined;
-	listByProject(projectId: string): Asset[];
-	updateState(id: string, state: AssetState): void;
-	updateMeta(id: string, meta: Record<string, unknown>): void;
-	findByName(projectId: string, kind: AssetKind, name: string): Asset | undefined;
+  create(asset: Asset): void;
+  get(id: string): Asset | undefined;
+  listByProject(projectId: string): Asset[];
+  updateState(id: string, state: AssetState): void;
+  updateMeta(id: string, meta: Record<string, unknown>): void;
+  findByName(projectId: string, kind: AssetKind, name: string): Asset | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -72,17 +71,17 @@ export interface AssetRepository {
 // ---------------------------------------------------------------------------
 
 export interface FactRepository {
-	/** Insert a Fact. Returns false when the id already exists (dedup). */
-	insert(fact: Fact): boolean;
-	get(id: string): Fact | undefined;
-	getMany(ids: string[]): Fact[];
-	listByTask(taskId: string): Fact[];
-	listByTaskAndPath(taskId: string, pathPrefix: string): Fact[];
-	listByAsset(assetId: string): Fact[];
-	/** The insertion sequence of a Fact, for total ordering. */
-	getSeq(id: string): number | undefined;
-	/** All Fact sequence numbers, used to seed the counter on startup. */
-	listAllSeq(): number[];
+  /** Insert a Fact. Returns false when the id already exists (dedup). */
+  insert(fact: Fact): boolean;
+  get(id: string): Fact | undefined;
+  getMany(ids: string[]): Fact[];
+  listByTask(taskId: string): Fact[];
+  listByTaskAndPath(taskId: string, pathPrefix: string): Fact[];
+  listByAsset(assetId: string): Fact[];
+  /** The insertion sequence of a Fact, for total ordering. */
+  getSeq(id: string): number | undefined;
+  /** All Fact sequence numbers, used to seed the counter on startup. */
+  listAllSeq(): number[];
 }
 
 // ---------------------------------------------------------------------------
@@ -90,31 +89,31 @@ export interface FactRepository {
 // ---------------------------------------------------------------------------
 
 export interface PossibilityRepository {
-	insert(possibility: Possibility): void;
-	get(id: string): Possibility | undefined;
-	listByTask(taskId: string): Possibility[];
-	/** Possibilities with their source Fact ids attached. */
-	listByTaskWithSources(taskId: string): PossibilityWithSources[];
-	listUnclaimed(taskId: string): Possibility[];
-	/** Claim a Possibility. Returns false if another owner got there first. */
-	claim(id: string, owner: string, at: string): boolean;
-	/** Release a claim (timeout, crash, abort). */
-	release(id: string): void;
-	/** Keep-alive for stall detection. */
-	touch(id: string, at: string): void;
-	/**
-	 * Conclude a Possibility. `toFactId` and `toGoalId` are mutually exclusive.
-	 * Fails if already concluded — conclusion is terminal (spec §3.3).
-	 */
-	conclude(id: string, to: { factId: string } | { goalId: string }, at: string): void;
-	addSources(possibilityId: string, factIds: string[], taskId: string): void;
-	listSources(possibilityId: string): string[];
-	/** Facts that support any Possibility — used for causal backtracking. */
-	listFactsSupporting(possibilityId: string): string[];
-	/** Possibilities produced by a given Fact (reverse causal edges). */
-	listConcluding(factId: string): Possibility[];
-	/** The insertion sequence of a Possibility, for total ordering. */
-	getSeq(id: string): number | undefined;
+  insert(possibility: Possibility): void;
+  get(id: string): Possibility | undefined;
+  listByTask(taskId: string): Possibility[];
+  /** Possibilities with their source Fact ids attached. */
+  listByTaskWithSources(taskId: string): PossibilityWithSources[];
+  listUnclaimed(taskId: string): Possibility[];
+  /** Claim a Possibility. Returns false if another owner got there first. */
+  claim(id: string, owner: string, at: string): boolean;
+  /** Release a claim (timeout, crash, abort). */
+  release(id: string): void;
+  /** Keep-alive for stall detection. */
+  touch(id: string, at: string): void;
+  /**
+   * Conclude a Possibility. `toFactId` and `toGoalId` are mutually exclusive.
+   * Fails if already concluded — conclusion is terminal (spec §3.3).
+   */
+  conclude(id: string, to: { factId: string } | { goalId: string }, at: string): void;
+  addSources(possibilityId: string, factIds: string[], taskId: string): void;
+  listSources(possibilityId: string): string[];
+  /** Facts that support any Possibility — used for causal backtracking. */
+  listFactsSupporting(possibilityId: string): string[];
+  /** Possibilities produced by a given Fact (reverse causal edges). */
+  listConcluding(factId: string): Possibility[];
+  /** The insertion sequence of a Possibility, for total ordering. */
+  getSeq(id: string): number | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -122,19 +121,19 @@ export interface PossibilityRepository {
 // ---------------------------------------------------------------------------
 
 export interface BranchRepository {
-	insert(branch: Branch): void;
-	get(id: string): Branch | undefined;
-	listByTask(taskId: string): Branch[];
-	updateHead(id: string, headFactId: string | null, at: string): void;
-	updateState(id: string, state: Branch["state"], at: string): void;
+  insert(branch: Branch): void;
+  get(id: string): Branch | undefined;
+  listByTask(taskId: string): Branch[];
+  updateHead(id: string, headFactId: string | null, at: string): void;
+  updateState(id: string, state: Branch["state"], at: string): void;
 }
 
 export interface RefRepository {
-	get(taskId: string, name: string): Ref | undefined;
-	listByTask(taskId: string): Ref[];
-	set(taskId: string, name: string, branchId: string, at: string): void;
-	appendReflog(entry: Omit<ReflogEntry, "id">): void;
-	listReflog(taskId: string): ReflogEntry[];
+  get(taskId: string, name: string): Ref | undefined;
+  listByTask(taskId: string): Ref[];
+  set(taskId: string, name: string, branchId: string, at: string): void;
+  appendReflog(entry: Omit<ReflogEntry, "id">): void;
+  listReflog(taskId: string): ReflogEntry[];
 }
 
 // ---------------------------------------------------------------------------
@@ -142,9 +141,9 @@ export interface RefRepository {
 // ---------------------------------------------------------------------------
 
 export interface SeenFactRepository {
-	markSeen(agentKey: string, factIds: string[], at: string): void;
-	listSeen(agentKey: string): string[];
-	clear(agentKey: string): void;
+  markSeen(agentKey: string, factIds: string[], at: string): void;
+  listSeen(agentKey: string): string[];
+  clear(agentKey: string): void;
 }
 
 // ---------------------------------------------------------------------------
@@ -152,24 +151,24 @@ export interface SeenFactRepository {
 // ---------------------------------------------------------------------------
 
 export interface Repositories {
-	projects: ProjectRepository;
-	tasks: TaskRepository;
-	goals: GoalRepository;
-	assets: AssetRepository;
-	facts: FactRepository;
-	possibilities: PossibilityRepository;
-	branches: BranchRepository;
-	refs: RefRepository;
-	seen: SeenFactRepository;
+  projects: ProjectRepository;
+  tasks: TaskRepository;
+  goals: GoalRepository;
+  assets: AssetRepository;
+  facts: FactRepository;
+  possibilities: PossibilityRepository;
+  branches: BranchRepository;
+  refs: RefRepository;
+  seen: SeenFactRepository;
 }
 
 /** Options accepted when creating a Goal. */
 export interface CreateGoalInput {
-	id: string;
-	taskId: string;
-	description: string;
-	checkerKind: CheckerKind;
-	checkerName?: string | null;
-	criteria?: string;
-	createdAt: string;
+  id: string;
+  taskId: string;
+  description: string;
+  checkerKind: CheckerKind;
+  checkerName?: string | null;
+  criteria?: string;
+  createdAt: string;
 }

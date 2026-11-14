@@ -3,10 +3,6 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@12.20.0",
-  "engines": {
-    "node": ">=22.19.0"
-  },
   "scripts": {
     "core": "vp -C packages/core run dev",
     "cli": "vp -C packages/cli run dev",
@@ -16,5 +12,9 @@
   "devDependencies": {
     "typescript": "^5.9.3",
     "vite-plus": "^1.6.0"
-  }
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "packageManager": "pnpm@12.20.0"
 }

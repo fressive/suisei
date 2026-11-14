@@ -16,44 +16,44 @@ import { join } from "node:path";
  */
 
 export class WorkspaceManager {
-	private readonly dataRoot: string;
+  private readonly dataRoot: string;
 
-	constructor(dataRoot: string) {
-		this.dataRoot = dataRoot;
-	}
+  constructor(dataRoot: string) {
+    this.dataRoot = dataRoot;
+  }
 
-	/** Root directory for a Task. */
-	taskRoot(taskId: string): string {
-		return join(this.dataRoot, "tasks", taskId);
-	}
+  /** Root directory for a Task. */
+  taskRoot(taskId: string): string {
+    return join(this.dataRoot, "tasks", taskId);
+  }
 
-	/** The directory a Subagent runs in. */
-	workspace(taskId: string): string {
-		return join(this.taskRoot(taskId), "workspace");
-	}
+  /** The directory a Subagent runs in. */
+  workspace(taskId: string): string {
+    return join(this.taskRoot(taskId), "workspace");
+  }
 
-	/** Where large outputs go. */
-	artifacts(taskId: string): string {
-		return join(this.taskRoot(taskId), "artifacts");
-	}
+  /** Where large outputs go. */
+  artifacts(taskId: string): string {
+    return join(this.taskRoot(taskId), "artifacts");
+  }
 
-	/** The progress file path. */
-	progressLog(taskId: string): string {
-		return join(this.taskRoot(taskId), "progress.log");
-	}
+  /** The progress file path. */
+  progressLog(taskId: string): string {
+    return join(this.taskRoot(taskId), "progress.log");
+  }
 
-	/** Create the directory tree for a Task. */
-	ensure(taskId: string): string {
-		const workspace = this.workspace(taskId);
-		mkdirSync(workspace, { recursive: true });
-		mkdirSync(this.artifacts(taskId), { recursive: true });
-		return workspace;
-	}
+  /** Create the directory tree for a Task. */
+  ensure(taskId: string): string {
+    const workspace = this.workspace(taskId);
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(this.artifacts(taskId), { recursive: true });
+    return workspace;
+  }
 
-	/** Create the artifacts subdirectory if it does not exist yet. */
-	ensureArtifacts(taskId: string): string {
-		const artifacts = this.artifacts(taskId);
-		mkdirSync(artifacts, { recursive: true });
-		return artifacts;
-	}
+  /** Create the artifacts subdirectory if it does not exist yet. */
+  ensureArtifacts(taskId: string): string {
+    const artifacts = this.artifacts(taskId);
+    mkdirSync(artifacts, { recursive: true });
+    return artifacts;
+  }
 }

@@ -1,22 +1,22 @@
 import type { Repositories } from "../repositories/interfaces.ts";
 import { computeFactId, newId, now } from "../ids.ts";
 import {
-	RESERVED_PATHS,
-	validationPath,
-	type Asset,
-	type AssetKind,
-	type AssetState,
-	type Branch,
-	type CheckerKind,
-	type Fact,
-	type Goal,
-	type Possibility,
-	type PossibilityWithSources,
-	type Project,
-	type Ref,
-	type Task,
-	type TaskGraph,
-	type TaskStatus,
+  RESERVED_PATHS,
+  validationPath,
+  type Asset,
+  type AssetKind,
+  type AssetState,
+  type Branch,
+  type CheckerKind,
+  type Fact,
+  type Goal,
+  type Possibility,
+  type PossibilityWithSources,
+  type Project,
+  type Ref,
+  type Task,
+  type TaskGraph,
+  type TaskStatus,
 } from "../types.ts";
 
 /**
@@ -35,526 +35,495 @@ import {
  *  7. A Possibility has at least one source Fact.
  */
 export class GraphService {
-	private readonly repos: Repositories;
-	private readonly emit: ((event: GraphEventLike) => void) | undefined;
+  private readonly repos: Repositories;
+  private readonly emit: ((event: GraphEventLike) => void) | undefined;
 
-	/**
-	 * Next Fact insertion sequence. Seeded from the database so that a
-	 * restarted process keeps producing increasing sequence numbers.
-	 */
-	private seqCounter = 0;
+  /**
+   * Next Fact insertion sequence. Seeded from the database so that a
+   * restarted process keeps producing increasing sequence numbers.
+   */
+  private seqCounter = 0;
 
-	constructor(repos: Repositories, emit?: (event: GraphEventLike) => void) {
-		this.repos = repos;
-		this.emit = emit;
-		const existing = this.repos.facts.listAllSeq();
-		this.seqCounter = existing.length > 0 ? Math.max(...existing) : 0;
-	}
+  constructor(repos: Repositories, emit?: (event: GraphEventLike) => void) {
+    this.repos = repos;
+    this.emit = emit;
+    const existing = this.repos.facts.listAllSeq();
+    this.seqCounter = existing.length > 0 ? Math.max(...existing) : 0;
+  }
 
-	// -------------------------------------------------------------------------
-	// Projects
-	// -------------------------------------------------------------------------
+  // -------------------------------------------------------------------------
+  // Projects
+  // -------------------------------------------------------------------------
 
-	createProject(title: string): Project {
-		const project: Project = {
-			id: newId("prj"),
-			title,
-			createdAt: now(),
-		};
-		this.repos.projects.create(project);
-		return project;
-	}
+  createProject(title: string): Project {
+    const project: Project = {
+      id: newId("prj"),
+      title,
+      createdAt: now(),
+    };
+    this.repos.projects.create(project);
+    return project;
+  }
 
-	listProjects(): Project[] {
-		return this.repos.projects.list();
-	}
+  listProjects(): Project[] {
+    return this.repos.projects.list();
+  }
 
-	getProject(id: string): Project | undefined {
-		return this.repos.projects.get(id);
-	}
+  getProject(id: string): Project | undefined {
+    return this.repos.projects.get(id);
+  }
 
-	// -------------------------------------------------------------------------
-	// Tasks
-	// -------------------------------------------------------------------------
+  // -------------------------------------------------------------------------
+  // Tasks
+  // -------------------------------------------------------------------------
 
-	/**
-	 * Create a Task along with its Origin Fact and one Goal Fact per Goal.
-	 *
-	 * Origin and Goal Facts are reserved: they carry no source edge and are
-	 * never produced by a Possibility (spec §3.3 rule 4).
-	 */
-	createTask(input: {
-		projectId: string;
-		title: string;
-		origin: string;
-		goals: Array<{
-			id?: string;
-			description: string;
-			checkerKind: CheckerKind;
-			checkerName?: string | null;
-			criteria?: string;
-		}>;
-	}): Task {
-		const createdAt = now();
-		const task: Task = {
-			id: newId("task"),
-			projectId: input.projectId,
-			title: input.title,
-			status: "active",
-			createdAt,
-		};
-		this.repos.tasks.create(task);
+  /**
+   * Create a Task along with its Origin Fact and one Goal Fact per Goal.
+   *
+   * Origin and Goal Facts are reserved: they carry no source edge and are
+   * never produced by a Possibility (spec §3.3 rule 4).
+   */
+  createTask(input: {
+    projectId: string;
+    title: string;
+    origin: string;
+    goals: Array<{
+      id?: string;
+      description: string;
+      checkerKind: CheckerKind;
+      checkerName?: string | null;
+      criteria?: string;
+    }>;
+  }): Task {
+    const createdAt = now();
+    const task: Task = {
+      id: newId("task"),
+      projectId: input.projectId,
+      title: input.title,
+      status: "active",
+      createdAt,
+    };
+    this.repos.tasks.create(task);
 
-		// Origin Fact — content-addressed, so recreating an identical Task
-		// origin yields an identical id.
-		this.addFact({
-			taskId: task.id,
-			content: input.origin,
-			path: RESERVED_PATHS.origin,
-			origin: "external",
-			discoveredBy: null,
-			createdAt,
-		});
+    // Origin Fact — content-addressed, so recreating an identical Task
+    // origin yields an identical id.
+    this.addFact({
+      taskId: task.id,
+      content: input.origin,
+      path: RESERVED_PATHS.origin,
+      origin: "external",
+      discoveredBy: null,
+      createdAt,
+    });
 
-		for (const goal of input.goals) {
-			const goalId = goal.id ?? newId("goal");
-			this.repos.goals.create({
-				id: goalId,
-				taskId: task.id,
-				description: goal.description,
-				checkerKind: goal.checkerKind,
-				checkerName: goal.checkerName ?? null,
-				criteria: goal.criteria ?? "",
-				satisfied: false,
-				satisfiedAt: null,
-				satisfiedByFactId: null,
-				createdAt,
-			});
-			// Goal Fact — one per Goal, content is the Goal description, so
-			// each Goal's id is distinct (spec §3.2).
-			this.addFact({
-				taskId: task.id,
-				content: goal.description,
-				path: RESERVED_PATHS.goal,
-				origin: "external",
-				discoveredBy: null,
-				createdAt,
-			});
-		}
+    for (const goal of input.goals) {
+      const goalId = goal.id ?? newId("goal");
+      this.repos.goals.create({
+        id: goalId,
+        taskId: task.id,
+        description: goal.description,
+        checkerKind: goal.checkerKind,
+        checkerName: goal.checkerName ?? null,
+        criteria: goal.criteria ?? "",
+        satisfied: false,
+        satisfiedAt: null,
+        satisfiedByFactId: null,
+        createdAt,
+      });
+      // Goal Fact — one per Goal, content is the Goal description, so
+      // each Goal's id is distinct (spec §3.2).
+      this.addFact({
+        taskId: task.id,
+        content: goal.description,
+        path: RESERVED_PATHS.goal,
+        origin: "external",
+        discoveredBy: null,
+        createdAt,
+      });
+    }
 
-		return task;
-	}
+    return task;
+  }
 
-	getTask(id: string): Task | undefined {
-		return this.repos.tasks.get(id);
-	}
+  getTask(id: string): Task | undefined {
+    return this.repos.tasks.get(id);
+  }
 
-	listTasks(projectId?: string): Task[] {
-		return projectId
-			? this.repos.tasks.listByProject(projectId)
-			: this.repos.tasks.list();
-	}
+  listTasks(projectId?: string): Task[] {
+    return projectId ? this.repos.tasks.listByProject(projectId) : this.repos.tasks.list();
+  }
 
-	setTaskStatus(taskId: string, status: TaskStatus): void {
-		this.repos.tasks.updateStatus(taskId, status);
-		this.emit?.({ type: "task_status", status });
-	}
+  setTaskStatus(taskId: string, status: TaskStatus): void {
+    this.repos.tasks.updateStatus(taskId, status);
+    this.emit?.({ type: "task_status", status });
+  }
 
-	// -------------------------------------------------------------------------
-	// Goals
-	// -------------------------------------------------------------------------
+  // -------------------------------------------------------------------------
+  // Goals
+  // -------------------------------------------------------------------------
 
-	listGoals(taskId: string): Goal[] {
-		return this.repos.goals.listByTask(taskId);
-	}
+  listGoals(taskId: string): Goal[] {
+    return this.repos.goals.listByTask(taskId);
+  }
 
-	getGoal(id: string): Goal | undefined {
-		return this.repos.goals.get(id);
-	}
+  getGoal(id: string): Goal | undefined {
+    return this.repos.goals.get(id);
+  }
 
-	/**
-	 * Seal a Goal.
-	 *
-	 * Order matters (spec §6.5): the sealing Fact must exist before the
-	 * Possibility can point at it, because `possibilities.to_fact_id` has a
-	 * foreign key into `facts`.
-	 */
-	sealGoal(input: {
-		goalId: string;
-		factId: string;
-		possibilityId?: string;
-	}): Goal {
-		const at = now();
-		const goal = this.repos.goals.get(input.goalId);
-		if (!goal) throw new Error(`goal ${input.goalId} does not exist`);
-		if (goal.satisfied) {
-			throw new Error(`goal ${input.goalId} is already satisfied`);
-		}
-		if (input.possibilityId) {
-			this.repos.possibilities.conclude(
-				input.possibilityId,
-				{ goalId: input.goalId },
-				at,
-			);
-		}
-		this.repos.goals.markSatisfied(input.goalId, input.factId, at);
-		const updated = this.repos.goals.get(input.goalId) as Goal;
-		const fact = this.repos.facts.get(input.factId);
-		if (fact) this.emit?.({ type: "goal_satisfied", goal: updated, fact });
-		this.syncTaskCompletion(goal.taskId);
-		return updated;
-	}
+  /**
+   * Seal a Goal.
+   *
+   * Order matters (spec §6.5): the sealing Fact must exist before the
+   * Possibility can point at it, because `possibilities.to_fact_id` has a
+   * foreign key into `facts`.
+   */
+  sealGoal(input: { goalId: string; factId: string; possibilityId?: string }): Goal {
+    const at = now();
+    const goal = this.repos.goals.get(input.goalId);
+    if (!goal) throw new Error(`goal ${input.goalId} does not exist`);
+    if (goal.satisfied) {
+      throw new Error(`goal ${input.goalId} is already satisfied`);
+    }
+    if (input.possibilityId) {
+      this.repos.possibilities.conclude(input.possibilityId, { goalId: input.goalId }, at);
+    }
+    this.repos.goals.markSatisfied(input.goalId, input.factId, at);
+    const updated = this.repos.goals.get(input.goalId) as Goal;
+    const fact = this.repos.facts.get(input.factId);
+    if (fact) this.emit?.({ type: "goal_satisfied", goal: updated, fact });
+    this.syncTaskCompletion(goal.taskId);
+    return updated;
+  }
 
-	/**
-	 * Keep the Task completion invariant (spec §3.3 rule 6): a Task is
-	 * `completed` exactly when all of its Goals are satisfied.
-	 */
-	syncTaskCompletion(taskId: string): void {
-		const task = this.repos.tasks.get(taskId);
-		if (!task) return;
-		const goals = this.repos.goals.listByTask(taskId);
-		const allSatisfied =
-			goals.length > 0 && goals.every((goal) => goal.satisfied);
-		const next: TaskStatus = allSatisfied
-			? "completed"
-			: task.status === "completed"
-				? "active"
-				: task.status;
-		if (next !== task.status) {
-			this.repos.tasks.updateStatus(taskId, next);
-			this.emit?.({ type: "task_status", status: next });
-		}
-	}
+  /**
+   * Keep the Task completion invariant (spec §3.3 rule 6): a Task is
+   * `completed` exactly when all of its Goals are satisfied.
+   */
+  syncTaskCompletion(taskId: string): void {
+    const task = this.repos.tasks.get(taskId);
+    if (!task) return;
+    const goals = this.repos.goals.listByTask(taskId);
+    const allSatisfied = goals.length > 0 && goals.every((goal) => goal.satisfied);
+    const next: TaskStatus = allSatisfied
+      ? "completed"
+      : task.status === "completed"
+        ? "active"
+        : task.status;
+    if (next !== task.status) {
+      this.repos.tasks.updateStatus(taskId, next);
+      this.emit?.({ type: "task_status", status: next });
+    }
+  }
 
-	// -------------------------------------------------------------------------
-	// Assets
-	// -------------------------------------------------------------------------
+  // -------------------------------------------------------------------------
+  // Assets
+  // -------------------------------------------------------------------------
 
-	createAsset(input: {
-		projectId: string;
-		kind: AssetKind;
-		name: string;
-		meta?: Record<string, unknown>;
-		state?: AssetState;
-	}): Asset {
-		const asset: Asset = {
-			id: newId("asset"),
-			projectId: input.projectId,
-			kind: input.kind,
-			name: input.name,
-			meta: input.meta ?? {},
-			state: input.state ?? "unknown",
-		};
-		this.repos.assets.create(asset);
-		return asset;
-	}
+  createAsset(input: {
+    projectId: string;
+    kind: AssetKind;
+    name: string;
+    meta?: Record<string, unknown>;
+    state?: AssetState;
+  }): Asset {
+    const asset: Asset = {
+      id: newId("asset"),
+      projectId: input.projectId,
+      kind: input.kind,
+      name: input.name,
+      meta: input.meta ?? {},
+      state: input.state ?? "unknown",
+    };
+    this.repos.assets.create(asset);
+    return asset;
+  }
 
-	listAssets(projectId: string): Asset[] {
-		return this.repos.assets.listByProject(projectId);
-	}
+  listAssets(projectId: string): Asset[] {
+    return this.repos.assets.listByProject(projectId);
+  }
 
-	setAssetState(assetId: string, state: AssetState): void {
-		this.repos.assets.updateState(assetId, state);
-	}
+  setAssetState(assetId: string, state: AssetState): void {
+    this.repos.assets.updateState(assetId, state);
+  }
 
-	// -------------------------------------------------------------------------
-	// Facts
-	// -------------------------------------------------------------------------
+  // -------------------------------------------------------------------------
+  // Facts
+  // -------------------------------------------------------------------------
 
-	/**
-	 * Append a Fact.
-	 *
-	 * Returns the stored Fact, or `undefined` when an identical content
-	 * already exists in this Task (content-addressed dedup).
-	 */
-	addFact(input: {
-		taskId: string;
-		content: string;
-		path: string;
-		assetId?: string | null;
-		origin?: Fact["origin"];
-		discoveredBy?: string | null;
-		createdAt?: string;
-	}): Fact | undefined {
-		const content = input.content.trim();
-		if (!content) throw new Error("fact content must not be empty");
-		const fact: Fact = {
-			id: computeFactId(input.taskId, content),
-			taskId: input.taskId,
-			content,
-			path: input.path,
-			assetId: input.assetId ?? null,
-			origin: input.origin ?? "agent",
-			discoveredBy: input.discoveredBy ?? null,
-			createdAt: input.createdAt ?? now(),
-			seq: this.nextSeq(),
-		};
-		const inserted = this.repos.facts.insert(fact);
-		if (!inserted) return undefined;
-		this.emit?.({ type: "fact_added", fact });
-		return fact;
-	}
+  /**
+   * Append a Fact.
+   *
+   * Returns the stored Fact, or `undefined` when an identical content
+   * already exists in this Task (content-addressed dedup).
+   */
+  addFact(input: {
+    taskId: string;
+    content: string;
+    path: string;
+    assetId?: string | null;
+    origin?: Fact["origin"];
+    discoveredBy?: string | null;
+    createdAt?: string;
+  }): Fact | undefined {
+    const content = input.content.trim();
+    if (!content) throw new Error("fact content must not be empty");
+    const fact: Fact = {
+      id: computeFactId(input.taskId, content),
+      taskId: input.taskId,
+      content,
+      path: input.path,
+      assetId: input.assetId ?? null,
+      origin: input.origin ?? "agent",
+      discoveredBy: input.discoveredBy ?? null,
+      createdAt: input.createdAt ?? now(),
+      seq: this.nextSeq(),
+    };
+    const inserted = this.repos.facts.insert(fact);
+    if (!inserted) return undefined;
+    this.emit?.({ type: "fact_added", fact });
+    return fact;
+  }
 
-	/**
-	 * Next insertion sequence number.
-	 *
-	 * A single monotonic counter per database gives Facts a total order that
-	 * survives same-millisecond writes. The context delta depends on it.
-	 */
-	private nextSeq(): number {
-		this.seqCounter += 1;
-		return this.seqCounter;
-	}
+  /**
+   * Next insertion sequence number.
+   *
+   * A single monotonic counter per database gives Facts a total order that
+   * survives same-millisecond writes. The context delta depends on it.
+   */
+  private nextSeq(): number {
+    this.seqCounter += 1;
+    return this.seqCounter;
+  }
 
-	getFact(id: string): Fact | undefined {
-		return this.repos.facts.get(id);
-	}
+  getFact(id: string): Fact | undefined {
+    return this.repos.facts.get(id);
+  }
 
-	listFacts(taskId: string): Fact[] {
-		return this.repos.facts.listByTask(taskId);
-	}
+  listFacts(taskId: string): Fact[] {
+    return this.repos.facts.listByTask(taskId);
+  }
 
-	// -------------------------------------------------------------------------
-	// Possibilities
-	// -------------------------------------------------------------------------
+  // -------------------------------------------------------------------------
+  // Possibilities
+  // -------------------------------------------------------------------------
 
-	/**
-	 * Resolve Fact references to full ids.
-	 *
-	 * Agents and the planner refer to Facts by the short prefix shown in
-	 * prompts (`fact.id.slice(0, 8)`) — a 64-character hash is impractical
-	 * to copy. An exact id is accepted too, and an ambiguous prefix is an
-	 * error rather than a guess.
-	 */
-	resolveFactIds(taskId: string, references: string[]): string[] {
-		const facts = this.repos.facts.listByTask(taskId);
-		return resolveReferences(
-			facts.map((fact) => fact.id),
-			references,
-		);
-	}
+  /**
+   * Resolve Fact references to full ids.
+   *
+   * Agents and the planner refer to Facts by the short prefix shown in
+   * prompts (`fact.id.slice(0, 8)`) — a 64-character hash is impractical
+   * to copy. An exact id is accepted too, and an ambiguous prefix is an
+   * error rather than a guess.
+   */
+  resolveFactIds(taskId: string, references: string[]): string[] {
+    const facts = this.repos.facts.listByTask(taskId);
+    return resolveReferences(
+      facts.map((fact) => fact.id),
+      references,
+    );
+  }
 
-	/**
-	 * Declare an exploration direction.
-	 *
-	 * A Possibility is simultaneously a plan (while unclaimed) and a causal
-	 * edge (once concluded). Both share one record, so a plan can never
-	 * drift out of sync with the fact it produced (spec §3.3 rule 7).
-	 */
-	declarePossibility(input: {
-		taskId: string;
-		description: string;
-		from: string[];
-		path?: string;
-		creator?: string;
-	}): Possibility {
-		if (input.from.length === 0) {
-			throw new Error("a possibility must have at least one source fact");
-		}
-		// Resolve and verify every source Fact before declaring, so the graph
-		// never holds a dangling hyperedge.
-		const sources = this.resolveFactIds(input.taskId, input.from);
-		if (sources.length === 0) {
-			throw new Error("a possibility must have at least one source fact");
-		}
-		const at = now();
-		const possibility: Possibility = {
-			id: newId("pos"),
-			taskId: input.taskId,
-			description: input.description,
-			creator: input.creator ?? "main-agent",
-			owner: null,
-			claimedAt: null,
-			lastSeenAt: null,
-			toFactId: null,
-			toGoalId: null,
-			path: input.path ?? "",
-			createdAt: at,
-			concludedAt: null,
-			seq: this.nextSeq(),
-		};
-		this.repos.possibilities.insert(possibility);
-		this.repos.possibilities.addSources(possibility.id, sources, input.taskId);
-		this.emit?.({ type: "possibility_added", possibility });
-		return possibility;
-	}
+  /**
+   * Declare an exploration direction.
+   *
+   * A Possibility is simultaneously a plan (while unclaimed) and a causal
+   * edge (once concluded). Both share one record, so a plan can never
+   * drift out of sync with the fact it produced (spec §3.3 rule 7).
+   */
+  declarePossibility(input: {
+    taskId: string;
+    description: string;
+    from: string[];
+    path?: string;
+    creator?: string;
+  }): Possibility {
+    if (input.from.length === 0) {
+      throw new Error("a possibility must have at least one source fact");
+    }
+    // Resolve and verify every source Fact before declaring, so the graph
+    // never holds a dangling hyperedge.
+    const sources = this.resolveFactIds(input.taskId, input.from);
+    if (sources.length === 0) {
+      throw new Error("a possibility must have at least one source fact");
+    }
+    const at = now();
+    const possibility: Possibility = {
+      id: newId("pos"),
+      taskId: input.taskId,
+      description: input.description,
+      creator: input.creator ?? "main-agent",
+      owner: null,
+      claimedAt: null,
+      lastSeenAt: null,
+      toFactId: null,
+      toGoalId: null,
+      path: input.path ?? "",
+      createdAt: at,
+      concludedAt: null,
+      seq: this.nextSeq(),
+    };
+    this.repos.possibilities.insert(possibility);
+    this.repos.possibilities.addSources(possibility.id, sources, input.taskId);
+    this.emit?.({ type: "possibility_added", possibility });
+    return possibility;
+  }
 
-	getPossibility(id: string): Possibility | undefined {
-		return this.repos.possibilities.get(id);
-	}
+  getPossibility(id: string): Possibility | undefined {
+    return this.repos.possibilities.get(id);
+  }
 
-	listPossibilities(taskId: string): PossibilityWithSources[] {
-		return this.repos.possibilities.listByTaskWithSources(taskId);
-	}
+  listPossibilities(taskId: string): PossibilityWithSources[] {
+    return this.repos.possibilities.listByTaskWithSources(taskId);
+  }
 
-	listUnclaimedPossibilities(taskId: string): Possibility[] {
-		return this.repos.possibilities.listUnclaimed(taskId);
-	}
+  listUnclaimedPossibilities(taskId: string): Possibility[] {
+    return this.repos.possibilities.listUnclaimed(taskId);
+  }
 
-	/**
-	 * Claim a Possibility for an agent. Returns false when another agent
-	 * claimed it first — the caller should move on to another Possibility.
-	 */
-	claimPossibility(id: string, owner: string): boolean {
-		return this.repos.possibilities.claim(id, owner, now());
-	}
+  /**
+   * Claim a Possibility for an agent. Returns false when another agent
+   * claimed it first — the caller should move on to another Possibility.
+   */
+  claimPossibility(id: string, owner: string): boolean {
+    return this.repos.possibilities.claim(id, owner, now());
+  }
 
-	releasePossibility(id: string): void {
-		this.repos.possibilities.release(id);
-	}
+  releasePossibility(id: string): void {
+    this.repos.possibilities.release(id);
+  }
 
-	touchPossibility(id: string): void {
-		this.repos.possibilities.touch(id, now());
-	}
+  touchPossibility(id: string): void {
+    this.repos.possibilities.touch(id, now());
+  }
 
-	/**
-	 * Conclude a Possibility with the Fact it produced.
-	 *
-	 * The Fact must already exist — conclusion records the causal edge, it
-	 * does not create the conclusion.
-	 */
-	concludePossibility(input: {
-		possibilityId: string;
-		factId: string;
-	}): Possibility {
-		const fact = this.repos.facts.get(input.factId);
-		if (!fact) {
-			throw new Error(
-				`cannot conclude with fact ${input.factId}: it does not exist yet`,
-			);
-		}
-		this.repos.possibilities.conclude(
-			input.possibilityId,
-			{ factId: input.factId },
-			now(),
-		);
-		const possibility = this.repos.possibilities.get(
-			input.possibilityId,
-		) as Possibility;
-		this.emit?.({ type: "possibility_concluded", possibility, fact });
-		return possibility;
-	}
+  /**
+   * Conclude a Possibility with the Fact it produced.
+   *
+   * The Fact must already exist — conclusion records the causal edge, it
+   * does not create the conclusion.
+   */
+  concludePossibility(input: { possibilityId: string; factId: string }): Possibility {
+    const fact = this.repos.facts.get(input.factId);
+    if (!fact) {
+      throw new Error(`cannot conclude with fact ${input.factId}: it does not exist yet`);
+    }
+    this.repos.possibilities.conclude(input.possibilityId, { factId: input.factId }, now());
+    const possibility = this.repos.possibilities.get(input.possibilityId) as Possibility;
+    this.emit?.({ type: "possibility_concluded", possibility, fact });
+    return possibility;
+  }
 
-	// -------------------------------------------------------------------------
-	// Branches / Refs
-	// -------------------------------------------------------------------------
+  // -------------------------------------------------------------------------
+  // Branches / Refs
+  // -------------------------------------------------------------------------
 
-	createBranch(input: {
-		taskId: string;
-		name: string;
-		headFactId?: string | null;
-	}): Branch {
-		const at = now();
-		const branch: Branch = {
-			id: newId("branch"),
-			taskId: input.taskId,
-			name: input.name,
-			headFactId: input.headFactId ?? null,
-			state: "active",
-			createdAt: at,
-			updatedAt: at,
-		};
-		this.repos.branches.insert(branch);
-		return branch;
-	}
+  createBranch(input: { taskId: string; name: string; headFactId?: string | null }): Branch {
+    const at = now();
+    const branch: Branch = {
+      id: newId("branch"),
+      taskId: input.taskId,
+      name: input.name,
+      headFactId: input.headFactId ?? null,
+      state: "active",
+      createdAt: at,
+      updatedAt: at,
+    };
+    this.repos.branches.insert(branch);
+    return branch;
+  }
 
-	listBranches(taskId: string): Branch[] {
-		return this.repos.branches.listByTask(taskId);
-	}
+  listBranches(taskId: string): Branch[] {
+    return this.repos.branches.listByTask(taskId);
+  }
 
-	/** Advance a branch's frontier. */
-	moveBranchHead(branchId: string, headFactId: string | null): void {
-		this.repos.branches.updateHead(branchId, headFactId, now());
-	}
+  /** Advance a branch's frontier. */
+  moveBranchHead(branchId: string, headFactId: string | null): void {
+    this.repos.branches.updateHead(branchId, headFactId, now());
+  }
 
-	setBranchState(branchId: string, state: Branch["state"]): void {
-		this.repos.branches.updateState(branchId, state, now());
-	}
+  setBranchState(branchId: string, state: Branch["state"]): void {
+    this.repos.branches.updateState(branchId, state, now());
+  }
 
-	getRef(taskId: string, name: string): Ref | undefined {
-		return this.repos.refs.get(taskId, name);
-	}
+  getRef(taskId: string, name: string): Ref | undefined {
+    return this.repos.refs.get(taskId, name);
+  }
 
-	listRefs(taskId: string): Ref[] {
-		return this.repos.refs.listByTask(taskId);
-	}
+  listRefs(taskId: string): Ref[] {
+    return this.repos.refs.listByTask(taskId);
+  }
 
-	/**
-	 * Move a ref to another branch and record the move in the reflog.
-	 *
-	 * The reflog is what makes "which line was dropped, and why" auditable
-	 * long after the fact.
-	 */
-	moveRef(input: {
-		taskId: string;
-		name: string;
-		branchId: string;
-		reason: string;
-	}): Ref {
-		const at = now();
-		const previous = this.repos.refs.get(input.taskId, input.name);
-		this.repos.refs.set(input.taskId, input.name, input.branchId, at);
-		this.repos.refs.appendReflog({
-			taskId: input.taskId,
-			refName: input.name,
-			fromBranch: previous?.branchId ?? null,
-			toBranch: input.branchId,
-			reason: input.reason,
-			at,
-		});
-		const ref = this.repos.refs.get(input.taskId, input.name) as Ref;
-		this.emit?.({ type: "ref_moved", ref, reason: input.reason });
-		return ref;
-	}
+  /**
+   * Move a ref to another branch and record the move in the reflog.
+   *
+   * The reflog is what makes "which line was dropped, and why" auditable
+   * long after the fact.
+   */
+  moveRef(input: { taskId: string; name: string; branchId: string; reason: string }): Ref {
+    const at = now();
+    const previous = this.repos.refs.get(input.taskId, input.name);
+    this.repos.refs.set(input.taskId, input.name, input.branchId, at);
+    this.repos.refs.appendReflog({
+      taskId: input.taskId,
+      refName: input.name,
+      fromBranch: previous?.branchId ?? null,
+      toBranch: input.branchId,
+      reason: input.reason,
+      at,
+    });
+    const ref = this.repos.refs.get(input.taskId, input.name) as Ref;
+    this.emit?.({ type: "ref_moved", ref, reason: input.reason });
+    return ref;
+  }
 
-	listReflog(taskId: string) {
-		return this.repos.refs.listReflog(taskId);
-	}
+  listReflog(taskId: string) {
+    return this.repos.refs.listReflog(taskId);
+  }
 
-	// -------------------------------------------------------------------------
-	// Seen facts (context delta, spec §5.2)
-	// -------------------------------------------------------------------------
+  // -------------------------------------------------------------------------
+  // Seen facts (context delta, spec §5.2)
+  // -------------------------------------------------------------------------
 
-	markSeen(agentKey: string, factIds: string[]): void {
-		this.repos.seen.markSeen(agentKey, factIds, now());
-	}
+  markSeen(agentKey: string, factIds: string[]): void {
+    this.repos.seen.markSeen(agentKey, factIds, now());
+  }
 
-	listSeen(agentKey: string): string[] {
-		return this.repos.seen.listSeen(agentKey);
-	}
+  listSeen(agentKey: string): string[] {
+    return this.repos.seen.listSeen(agentKey);
+  }
 
-	// -------------------------------------------------------------------------
-	// Graph snapshot
-	// -------------------------------------------------------------------------
+  // -------------------------------------------------------------------------
+  // Graph snapshot
+  // -------------------------------------------------------------------------
 
-	/** Full snapshot for the frontend (spec §8.2). */
-	getGraph(taskId: string): TaskGraph {
-		const task = this.repos.tasks.get(taskId);
-		if (!task) throw new Error(`task ${taskId} does not exist`);
-		return {
-			facts: this.repos.facts.listByTask(taskId),
-			possibilities: this.repos.possibilities.listByTaskWithSources(taskId),
-			assets: this.repos.assets.listByProject(task.projectId),
-			branches: this.repos.branches.listByTask(taskId),
-			refs: this.repos.refs.listByTask(taskId),
-			goals: this.repos.goals.listByTask(taskId),
-		};
-	}
+  /** Full snapshot for the frontend (spec §8.2). */
+  getGraph(taskId: string): TaskGraph {
+    const task = this.repos.tasks.get(taskId);
+    if (!task) throw new Error(`task ${taskId} does not exist`);
+    return {
+      facts: this.repos.facts.listByTask(taskId),
+      possibilities: this.repos.possibilities.listByTaskWithSources(taskId),
+      assets: this.repos.assets.listByProject(task.projectId),
+      branches: this.repos.branches.listByTask(taskId),
+      refs: this.repos.refs.listByTask(taskId),
+      goals: this.repos.goals.listByTask(taskId),
+    };
+  }
 
-	/** Path used to record a checker judgment. */
-	static validationPath(goalId: string): string {
-		return validationPath(goalId);
-	}
+  /** Path used to record a checker judgment. */
+  static validationPath(goalId: string): string {
+    return validationPath(goalId);
+  }
 }
 
 /** Structural type of the event emitter, kept local to avoid a circular import. */
 export type GraphEventLike =
-	| { type: "fact_added"; fact: Fact }
-	| { type: "possibility_added"; possibility: Possibility }
-	| { type: "possibility_concluded"; possibility: Possibility; fact: Fact }
-	| { type: "ref_moved"; ref: Ref; reason: string }
-	| { type: "goal_satisfied"; goal: Goal; fact: Fact }
-	| { type: "task_status"; status: TaskStatus };
+  | { type: "fact_added"; fact: Fact }
+  | { type: "possibility_added"; possibility: Possibility }
+  | { type: "possibility_concluded"; possibility: Possibility; fact: Fact }
+  | { type: "ref_moved"; ref: Ref; reason: string }
+  | { type: "goal_satisfied"; goal: Goal; fact: Fact }
+  | { type: "task_status"; status: TaskStatus };
 
 /**
  * Resolve references against a set of full ids.
@@ -563,32 +532,27 @@ export type GraphEventLike =
  * ambiguous prefix is an error rather than a guess — silently picking one of
  * two candidates would attach a causal edge to the wrong Fact.
  */
-export function resolveReferences(
-	knownIds: string[],
-	references: string[],
-): string[] {
-	const resolved: string[] = [];
+export function resolveReferences(knownIds: string[], references: string[]): string[] {
+  const resolved: string[] = [];
 
-	for (const reference of references) {
-		const trimmed = reference.trim();
-		if (!trimmed) continue;
+  for (const reference of references) {
+    const trimmed = reference.trim();
+    if (!trimmed) continue;
 
-		if (knownIds.includes(trimmed)) {
-			resolved.push(trimmed);
-			continue;
-		}
+    if (knownIds.includes(trimmed)) {
+      resolved.push(trimmed);
+      continue;
+    }
 
-		const matches = knownIds.filter((id) => id.startsWith(trimmed));
-		if (matches.length === 1 && matches[0]) {
-			resolved.push(matches[0]);
-			continue;
-		}
-		if (matches.length > 1) {
-			throw new Error(
-				`fact reference "${trimmed}" is ambiguous (${matches.length} matches)`,
-			);
-		}
-		throw new Error(`source fact ${trimmed} does not exist`);
-	}
-	return resolved;
+    const matches = knownIds.filter((id) => id.startsWith(trimmed));
+    if (matches.length === 1 && matches[0]) {
+      resolved.push(matches[0]);
+      continue;
+    }
+    if (matches.length > 1) {
+      throw new Error(`fact reference "${trimmed}" is ambiguous (${matches.length} matches)`);
+    }
+    throw new Error(`source fact ${trimmed} does not exist`);
+  }
+  return resolved;
 }

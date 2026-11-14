@@ -15,99 +15,99 @@
  */
 
 export interface ConcurrencyConfig {
-	maxConcurrentSubagents: number;
-	maxConcurrentPerTask: number;
-	maxConcurrentPerProvider: number;
+  maxConcurrentSubagents: number;
+  maxConcurrentPerTask: number;
+  maxConcurrentPerProvider: number;
 }
 
 export const DEFAULT_CONCURRENCY: ConcurrencyConfig = {
-	maxConcurrentSubagents: 4,
-	maxConcurrentPerTask: 2,
-	maxConcurrentPerProvider: 2,
+  maxConcurrentSubagents: 4,
+  maxConcurrentPerTask: 2,
+  maxConcurrentPerProvider: 2,
 };
 
 /**
  * A counting semaphore with per-key sub-limits.
  */
 export class ConcurrencyLimiter {
-	private globalCount = 0;
-	private readonly perTask = new Map<string, number>();
-	private readonly perProvider = new Map<string, number>();
-	private readonly waiters: Array<() => void> = [];
+  private globalCount = 0;
+  private readonly perTask = new Map<string, number>();
+  private readonly perProvider = new Map<string, number>();
+  private readonly waiters: Array<() => void> = [];
 
-	private readonly config: ConcurrencyConfig = DEFAULT_CONCURRENCY;
+  private readonly config: ConcurrencyConfig = DEFAULT_CONCURRENCY;
 
-	constructor(config: ConcurrencyConfig = DEFAULT_CONCURRENCY) {
-		this.config = config;
-	}
+  constructor(config: ConcurrencyConfig = DEFAULT_CONCURRENCY) {
+    this.config = config;
+  }
 
-	/** Can a new agent start right now without exceeding a limit? */
-	canAcquire(taskId: string, provider: string): boolean {
-		if (this.globalCount >= this.config.maxConcurrentSubagents) return false;
-		if ((this.perTask.get(taskId) ?? 0) >= this.config.maxConcurrentPerTask) {
-			return false;
-		}
-		if ((this.perProvider.get(provider) ?? 0) >= this.config.maxConcurrentPerProvider) {
-			return false;
-		}
-		return true;
-	}
+  /** Can a new agent start right now without exceeding a limit? */
+  canAcquire(taskId: string, provider: string): boolean {
+    if (this.globalCount >= this.config.maxConcurrentSubagents) return false;
+    if ((this.perTask.get(taskId) ?? 0) >= this.config.maxConcurrentPerTask) {
+      return false;
+    }
+    if ((this.perProvider.get(provider) ?? 0) >= this.config.maxConcurrentPerProvider) {
+      return false;
+    }
+    return true;
+  }
 
-	/** Try to acquire a slot without waiting. */
-	tryAcquire(taskId: string, provider: string): boolean {
-		if (!this.canAcquire(taskId, provider)) return false;
-		this.increment(taskId, provider);
-		return true;
-	}
+  /** Try to acquire a slot without waiting. */
+  tryAcquire(taskId: string, provider: string): boolean {
+    if (!this.canAcquire(taskId, provider)) return false;
+    this.increment(taskId, provider);
+    return true;
+  }
 
-	/** Wait until a slot is free, then take it. */
-	async acquire(taskId: string, provider: string): Promise<void> {
-		while (!this.canAcquire(taskId, provider)) {
-			await new Promise<void>((resolve) => {
-				this.waiters.push(resolve);
-			});
-		}
-		this.increment(taskId, provider);
-	}
+  /** Wait until a slot is free, then take it. */
+  async acquire(taskId: string, provider: string): Promise<void> {
+    while (!this.canAcquire(taskId, provider)) {
+      await new Promise<void>((resolve) => {
+        this.waiters.push(resolve);
+      });
+    }
+    this.increment(taskId, provider);
+  }
 
-	release(taskId: string, provider: string): void {
-		this.globalCount = Math.max(0, this.globalCount - 1);
-		this.decrement(this.perTask, taskId);
-		this.decrement(this.perProvider, provider);
-		this.drain();
-	}
+  release(taskId: string, provider: string): void {
+    this.globalCount = Math.max(0, this.globalCount - 1);
+    this.decrement(this.perTask, taskId);
+    this.decrement(this.perProvider, provider);
+    this.drain();
+  }
 
-	private increment(taskId: string, provider: string): void {
-		this.globalCount++;
-		this.perTask.set(taskId, (this.perTask.get(taskId) ?? 0) + 1);
-		this.perProvider.set(provider, (this.perProvider.get(provider) ?? 0) + 1);
-	}
+  private increment(taskId: string, provider: string): void {
+    this.globalCount++;
+    this.perTask.set(taskId, (this.perTask.get(taskId) ?? 0) + 1);
+    this.perProvider.set(provider, (this.perProvider.get(provider) ?? 0) + 1);
+  }
 
-	private decrement(map: Map<string, number>, key: string): void {
-		const next = (map.get(key) ?? 0) - 1;
-		if (next <= 0) map.delete(key);
-		else map.set(key, next);
-	}
+  private decrement(map: Map<string, number>, key: string): void {
+    const next = (map.get(key) ?? 0) - 1;
+    if (next <= 0) map.delete(key);
+    else map.set(key, next);
+  }
 
-	/** Wake waiters so they can re-check their own limits. */
-	private drain(): void {
-		const pending = this.waiters.splice(0, this.waiters.length);
-		for (const resolve of pending) resolve();
-	}
+  /** Wake waiters so they can re-check their own limits. */
+  private drain(): void {
+    const pending = this.waiters.splice(0, this.waiters.length);
+    for (const resolve of pending) resolve();
+  }
 
-	get activeCount(): number {
-		return this.globalCount;
-	}
+  get activeCount(): number {
+    return this.globalCount;
+  }
 
-	stats(): {
-		global: number;
-		perTask: Record<string, number>;
-		perProvider: Record<string, number>;
-	} {
-		return {
-			global: this.globalCount,
-			perTask: Object.fromEntries(this.perTask),
-			perProvider: Object.fromEntries(this.perProvider),
-		};
-	}
+  stats(): {
+    global: number;
+    perTask: Record<string, number>;
+    perProvider: Record<string, number>;
+  } {
+    return {
+      global: this.globalCount,
+      perTask: Object.fromEntries(this.perTask),
+      perProvider: Object.fromEntries(this.perProvider),
+    };
+  }
 }

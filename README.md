@@ -11,13 +11,13 @@ Fact 之间的因果关系由 Possibility 记录，完成判定交给独立的 c
 
 Suisei 借鉴 Cairn 的 Fact 图模型，但把**完成判定从图内移到了图外**：
 
-| | Cairn | Suisei |
-|---|---|---|
+|          | Cairn                           | Suisei                                          |
+| -------- | ------------------------------- | ----------------------------------------------- |
 | 完成判定 | Agent 自己判断后调用 `complete` | 独立的 checker 判定（程序化 / LLM 评判 / 人工） |
-| 判定失败 | —— | 记为 Fact，排除该方向，继续探索 |
-| 任务划分 | 按 Project 分区 | 按 Task 分区，一道题一个作用域 |
-| 资产维度 | 无 | Fact 显式引用 Asset |
-| 上下文 | —— | 作用域 + 增量 + 三级裁剪，Agent 不读全图 |
+| 判定失败 | ——                              | 记为 Fact，排除该方向，继续探索                 |
+| 任务划分 | 按 Project 分区                 | 按 Task 分区，一道题一个作用域                  |
+| 资产维度 | 无                              | Fact 显式引用 Asset                             |
+| 上下文   | ——                              | 作用域 + 增量 + 三级裁剪，Agent 不读全图        |
 
 **checker 的结论权威，Agent 的判断不权威。** 评判者不能是自证者 —— LLM 评判必须用独立的
 session、不同的 model/provider，并且必须显式给出判定标准。
@@ -43,12 +43,12 @@ Web 前端在 <http://127.0.0.1:4317>。
 
 ### 环境变量
 
-| 变量 | 说明 |
-|---|---|
-| `SUISEI_HOME` | 数据目录，默认 `~/.suisei`（数据库 + workspace） |
-| `SUISEI_DB` | 数据库文件路径 |
-| `SUISEI_AGENT_MODEL` / `SUISEI_PLANNER_MODEL` / `SUISEI_JUDGE_MODEL` | 各角色使用的 model |
-| `SUISEI_PORT` / `SUISEI_HOST` | API 监听地址 |
+| 变量                                                                 | 说明                                             |
+| -------------------------------------------------------------------- | ------------------------------------------------ |
+| `SUISEI_HOME`                                                        | 数据目录，默认 `~/.suisei`（数据库 + workspace） |
+| `SUISEI_DB`                                                          | 数据库文件路径                                   |
+| `SUISEI_AGENT_MODEL` / `SUISEI_PLANNER_MODEL` / `SUISEI_JUDGE_MODEL` | 各角色使用的 model                               |
+| `SUISEI_PORT` / `SUISEI_HOST`                                        | API 监听地址                                     |
 
 ## 架构
 
@@ -82,11 +82,11 @@ Web 前端在 <http://127.0.0.1:4317>。
 
 ## 包结构
 
-| 包 | 内容 |
-|---|---|
+| 包              | 内容                                         |
+| --------------- | -------------------------------------------- |
 | `packages/core` | Fact 图、checker、编排、上下文机制、HTTP API |
-| `packages/cli` | `suisei` 命令行 |
-| `packages/web` | shadcn + React 前端，Cytoscape 图可视化 |
+| `packages/cli`  | `suisei` 命令行                              |
+| `packages/web`  | shadcn + React 前端，Cytoscape 图可视化      |
 
 ### core 内部
 
@@ -125,17 +125,24 @@ ref 移动记入 reflog，"哪条线被放弃、为什么"永远可回溯。
 
 ```bash
 pnpm -C packages/core exec vitest run
+pnpm -C packages/cli exec vitest run
 ```
 
 只测"失败时说明代码真的坏了"的部分：Fact id 哈希、结构化输出解析的鲁棒性、超边与 ref
-的不变量、checker 的判定逻辑、上下文裁剪策略。
+的不变量、checker 的判定逻辑、上下文裁剪策略、并发限制、supervisor 判重。
+
+代码检查（格式 + lint + 类型）：
+
+```bash
+vp check
+```
 
 端到端验证（需要凭据，会调用真实模型）：
 
 ```bash
 cd packages/core
-node --experimental-strip-types src/__tests__/e2e.ts       # 单次派发
-node --experimental-strip-types src/__tests__/e2e-loop.ts  # 完整闭环
+node --experimental-strip-types src/__tests__/e2e.script.ts       # 单次派发
+node --experimental-strip-types src/__tests__/e2e-loop.script.ts  # 完整闭环
 ```
 
 ## 技术栈

@@ -4,30 +4,33 @@ Suisei 的实现规格。设计意图见 `intent.md`；本文只回答"怎么建
 
 ## 1. 技术栈
 
-| 项 | 选择 | 约束 |
-|---|---|---|
-| 语言 | TypeScript | Node ≥ 22.19（Pi 的最低要求）；Bun 可选 |
-| 构建 | vp（vite-plus） | monorepo，`vp` 负责 workspace / 构建 / 任务 |
-| LLM 框架 | Pi（`@earendil-works/pi-coding-agent`） | 用 SDK，不用 CLI 子进程 |
-| 前端 | shadcn + React | 单页应用 |
-| 数据库 | SQLite | 单文件、零运维，见 §1.2 |
-| 版本控制 | Git | 小步 commit，见 §1.3 |
+| 项       | 选择                                    | 约束                                        |
+| -------- | --------------------------------------- | ------------------------------------------- |
+| 语言     | TypeScript                              | Node ≥ 22.19（Pi 的最低要求）；Bun 可选     |
+| 构建     | vp（vite-plus）                         | monorepo，`vp` 负责 workspace / 构建 / 任务 |
+| LLM 框架 | Pi（`@earendil-works/pi-coding-agent`） | 用 SDK，不用 CLI 子进程                     |
+| 前端     | shadcn + React                          | 单页应用                                    |
+| 数据库   | SQLite                                  | 单文件、零运维，见 §1.2                     |
+| 版本控制 | Git                                     | 小步 commit，见 §1.3                        |
 
-**Pi 的版本约束**：Pi 明确不提供 sub-agents 与 plan mode（"Pi ships with powerful defaults but skips features like sub-agents and plan mode"）。**Subagent 编排层完全由 Suisei 自建**，这是既定前提而非技术选型。
+**Pi 的版本约束**：Pi 明确不提供 sub-agents 与 plan mode（"Pi ships with powerful defaults but skips
+features like sub-agents and plan
+mode"）。**Subagent 编排层完全由 Suisei 自建**，这是既定前提而非技术选型。
 
 ### 1.1 为什么用 Pi SDK 而不是 CLI
 
 Pi 有三种集成面，Suisei 只用第一种：
 
-| 方式 | 进程边界 | 结论 |
-|---|---|---|
-| **SDK**（`createAgentSession()`） | 进程内 | ✅ 采用。Suisei 本身是 TS/Node，进程内可直接拿事件流、工具回调、session 控制 |
-| RPC（`--mode rpc`） | 子进程 | 备选。仅当需要跨语言或强进程隔离时启用 |
-| CLI（`-p` / `--mode json`） | 子进程 | 不采用。需自行解析输出、无法拿到结构化事件 |
+| 方式                              | 进程边界 | 结论                                                                         |
+| --------------------------------- | -------- | ---------------------------------------------------------------------------- |
+| **SDK**（`createAgentSession()`） | 进程内   | ✅ 采用。Suisei 本身是 TS/Node，进程内可直接拿事件流、工具回调、session 控制 |
+| RPC（`--mode rpc`）               | 子进程   | 备选。仅当需要跨语言或强进程隔离时启用                                       |
+| CLI（`-p` / `--mode json`）       | 子进程   | 不采用。需自行解析输出、无法拿到结构化事件                                   |
 
 ### 1.2 数据库
 
-`intent.md` 强调轻量化：核心依赖保持在一个可执行文件 + 一个数据库文件内，不引入常驻中间件。因此**只实现 SQLite**。
+`intent.md`
+强调轻量化：核心依赖保持在一个可执行文件 + 一个数据库文件内，不引入常驻中间件。因此**只实现 SQLite**。
 
 - 存储访问全部经由 `repositories/` 目录下的接口定义，便于将来替换，但**现在只有一个实现**。
 - 不引入 ORM。用手写 SQL + 轻量映射层，避免 ORM 的隐式行为干扰 append-only 语义。
@@ -43,13 +46,13 @@ Pi 有三种集成面，Suisei 只用第一种：
 
 **只做必要的单元测试，不做 unit test abuse。**
 
-| 该测 | 不该测 |
-|---|---|
-| Fact id 哈希计算 | Pydantic 式的字段校验 |
-| 结构化输出解析（鲁棒性是真实风险点） | TypeScript 的类型检查（交给 tsc） |
-| 超边操作、ref 移动的不变量 | 简单的 getter / 映射函数 |
-| checker 的判定逻辑 | SQLite 的 CRUD（用真实库跑集成测试） |
-| 上下文裁剪策略 | 第三方库本身 |
+| 该测                                 | 不该测                               |
+| ------------------------------------ | ------------------------------------ |
+| Fact id 哈希计算                     | Pydantic 式的字段校验                |
+| 结构化输出解析（鲁棒性是真实风险点） | TypeScript 的类型检查（交给 tsc）    |
+| 超边操作、ref 移动的不变量           | 简单的 getter / 映射函数             |
+| checker 的判定逻辑                   | SQLite 的 CRUD（用真实库跑集成测试） |
+| 上下文裁剪策略                       | 第三方库本身                         |
 
 判断标准：**这个测试失败时，说明代码真的坏了**。不测"实现细节正确"，只测"行为契约正确"。
 
@@ -208,11 +211,13 @@ id = sha256(task_id + "\0" + content)
 - **身份不可伪造** —— id 即内容，可校验。
 - **天然不可变** —— 内容变了 id 就变了，等于换了一条 Fact。
 
-**边界**：内容哈希只能识别**字面完全相同**的结论。语义等价（"host-A 有 root" vs "host-A 已被提权"）识别不了，交给主 Agent 落图时的语义判重兜底（见 §5.3）。
+**边界**：内容哈希只能识别**字面完全相同**的结论。语义等价（"host-A 有 root" vs
+"host-A 已被提权"）识别不了，交给主 Agent 落图时的语义判重兜底（见 §5.3）。
 
 **`task_id` 参与哈希**：不同 Task 里内容相同的结论应当是两条独立的 Fact，不应跨任务去重。
 
-**Goal 的特殊之处**：每个 Goal 的保留 Fact 是 Task 创建时写入的，`content` 即 Goal 描述，因此它的 id 也是确定的。多 Goal 各自一条，id 互不相同。
+**Goal 的特殊之处**：每个 Goal 的保留 Fact 是 Task 创建时写入的，`content`
+即 Goal 描述，因此它的 id 也是确定的。多 Goal 各自一条，id 互不相同。
 
 ### 3.3 不变量
 
@@ -220,8 +225,11 @@ id = sha256(task_id + "\0" + content)
 
 1. `facts` 只增不改。状态变化 = 新 Fact。
 2. `possibilities.to_fact_id` 一旦非空不可再改。结案即终态。
-3. `facts.path` 由发现者显式指定，**不从因果推导**。多父超边没有唯一路径归属，自动推导会导致两层结构互相污染。
-4. `origin` / `goal` 是保留 Fact：`path` 分别为 `__origin__` / `__goal__`，由 Task 创建时写入，不由任何 Possibility 产出。**每个 Goal 一条**，`content` 即 Goal 描述。
+3. `facts.path`
+   由发现者显式指定，**不从因果推导**。多父超边没有唯一路径归属，自动推导会导致两层结构互相污染。
+4. `origin` / `goal` 是保留 Fact：`path` 分别为 `__origin__` /
+   `__goal__`，由 Task 创建时写入，不由任何 Possibility 产出。**每个 Goal 一条**，`content`
+   即 Goal 描述。
 5. 一个 Goal 至多被一条 Possibility 指向。被指向即该 Goal 满足（`goals.satisfied = 1`）。
 6. Task 状态 `completed` 当且仅当其全部 Goal 均满足。主 Agent 负责维护这个不变量。
 7. Possibility 的 `from` 至少一条 Fact。
@@ -262,28 +270,30 @@ id = sha256(task_id + "\0" + content)
     └─▶ 成功 → 主 Agent 校验候选 → 落图 → 结案 Possibility → 更新 ref
 ```
 
-**关键点：Subagent 崩溃时不留半成品。** 候选 Fact 在主 Agent 校验通过前不写入 `facts` 表。Subagent 的进度文件保留现场，供后续接手者参考，但不进图。
+**关键点：Subagent 崩溃时不留半成品。** 候选 Fact 在主 Agent 校验通过前不写入 `facts`
+表。Subagent 的进度文件保留现场，供后续接手者参考，但不进图。
 
 ### 4.2 隔离与并发
 
 Pi 的容器化文档（`docs/containerization.md`）给了四种隔离方式。Suisei 的选择：
 
-| 场景 | 隔离方式 |
-|---|---|
+| 场景                       | 隔离方式                                                         |
+| -------------------------- | ---------------------------------------------------------------- |
 | 默认（本地开发、托管环境） | **无隔离**，Subagent 在宿主进程内跑，用 Pi 的 `cwd` 限定工作目录 |
-| 需要隔离时 | **Plain Docker**：整个 Pi 进程进容器，只挂载工作目录 |
+| 需要隔离时                 | **Plain Docker**：整个 Pi 进程进容器，只挂载工作目录             |
 
-**不做 Docker Sandboxes / OpenShell / Gondolin**：那三种需要常驻守护进程或 micro-VM，与 `intent.md` 的"轻量化、不引入常驻中间件"冲突。
+**不做 Docker Sandboxes / OpenShell / Gondolin**：那三种需要常驻守护进程或 micro-VM，与 `intent.md`
+的"轻量化、不引入常驻中间件"冲突。
 
 **任务间隔离**通过 §3.4 的工作目录实现。
 
 **并发上限**（三层）：
 
-| 层级 | 配置 | 默认 | 作用 |
-|---|---|---|---|
-| 全局 | `maxConcurrentSubagents` | 4 | 全局同时运行的 Subagent 数 |
-| 单 Task | `maxConcurrentPerTask` | 2 | 防止一个 Task 吃掉全部配额 |
-| 单 provider | `maxConcurrentPerProvider` | 2 | 避免打爆 API 限流 |
+| 层级        | 配置                       | 默认 | 作用                       |
+| ----------- | -------------------------- | ---- | -------------------------- |
+| 全局        | `maxConcurrentSubagents`   | 4    | 全局同时运行的 Subagent 数 |
+| 单 Task     | `maxConcurrentPerTask`     | 2    | 防止一个 Task 吃掉全部配额 |
+| 单 provider | `maxConcurrentPerProvider` | 2    | 避免打爆 API 限流          |
 
 provider 维度的限制很重要：多个 Subagent 打同一个 provider 的同一把 key 会直接触发限流。实现上按 provider 名分组，而非按 worker 名。
 
@@ -306,11 +316,14 @@ provider 维度的限制很重要：多个 Subagent 打同一个 provider 的同
 
 主 Agent 解析后**逐条校验**（内容非空、path 合法、asset 存在、from 的 Fact 存在）再落图。任一条不合法则整批丢弃并记日志 —— 宁可少一条，不可脏一条。
 
-解析需要鲁棒：LLM 常在 JSON 前后输出解释文字。参考 Cairn 的做法（`output_parser.py`）：先整体解析 → 再试 ```json``` 围栏块 → 最后逐个 `{` 位置用 `raw_decode` 扫描。
+解析需要鲁棒：LLM 常在 JSON 前后输出解释文字。参考 Cairn 的做法（`output_parser.py`）：先整体解析 → 再试
+`json` 围栏块 → 最后逐个 `{` 位置用 `raw_decode` 扫描。
 
-**(b) 进度文件（旁路）。** 实时追加的过程记录，格式见 `intent.md`。**它不是 Fact 来源**，只用于恢复现场和 supervisor 判断停滞。
+**(b) 进度文件（旁路）。** 实时追加的过程记录，格式见
+`intent.md`。**它不是 Fact 来源**，只用于恢复现场和 supervisor 判断停滞。
 
-**(c) 工具回调（可选）。** 若需要 Subagent 在探索途中即时提交中间结论，可注册 Pi 工具 `submit_fact`。但它只是"提交候选"，落图仍由主 Agent 执行 —— 不违反单一写入者原则。
+**(c) 工具回调（可选）。** 若需要 Subagent 在探索途中即时提交中间结论，可注册 Pi 工具
+`submit_fact`。但它只是"提交候选"，落图仍由主 Agent 执行 —— 不违反单一写入者原则。
 
 **为什么不主要用 (c)**：每次落图都要过 LLM 一轮，慢且贵，且引入了 Subagent 直接写图的风险。(a) 在 Subagent 结束时一次性交付，成本最低。
 
@@ -322,11 +335,11 @@ provider 维度的限制很重要：多个 Subagent 打同一个 provider 的同
 
 给 Subagent 的 prompt 由三部分组成：
 
-| 部分 | 内容 | 预算 |
-|---|---|---|
+| 部分       | 内容                                                               | 预算     |
+| ---------- | ------------------------------------------------------------------ | -------- |
 | **作用域** | 与当前 Possibility 相关的 Fact 子树（按 path 前缀筛 + 沿因果回溯） | 固定上限 |
-| **增量** | 自上次同步以来新增的 Fact | 固定上限 |
-| **指令** | Goal 描述、当前 Possibility 描述、约束 | 小 |
+| **增量**   | 自上次同步以来新增的 Fact                                          | 固定上限 |
+| **指令**   | Goal 描述、当前 Possibility 描述、约束                             | 小       |
 
 ### 5.2 增量的正确算法
 
@@ -343,7 +356,9 @@ provider 维度的限制很重要：多个 Subagent 打同一个 provider 的同
 
 每个 Subagent 记录自己"已见到的 Fact 集合"（存 Fact id 列表，或用最后一次同步的水位线）。
 
-**Pi 的 session 游标在这里只能作辅助。** Pi 的 session 是 append-only entry 树，RPC 提供 `get_entries` 带 `since` 游标 —— 传上次见到的最后一个 entry id，只拿之后的新条目。但在 Route B 下 Pi session 只是**执行痕迹**，不是事实层：
+**Pi 的 session 游标在这里只能作辅助。** Pi 的 session 是 append-only entry 树，RPC 提供
+`get_entries` 带 `since` 游标 —— 传上次见到的最后一个 entry id，只拿之后的新条目。但在 Route B 下 Pi
+session 只是**执行痕迹**，不是事实层：
 
 - Pi 的 compaction 会摘要掉早期消息，所以 session 里**不是**完整历史。
 - 事实的权威副本在 Suisei 的 Fact 图里。
@@ -361,7 +376,8 @@ provider 维度的限制很重要：多个 Subagent 打同一个 provider 的同
 
 ### 5.4 Pi 侧 compaction 的配合
 
-Pi 自己有 compaction 机制（`contextTokens > contextWindow - reserveTokens` 时自动摘要）。这压缩的是**单个 session 内的对话历史**，与 Suisei 的 Fact 图裁剪是两层不同的东西：
+Pi 自己有 compaction 机制（`contextTokens > contextWindow - reserveTokens`
+时自动摘要）。这压缩的是**单个 session 内的对话历史**，与 Suisei 的 Fact 图裁剪是两层不同的东西：
 
 - Pi compaction：管一个 Subagent 跑很久时自己的上下文。
 - Suisei 裁剪：管"给 Subagent 注入什么外部知识"。
@@ -384,8 +400,8 @@ interface GoalChecker {
 
 interface CheckContext {
   task: Task;
-  goal: Goal;              // 待判定的 Goal
-  facts: Fact[];           // 本 Task 的全部 Fact
+  goal: Goal; // 待判定的 Goal
+  facts: Fact[]; // 本 Task 的全部 Fact
   assets: Asset[];
   /** 提交候选答案（如 flag 字符串），由 checker 决定如何使用 */
   candidate: string | null;
@@ -415,7 +431,8 @@ interface ProgrammaticChecker extends GoalChecker {
 
 CTF flag 提交校验、导出数据结构校验、目标连通性验证都属于这一类。
 
-**(b) LLM 评判 checker** —— 由一个**独立于探索 Agent** 的评判 Agent 读 Goal 描述、判定标准与候选证据，给出通过 / 不通过。
+**(b) LLM 评判 checker** —— 由一个**独立于探索 Agent**
+的评判 Agent 读 Goal 描述、判定标准与候选证据，给出通过 / 不通过。
 
 ```typescript
 interface LlmJudgeChecker extends GoalChecker {
@@ -424,19 +441,24 @@ interface LlmJudgeChecker extends GoalChecker {
 }
 ```
 
-**关键约束：评判者不能是自证者。** 评判 Agent 必须与产生候选事实的 discovery-agent 是不同的 session，最好是不同的 model/provider，否则它只会附和。
+**关键约束：评判者不能是自证者。**
+评判 Agent 必须与产生候选事实的 discovery-agent 是不同的 session，最好是不同的 model/provider，否则它只会附和。
 
 **必须要求输出理由。** `reason` 记为 Fact，评判过程可审计。没有理由的 LLM 判定不可信。
 
-**必须显式提供判定标准。** `goals.criteria` 由 Goal 创建时写入，或由插件提供。没有标准的 LLM 评判不可用 —— 它只会说"是的，看起来对"。
+**必须显式提供判定标准。** `goals.criteria`
+由 Goal 创建时写入，或由插件提供。没有标准的 LLM 评判不可用 —— 它只会说"是的，看起来对"。
 
-**(c) 人工 checker** —— `checker_kind = 'manual'`。由外部标记满足，用于托管环境里由裁判或人工确认的场景。
+**(c) 人工 checker** ——
+`checker_kind = 'manual'`。由外部标记满足，用于托管环境里由裁判或人工确认的场景。
 
 ### 6.3 调用时机
 
-- Subagent 报告"我认为已达成" → 主 Agent 取候选答案 → 调用该 Goal 的 checker → 通过则封口该 Goal，未通过则**把失败的判定记为 Fact 并继续探索**。
+- Subagent 报告"我认为已达成" → 主 Agent 取候选答案 → 调用该 Goal 的 checker
+  → 通过则封口该 Goal，未通过则**把失败的判定记为 Fact 并继续探索**。
 - 主 Agent 自己的判断也可触发一次 checker（兜底，避免 Subagent 漏报）。
-- **多 Goal 场景**：每个 Goal 独立判定、独立封口。Task 在全部 Goal 满足时转 `completed`。部分 Goal 满足时 Task 仍为 `active`。
+- **多 Goal 场景**：每个 Goal 独立判定、独立封口。Task 在全部 Goal 满足时转
+  `completed`。部分 Goal 满足时 Task 仍为 `active`。
 
 ### 6.4 判定留痕
 
@@ -462,7 +484,8 @@ Fact: "提交 flag{abc} 被判错"                                    path: vali
 4. goals.satisfied = 1
 ```
 
-**必须先写 Fact 再封口 Possibility。** 因为 `possibilities.to_fact_id` 有外键约束指向 `facts`，顺序反了会写不进去。
+**必须先写 Fact 再封口 Possibility。** 因为 `possibilities.to_fact_id` 有外键约束指向
+`facts`，顺序反了会写不进去。
 
 ## 7. 插件接口
 
@@ -492,7 +515,8 @@ interface OutputPlugin {
 
 ### 7.3 Checker 插件
 
-见 §6.2。checker 本质上是输出侧插件的一个特化 —— 它验证而不是提交。**若某个平台的 submit API 本身就是 checker**（提交返回对/错），则 checker 可直接复用 submit 实现，不必写两遍。
+见 §6.2。checker 本质上是输出侧插件的一个特化 —— 它验证而不是提交。**若某个平台的 submit
+API 本身就是 checker**（提交返回对/错），则 checker 可直接复用 submit 实现，不必写两遍。
 
 ### 7.4 插件注册
 
@@ -503,7 +527,8 @@ checker name → GoalChecker          (programmatic)
 llm judge name → LlmJudgeChecker   (llm)
 ```
 
-`goals.checker_name` 存名字，运行时按 `goals.checker_kind` 查对应的表。`manual` 类型不需要注册，由外部直接标记满足。
+`goals.checker_name` 存名字，运行时按 `goals.checker_kind` 查对应的表。`manual`
+类型不需要注册，由外部直接标记满足。
 
 ## 8. 前后端契约
 
@@ -535,7 +560,8 @@ interface TaskGraph {
 }
 ```
 
-**未认领的 Possibility 在前端渲染成幻影节点**（因为没有 `to_fact_id` 没有终点，拓扑布局画不出来）—— 参考 Cairn 的做法。
+**未认领的 Possibility 在前端渲染成幻影节点**（因为没有 `to_fact_id`
+没有终点，拓扑布局画不出来）—— 参考 Cairn 的做法。
 
 **已满足的 Goal 渲染成区别于未满足的样式**，让"还差什么"一眼可见。
 
@@ -560,7 +586,8 @@ type GraphEvent =
 
 shadcn + React。图可视化用 Cytoscape.js（Cairn 已验证可行）。布局引擎备 dagre / elk。
 
-**Cairn 的教训**：节点变多后布局会退化。建议按 `Fact.path` 分组折叠，默认只展开当前活跃探索线及其邻域。
+**Cairn 的教训**：节点变多后布局会退化。建议按 `Fact.path`
+分组折叠，默认只展开当前活跃探索线及其邻域。
 
 ## 9. 非目标
 
@@ -569,7 +596,8 @@ shadcn + React。图可视化用 Cytoscape.js（Cairn 已验证可行）。布�
 - **不做多用户认证与权限系统。** 单机/单团队使用。
 - **不做分布式调度。** 单 Suisei 实例。多实例并发调度同一份图需要额外的租约协议，暂不支持。
 - **不做 PostgreSQL 后端。** 只有 SQLite。将来需要时再实现 repository 的第二个后端。
-- **不做 Pi 的 MCP 集成**（Pi 有 `createMcpExtension()`）。Suisei 自己就是 MCP 场景的实现者，再套一层 MCP 意义不大。
+- **不做 Pi 的 MCP 集成**（Pi 有
+  `createMcpExtension()`）。Suisei 自己就是 MCP 场景的实现者，再套一层 MCP 意义不大。
 - **不做 Pi 之外的其他 Agent 框架。** 换框架的收益不足以抵消重写编排层的代价。
 
 ## 10. 实现顺序
@@ -589,7 +617,8 @@ shadcn + React。图可视化用 Cytoscape.js（Cairn 已验证可行）。布�
 11. **前端**：图可视化 + SSE。
 12. **插件**：输入侧/输出侧各接一个真实平台。
 
-**1–4 是最小可用闭环**：单 Task、单 Subagent、无 checker、SQLite、无前端。跑通之后先验证"Agent 探索 → Fact 落图 → 图增长"这个循环，再往上加。
+**1–4 是最小可用闭环**：单 Task、单 Subagent、无 checker、SQLite、无前端。跑通之后先验证"Agent 探索 →
+Fact 落图 → 图增长"这个循环，再往上加。
 
 ## 11. 待确认
 

@@ -18,63 +18,63 @@ import { ProgressLog } from "./progress-log.ts";
  */
 
 const progressSchema = Type.Object({
-	phase: Type.String({
-		description: "当前阶段 / 正在推进的探索线，例如 recon/host-a",
-	}),
-	goal: Type.String({
-		description: "本轮正在确认什么",
-	}),
-	excluded: Type.Optional(
-		Type.Array(Type.String(), {
-			description: "已排除的方向及原因",
-		}),
-	),
-	evidence: Type.Optional(
-		Type.Array(Type.String(), {
-			description: "原始输出的位置，例如 artifacts/scan.txt",
-		}),
-	),
-	next: Type.Optional(Type.String({ description: "下一步打算做什么" })),
+  phase: Type.String({
+    description: "当前阶段 / 正在推进的探索线，例如 recon/host-a",
+  }),
+  goal: Type.String({
+    description: "本轮正在确认什么",
+  }),
+  excluded: Type.Optional(
+    Type.Array(Type.String(), {
+      description: "已排除的方向及原因",
+    }),
+  ),
+  evidence: Type.Optional(
+    Type.Array(Type.String(), {
+      description: "原始输出的位置，例如 artifacts/scan.txt",
+    }),
+  ),
+  next: Type.Optional(Type.String({ description: "下一步打算做什么" })),
 });
 
 export interface ProgressToolOptions {
-	/** Directory that holds `progress.log` — the Task root (spec §3.4). */
-	dir: string;
-	/** Agent identifier, recorded in the log for auditing. */
-	agentKey?: string;
+  /** Directory that holds `progress.log` — the Task root (spec §3.4). */
+  dir: string;
+  /** Agent identifier, recorded in the log for auditing. */
+  agentKey?: string;
 }
 
 /**
  * Build the `record_progress` tool for a Subagent session.
  */
 export function createProgressTool(
-	options: ProgressToolOptions,
+  options: ProgressToolOptions,
 ): ToolDefinition<typeof progressSchema> {
-	const log = new ProgressLog(options.dir);
-	return {
-		name: "record_progress",
-		label: "Record Progress",
-		description:
-			"把当前探索进度追加写入进度文件。必须在每轮探索后调用一次，让 supervisor 能判断是否停滞，也让后续接手的 agent 不必从零开始。",
-		promptSnippet: "record_progress(phase, goal, excluded?, evidence?, next?)",
-		parameters: progressSchema,
-		async execute(_toolCallId, params) {
-			log.append({
-				phase: params.phase,
-				goal: params.goal,
-				...(params.excluded ? { excluded: params.excluded } : {}),
-				...(params.evidence ? { evidence: params.evidence } : {}),
-				...(params.next ? { next: params.next } : {}),
-			});
-			return {
-				content: [
-					{
-						type: "text",
-						text: `已记录进度到 ${log.path}`,
-					},
-				],
-				details: { path: log.path },
-			};
-		},
-	};
+  const log = new ProgressLog(options.dir);
+  return {
+    name: "record_progress",
+    label: "Record Progress",
+    description:
+      "把当前探索进度追加写入进度文件。必须在每轮探索后调用一次，让 supervisor 能判断是否停滞，也让后续接手的 agent 不必从零开始。",
+    promptSnippet: "record_progress(phase, goal, excluded?, evidence?, next?)",
+    parameters: progressSchema,
+    async execute(_toolCallId, params) {
+      log.append({
+        phase: params.phase,
+        goal: params.goal,
+        ...(params.excluded ? { excluded: params.excluded } : {}),
+        ...(params.evidence ? { evidence: params.evidence } : {}),
+        ...(params.next ? { next: params.next } : {}),
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text: `已记录进度到 ${log.path}`,
+          },
+        ],
+        details: { path: log.path },
+      };
+    },
+  };
 }

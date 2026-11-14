@@ -15,249 +15,243 @@ import { parseJudgeOutput } from "../checker/llm-judge.ts";
  * same dead end gets explored twice.
  */
 describe("checker service", () => {
-	let db: Database;
-	let graph: GraphService;
-	let registry: CheckerRegistry;
-	let checker: CheckerService;
+  let db: Database;
+  let graph: GraphService;
+  let registry: CheckerRegistry;
+  let checker: CheckerService;
 
-	beforeEach(() => {
-		db = new Database(":memory:");
-		const repos = createSqliteRepositories(db);
-		graph = new GraphService(repos);
-		registry = new CheckerRegistry();
-		checker = new CheckerService(graph, repos, registry);
-	});
+  beforeEach(() => {
+    db = new Database(":memory:");
+    const repos = createSqliteRepositories(db);
+    graph = new GraphService(repos);
+    registry = new CheckerRegistry();
+    checker = new CheckerService(graph, repos, registry);
+  });
 
-	const setupTask = (checkerKind: "programmatic" | "manual" = "programmatic") => {
-		const project = graph.createProject("P");
-		return graph.createTask({
-			projectId: project.id,
-			title: "T",
-			origin: "origin",
-			goals: [
-				{ description: "拿到 flag", checkerKind, checkerName: "ctf-submit" },
-			],
-		});
-	};
+  const setupTask = (checkerKind: "programmatic" | "manual" = "programmatic") => {
+    const project = graph.createProject("P");
+    return graph.createTask({
+      projectId: project.id,
+      title: "T",
+      origin: "origin",
+      goals: [{ description: "拿到 flag", checkerKind, checkerName: "ctf-submit" }],
+    });
+  };
 
-	it("records a passing judgment as a Fact and seals the Goal", async () => {
-		const task = setupTask();
-		const goal = graph.listGoals(task.id)[0]!;
+  it("records a passing judgment as a Fact and seals the Goal", async () => {
+    const task = setupTask();
+    const goal = graph.listGoals(task.id)[0]!;
 
-		const validator: GoalChecker = {
-			name: "ctf-submit",
-			async verify() {
-				return { passed: true, reason: "平台返回正确" };
-			},
-		};
-		registry.register(validator);
+    const validator: GoalChecker = {
+      name: "ctf-submit",
+      async verify() {
+        return { passed: true, reason: "平台返回正确" };
+      },
+    };
+    registry.register(validator);
 
-		const outcome = await checker.check({
-			taskId: task.id,
-			goalId: goal.id,
-			candidate: "flag{abc}",
-		});
+    const outcome = await checker.check({
+      taskId: task.id,
+      goalId: goal.id,
+      candidate: "flag{abc}",
+    });
 
-		expect(outcome.passed).toBe(true);
-		expect(graph.getGoal(goal.id)?.satisfied).toBe(true);
-		// The judgment reason is recorded as a Fact.
-		const facts = graph.listFacts(task.id);
-		const judgment = facts.find((f) => f.path === `validation/${goal.id}`);
-		expect(judgment).toBeDefined();
-		expect(judgment?.content).toContain("平台返回正确");
-	});
+    expect(outcome.passed).toBe(true);
+    expect(graph.getGoal(goal.id)?.satisfied).toBe(true);
+    // The judgment reason is recorded as a Fact.
+    const facts = graph.listFacts(task.id);
+    const judgment = facts.find((f) => f.path === `validation/${goal.id}`);
+    expect(judgment).toBeDefined();
+    expect(judgment?.content).toContain("平台返回正确");
+  });
 
-	it("records a FAILED judgment as a Fact and does not seal the Goal", async () => {
-		const task = setupTask();
-		const goal = graph.listGoals(task.id)[0]!;
+  it("records a FAILED judgment as a Fact and does not seal the Goal", async () => {
+    const task = setupTask();
+    const goal = graph.listGoals(task.id)[0]!;
 
-		const validator: GoalChecker = {
-			name: "ctf-submit",
-			async verify() {
-				return { passed: false, reason: "flag 错误" };
-			},
-		};
-		registry.register(validator);
+    const validator: GoalChecker = {
+      name: "ctf-submit",
+      async verify() {
+        return { passed: false, reason: "flag 错误" };
+      },
+    };
+    registry.register(validator);
 
-		const outcome = await checker.check({
-			taskId: task.id,
-			goalId: goal.id,
-			candidate: "flag{wrong}",
-		});
+    const outcome = await checker.check({
+      taskId: task.id,
+      goalId: goal.id,
+      candidate: "flag{wrong}",
+    });
 
-		expect(outcome.passed).toBe(false);
-		// The Goal stays open.
-		expect(graph.getGoal(goal.id)?.satisfied).toBe(false);
-		expect(graph.getTask(task.id)?.status).toBe("active");
-		// But the failure IS recorded — it rules out the direction.
-		const facts = graph.listFacts(task.id);
-		const judgment = facts.find((f) => f.path === `validation/${goal.id}`);
-		expect(judgment).toBeDefined();
-		expect(judgment?.content).toContain("flag 错误");
-	});
+    expect(outcome.passed).toBe(false);
+    // The Goal stays open.
+    expect(graph.getGoal(goal.id)?.satisfied).toBe(false);
+    expect(graph.getTask(task.id)?.status).toBe("active");
+    // But the failure IS recorded — it rules out the direction.
+    const facts = graph.listFacts(task.id);
+    const judgment = facts.find((f) => f.path === `validation/${goal.id}`);
+    expect(judgment).toBeDefined();
+    expect(judgment?.content).toContain("flag 错误");
+  });
 
-	it("passes the candidate and the Fact list to the checker", async () => {
-		const task = setupTask();
-		const goal = graph.listGoals(task.id)[0]!;
-		graph.addFact({ taskId: task.id, content: "证据内容", path: "recon" });
+  it("passes the candidate and the Fact list to the checker", async () => {
+    const task = setupTask();
+    const goal = graph.listGoals(task.id)[0]!;
+    graph.addFact({ taskId: task.id, content: "证据内容", path: "recon" });
 
-		let seenCandidate: string | null | undefined;
-		let seenFactCount = 0;
-		const validator: GoalChecker = {
-			name: "ctf-submit",
-			async verify(ctx) {
-				seenCandidate = ctx.candidate;
-				seenFactCount = ctx.facts.length;
-				return { passed: false, reason: "nope" };
-			},
-		};
-		registry.register(validator);
+    let seenCandidate: string | null | undefined;
+    let seenFactCount = 0;
+    const validator: GoalChecker = {
+      name: "ctf-submit",
+      async verify(ctx) {
+        seenCandidate = ctx.candidate;
+        seenFactCount = ctx.facts.length;
+        return { passed: false, reason: "nope" };
+      },
+    };
+    registry.register(validator);
 
-		await checker.check({
-			taskId: task.id,
-			goalId: goal.id,
-			candidate: "flag{xyz}",
-		});
-		expect(seenCandidate).toBe("flag{xyz}");
-		expect(seenFactCount).toBeGreaterThan(0);
-	});
+    await checker.check({
+      taskId: task.id,
+      goalId: goal.id,
+      candidate: "flag{xyz}",
+    });
+    expect(seenCandidate).toBe("flag{xyz}");
+    expect(seenFactCount).toBeGreaterThan(0);
+  });
 
-	it("degrades to a recorded failure when the checker is unavailable", async () => {
-		const task = setupTask("programmatic");
-		const goal = graph.listGoals(task.id)[0]!;
-		// No validator registered.
-		const outcome = await checker.check({ taskId: task.id, goalId: goal.id });
-		expect(outcome.passed).toBe(false);
-		expect(outcome.reason).toMatch(/未找到 checker/);
-		expect(graph.getGoal(goal.id)?.satisfied).toBe(false);
-		// The degradation itself is recorded.
-		expect(
-			graph.listFacts(task.id).some((f) => f.path === `validation/${goal.id}`),
-		).toBe(true);
-	});
+  it("degrades to a recorded failure when the checker is unavailable", async () => {
+    const task = setupTask("programmatic");
+    const goal = graph.listGoals(task.id)[0]!;
+    // No validator registered.
+    const outcome = await checker.check({ taskId: task.id, goalId: goal.id });
+    expect(outcome.passed).toBe(false);
+    expect(outcome.reason).toMatch(/未找到 checker/);
+    expect(graph.getGoal(goal.id)?.satisfied).toBe(false);
+    // The degradation itself is recorded.
+    expect(graph.listFacts(task.id).some((f) => f.path === `validation/${goal.id}`)).toBe(true);
+  });
 
-	it("never auto-satisfies a manual Goal", async () => {
-		const task = setupTask("manual");
-		const goal = graph.listGoals(task.id)[0]!;
-		const outcome = await checker.check({ taskId: task.id, goalId: goal.id });
-		expect(outcome.passed).toBe(false);
-		expect(graph.getGoal(goal.id)?.satisfied).toBe(false);
-	});
+  it("never auto-satisfies a manual Goal", async () => {
+    const task = setupTask("manual");
+    const goal = graph.listGoals(task.id)[0]!;
+    const outcome = await checker.check({ taskId: task.id, goalId: goal.id });
+    expect(outcome.passed).toBe(false);
+    expect(graph.getGoal(goal.id)?.satisfied).toBe(false);
+  });
 
-	it("writes the judgment Fact before sealing the Possibility", async () => {
-		const task = setupTask();
-		const goal = graph.listGoals(task.id)[0]!;
-		const source = graph.addFact({
-			taskId: task.id,
-			content: "前置事实",
-			path: "recon",
-		})!;
-		const possibility = graph.declarePossibility({
-			taskId: task.id,
-			description: "封口方向",
-			from: [source.id],
-		});
+  it("writes the judgment Fact before sealing the Possibility", async () => {
+    const task = setupTask();
+    const goal = graph.listGoals(task.id)[0]!;
+    const source = graph.addFact({
+      taskId: task.id,
+      content: "前置事实",
+      path: "recon",
+    })!;
+    const possibility = graph.declarePossibility({
+      taskId: task.id,
+      description: "封口方向",
+      from: [source.id],
+    });
 
-		const validator: GoalChecker = {
-			name: "ctf-submit",
-			async verify() {
-				return { passed: true, reason: "ok" };
-			},
-		};
-		registry.register(validator);
+    const validator: GoalChecker = {
+      name: "ctf-submit",
+      async verify() {
+        return { passed: true, reason: "ok" };
+      },
+    };
+    registry.register(validator);
 
-		await checker.check({
-			taskId: task.id,
-			goalId: goal.id,
-			candidate: "flag{ok}",
-			possibilityId: possibility.id,
-		});
+    await checker.check({
+      taskId: task.id,
+      goalId: goal.id,
+      candidate: "flag{ok}",
+      possibilityId: possibility.id,
+    });
 
-		// The Possibility points at the Goal, and the sealing Fact exists.
-		const concluded = graph.getPossibility(possibility.id);
-		expect(concluded?.toGoalId).toBe(goal.id);
-		expect(graph.getGoal(goal.id)?.satisfiedByFactId).toBeTruthy();
-		expect(graph.getFact(graph.getGoal(goal.id)?.satisfiedByFactId ?? "")).toBeDefined();
-	});
+    // The Possibility points at the Goal, and the sealing Fact exists.
+    const concluded = graph.getPossibility(possibility.id);
+    expect(concluded?.toGoalId).toBe(goal.id);
+    expect(graph.getGoal(goal.id)?.satisfiedByFactId).toBeTruthy();
+    expect(graph.getFact(graph.getGoal(goal.id)?.satisfiedByFactId ?? "")).toBeDefined();
+  });
 
-	it("declares a sealing edge when the Possibility already concluded", async () => {
-		// Conclusion is terminal, so a Possibility that already points at a
-		// Fact cannot also carry the Goal edge. A dedicated sealing
-		// Possibility is declared instead — the Goal is still sealed by
-		// exactly one Possibility.
-		const task = setupTask();
-		const goal = graph.listGoals(task.id)[0]!;
-		const source = graph.addFact({
-			taskId: task.id,
-			content: "前置事实",
-			path: "recon",
-		})!;
-		const possibility = graph.declarePossibility({
-			taskId: task.id,
-			description: "已结案的方向",
-			from: [source.id],
-		});
-		const produced = graph.addFact({
-			taskId: task.id,
-			content: "探索产出的事实",
-			path: "recon",
-		})!;
-		graph.concludePossibility({
-			possibilityId: possibility.id,
-			factId: produced.id,
-		});
+  it("declares a sealing edge when the Possibility already concluded", async () => {
+    // Conclusion is terminal, so a Possibility that already points at a
+    // Fact cannot also carry the Goal edge. A dedicated sealing
+    // Possibility is declared instead — the Goal is still sealed by
+    // exactly one Possibility.
+    const task = setupTask();
+    const goal = graph.listGoals(task.id)[0]!;
+    const source = graph.addFact({
+      taskId: task.id,
+      content: "前置事实",
+      path: "recon",
+    })!;
+    const possibility = graph.declarePossibility({
+      taskId: task.id,
+      description: "已结案的方向",
+      from: [source.id],
+    });
+    const produced = graph.addFact({
+      taskId: task.id,
+      content: "探索产出的事实",
+      path: "recon",
+    })!;
+    graph.concludePossibility({
+      possibilityId: possibility.id,
+      factId: produced.id,
+    });
 
-		const validator: GoalChecker = {
-			name: "ctf-submit",
-			async verify() {
-				return { passed: true, reason: "ok" };
-			},
-		};
-		registry.register(validator);
+    const validator: GoalChecker = {
+      name: "ctf-submit",
+      async verify() {
+        return { passed: true, reason: "ok" };
+      },
+    };
+    registry.register(validator);
 
-		const outcome = await checker.check({
-			taskId: task.id,
-			goalId: goal.id,
-			candidate: "flag{ok}",
-			possibilityId: possibility.id,
-		});
+    const outcome = await checker.check({
+      taskId: task.id,
+      goalId: goal.id,
+      candidate: "flag{ok}",
+      possibilityId: possibility.id,
+    });
 
-		expect(outcome.passed).toBe(true);
-		expect(graph.getGoal(goal.id)?.satisfied).toBe(true);
-		// The original Possibility keeps its Fact edge.
-		expect(graph.getPossibility(possibility.id)?.toFactId).toBe(produced.id);
-		// A separate sealing Possibility was declared.
-		expect(outcome.sealingPossibilityId).toBeTruthy();
-		expect(outcome.sealingPossibilityId).not.toBe(possibility.id);
-		expect(graph.getPossibility(outcome.sealingPossibilityId!)?.toGoalId).toBe(
-			goal.id,
-		);
-	});
+    expect(outcome.passed).toBe(true);
+    expect(graph.getGoal(goal.id)?.satisfied).toBe(true);
+    // The original Possibility keeps its Fact edge.
+    expect(graph.getPossibility(possibility.id)?.toFactId).toBe(produced.id);
+    // A separate sealing Possibility was declared.
+    expect(outcome.sealingPossibilityId).toBeTruthy();
+    expect(outcome.sealingPossibilityId).not.toBe(possibility.id);
+    expect(graph.getPossibility(outcome.sealingPossibilityId!)?.toGoalId).toBe(goal.id);
+  });
 });
 
 describe("judge output parsing", () => {
-	it("parses a JSON verdict", () => {
-		const output = parseJudgeOutput('{"passed":true,"reason":"证据充分"}');
-		expect(output?.passed).toBe(true);
-		expect(output?.reason).toBe("证据充分");
-	});
+  it("parses a JSON verdict", () => {
+    const output = parseJudgeOutput('{"passed":true,"reason":"证据充分"}');
+    expect(output?.passed).toBe(true);
+    expect(output?.reason).toBe("证据充分");
+  });
 
-	it("parses a verdict wrapped in prose", () => {
-		const output = parseJudgeOutput(
-			'After review:\n```json\n{"passed":false,"reason":"证据不足"}\n```\nDone.',
-		);
-		expect(output?.passed).toBe(false);
-		expect(output?.reason).toBe("证据不足");
-	});
+  it("parses a verdict wrapped in prose", () => {
+    const output = parseJudgeOutput(
+      'After review:\n```json\n{"passed":false,"reason":"证据不足"}\n```\nDone.',
+    );
+    expect(output?.passed).toBe(false);
+    expect(output?.reason).toBe("证据不足");
+  });
 
-	it("rejects a verdict with no reason", () => {
-		// A judgment without a reason is not auditable, so it is not accepted.
-		expect(parseJudgeOutput('{"passed":true}')).toBeUndefined();
-	});
+  it("rejects a verdict with no reason", () => {
+    // A judgment without a reason is not auditable, so it is not accepted.
+    expect(parseJudgeOutput('{"passed":true}')).toBeUndefined();
+  });
 
-	it("falls back to a PASS/FAIL line", () => {
-		const output = parseJudgeOutput("PASS: shell 已取得");
-		expect(output?.passed).toBe(true);
-		expect(output?.reason).toBe("shell 已取得");
-	});
+  it("falls back to a PASS/FAIL line", () => {
+    const output = parseJudgeOutput("PASS: shell 已取得");
+    expect(output?.passed).toBe(true);
+    expect(output?.reason).toBe("shell 已取得");
+  });
 });

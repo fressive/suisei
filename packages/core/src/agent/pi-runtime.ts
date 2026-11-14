@@ -1,8 +1,8 @@
 import {
-	createAgentSession,
-	SessionManager,
-	type AgentSession,
-	type ToolDefinition,
+  createAgentSession,
+  SessionManager,
+  type AgentSession,
+  type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 
 /**
@@ -18,29 +18,29 @@ import {
  */
 
 export interface PiSessionOptions {
-	/** Working directory — the Task workspace. */
-	cwd: string;
-	/** Override the model. */
-	model?: string;
-	/** Override the thinking level. */
-	thinkingLevel?: "off" | "low" | "medium" | "high";
-	/** Extra system prompt appended to Pi's default. */
-	systemPrompt?: string;
-	/** Tool allowlist. Defaults to read/write/bash — Suisei agents need shell access. */
-	tools?: string[];
-	/** Extra tools to register alongside the built-ins. */
-	customTools?: ToolDefinition[];
-	/** Whether to persist the session to disk. Defaults to false. */
-	persist?: boolean;
+  /** Working directory — the Task workspace. */
+  cwd: string;
+  /** Override the model. */
+  model?: string;
+  /** Override the thinking level. */
+  thinkingLevel?: "off" | "low" | "medium" | "high";
+  /** Extra system prompt appended to Pi's default. */
+  systemPrompt?: string;
+  /** Tool allowlist. Defaults to read/write/bash — Suisei agents need shell access. */
+  tools?: string[];
+  /** Extra tools to register alongside the built-ins. */
+  customTools?: ToolDefinition[];
+  /** Whether to persist the session to disk. Defaults to false. */
+  persist?: boolean;
 }
 
 export interface AgentSessionHandle {
-	session: AgentSession;
-	/** The last assistant text, used as the structured-output carrier. */
-	lastText(): string | undefined;
-	/** Abort the current run and wait for the session to go idle. */
-	abort(): Promise<void>;
-	dispose(): void;
+  session: AgentSession;
+  /** The last assistant text, used as the structured-output carrier. */
+  lastText(): string | undefined;
+  /** Abort the current run and wait for the session to go idle. */
+  abort(): Promise<void>;
+  dispose(): void;
 }
 
 /**
@@ -50,31 +50,27 @@ export interface AgentSessionHandle {
  * trace, not the source of truth. Facts live in the Fact graph (spec §5.2).
  */
 export async function createSubagentSession(
-	options: PiSessionOptions,
+  options: PiSessionOptions,
 ): Promise<AgentSessionHandle> {
-	const sessionManager = options.persist
-		? undefined
-		: SessionManager.inMemory();
+  const sessionManager = options.persist ? undefined : SessionManager.inMemory();
 
-	const { session } = await createAgentSession({
-		cwd: options.cwd,
-		...(sessionManager ? { sessionManager } : {}),
-		...(options.model ? { model: options.model as never } : {}),
-		...(options.thinkingLevel
-			? { thinkingLevel: options.thinkingLevel as never }
-			: {}),
-		...(options.tools ? { tools: options.tools } : {}),
-		...(options.customTools ? { customTools: options.customTools } : {}),
-	});
+  const { session } = await createAgentSession({
+    cwd: options.cwd,
+    ...(sessionManager ? { sessionManager } : {}),
+    ...(options.model ? { model: options.model as never } : {}),
+    ...(options.thinkingLevel ? { thinkingLevel: options.thinkingLevel as never } : {}),
+    ...(options.tools ? { tools: options.tools } : {}),
+    ...(options.customTools ? { customTools: options.customTools } : {}),
+  });
 
-	return {
-		session,
-		lastText: () => session.getLastAssistantText(),
-		abort: async () => {
-			await session.abort();
-		},
-		dispose: () => session.dispose(),
-	};
+  return {
+    session,
+    lastText: () => session.getLastAssistantText(),
+    abort: async () => {
+      await session.abort();
+    },
+    dispose: () => session.dispose(),
+  };
 }
 
 /**
@@ -83,23 +79,23 @@ export async function createSubagentSession(
  * `prompt()` resolves when the run finishes, including Pi's own retries.
  */
 export async function runPrompt(
-	handle: AgentSessionHandle,
-	prompt: string,
-	onText?: (delta: string) => void,
+  handle: AgentSessionHandle,
+  prompt: string,
+  onText?: (delta: string) => void,
 ): Promise<string> {
-	const unsubscribe = handle.session.subscribe((event) => {
-		if (
-			onText &&
-			event.type === "message_update" &&
-			event.assistantMessageEvent.type === "text_delta"
-		) {
-			onText(event.assistantMessageEvent.delta);
-		}
-	});
-	try {
-		await handle.session.prompt(prompt);
-	} finally {
-		unsubscribe();
-	}
-	return handle.lastText() ?? "";
+  const unsubscribe = handle.session.subscribe((event) => {
+    if (
+      onText &&
+      event.type === "message_update" &&
+      event.assistantMessageEvent.type === "text_delta"
+    ) {
+      onText(event.assistantMessageEvent.delta);
+    }
+  });
+  try {
+    await handle.session.prompt(prompt);
+  } finally {
+    unsubscribe();
+  }
+  return handle.lastText() ?? "";
 }

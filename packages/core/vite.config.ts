@@ -1,8 +1,8 @@
 import { defineConfig } from "vite-plus";
 
 export default defineConfig({
-	test: {
-		include: ["src/**/*.test.ts"],
-		environment: "node",
-	},
+  test: {
+    include: ["src/**/*.test.ts"],
+    environment: "node",
+  },
 });

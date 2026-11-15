@@ -29,8 +29,15 @@ export interface LlmJudgeOptions {
   thinkingLevel?: "off" | "low" | "medium" | "high";
   /** Maximum Facts handed to the judge. */
   maxFacts?: number;
-  /** Working directory for the judge's session. */
+  /** Fixed working directory. Overrides `resolveCwd`. */
   cwd?: string;
+  /**
+   * Working directory per Task.
+   *
+   * The judge runs inside the runtime, so it should see the Task workspace —
+   * not the repository the CLI happens to be started from.
+   */
+  resolveCwd?: (taskId: string) => string;
 }
 
 export class LlmJudgeChecker implements GoalChecker {
@@ -39,7 +46,8 @@ export class LlmJudgeChecker implements GoalChecker {
   private readonly model?: string;
   private readonly thinkingLevel?: LlmJudgeOptions["thinkingLevel"];
   private readonly maxFacts: number;
-  private readonly cwd: string;
+  private readonly cwd: string | undefined;
+  private readonly resolveCwd: ((taskId: string) => string) | undefined;
 
   constructor(options: LlmJudgeOptions) {
     this.name = options.name;
@@ -47,7 +55,15 @@ export class LlmJudgeChecker implements GoalChecker {
     this.model = options.model;
     this.thinkingLevel = options.thinkingLevel;
     this.maxFacts = options.maxFacts ?? 60;
-    this.cwd = options.cwd ?? process.cwd();
+    this.cwd = options.cwd;
+    this.resolveCwd = options.resolveCwd;
+  }
+
+  /** The working directory for a Task's judging session. */
+  private cwdFor(taskId: string): string {
+    if (this.cwd) return this.cwd;
+    if (this.resolveCwd) return this.resolveCwd(taskId);
+    return process.cwd();
   }
 
   async verify(ctx: CheckContext): Promise<CheckResult> {
@@ -63,7 +79,7 @@ export class LlmJudgeChecker implements GoalChecker {
     const prompt = buildJudgePrompt(ctx, criteria, this.maxFacts);
 
     const handle = await createSubagentSession({
-      cwd: this.cwd,
+      cwd: this.cwdFor(ctx.goal.taskId),
       ...(this.model ? { model: this.model } : {}),
       ...(this.thinkingLevel ? { thinkingLevel: this.thinkingLevel } : {}),
       // The judge reads; it does not run commands.

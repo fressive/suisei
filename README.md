@@ -50,6 +50,17 @@ Web 前端在 <http://127.0.0.1:4317>。
 | `SUISEI_AGENT_MODEL` / `SUISEI_PLANNER_MODEL` / `SUISEI_JUDGE_MODEL` | 各角色使用的 model                               |
 | `SUISEI_PORT` / `SUISEI_HOST`                                        | API 监听地址                                     |
 
+## 开发者文档
+
+- [`docs/intent.md`](docs/intent.md) —— 设计意图
+- [`docs/spec.md`](docs/spec.md) —— 实现规格
+- [`docs/skills/suisei-platform-plugin/`](docs/skills/suisei-platform-plugin/) ——
+  **写平台插件的手册**（平台连接、任务拉取、资产发现、结果提交、checker 实现、平台测试），
+  附带可复制的插件与测试模板
+
+这些是给人读的。运行时的 agent 看不到它们 —— 所有 agent 都跑在各自的 Task
+workspace（`<data_root>/tasks/<id>/workspace`，在仓库之外），仓库的文件对它们不存在。
+
 ## 架构
 
 ```

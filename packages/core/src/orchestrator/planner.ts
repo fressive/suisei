@@ -43,7 +43,15 @@ export interface Planner {
 
 export interface LlmPlannerOptions {
   model?: string;
+  /** Fixed working directory. Overrides `resolveCwd`. */
   cwd?: string;
+  /**
+   * Working directory per Task.
+   *
+   * The planner runs inside the runtime, so it should see the Task
+   * workspace — not the repository the CLI happens to be started from.
+   */
+  resolveCwd?: (taskId: string) => string;
   thinkingLevel?: "off" | "low" | "medium" | "high";
   maxFacts?: number;
 }
@@ -55,10 +63,17 @@ export class LlmPlanner implements Planner {
     this.options = options;
   }
 
+  /** The working directory for a Task's planning session. */
+  private cwdFor(taskId: string): string {
+    if (this.options.cwd) return this.options.cwd;
+    if (this.options.resolveCwd) return this.options.resolveCwd(taskId);
+    return process.cwd();
+  }
+
   async plan(input: PlanInput): Promise<Plan> {
     const prompt = buildPlanPrompt(input, this.options.maxFacts ?? 80);
     const handle = await createSubagentSession({
-      cwd: this.options.cwd ?? process.cwd(),
+      cwd: this.cwdFor(input.taskId),
       ...(this.options.model ? { model: this.options.model } : {}),
       ...(this.options.thinkingLevel ? { thinkingLevel: this.options.thinkingLevel } : {}),
       // The planner reasons; it does not run commands.

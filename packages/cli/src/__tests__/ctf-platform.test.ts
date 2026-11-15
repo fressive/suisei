@@ -118,6 +118,8 @@ describe("ctf platform plugin", () => {
       },
       facts: [],
       assets: [],
+      result: "flag{ok}",
+      detail: null,
       candidate: "flag{ok}",
     });
     expect(result.passed).toBe(true);
@@ -149,6 +151,8 @@ describe("ctf platform plugin", () => {
       },
       facts: [],
       assets: [],
+      result: "",
+      detail: null,
       candidate: null,
     });
     expect(result.passed).toBe(false);

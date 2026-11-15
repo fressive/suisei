@@ -4,6 +4,7 @@ import type { Repositories } from "./repositories/interfaces.ts";
 import { GraphService } from "./graph/graph-service.ts";
 import { CheckerService } from "./checker/checker-service.ts";
 import { CheckerRegistry } from "./checker/types.ts";
+import { LlmJudgeChecker, type LlmJudgeOptions } from "./checker/llm-judge.ts";
 import { Orchestrator } from "./orchestrator/orchestrator.ts";
 import { TaskRunner } from "./orchestrator/task-runner.ts";
 import { LlmPlanner } from "./orchestrator/planner.ts";
@@ -81,7 +82,12 @@ export class Suisei {
       repos: this.repos,
       checker: this.checker,
       orchestrator: this.orchestrator,
-      planner: new LlmPlanner(options.plannerModel ? { model: options.plannerModel } : {}),
+      planner: new LlmPlanner({
+        ...(options.plannerModel ? { model: options.plannerModel } : {}),
+        // The planner runs inside the runtime: it sees the Task workspace,
+        // not the repository the CLI was started from.
+        resolveCwd: (taskId) => this.workspaces.workspace(taskId),
+      }),
       ...(options.log ? { log: options.log } : {}),
     });
 
@@ -91,6 +97,24 @@ export class Suisei {
       checker: this.checker,
       ...(options.webRoot ? { webRoot: options.webRoot } : {}),
       ...(options.log ? { log: options.log } : {}),
+    });
+  }
+
+  /**
+   * Create an LLM judge that runs inside the Task workspace.
+   *
+   * The judge is created by whoever registers it, but it must not see the
+   * repository the CLI was started from — only the Task's own workspace.
+   * This factory wires that up so callers cannot forget it.
+   */
+  createJudge(
+    name: string,
+    options: Omit<LlmJudgeOptions, "name" | "resolveCwd"> = {},
+  ): LlmJudgeChecker {
+    return new LlmJudgeChecker({
+      ...options,
+      name,
+      resolveCwd: (taskId) => this.workspaces.workspace(taskId),
     });
   }
 

@@ -63,9 +63,7 @@ describe("my platform plugin", () => {
 
   it("recognizes a URL target as a url asset", async () => {
     const plugin = makePlugin(async () =>
-      Promise.resolve(
-        jsonResponse([{ id: 1, name: "web", target: "https://example.com" }]),
-      ),
+      Promise.resolve(jsonResponse([{ id: 1, name: "web", target: "https://example.com" }])),
     );
     const specs = await plugin.fetchTasks();
     expect(specs[0]?.assets[0]?.kind).toBe("url");
@@ -87,17 +85,13 @@ describe("my platform plugin", () => {
   it("leaves correct undefined when the platform does not say", async () => {
     // undefined ("the platform did not say") and false ("the platform said
     // wrong") are different. Do not collapse them.
-    const plugin = makePlugin(async () =>
-      Promise.resolve(jsonResponse({ message: "queued" })),
-    );
+    const plugin = makePlugin(async () => Promise.resolve(jsonResponse({ message: "queued" })));
     const result = await plugin.submitResult("flag{ok}");
     expect(result.correct).toBeUndefined();
   });
 
   it("does not throw when the platform fails", async () => {
-    const plugin = makePlugin(async () =>
-      Promise.resolve(new Response("boom", { status: 500 })),
-    );
+    const plugin = makePlugin(async () => Promise.resolve(new Response("boom", { status: 500 })));
     const result = await plugin.submitResult("flag{bad}");
     expect(result.submitted).toBe(false);
     expect(result.message).toContain("500");
@@ -108,9 +102,7 @@ describe("my platform plugin", () => {
   // -------------------------------------------------------------------------
 
   it("reuses the submit API as a checker", async () => {
-    const plugin = makePlugin(async () =>
-      Promise.resolve(jsonResponse({ correct: true })),
-    );
+    const plugin = makePlugin(async () => Promise.resolve(jsonResponse({ correct: true })));
     const checker = plugin.asChecker();
     expect(checker.name).toBe("my-submit");
 
@@ -146,9 +138,7 @@ describe("my platform plugin", () => {
   });
 
   it("does not pass a check with no result", async () => {
-    const plugin = makePlugin(async () =>
-      Promise.resolve(jsonResponse({})),
-    );
+    const plugin = makePlugin(async () => Promise.resolve(jsonResponse({})));
     const checker = plugin.asChecker();
 
     const result = await checker.verify({

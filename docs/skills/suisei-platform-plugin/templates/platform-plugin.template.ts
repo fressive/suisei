@@ -129,16 +129,13 @@ export class MyPlatformPlugin implements InputPlugin, OutputPlugin {
   /** Submit a candidate to the platform and report its verdict. */
   async submitResult(candidate: string): Promise<SubmitResult> {
     try {
-      const result = await this.request<{ correct: boolean; message?: string }>(
-        "/submit",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            result: candidate,
-            team_id: this.teamId,
-          }),
-        },
-      );
+      const result = await this.request<{ correct: boolean; message?: string }>("/submit", {
+        method: "POST",
+        body: JSON.stringify({
+          result: candidate,
+          team_id: this.teamId,
+        }),
+      });
       return {
         submitted: true,
         // `correct` is what the platform said. If it did not say, leave it
@@ -167,9 +164,7 @@ export class MyPlatformPlugin implements InputPlugin, OutputPlugin {
    * (spec §7.3) — writing the same call twice is how they drift apart.
    */
   asChecker(): GoalChecker {
-    return checkerFromSubmit("my-submit", (candidate) =>
-      this.submitResult(candidate),
-    );
+    return checkerFromSubmit("my-submit", (candidate) => this.submitResult(candidate));
   }
 
   // -------------------------------------------------------------------------
@@ -200,9 +195,7 @@ export class MyPlatformPlugin implements InputPlugin, OutputPlugin {
     return {
       externalId: String(task.id),
       title: task.name,
-      origin:
-        task.description ??
-        `挑战 ${task.name}${task.category ? ` (${task.category})` : ""}`,
+      origin: task.description ?? `挑战 ${task.name}${task.category ? ` (${task.category})` : ""}`,
       goals: [
         {
           description: `取得 ${task.name} 的结果`,
@@ -230,9 +223,7 @@ export class MyPlatformPlugin implements InputPlugin, OutputPlugin {
       },
     });
     if (!response.ok) {
-      throw new Error(
-        `platform API ${response.status}: ${await response.text().catch(() => "")}`,
-      );
+      throw new Error(`platform API ${response.status}: ${await response.text().catch(() => "")}`);
     }
     return (await response.json()) as T;
   }
@@ -245,9 +236,7 @@ export class MyPlatformPlugin implements InputPlugin, OutputPlugin {
  * instance; spreading an array into an object would produce index keys
  * instead of header names.
  */
-function normalizeHeaders(
-  headers: RequestInit["headers"],
-): Record<string, string> {
+function normalizeHeaders(headers: RequestInit["headers"]): Record<string, string> {
   if (!headers) return {};
   if (Array.isArray(headers)) {
     return Object.fromEntries(headers) as Record<string, string>;

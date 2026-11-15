@@ -20,20 +20,23 @@ Suisei 的插件只暴露**平台差异**，不侵入核心模型。核心只认
 
 写之前先看现有实现，它们是接口的活文档：
 
-| 文件 | 看什么 |
-|---|---|
-| `packages/core/src/plugins/types.ts` | 插件接口定义（`InputPlugin` / `OutputPlugin` / `GoalChecker`） |
-| `packages/cli/src/plugins/ctf-platform.ts` | 完整参考实现，三个角色都有 |
-| `packages/cli/src/__tests__/ctf-platform.test.ts` | 测试写法（注入 fetch，不打真网络） |
-| `packages/cli/src/bin.ts` | 插件怎么注册进 `app.plugins` 和 `app.checkerRegistry` |
-| `docs/spec.md` §7 | 插件边界规范 |
+| 文件                                              | 看什么                                                         |
+| ------------------------------------------------- | -------------------------------------------------------------- |
+| `packages/core/src/plugins/types.ts`              | 插件接口定义（`InputPlugin` / `OutputPlugin` / `GoalChecker`） |
+| `packages/cli/src/plugins/ctf-platform.ts`        | 完整参考实现，三个角色都有                                     |
+| `packages/cli/src/__tests__/ctf-platform.test.ts` | 测试写法（注入 fetch，不打真网络）                             |
+| `packages/cli/src/bin.ts`                         | 插件怎么注册进 `app.plugins` 和 `app.checkerRegistry`          |
+| `docs/spec.md` §7                                 | 插件边界规范                                                   |
 
 ## 直接用模板
 
 本目录自带两个模板，复制过去改 `TODO` 部分即可：
 
-- `templates/platform-plugin.ts` → `packages/cli/src/plugins/<平台名>.ts`
-- `templates/platform-plugin.test.ts` → `packages/cli/src/__tests__/<平台名>.test.ts`
+- `templates/platform-plugin.template.ts` → `packages/cli/src/plugins/<平台名>.ts`
+- `templates/platform-plugin.test.template.ts` → `packages/cli/src/__tests__/<平台名>.test.ts`
+
+模板文件带 `.template.ts` 后缀，所以 `vp test` 的 `**/*.test.ts` 扫描不会把它们当测试跑起来
+（它们引用的是还不存在的 `../plugins/my-platform.ts`）。复制后按目标路径改名即可。
 
 模板里已经处理好了注入 fetch、集中认证、headers 归一化、失败不抛异常这些容易出错的地方。
 
@@ -96,10 +99,10 @@ interface OutputPlugin {
 
 checker 评判的是**一个具体结果**，不是证据链：
 
-| 场景 | 提交的结果 |
-|---|---|
-| CTF | `flag{abc}` |
-| 渗透 | `RCE on host-A via stored XSS` |
+| 场景     | 提交的结果                       |
+| -------- | -------------------------------- |
+| CTF      | `flag{abc}`                      |
+| 渗透     | `RCE on host-A via stored XSS`   |
 | 代码审计 | `SQLi in User.lookup (param id)` |
 
 ```typescript
@@ -221,9 +224,9 @@ function jsonResponse(body: unknown, status = 200): Response {
 ```typescript
 it("把平台题目映射成 TaskSpec", async () => {
   const plugin = makePlugin(async () =>
-    Promise.resolve(jsonResponse([
-      { id: 7, name: "pwn-easy", category: "pwn", target: "10.0.0.5", port: 1337 },
-    ])),
+    Promise.resolve(
+      jsonResponse([{ id: 7, name: "pwn-easy", category: "pwn", target: "10.0.0.5", port: 1337 }]),
+    ),
   );
 
   const specs = await plugin.fetchTasks();
@@ -273,11 +276,22 @@ it("submit API 直接复用为 checker", async () => {
   const result = await checker.verify({
     task: { id: "t", projectId: "p", title: "t", status: "active", createdAt: "" },
     goal: {
-      id: "g", taskId: "t", description: "拿到 flag",
-      checkerKind: "programmatic", checkerName: "my-submit", criteria: "",
-      satisfied: false, satisfiedAt: null, satisfiedByFactId: null, createdAt: "",
+      id: "g",
+      taskId: "t",
+      description: "拿到 flag",
+      checkerKind: "programmatic",
+      checkerName: "my-submit",
+      criteria: "",
+      satisfied: false,
+      satisfiedAt: null,
+      satisfiedByFactId: null,
+      createdAt: "",
     },
-    facts: [], assets: [], result: "flag{ok}", detail: null, candidate: "flag{ok}",
+    facts: [],
+    assets: [],
+    result: "flag{ok}",
+    detail: null,
+    candidate: "flag{ok}",
   });
   expect(result.passed).toBe(true);
   expect(result.reason).toBeTruthy();
@@ -289,9 +303,15 @@ it("submit API 直接复用为 checker", async () => {
 ### 测边界
 
 ```typescript
-it("拒绝空结果", async () => { /* ... */ });
-it("平台返回 correct: false 时不通过", async () => { /* ... */ });
-it("平台没返回 correct 时 correct 是 undefined 而不是 false", async () => { /* ... */ });
+it("拒绝空结果", async () => {
+  /* ... */
+});
+it("平台返回 correct: false 时不通过", async () => {
+  /* ... */
+});
+it("平台没返回 correct 时 correct 是 undefined 而不是 false", async () => {
+  /* ... */
+});
 ```
 
 最后一条容易写错：`correct: undefined` 和 `correct: false` 语义不同。
@@ -299,7 +319,10 @@ it("平台没返回 correct 时 correct 是 undefined 而不是 false", async ()
 ## 注册
 
 ```typescript
-export function registerMyPlatform(registry: PluginRegistry, options: MyPlatformOptions): MyPlatformPlugin {
+export function registerMyPlatform(
+  registry: PluginRegistry,
+  options: MyPlatformOptions,
+): MyPlatformPlugin {
   const plugin = new MyPlatformPlugin(options);
   registry.inputs.set(plugin.name, plugin);
   registry.outputs.set(plugin.name, plugin);

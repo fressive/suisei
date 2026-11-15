@@ -28,15 +28,15 @@ session、不同的 model/provider，并且必须显式给出判定标准。
 pnpm install
 
 # 创建项目和任务
-pnpm -C packages/cli exec node --experimental-strip-types src/bin.ts project create "CTF 2026"
-pnpm -C packages/cli exec node --experimental-strip-types src/bin.ts task create <project-id> "web 挑战" \
+vp -C packages/cli exec node src/bin.ts project create "CTF 2026"
+vp -C packages/cli exec node src/bin.ts task create <project-id> "web 挑战" \
     --goal "拿到 flag" --kind llm --criteria "存在一条包含 flag{...} 的事实"
 
 # 跑一轮主 Agent 循环
-pnpm -C packages/cli exec node --experimental-strip-types src/bin.ts task run <task-id>
+vp -C packages/cli exec node src/bin.ts task run <task-id>
 
 # 启动 API + Web
-pnpm -C packages/cli exec node --experimental-strip-types src/bin.ts serve
+vp -C packages/cli exec node src/bin.ts serve
 ```
 
 Web 前端在 <http://127.0.0.1:4317>。
@@ -66,7 +66,7 @@ workspace（`<data_root>/tasks/<id>/workspace`，在仓库之外），仓库的�
 
 ```bash
 pnpm install --frozen-lockfile
-pnpm -C packages/web build
+vp -C packages/web build
 
 export SUISEI_HOME=/var/lib/suisei
 export OPENAI_API_KEY=sk-...
@@ -153,25 +153,26 @@ ref 移动记入 reflog，"哪条线被放弃、为什么"永远可回溯。
 ## 测试
 
 ```bash
-pnpm -C packages/core exec vitest run
-pnpm -C packages/cli exec vitest run
+vp test              # 全部包
+vp -C packages/core test
 ```
 
 只测"失败时说明代码真的坏了"的部分：Fact id 哈希、结构化输出解析的鲁棒性、超边与 ref
 的不变量、checker 的判定逻辑、上下文裁剪策略、并发限制、supervisor 判重。
 
-代码检查（格式 + lint + 类型）：
+代码检查（格式 + lint + 类型）与构建：
 
 ```bash
-vp check
+vp check              # 格式 + lint + 类型
+vp build              # 构建所有包（web 前端）
 ```
 
 端到端验证（需要凭据，会调用真实模型）：
 
 ```bash
 cd packages/core
-node --experimental-strip-types src/__tests__/e2e.script.ts       # 单次派发
-node --experimental-strip-types src/__tests__/e2e-loop.script.ts  # 完整闭环
+node src/__tests__/e2e.script.ts       # 单次派发
+node src/__tests__/e2e-loop.script.ts  # 完整闭环
 ```
 
 ## 技术栈

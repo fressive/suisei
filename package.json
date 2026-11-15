@@ -4,9 +4,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "core": "vp -C packages/core run dev",
-    "cli": "vp -C packages/cli run dev",
-    "web": "vp -C packages/web run dev",
+    "test": "vp test",
+    "build": "vp run -r build",
+    "build:web": "vp -C packages/web build",
+    "dev:web": "vp -C packages/web dev",
     "serve": "vp -C packages/cli run serve"
   },
   "devDependencies": {

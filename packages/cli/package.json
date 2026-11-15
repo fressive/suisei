@@ -7,9 +7,9 @@
   },
   "type": "module",
   "scripts": {
-    "dev": "tsc --noEmit -p tsconfig.json",
-    "serve": "node --experimental-strip-types src/bin.ts serve",
-    "test": "vitest run"
+    "dev": "vp check",
+    "serve": "vp exec node src/bin.ts serve",
+    "test": "vp test"
   },
   "dependencies": {
     "@suisei/core": "workspace:*"

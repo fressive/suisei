@@ -1,58 +1,21 @@
 import { defineConfig } from "vite-plus";
 
+/**
+ * Root workspace config.
+ *
+ * "vp test" runs from here and scans the whole repository, so the include
+ * pattern has to exclude the developer documentation — the plugin templates
+ * under "docs/skills/" are copy-me starters, not runnable tests.
+ *
+ * Package-level configs narrow the scope further for their own package.
+ *
+ * Note: a glob like "packages/&ast;/vite.config.ts" cannot appear in this
+ * comment — the "&ast;/" would close the block comment early.
+ */
 export default defineConfig({
-  lint: {
-    plugins: ["typescript"],
-    options: {
-      typeAware: true,
-      typeCheck: true,
-    },
-    rules: {
-      "no-console": ["error", { allow: ["warn", "error"] }],
-    },
-    overrides: [
-      {
-        files: ["packages/web/**"],
-        plugins: ["react"],
-      },
-      {
-        files: ["packages/core/**", "packages/cli/**"],
-        env: { node: true },
-      },
-      {
-        // The CLI is a terminal program: writing to stdout is its job.
-        files: ["packages/cli/**"],
-        rules: {
-          "no-console": "off",
-        },
-      },
-      {
-        files: ["**/*.test.ts", "**/*.spec.ts"],
-        plugins: ["vitest"],
-        rules: {
-          "typescript/no-explicit-any": "off",
-          "vitest/no-disabled-tests": "error",
-          // Tests and scripts report their results on stdout.
-          "no-console": "off",
-        },
-      },
-      {
-        // Standalone scripts (e2e verification) print their own report.
-        files: ["**/*.script.ts"],
-        rules: {
-          "no-console": "off",
-        },
-      },
-    ],
-  },
-  fmt: {
-    singleQuote: false,
-    semi: true,
-    overrides: [
-      {
-        files: ["**/*.md"],
-        options: { proseWrap: "always" },
-      },
-    ],
+  test: {
+    include: ["packages/*/src/**/*.test.ts"],
+    exclude: ["**/node_modules/**", "**/dist/**", "docs/**"],
+    environment: "node",
   },
 });

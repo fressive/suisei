@@ -29,6 +29,35 @@ export type AssetState = "unknown" | "alive" | "suspicious" | "compromised";
 /** State of an exploration branch. */
 export type BranchState = "active" | "abandoned" | "done";
 
+/** Thinking level passed to Pi sessions. */
+export type ThinkingLevel = "off" | "low" | "medium" | "high";
+
+/** Project-level defaults and scope settings. */
+export interface ProjectSettings {
+  agentModel?: string;
+  plannerModel?: string;
+  judgeModel?: string;
+  defaultCheckerKind?: CheckerKind;
+  defaultCheckerName?: string;
+  defaultCriteria?: string;
+  scope?: string;
+}
+
+/** Global runtime and execution settings, editable via API/WebUI. */
+export interface RuntimeSettings {
+  agentModel: string;
+  plannerModel: string;
+  judgeModel: string;
+  provider: string;
+  thinkingLevel: ThinkingLevel | "";
+  maxConcurrentSubagents: number;
+  maxConcurrentPerTask: number;
+  maxConcurrentPerProvider: number;
+  timeoutMs: number;
+  maxRounds: number;
+  maxDispatchPerRound: number;
+}
+
 /**
  * Reserved `Fact.path` values.
  *
@@ -50,6 +79,8 @@ export const validationPath = (goalId: string): string => `validation/${goalId}`
 export interface Project {
   id: string;
   title: string;
+  description: string;
+  settings: ProjectSettings;
   createdAt: string;
 }
 
@@ -59,6 +90,15 @@ export interface Task {
   title: string;
   status: TaskStatus;
   createdAt: string;
+  /**
+   * The Task's identifier on the platform it came from, e.g. a CTF's
+   * `unique_code`.
+   *
+   * It is what lets a plugin submit an answer or drive the platform's own
+   * lifecycle (start a container, close it) for this Task. Null for Tasks
+   * created directly in Suisei.
+   */
+  externalId: string | null;
 }
 
 export interface Goal {
@@ -182,11 +222,14 @@ export interface TaskGraph {
 
 export type GraphEvent =
   | { type: "fact_added"; fact: Fact }
-  | { type: "possibility_added"; possibility: Possibility }
-  | { type: "possibility_concluded"; possibility: Possibility; fact: Fact }
+  | { type: "possibility_added"; possibility: Possibility & { sources?: string[] } }
+  | { type: "possibility_concluded"; possibility: Possibility & { sources?: string[] }; fact: Fact }
   | { type: "ref_moved"; ref: Ref; reason: string }
+  | { type: "goal_added"; goal: Goal }
   | { type: "goal_satisfied"; goal: Goal; fact: Fact }
-  | { type: "task_status"; status: TaskStatus }
-  | { type: "log"; level: "info" | "warn" | "error"; message: string };
+  | { type: "asset_updated"; asset: Asset }
+  | { type: "task_status"; status: TaskStatus; taskId?: string }
+  | { type: "task_run"; taskId: string; running: boolean }
+  | { type: "log"; level: "info" | "warn" | "error"; message: string; taskId?: string };
 
 export type GraphEventListener = (event: GraphEvent) => void;

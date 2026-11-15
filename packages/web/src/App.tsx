@@ -1,411 +1,777 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   api,
-  type Fact,
-  type Goal,
   type GraphEvent,
   type Project,
+  type SettingsResponse,
+  type SseStatus,
   type Task,
   type TaskGraph,
+  type TaskStatus,
 } from "./api.ts";
 import { GraphView } from "./components/GraphView.tsx";
+import { InspectorPanel, type LogEntry } from "./components/InspectorPanel.tsx";
+import { ProjectModal } from "./components/ProjectModal.tsx";
+import { SettingsModal } from "./components/SettingsModal.tsx";
+import { TaskModal } from "./components/TaskModal.tsx";
+import { Button, ConfirmModal, SectionTitle, StatusBadge } from "./components/ui.tsx";
+import {
+  applyEvent,
+  loadUiPreferences,
+  saveUiPreferences,
+  type SelectedNode,
+  type UiPreferences,
+} from "./state.ts";
 
-/**
- * Suisei operator console.
- *
- * The layout follows the data model rather than a generic dashboard:
- *
- *   - left:  projects and tasks (the scope)
- *   - center: the graph (the Fact graph is the point of the whole system)
- *   - right: goals, then the Facts of the selected path
- *
- * Live updates arrive as incremental SSE events and are applied locally —
- * the full graph is not refetched on every change.
- */
+function formatEventLog(event: GraphEvent): LogEntry | null {
+  const at = new Date().toLocaleTimeString();
+  switch (event.type) {
+    case "log":
+      return { level: event.level, message: event.message, at };
+    case "goal_added":
+      return { level: "info", message: `新增目标: ${event.goal.description}`, at };
+    case "goal_satisfied":
+      return { level: "info", message: `目标达成: ${event.goal.description}`, at };
+    case "possibility_concluded":
+      return { level: "info", message: `探索收敛: ${event.possibility.description}`, at };
+    case "ref_moved":
+      return { level: "info", message: `指针 ${event.ref.name}: ${event.reason}`, at };
+    case "task_status":
+      return { level: "info", message: `任务状态变更 → ${event.status}`, at };
+    case "task_run":
+      return {
+        level: "info",
+        message: event.running ? "编排循环已启动" : "编排循环已结束",
+        at,
+      };
+    default:
+      return null;
+  }
+}
+
 export function App(): React.ReactElement {
   const [projects, setProjects] = useState<Project[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
-  const [taskId, setTaskId] = useState<string | null>(null);
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [taskRunning, setTaskRunning] = useState(false);
   const [graph, setGraph] = useState<TaskGraph | null>(null);
-  const [selectedFactId, setSelectedFactId] = useState<string | null>(null);
-  const [pathFilter, setPathFilter] = useState<string>("");
-  const [events, setEvents] = useState<Array<{ level: string; message: string }>>([]);
+  const [selectedNode, setSelectedNode] = useState<SelectedNode>(null);
+  const [pathFilter, setPathFilter] = useState("");
+  const [sseStatus, setSseStatus] = useState<SseStatus>("connecting");
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [settingsMeta, setSettingsMeta] = useState<SettingsResponse | null>(null);
+  const [uiPrefs, setUiPrefs] = useState<UiPreferences>(() => loadUiPreferences());
   const [error, setError] = useState<string | null>(null);
 
-  // Load projects and tasks once.
-  useEffect(() => {
-    void (async () => {
-      try {
-        const loadedProjects = await api.projects();
-        setProjects(loadedProjects);
-        const loadedTasks = await api.tasks();
-        setTasks(loadedTasks);
-        if (loadedTasks.length > 0) setTaskId(loadedTasks[0]!.id);
-      } catch (cause) {
-        setError(cause instanceof Error ? cause.message : String(cause));
-      }
-    })();
+  // Modals & action busy flags
+  const [projectModal, setProjectModal] = useState<{ open: boolean; project: Project | null }>({
+    open: false,
+    project: null,
+  });
+  const [taskModalOpen, setTaskModalOpen] = useState(false);
+  const [reopenTaskAfterProject, setReopenTaskAfterProject] = useState(false);
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [deleteTaskConfirmOpen, setDeleteTaskConfirmOpen] = useState(false);
+  const [deletingTask, setDeletingTask] = useState(false);
+  const [taskActionBusy, setTaskActionBusy] = useState(false);
+
+  const handleUpdateUiPrefs = useCallback((next: UiPreferences) => {
+    setUiPrefs(next);
+    saveUiPreferences(next);
   }, []);
 
-  // Load the graph and subscribe to events when the task changes.
+  const refreshSettings = useCallback(async () => {
+    try {
+      const next = await api.settings();
+      setSettingsMeta(next);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  const loadOverview = useCallback(async () => {
+    try {
+      const [projectList, taskList, settings] = await Promise.all([
+        api.projects(),
+        api.tasks(),
+        api.settings().catch(() => null),
+      ]);
+      setProjects(projectList);
+      setTasks(taskList);
+      if (settings) setSettingsMeta(settings);
+      setSelectedProjectId((curr) =>
+        curr && !projectList.some((p) => p.id === curr) ? null : curr,
+      );
+      setSelectedTaskId((curr) => {
+        if (curr && taskList.some((t) => t.id === curr)) return curr;
+        return taskList[0]?.id ?? null;
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
   useEffect(() => {
-    if (!taskId) return;
+    void loadOverview();
+  }, [loadOverview]);
+
+  const refreshTaskDetail = useCallback(async (taskId: string) => {
+    try {
+      const [detail, snapshot] = await Promise.all([api.task(taskId), api.graph(taskId)]);
+      setTasks((prev) => prev.map((t) => (t.id === detail.task.id ? detail.task : t)));
+      setTaskRunning(Boolean(detail.running));
+      setGraph(snapshot);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!selectedTaskId) {
+      setGraph(null);
+      setTaskRunning(false);
+      return;
+    }
+
+    let cancelled = false;
+    setSelectedNode(null);
+    setPathFilter("");
+    setLogs([]);
+
     void (async () => {
       try {
-        setGraph(await api.graph(taskId));
-      } catch (cause) {
-        setError(cause instanceof Error ? cause.message : String(cause));
+        const [detail, snapshot] = await Promise.all([
+          api.task(selectedTaskId),
+          api.graph(selectedTaskId),
+        ]);
+        if (cancelled) return;
+        setTasks((prev) => prev.map((t) => (t.id === detail.task.id ? detail.task : t)));
+        setTaskRunning(Boolean(detail.running));
+        setGraph(snapshot);
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
       }
     })();
 
-    const unsubscribe = api.subscribe(taskId, (event) => {
-      setGraph((current) => applyEvent(current, event));
-      if (event.type === "log") {
-        setEvents((current) =>
-          [...current, { level: event.level, message: event.message }].slice(-100),
-        );
-      }
-    });
-    return unsubscribe;
-  }, [taskId]);
+    const unsubscribe = api.subscribe(
+      selectedTaskId,
+      (event) => {
+        setGraph((prev) => applyEvent(prev, event));
+        if (event.type === "task_status") {
+          const targetTaskId = event.taskId ?? selectedTaskId;
+          setTasks((prev) =>
+            prev.map((t) => (t.id === targetTaskId ? { ...t, status: event.status } : t)),
+          );
+        } else if (event.type === "task_run" && event.taskId === selectedTaskId) {
+          setTaskRunning(event.running);
+        }
 
-  const handleSelectFact = useCallback((factId: string | null) => {
-    setSelectedFactId(factId);
-  }, []);
-
-  // The path prefixes present in the graph, for the filter dropdown.
-  const paths = useMemo(() => {
-    if (!graph) return [];
-    const set = new Set<string>();
-    for (const fact of graph.facts) set.add(fact.path);
-    return [...set].sort();
-  }, [graph]);
-
-  const visibleFacts = useMemo(() => {
-    if (!graph) return [];
-    if (!pathFilter) return graph.facts;
-    return graph.facts.filter(
-      (fact) => fact.path === pathFilter || fact.path.startsWith(`${pathFilter}/`),
+        const logEntry = formatEventLog(event);
+        if (logEntry) {
+          setLogs((prev) => [logEntry, ...prev].slice(0, 80));
+        }
+      },
+      (status) => setSseStatus(status),
     );
-  }, [graph, pathFilter]);
 
-  const selectedFact: Fact | null = useMemo(
-    () => graph?.facts.find((fact) => fact.id === selectedFactId) ?? null,
-    [graph, selectedFactId],
-  );
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [selectedTaskId]);
 
-  const task = tasks.find((candidate) => candidate.id === taskId);
+  const visibleTasks = useMemo(() => {
+    if (!selectedProjectId) return tasks;
+    return tasks.filter((t) => t.projectId === selectedProjectId);
+  }, [selectedProjectId, tasks]);
+
+  const taskCountsByProject = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const task of tasks) {
+      counts.set(task.projectId, (counts.get(task.projectId) ?? 0) + 1);
+    }
+    return counts;
+  }, [tasks]);
+
+  const projectById = useMemo(() => {
+    return new Map(projects.map((p) => [p.id, p]));
+  }, [projects]);
+
+  const activeTask = tasks.find((t) => t.id === selectedTaskId) ?? null;
+  const activeProject =
+    (activeTask ? projectById.get(activeTask.projectId) : null) ??
+    (selectedProjectId ? projectById.get(selectedProjectId) : null) ??
+    null;
+
+  const handleSelectProject = (projectId: string | null): void => {
+    setSelectedProjectId(projectId);
+    if (!projectId) {
+      if (!selectedTaskId && tasks[0]) {
+        setSelectedTaskId(tasks[0].id);
+      }
+      return;
+    }
+    const matching = tasks.filter((t) => t.projectId === projectId);
+    if (!matching.some((t) => t.id === selectedTaskId)) {
+      setSelectedTaskId(matching[0]?.id ?? null);
+    }
+  };
+
+  const handleToggleTaskStatus = async (): Promise<void> => {
+    if (!activeTask) return;
+    const nextStatus: TaskStatus = activeTask.status === "active" ? "stopped" : "active";
+    setTaskActionBusy(true);
+    setError(null);
+    try {
+      const updated = await api.setTaskStatus(activeTask.id, nextStatus);
+      setTasks((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTaskActionBusy(false);
+    }
+  };
+
+  const handleRunTask = async (): Promise<void> => {
+    if (!activeTask) return;
+    setTaskActionBusy(true);
+    setError(null);
+    try {
+      await api.runTask(activeTask.id);
+      setTaskRunning(true);
+      setLogs((prev) => [
+        { level: "info", message: "已触发后台编排运行", at: new Date().toLocaleTimeString() },
+        ...prev,
+      ]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTaskActionBusy(false);
+    }
+  };
+
+  const handleDeleteTask = async (): Promise<void> => {
+    if (!activeTask) return;
+    setDeletingTask(true);
+    setError(null);
+    try {
+      const removedId = activeTask.id;
+      await api.deleteTask(removedId);
+      const remaining = tasks.filter((t) => t.id !== removedId);
+      setTasks(remaining);
+      const nextMatching = selectedProjectId
+        ? remaining.filter((t) => t.projectId === selectedProjectId)
+        : remaining;
+      setSelectedTaskId(nextMatching[0]?.id ?? null);
+      setDeleteTaskConfirmOpen(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeletingTask(false);
+    }
+  };
+
+  const handleProjectSaved = (saved: Project, isNew: boolean): void => {
+    setProjects((prev) => {
+      if (isNew) return [saved, ...prev];
+      return prev.map((p) => (p.id === saved.id ? saved : p));
+    });
+    setSelectedProjectId(saved.id);
+    if (isNew) {
+      const matching = tasks.filter((t) => t.projectId === saved.id);
+      if (matching.length === 0) setSelectedTaskId(null);
+    }
+    if (reopenTaskAfterProject) {
+      setReopenTaskAfterProject(false);
+      setTaskModalOpen(true);
+    }
+  };
+
+  const handleProjectDeleted = (projectId: string): void => {
+    setProjects((prev) => prev.filter((p) => p.id !== projectId));
+    const remainingTasks = tasks.filter((t) => t.projectId !== projectId);
+    setTasks(remainingTasks);
+    if (selectedProjectId === projectId) {
+      setSelectedProjectId(null);
+    }
+    if (activeTask?.projectId === projectId) {
+      setSelectedTaskId(remainingTasks[0]?.id ?? null);
+    }
+  };
+
+  const handleTaskCreated = (task: Task): void => {
+    setTasks((prev) => [task, ...prev]);
+    setSelectedProjectId(task.projectId);
+    setSelectedTaskId(task.id);
+  };
+
+  const handleRefreshAll = useCallback(async () => {
+    if (selectedTaskId) {
+      await refreshTaskDetail(selectedTaskId);
+    }
+    await loadOverview();
+  }, [loadOverview, refreshTaskDetail, selectedTaskId]);
+
+  const sseIndicatorColor = !selectedTaskId
+    ? "var(--color-muted)"
+    : sseStatus === "open"
+      ? "var(--color-ok)"
+      : sseStatus === "error"
+        ? "var(--color-danger)"
+        : "var(--color-warn)";
+
+  const sseLabel = !selectedTaskId
+    ? "待命"
+    : sseStatus === "open"
+      ? "实时连接"
+      : sseStatus === "error"
+        ? "连接异常"
+        : "连接中";
+
+  const satisfiedGoals = graph?.goals.filter((g) => g.satisfied).length ?? 0;
+  const openPossibilities =
+    graph?.possibilities.filter((p) => !p.toFactId && !p.toGoalId).length ?? 0;
 
   return (
-    // h-full + overflow-hidden: the app fills the viewport exactly, and
-    // nothing inside it can make the document scroll.
     <div className="flex h-full flex-col overflow-hidden">
-      <header className="flex items-center gap-4 border-b border-[var(--color-border)] px-4 py-2.5">
-        <h1 className="font-mono text-sm font-semibold tracking-wider text-[var(--color-accent)]">
-          SUISEI
-        </h1>
-        <span className="text-xs text-[var(--color-muted)]">自动化渗透测试框架</span>
-        {task && (
-          <span className="ml-auto flex items-center gap-2 text-xs">
-            <span className="font-mono text-[var(--color-muted)]">{task.title}</span>
-            <StatusBadge status={task.status} />
-          </span>
-        )}
+      {/* Header */}
+      <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--color-border)] bg-[var(--color-panel)] px-4">
+        <div className="flex min-w-0 items-center gap-3">
+          <div className="flex items-baseline gap-2">
+            <span className="font-mono text-sm font-semibold tracking-wide text-[var(--color-text)]">
+              SUISEI
+            </span>
+            <span className="hidden text-[11px] text-[var(--color-muted)] sm:inline">
+              探索图谱控制台
+            </span>
+          </div>
+
+          {activeProject && (
+            <button
+              type="button"
+              onClick={() => setProjectModal({ open: true, project: activeProject })}
+              title="打开当前项目设置"
+              className="hidden cursor-pointer items-center gap-1.5 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)] px-2 py-0.5 text-[11px] text-[var(--color-text)] hover:border-[var(--color-accent)]/60 md:inline-flex"
+            >
+              <span className="text-[var(--color-muted)]">项目:</span>
+              <span className="max-w-36 truncate font-medium">{activeProject.title}</span>
+              <span className="text-[10px] text-[var(--color-muted)]">⚙</span>
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2">
+          {activeTask && (
+            <div className="flex items-center gap-1.5 rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-2 py-1">
+              <StatusBadge status={activeTask.status} />
+              {taskRunning && (
+                <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[var(--color-ok)]">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
+                  运行中
+                </span>
+              )}
+              {activeTask.status === "active" && (
+                <Button
+                  size="xs"
+                  variant="primary"
+                  disabled={taskActionBusy || taskRunning}
+                  onClick={() => void handleRunTask()}
+                >
+                  {taskRunning ? "编排中…" : "启动探索"}
+                </Button>
+              )}
+              <Button
+                size="xs"
+                variant="secondary"
+                disabled={taskActionBusy}
+                onClick={() => void handleToggleTaskStatus()}
+              >
+                {activeTask.status === "active" ? "停止" : "重启为 active"}
+              </Button>
+              <Button
+                size="xs"
+                variant="danger"
+                disabled={taskActionBusy}
+                onClick={() => setDeleteTaskConfirmOpen(true)}
+              >
+                删除
+              </Button>
+            </div>
+          )}
+
+          <div
+            className="hidden items-center gap-1.5 rounded border border-[var(--color-border)] px-2 py-1 font-mono text-[10px] text-[var(--color-muted)] sm:flex"
+            title="SSE 事件流状态"
+          >
+            <span
+              className="h-1.5 w-1.5 rounded-full"
+              style={{ backgroundColor: sseIndicatorColor }}
+            />
+            <span>{sseLabel}</span>
+          </div>
+
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => setProjectModal({ open: true, project: null })}
+          >
+            + 新建项目
+          </Button>
+          <Button size="sm" variant="primary" onClick={() => setTaskModalOpen(true)}>
+            + 新建任务
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => setSettingsModalOpen(true)}
+            title="系统与运行设置"
+          >
+            ⚙ 设置
+          </Button>
+        </div>
       </header>
 
       {error && (
-        <div className="border-b border-[var(--color-border)] bg-[var(--color-danger)]/15 px-4 py-2 text-xs text-[var(--color-danger)]">
-          {error}
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--color-danger)]/40 bg-[var(--color-danger)]/15 px-4 py-1.5 text-xs text-[var(--color-danger)]">
+          <span className="truncate">{error}</span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            className="cursor-pointer font-mono text-[11px] underline"
+          >
+            关闭
+          </button>
         </div>
       )}
 
-      <div className="grid min-h-0 flex-1 grid-cols-[240px_minmax(0,1fr)_340px]">
-        {/* min-h-0 on every grid item: a grid item's default min-height is
-            "auto", so its content would otherwise size the row instead of
-            being clipped by it. Without this the graph pushes the page
-            taller than the viewport and the whole document scrolls. */}
-        <aside className="min-h-0 overflow-y-auto border-r border-[var(--color-border)] p-3">
-          <SectionTitle>项目</SectionTitle>
-          <ul className="mb-4 space-y-0.5">
-            {projects.map((project) => (
-              <li key={project.id} className="truncate text-xs text-[var(--color-muted)]">
-                {project.title}
-              </li>
-            ))}
-            {projects.length === 0 && <li className="text-xs text-[var(--color-muted)]">（无）</li>}
-          </ul>
-
-          <SectionTitle>任务</SectionTitle>
-          <ul className="space-y-1">
-            {tasks.map((candidate) => {
-              const active = candidate.id === taskId;
-              return (
-                <li key={candidate.id}>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTaskId(candidate.id);
-                      setSelectedFactId(null);
-                      setPathFilter("");
-                    }}
-                    className={`w-full rounded px-2 py-1.5 text-left text-xs transition-colors ${
-                      active
-                        ? "bg-[var(--color-panel-2)] text-[var(--color-text)]"
-                        : "text-[var(--color-muted)] hover:bg-[var(--color-panel)]"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate">{candidate.title}</span>
-                      <StatusBadge status={candidate.status} />
-                    </div>
-                  </button>
-                </li>
-              );
-            })}
-            {tasks.length === 0 && (
-              <li className="px-2 text-xs text-[var(--color-muted)]">（无）</li>
-            )}
-          </ul>
-
-          {events.length > 0 && (
-            <>
-              <div className="mt-5">
-                <SectionTitle>日志</SectionTitle>
-              </div>
-              <ul className="space-y-0.5 font-mono text-[10px]">
-                {events
-                  .slice(-20)
-                  .reverse()
-                  .map((entry, index) => (
-                    <li
-                      key={index}
-                      className={
-                        entry.level === "error"
-                          ? "text-[var(--color-danger)]"
-                          : entry.level === "warn"
-                            ? "text-[var(--color-warn)]"
-                            : "text-[var(--color-muted)]"
-                      }
-                    >
-                      {entry.message}
-                    </li>
-                  ))}
-              </ul>
-            </>
-          )}
-        </aside>
-
-        <main className="flex min-h-0 min-w-0 flex-col p-3">
-          <GraphView
-            graph={
-              graph ?? {
-                facts: [],
-                possibilities: [],
-                assets: [],
-                branches: [],
-                refs: [],
-                goals: [],
-              }
-            }
-            selectedFactId={selectedFactId}
-            onSelectFact={handleSelectFact}
-          />
-          <div className="mt-2 flex shrink-0 items-center gap-2 text-xs text-[var(--color-muted)]">
-            <span>
-              {graph?.facts.length ?? 0} 事实 · {graph?.possibilities.length ?? 0} 方向 ·{" "}
-              {graph?.goals.length ?? 0} 目标
-            </span>
-            <span className="ml-auto">实线 = 已结案方向 · 虚线 = 未认领方向</span>
-          </div>
-        </main>
-
-        <aside className="min-h-0 overflow-y-auto border-l border-[var(--color-border)] p-3">
-          <SectionTitle>目标 (Goal)</SectionTitle>
-          <ul className="mb-5 space-y-2">
-            {(graph?.goals ?? []).map((goal) => (
-              <GoalItem key={goal.id} goal={goal} taskId={taskId} />
-            ))}
-            {(graph?.goals ?? []).length === 0 && (
-              <li className="text-xs text-[var(--color-muted)]">（无）</li>
-            )}
-          </ul>
-
-          <div className="mb-2 flex items-center justify-between">
-            <SectionTitle>事实 (Fact)</SectionTitle>
-            <select
-              value={pathFilter}
-              onChange={(event) => setPathFilter(event.target.value)}
-              className="rounded border border-[var(--color-border)] bg-[var(--color-panel-2)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-text)] outline-none"
-            >
-              <option value="">全部路径</option>
-              {paths.map((path) => (
-                <option key={path} value={path}>
-                  {path}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {selectedFact ? (
-            <div className="mb-3 rounded border border-[var(--color-accent)]/40 bg-[var(--color-accent)]/10 p-2">
-              <div className="mb-1 font-mono text-[10px] text-[var(--color-muted)]">
-                {selectedFact.path}
-              </div>
-              <div className="text-xs leading-relaxed">{selectedFact.content}</div>
+      {/* Main 3-column layout */}
+      <div className="grid min-h-0 flex-1 grid-cols-[270px_1fr_360px]">
+        {/* Left sidebar: Projects + Tasks + Live logs */}
+        <aside className="min-h-0 overflow-y-auto border-r border-[var(--color-border)] bg-[var(--color-panel)]">
+          {/* Projects */}
+          <div className="border-b border-[var(--color-border)] p-3">
+            <div className="flex items-center justify-between">
+              <SectionTitle>项目 ({projects.length})</SectionTitle>
+              <button
+                type="button"
+                onClick={() => setProjectModal({ open: true, project: null })}
+                className="cursor-pointer text-[11px] text-[var(--color-accent)] hover:underline"
+              >
+                + 新建
+              </button>
             </div>
-          ) : null}
 
-          <ul className="space-y-1.5">
-            {visibleFacts.map((fact) => (
-              <li key={fact.id}>
+            <ul className="mt-2 space-y-1">
+              <li>
                 <button
                   type="button"
-                  onClick={() => setSelectedFactId(fact.id)}
-                  className={`w-full rounded border-l-2 px-2 py-1.5 text-left text-[11px] leading-relaxed transition-colors ${
-                    selectedFactId === fact.id
-                      ? "border-[var(--color-accent)] bg-[var(--color-panel-2)]"
-                      : "border-transparent hover:bg-[var(--color-panel)]"
+                  onClick={() => handleSelectProject(null)}
+                  className={`flex w-full cursor-pointer items-center justify-between rounded px-2 py-1.5 text-left text-xs transition-colors ${
+                    selectedProjectId === null
+                      ? "border border-[var(--color-accent)]/40 bg-[var(--color-panel-2)] text-[var(--color-text)]"
+                      : "text-[var(--color-muted)] hover:bg-[var(--color-panel-2)] hover:text-[var(--color-text)]"
                   }`}
                 >
-                  <span
-                    className={`mr-1.5 font-mono text-[9px] ${
-                      fact.path.startsWith("__")
-                        ? "text-[var(--color-warn)]"
-                        : "text-[var(--color-muted)]"
-                    }`}
-                  >
-                    {fact.path}
-                  </span>
-                  {fact.content}
+                  <span>全部项目</span>
+                  <span className="font-mono text-[10px] opacity-80">{tasks.length}</span>
                 </button>
               </li>
-            ))}
-          </ul>
-        </aside>
-      </div>
-    </div>
-  );
-}
 
-function GoalItem({ goal, taskId }: { goal: Goal; taskId: string | null }): React.ReactElement {
-  const [checking, setChecking] = useState(false);
-
-  return (
-    <li className="rounded border border-[var(--color-border)] bg-[var(--color-panel)] p-2">
-      <div className="flex items-start gap-2">
-        <span
-          className={`mt-0.5 text-xs ${
-            goal.satisfied ? "text-[var(--color-ok)]" : "text-[var(--color-muted)]"
-          }`}
-        >
-          {goal.satisfied ? "✓" : "○"}
-        </span>
-        <div className="min-w-0 flex-1">
-          <div className="text-xs leading-relaxed">{goal.description}</div>
-          <div className="mt-1 font-mono text-[9px] text-[var(--color-muted)]">
-            {goal.checkerKind}
-            {goal.checkerName ? ` / ${goal.checkerName}` : ""}
+              {projects.map((project) => {
+                const selected = selectedProjectId === project.id;
+                const count = taskCountsByProject.get(project.id) ?? 0;
+                return (
+                  <li key={project.id} className="group flex items-stretch gap-1">
+                    <button
+                      type="button"
+                      onClick={() => handleSelectProject(project.id)}
+                      className={`min-w-0 flex-1 cursor-pointer rounded px-2 py-1.5 text-left text-xs transition-colors ${
+                        selected
+                          ? "border border-[var(--color-accent)]/40 bg-[var(--color-panel-2)] text-[var(--color-text)]"
+                          : "text-[var(--color-text)]/85 hover:bg-[var(--color-panel-2)]"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-medium">{project.title}</span>
+                        <span className="shrink-0 font-mono text-[10px] text-[var(--color-muted)]">
+                          {count}
+                        </span>
+                      </div>
+                      {(project.settings.scope || project.description) && (
+                        <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--color-muted)]">
+                          {project.settings.scope || project.description}
+                        </div>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      title="项目设置"
+                      onClick={() => setProjectModal({ open: true, project })}
+                      className="cursor-pointer rounded px-1.5 text-[11px] text-[var(--color-muted)] hover:bg-[var(--color-panel-2)] hover:text-[var(--color-text)]"
+                    >
+                      ⚙
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
           </div>
-          {goal.criteria && (
-            <div className="mt-1 text-[10px] leading-relaxed text-[var(--color-muted)]">
-              判定标准: {goal.criteria}
+
+          {/* Tasks */}
+          <div className="border-b border-[var(--color-border)] p-3">
+            <div className="flex items-center justify-between">
+              <SectionTitle>任务 ({visibleTasks.length})</SectionTitle>
+              <button
+                type="button"
+                onClick={() => setTaskModalOpen(true)}
+                className="cursor-pointer text-[11px] text-[var(--color-accent)] hover:underline"
+              >
+                + 新建
+              </button>
+            </div>
+
+            {visibleTasks.length === 0 ? (
+              <div className="mt-2.5 rounded border border-dashed border-[var(--color-border)] p-2.5 text-center text-[11px] text-[var(--color-muted)]">
+                <p>{projects.length === 0 ? "先创建一个项目再添加任务" : "当前项目下暂无任务"}</p>
+                <button
+                  type="button"
+                  onClick={() =>
+                    projects.length === 0
+                      ? setProjectModal({ open: true, project: null })
+                      : setTaskModalOpen(true)
+                  }
+                  className="mt-1.5 cursor-pointer text-[var(--color-accent)] hover:underline"
+                >
+                  {projects.length === 0 ? "+ 创建项目" : "+ 新建任务"}
+                </button>
+              </div>
+            ) : (
+              <ul className="mt-2 space-y-1">
+                {visibleTasks.map((task) => {
+                  const selected = task.id === selectedTaskId;
+                  const proj = projectById.get(task.projectId);
+                  return (
+                    <li key={task.id}>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedTaskId(task.id)}
+                        className={`w-full cursor-pointer rounded px-2.5 py-2 text-left text-xs transition-colors ${
+                          selected
+                            ? "border border-[var(--color-accent)]/50 bg-[var(--color-panel-2)] text-[var(--color-text)]"
+                            : "border border-transparent hover:bg-[var(--color-panel-2)]/60"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="truncate font-medium">{task.title}</span>
+                          <StatusBadge status={task.status} />
+                        </div>
+                        <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[10px] text-[var(--color-muted)]">
+                          <span className="truncate">
+                            {proj?.title ?? task.projectId.slice(0, 6)}
+                          </span>
+                          <span>{task.id.slice(0, 6)}</span>
+                        </div>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+
+          {/* Compact Live Logs */}
+          <div className="p-3">
+            <SectionTitle>最近日志</SectionTitle>
+            {logs.length === 0 ? (
+              <p className="mt-2 text-[11px] text-[var(--color-muted)]">尚无事件。</p>
+            ) : (
+              <ul className="mt-2 space-y-1 font-mono text-[10px]">
+                {logs.slice(0, 10).map((entry, idx) => (
+                  <li
+                    key={idx}
+                    className={
+                      entry.level === "error"
+                        ? "text-[var(--color-danger)]"
+                        : entry.level === "warn"
+                          ? "text-[var(--color-warn)]"
+                          : "text-[var(--color-muted)]"
+                    }
+                  >
+                    <span className="mr-1 opacity-60">{entry.at}</span>
+                    {entry.message}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </aside>
+
+        {/* Center canvas: Graph */}
+        <main className="flex min-h-0 min-w-0 flex-col bg-[var(--color-bg)]">
+          {activeTask && graph ? (
+            <div className="flex min-h-0 flex-1 flex-col gap-2.5 p-3">
+              {/* Task summary strip */}
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-panel)] px-3 py-2 text-xs">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="truncate font-semibold text-[var(--color-text)]">
+                      {activeTask.title}
+                    </span>
+                    <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                      {activeTask.id.slice(0, 8)}
+                    </span>
+                  </div>
+                  {activeProject?.settings.scope && (
+                    <div className="truncate font-mono text-[10px] text-[var(--color-muted)]">
+                      Scope: {activeProject.settings.scope}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex shrink-0 items-center gap-3 font-mono text-[11px] text-[var(--color-muted)]">
+                  <span>
+                    Goals:{" "}
+                    <strong className="text-[var(--color-text)]">
+                      {satisfiedGoals}/{graph.goals.length}
+                    </strong>
+                  </span>
+                  <span>
+                    Facts:{" "}
+                    <strong className="text-[var(--color-text)]">{graph.facts.length}</strong>
+                  </span>
+                  <span>
+                    开放方向:{" "}
+                    <strong className="text-[var(--color-warn)]">{openPossibilities}</strong>
+                  </span>
+                  <span>
+                    Assets:{" "}
+                    <strong className="text-[var(--color-text)]">{graph.assets.length}</strong>
+                  </span>
+                </div>
+              </div>
+
+              <GraphView
+                taskId={activeTask.id}
+                graph={graph}
+                selectedNode={selectedNode}
+                onSelectNode={setSelectedNode}
+                uiPrefs={uiPrefs}
+                onUpdateUiPrefs={handleUpdateUiPrefs}
+                pathFilter={pathFilter}
+                onChangePathFilter={setPathFilter}
+              />
+            </div>
+          ) : (
+            <div className="flex flex-1 items-center justify-center p-8">
+              <div className="max-w-md rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-6 text-center shadow-lg">
+                <div className="font-mono text-xs uppercase tracking-widest text-[var(--color-accent)]">
+                  Suisei Operator Console
+                </div>
+                <h1 className="mt-2 text-base font-semibold text-[var(--color-text)]">
+                  {projects.length === 0 ? "从创建第一个项目开始" : "创建或选择一个任务"}
+                </h1>
+                <p className="mt-2 text-xs leading-relaxed text-[var(--color-muted)]">
+                  {projects.length === 0
+                    ? "项目用于组织评估范围（Scope）、默认 Goal Checker 与模型覆盖策略；任务则基于 Fact / Possibility 图谱驱动多轮自主探索。"
+                    : "选择左侧任务查看实时探索图谱，或新建一个带 Goal 与初始资产的探索任务。"}
+                </p>
+                <div className="mt-4 flex flex-wrap justify-center gap-2">
+                  <Button
+                    variant={projects.length === 0 ? "primary" : "secondary"}
+                    size="md"
+                    onClick={() => setProjectModal({ open: true, project: null })}
+                  >
+                    + 新建项目
+                  </Button>
+                  <Button
+                    variant={projects.length > 0 ? "primary" : "secondary"}
+                    size="md"
+                    onClick={() => setTaskModalOpen(true)}
+                  >
+                    + 新建任务
+                  </Button>
+                  <Button variant="ghost" size="md" onClick={() => setSettingsModalOpen(true)}>
+                    ⚙ 系统设置
+                  </Button>
+                </div>
+              </div>
             </div>
           )}
-        </div>
-        {!goal.satisfied && taskId && (
-          <button
-            type="button"
-            disabled={checking}
-            onClick={() => {
-              setChecking(true);
-              void api
-                .checkGoal(taskId, goal.id)
-                .catch(() => undefined)
-                .finally(() => setChecking(false));
-            }}
-            className="shrink-0 rounded border border-[var(--color-border)] px-1.5 py-0.5 text-[10px] text-[var(--color-muted)] hover:bg-[var(--color-panel-2)] disabled:opacity-40"
-          >
-            {checking ? "…" : "判定"}
-          </button>
-        )}
+        </main>
+
+        {/* Right sidebar: Inspector */}
+        <aside className="flex min-h-0 flex-col border-l border-[var(--color-border)] bg-[var(--color-panel)]">
+          <InspectorPanel
+            projectId={activeTask?.projectId ?? selectedProjectId}
+            task={activeTask}
+            graph={graph}
+            selectedNode={selectedNode}
+            onSelectNode={setSelectedNode}
+            pathFilter={pathFilter}
+            onChangePathFilter={setPathFilter}
+            settingsMeta={settingsMeta}
+            logs={logs}
+            onGraphMutated={setGraph}
+            onRefreshAll={handleRefreshAll}
+          />
+        </aside>
       </div>
-    </li>
-  );
-}
 
-function StatusBadge({ status }: { status: Task["status"] }): React.ReactElement {
-  const color =
-    status === "completed"
-      ? "var(--color-ok)"
-      : status === "stopped"
-        ? "var(--color-danger)"
-        : "var(--color-accent)";
-  return (
-    <span
-      className="shrink-0 rounded px-1.5 py-0.5 font-mono text-[9px] uppercase"
-      style={{ color, border: `1px solid ${color}40` }}
-    >
-      {status}
-    </span>
-  );
-}
+      {/* Modals */}
+      <ProjectModal
+        open={projectModal.open}
+        project={projectModal.project}
+        taskCount={
+          projectModal.project ? (taskCountsByProject.get(projectModal.project.id) ?? 0) : 0
+        }
+        settingsMeta={settingsMeta}
+        onClose={() => {
+          setProjectModal({ open: false, project: null });
+          setReopenTaskAfterProject(false);
+        }}
+        onSaved={handleProjectSaved}
+        onDeleted={handleProjectDeleted}
+      />
 
-function SectionTitle({ children }: { children: React.ReactNode }): React.ReactElement {
-  return (
-    <h2 className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)]">
-      {children}
-    </h2>
-  );
-}
+      <TaskModal
+        open={taskModalOpen}
+        projects={projects}
+        defaultProjectId={selectedProjectId ?? activeProject?.id ?? null}
+        settingsMeta={settingsMeta}
+        onClose={() => setTaskModalOpen(false)}
+        onCreated={handleTaskCreated}
+        onRequestCreateProject={() => {
+          setTaskModalOpen(false);
+          setReopenTaskAfterProject(true);
+          setProjectModal({ open: true, project: null });
+        }}
+      />
 
-/**
- * Apply an incremental graph event to the current snapshot.
- *
- * The server pushes deltas, not full graphs (spec §8.3), so the client
- * updates locally.
- */
-export function applyEvent(current: TaskGraph | null, event: GraphEvent): TaskGraph | null {
-  if (!current) return current;
-  switch (event.type) {
-    case "fact_added": {
-      if (current.facts.some((fact) => fact.id === event.fact.id)) {
-        return current;
-      }
-      return { ...current, facts: [...current.facts, event.fact] };
-    }
-    case "possibility_added": {
-      if (current.possibilities.some((p) => p.id === event.possibility.id)) {
-        return current;
-      }
-      return {
-        ...current,
-        possibilities: [...current.possibilities, event.possibility],
-      };
-    }
-    case "possibility_concluded": {
-      return {
-        ...current,
-        possibilities: current.possibilities.map((p) =>
-          p.id === event.possibility.id ? event.possibility : p,
-        ),
-      };
-    }
-    case "goal_satisfied": {
-      return {
-        ...current,
-        goals: current.goals.map((goal) => (goal.id === event.goal.id ? event.goal : goal)),
-      };
-    }
-    case "ref_moved": {
-      const existing = current.refs.findIndex(
-        (ref) => ref.taskId === event.ref.taskId && ref.name === event.ref.name,
-      );
-      const refs = [...current.refs];
-      if (existing === -1) refs.push(event.ref);
-      else refs[existing] = event.ref;
-      return { ...current, refs };
-    }
-    default:
-      return current;
-  }
+      <SettingsModal
+        open={settingsModalOpen}
+        settingsMeta={settingsMeta}
+        uiPrefs={uiPrefs}
+        onUpdateUiPrefs={handleUpdateUiPrefs}
+        onSettingsSaved={setSettingsMeta}
+        onRefreshSettings={refreshSettings}
+        onClose={() => setSettingsModalOpen(false)}
+      />
+
+      <ConfirmModal
+        open={deleteTaskConfirmOpen}
+        title="删除任务"
+        message={
+          activeTask
+            ? `确定要永久删除任务 “${activeTask.title}” 吗？该操作将一并移除其关联的 Fact、Possibility、Goal 与 Reflog 记录。`
+            : ""
+        }
+        busy={deletingTask}
+        onConfirm={() => void handleDeleteTask()}
+        onClose={() => setDeleteTaskConfirmOpen(false)}
+      />
+    </div>
+  );
 }

@@ -45,10 +45,10 @@ export interface RunSummary {
 export class TaskRunner {
   private readonly log: (level: "info" | "warn" | "error", message: string) => void;
 
-  private readonly options: TaskRunnerOptions;
+  private options: TaskRunnerOptions;
 
   constructor(options: TaskRunnerOptions) {
-    this.options = options;
+    this.options = { ...options };
     this.log =
       options.log ??
       ((level, message) => {
@@ -57,9 +57,15 @@ export class TaskRunner {
       });
   }
 
-  async run(taskId: string): Promise<RunSummary> {
+  updateOptions(
+    patch: Partial<Pick<TaskRunnerOptions, "maxRounds" | "maxDispatchPerRound">>,
+  ): void {
+    this.options = { ...this.options, ...patch };
+  }
+
+  async run(taskId: string, runOptions?: { maxRounds?: number }): Promise<RunSummary> {
     const { graph, orchestrator, planner } = this.options;
-    const maxRounds = this.options.maxRounds ?? 10;
+    const maxRounds = runOptions?.maxRounds ?? this.options.maxRounds ?? 10;
     const maxDispatch = this.options.maxDispatchPerRound ?? 3;
 
     let rounds = 0;
@@ -91,6 +97,7 @@ export class TaskRunner {
       }
 
       // --- 2. Plan ----------------------------------------------------------
+      const project = graph.getProject(task.projectId);
       const activePlanner = planner ?? new LlmPlanner();
       let plan: Awaited<ReturnType<Planner["plan"]>> = {
         declare: [],
@@ -104,6 +111,7 @@ export class TaskRunner {
           goals: state.goals,
           facts: state.facts,
           possibilities: state.possibilities,
+          ...(project?.settings.plannerModel ? { model: project.settings.plannerModel } : {}),
         });
         if (plan.reasoning) this.log("info", `plan: ${plan.reasoning}`);
       } catch (error) {
@@ -148,7 +156,13 @@ export class TaskRunner {
 
       // --- 4. Dispatch concurrently -----------------------------------------
       const results = await Promise.all(
-        candidates.map((possibility) => orchestrator.dispatch({ taskId, possibility })),
+        candidates.map((possibility) =>
+          orchestrator.dispatch({
+            taskId,
+            possibility,
+            ...(project?.settings.agentModel ? { agentModel: project.settings.agentModel } : {}),
+          }),
+        ),
       );
       for (const result of results) {
         factsAdded += result.committed.length;

@@ -1,6 +1,6 @@
 import { createSubagentSession, runPrompt } from "../agent/pi-runtime.ts";
 import { extractJsonObject } from "../agent/parse-submission.ts";
-import type { Fact, Goal, Possibility } from "../types.ts";
+import type { Fact, Goal, Possibility, ThinkingLevel } from "../types.ts";
 
 /**
  * Planner — the main agent's decision step (spec §4.1 step 2).
@@ -21,6 +21,10 @@ export interface PlanInput {
   possibilities: Possibility[];
   /** Number of facts already visible. Used to keep the prompt bounded. */
   maxFacts?: number;
+  /** Optional model override for this planning step (e.g. from project settings). */
+  model?: string;
+  /** Optional thinking level override. */
+  thinkingLevel?: ThinkingLevel;
 }
 
 export interface Plan {
@@ -57,10 +61,16 @@ export interface LlmPlannerOptions {
 }
 
 export class LlmPlanner implements Planner {
-  private readonly options: LlmPlannerOptions;
+  private options: LlmPlannerOptions;
 
   constructor(options: LlmPlannerOptions = {}) {
-    this.options = options;
+    this.options = { ...options };
+  }
+
+  updateOptions(
+    patch: Partial<Pick<LlmPlannerOptions, "model" | "thinkingLevel" | "maxFacts">>,
+  ): void {
+    this.options = { ...this.options, ...patch };
   }
 
   /** The working directory for a Task's planning session. */
@@ -72,10 +82,12 @@ export class LlmPlanner implements Planner {
 
   async plan(input: PlanInput): Promise<Plan> {
     const prompt = buildPlanPrompt(input, this.options.maxFacts ?? 80);
+    const model = input.model || this.options.model;
+    const thinkingLevel = input.thinkingLevel || this.options.thinkingLevel;
     const handle = await createSubagentSession({
       cwd: this.cwdFor(input.taskId),
-      ...(this.options.model ? { model: this.options.model } : {}),
-      ...(this.options.thinkingLevel ? { thinkingLevel: this.options.thinkingLevel } : {}),
+      ...(model ? { model } : {}),
+      ...(thinkingLevel ? { thinkingLevel } : {}),
       // The planner reasons; it does not run commands.
       tools: [],
     });

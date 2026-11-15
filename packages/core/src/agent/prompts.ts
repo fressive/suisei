@@ -14,7 +14,13 @@ export interface PromptInput {
   context: AssembledContext;
   goals: Goal[];
   assets: Array<{ id: string; name: string; kind: string; state: string }>;
-  /** Names of checkers this agent may call, and how. */
+  /**
+   * How this agent can reach its Goals' checkers, and any platform commands
+   * it may use to obtain its target.
+   *
+   * The agent may not seal a Goal itself — but it must be able to reach the
+   * evidence a checker will judge.
+   */
   checkerHints?: string;
   /** Path prefix used to group the facts this agent produces. */
   defaultPath?: string;

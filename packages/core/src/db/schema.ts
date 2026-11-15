@@ -8,7 +8,7 @@
  * Never edit an applied migration in place.
  */
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 3;
 
 export const MIGRATIONS: string[] = [
   // --- v1: initial schema -------------------------------------------------
@@ -135,5 +135,26 @@ CREATE TABLE agent_seen_facts (
     seen_at       TEXT NOT NULL,
     PRIMARY KEY (agent_key, fact_id)
 );
+`,
+  // --- v2: project metadata/settings & runtime settings --------------------
+  `
+ALTER TABLE projects ADD COLUMN description TEXT NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN settings TEXT NOT NULL DEFAULT '{}';
+
+CREATE TABLE app_settings (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+`,
+  // --- v3: task external id ------------------------------------------------
+  // A Task may correspond to a challenge on a remote platform. The platform's
+  // identifier (e.g. a CTF's unique_code) is needed to submit answers and to
+  // drive the platform's own lifecycle, and it has to survive restarts — so
+  // it belongs on the Task rather than in plugin-side state.
+  `
+ALTER TABLE tasks ADD COLUMN external_id TEXT;
+
+CREATE UNIQUE INDEX idx_tasks_external_id ON tasks(external_id) WHERE external_id IS NOT NULL;
 `,
 ];

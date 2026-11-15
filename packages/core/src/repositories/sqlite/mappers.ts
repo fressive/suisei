@@ -9,6 +9,7 @@ import type {
   CheckerKind,
   Possibility,
   Project,
+  ProjectSettings,
   Ref,
   ReflogEntry,
   Task,
@@ -61,6 +62,8 @@ export function toProject(row: Row): Project {
   return {
     id: str(row, "id"),
     title: str(row, "title"),
+    description: str(row, "description"),
+    settings: parseMeta(row["settings"]) as ProjectSettings,
     createdAt: str(row, "created_at"),
   };
 }
@@ -72,6 +75,7 @@ export function toTask(row: Row): Task {
     title: str(row, "title"),
     status: str(row, "status") as TaskStatus,
     createdAt: str(row, "created_at"),
+    externalId: strOrNull(row, "external_id"),
   };
 }
 

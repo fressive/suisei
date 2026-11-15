@@ -35,10 +35,20 @@ export class ConcurrencyLimiter {
   private readonly perProvider = new Map<string, number>();
   private readonly waiters: Array<() => void> = [];
 
-  private readonly config: ConcurrencyConfig = DEFAULT_CONCURRENCY;
+  private config: ConcurrencyConfig = { ...DEFAULT_CONCURRENCY };
 
   constructor(config: ConcurrencyConfig = DEFAULT_CONCURRENCY) {
-    this.config = config;
+    this.config = { ...config };
+  }
+
+  getConfig(): ConcurrencyConfig {
+    return { ...this.config };
+  }
+
+  updateConfig(next: Partial<ConcurrencyConfig>): ConcurrencyConfig {
+    this.config = { ...this.config, ...next };
+    this.drain();
+    return this.getConfig();
   }
 
   /** Can a new agent start right now without exceeding a limit? */

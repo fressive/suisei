@@ -16,6 +16,7 @@ import type {
   Goal,
   Possibility,
   PossibilityWithSources,
+  ThinkingLevel,
 } from "../types.ts";
 import { ConcurrencyLimiter, type ConcurrencyConfig } from "./concurrency.ts";
 import { WorkspaceManager } from "./workspace.ts";
@@ -44,6 +45,8 @@ export interface OrchestratorOptions {
   concurrency?: ConcurrencyConfig;
   /** Model used by exploring Subagents. */
   agentModel?: string;
+  /** Thinking level for exploring Subagents. */
+  thinkingLevel?: ThinkingLevel;
   /** Provider name used for the provider-level concurrency limit. */
   provider?: string;
   /** Per-Subagent timeout. */
@@ -57,6 +60,10 @@ export interface DispatchOptions {
   possibility: PossibilityWithSources;
   /** Agent identifier. Defaults to a generated one. */
   agentKey?: string;
+  /** Optional model override for this dispatch (e.g. from project settings). */
+  agentModel?: string;
+  /** Optional thinking level override for this dispatch. */
+  thinkingLevel?: ThinkingLevel;
 }
 
 export interface DispatchResult {
@@ -78,10 +85,10 @@ export class Orchestrator {
   private readonly limiter: ConcurrencyLimiter;
   private readonly log: (level: "info" | "warn" | "error", message: string) => void;
 
-  private readonly options: OrchestratorOptions;
+  private options: OrchestratorOptions;
 
   constructor(options: OrchestratorOptions) {
-    this.options = options;
+    this.options = { ...options };
     this.limiter = new ConcurrencyLimiter(options.concurrency);
     this.log =
       options.log ??
@@ -93,6 +100,19 @@ export class Orchestrator {
 
   get concurrency(): ConcurrencyLimiter {
     return this.limiter;
+  }
+
+  /** Update mutable runtime options (models, provider, timeout, concurrency). */
+  updateOptions(
+    patch: Partial<
+      Pick<OrchestratorOptions, "agentModel" | "thinkingLevel" | "provider" | "timeoutMs">
+    > & { concurrency?: Partial<ConcurrencyConfig> },
+  ): void {
+    const { concurrency, ...rest } = patch;
+    this.options = { ...this.options, ...rest };
+    if (concurrency) {
+      this.limiter.updateConfig(concurrency);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -115,6 +135,40 @@ export class Orchestrator {
   /** Goals that are still open. */
   openGoals(taskId: string): Goal[] {
     return this.options.graph.listGoals(taskId).filter((goal) => !goal.satisfied);
+  }
+
+  /**
+   * How an agent can reach its Goals' checkers, and how it can obtain the
+   * target it needs.
+   *
+   * This is what makes a platform-driven workflow usable: on a platform whose
+   * target address only exists once a container is started, the agent has to
+   * be told which command starts it — otherwise it has no address to attack.
+   *
+   * The hints are per-Task because the commands are Task-scoped (they need
+   * the Task's `externalId`).
+   */
+  private checkerHints(taskId: string): string | undefined {
+    const hints: string[] = [];
+
+    // The `submit_result` tool is the primary path — the checker re-tests
+    // the result rather than judging the agent's word for it.
+    hints.push("调用 `submit_result` 工具提交结果，checker 会独立复测并返回判定。");
+
+    // Platform commands, when the Task came from a platform.
+    const task = this.options.graph.getTask(taskId);
+    if (task?.externalId) {
+      hints.push(
+        "",
+        "本任务来自外部平台，入口地址可能需要先启动容器才能获得：",
+        `- 启动容器: suisei tsec start ${task.id}`,
+        `- 关闭容器: suisei tsec close ${task.id}  （做完务必关闭，平台同时最多开 3 个）`,
+        "",
+        "启动后入口地址会写入任务的资产与事实，你可以在下一轮读到。",
+      );
+    }
+
+    return hints.join("\n");
   }
 
   // -------------------------------------------------------------------------
@@ -176,6 +230,7 @@ export class Orchestrator {
         assets,
         workspace,
         progressLogPath: progress.path,
+        checkerHints: this.checkerHints(possibility.taskId),
       });
 
       // Verdicts the Subagent collected through `submit_result`. The tool
@@ -189,9 +244,12 @@ export class Orchestrator {
         reason: string;
       }> = [];
 
+      const model = options.agentModel || this.options.agentModel;
+      const thinkingLevel = options.thinkingLevel || this.options.thinkingLevel;
       handle = await createSubagentSession({
         cwd: workspace,
-        ...(this.options.agentModel ? { model: this.options.agentModel } : {}),
+        ...(model ? { model } : {}),
+        ...(thinkingLevel ? { thinkingLevel } : {}),
         customTools: [
           // The progress tool makes the "write progress in real time"
           // requirement mechanical rather than aspirational.

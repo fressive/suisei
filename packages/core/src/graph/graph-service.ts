@@ -13,6 +13,7 @@ import {
   type Possibility,
   type PossibilityWithSources,
   type Project,
+  type ProjectSettings,
   type Ref,
   type Task,
   type TaskGraph,
@@ -79,10 +80,17 @@ export class GraphService {
   // Projects
   // -------------------------------------------------------------------------
 
-  createProject(title: string): Project {
+  createProject(
+    title: string,
+    options?: { description?: string; settings?: ProjectSettings },
+  ): Project {
+    const trimmed = title.trim();
+    if (!trimmed) throw new Error("project title must not be empty");
     const project: Project = {
       id: newId("prj"),
-      title,
+      title: trimmed,
+      description: options?.description?.trim() ?? "",
+      settings: options?.settings ?? {},
       createdAt: now(),
     };
     this.repos.projects.create(project);
@@ -95,6 +103,33 @@ export class GraphService {
 
   getProject(id: string): Project | undefined {
     return this.repos.projects.get(id);
+  }
+
+  updateProject(
+    id: string,
+    patch: { title?: string; description?: string; settings?: ProjectSettings },
+  ): Project {
+    const existing = this.repos.projects.get(id);
+    if (!existing) throw new Error(`project ${id} does not exist`);
+
+    const nextPatch: { title?: string; description?: string; settings?: ProjectSettings } = {};
+    if (patch.title !== undefined) {
+      const trimmed = patch.title.trim();
+      if (!trimmed) throw new Error("project title must not be empty");
+      nextPatch.title = trimmed;
+    }
+    if (patch.description !== undefined) {
+      nextPatch.description = patch.description.trim();
+    }
+    if (patch.settings !== undefined) {
+      nextPatch.settings = { ...existing.settings, ...patch.settings };
+    }
+    this.repos.projects.update(id, nextPatch);
+    return this.repos.projects.get(id) as Project;
+  }
+
+  deleteProject(id: string): boolean {
+    return this.repos.projects.delete(id);
   }
 
   // -------------------------------------------------------------------------
@@ -111,6 +146,12 @@ export class GraphService {
     projectId: string;
     title: string;
     origin: string;
+    /**
+     * The Task's identifier on the platform it came from. A plugin needs it
+     * to submit answers and to drive the platform's own lifecycle for this
+     * Task.
+     */
+    externalId?: string | null;
     goals: Array<{
       id?: string;
       description: string;
@@ -126,6 +167,7 @@ export class GraphService {
       title: input.title,
       status: "active",
       createdAt,
+      externalId: input.externalId ?? null,
     };
     this.repos.tasks.create(task);
 
@@ -141,32 +183,48 @@ export class GraphService {
     });
 
     for (const goal of input.goals) {
-      const goalId = goal.id ?? newId("goal");
-      this.repos.goals.create({
-        id: goalId,
-        taskId: task.id,
-        description: goal.description,
-        checkerKind: goal.checkerKind,
-        checkerName: goal.checkerName ?? null,
-        criteria: goal.criteria ?? "",
-        satisfied: false,
-        satisfiedAt: null,
-        satisfiedByFactId: null,
-        createdAt,
-      });
-      // Goal Fact — one per Goal, content is the Goal description, so
-      // each Goal's id is distinct (spec §3.2).
-      this.addFact({
-        taskId: task.id,
-        content: goal.description,
-        path: RESERVED_PATHS.goal,
-        origin: "external",
-        discoveredBy: null,
-        createdAt,
-      });
+      this.createGoalRecord(task.id, goal, createdAt);
     }
 
     return task;
+  }
+
+  private createGoalRecord(
+    taskId: string,
+    input: {
+      id?: string;
+      description: string;
+      checkerKind: CheckerKind;
+      checkerName?: string | null;
+      criteria?: string;
+    },
+    createdAt = now(),
+  ): Goal {
+    const goalId = input.id ?? newId("goal");
+    const goal: Goal = {
+      id: goalId,
+      taskId,
+      description: input.description,
+      checkerKind: input.checkerKind,
+      checkerName: input.checkerName ?? null,
+      criteria: input.criteria ?? "",
+      satisfied: false,
+      satisfiedAt: null,
+      satisfiedByFactId: null,
+      createdAt,
+    };
+    this.repos.goals.create(goal);
+    // Goal Fact — one per Goal, content is the Goal description, so
+    // each Goal's id is distinct (spec §3.2).
+    this.addFact({
+      taskId,
+      content: input.description,
+      path: RESERVED_PATHS.goal,
+      origin: "external",
+      discoveredBy: null,
+      createdAt,
+    });
+    return goal;
   }
 
   getTask(id: string): Task | undefined {
@@ -179,7 +237,11 @@ export class GraphService {
 
   setTaskStatus(taskId: string, status: TaskStatus): void {
     this.repos.tasks.updateStatus(taskId, status);
-    this.emit?.({ type: "task_status", status });
+    this.emit?.({ type: "task_status", status, taskId });
+  }
+
+  deleteTask(id: string): boolean {
+    return this.repos.tasks.delete(id);
   }
 
   // -------------------------------------------------------------------------
@@ -192,6 +254,42 @@ export class GraphService {
 
   getGoal(id: string): Goal | undefined {
     return this.repos.goals.get(id);
+  }
+
+  /** Add a Goal to an existing Task, writing its reserved Goal Fact. */
+  addGoal(input: {
+    taskId: string;
+    description: string;
+    checkerKind: CheckerKind;
+    checkerName?: string | null;
+    criteria?: string;
+  }): Goal {
+    const task = this.repos.tasks.get(input.taskId);
+    if (!task) throw new Error(`task ${input.taskId} does not exist`);
+    const description = input.description.trim();
+    if (!description) throw new Error("goal description must not be empty");
+
+    const goal = this.createGoalRecord(input.taskId, {
+      ...input,
+      description,
+    });
+    this.emit?.({ type: "goal_added", goal });
+    this.syncTaskCompletion(input.taskId);
+    return goal;
+  }
+
+  /** Update checker configuration on an unsatisfied Goal. */
+  updateGoal(
+    goalId: string,
+    patch: { checkerKind?: CheckerKind; checkerName?: string | null; criteria?: string },
+  ): Goal {
+    const goal = this.repos.goals.get(goalId);
+    if (!goal) throw new Error(`goal ${goalId} does not exist`);
+    if (goal.satisfied) {
+      throw new Error(`goal ${goalId} is already satisfied`);
+    }
+    this.repos.goals.update(goalId, patch);
+    return this.repos.goals.get(goalId) as Goal;
   }
 
   /**
@@ -214,6 +312,17 @@ export class GraphService {
     this.repos.goals.markSatisfied(input.goalId, input.factId, at);
     const updated = this.repos.goals.get(input.goalId) as Goal;
     const fact = this.repos.facts.get(input.factId);
+    if (input.possibilityId && fact) {
+      const sealed = this.repos.possibilities.get(input.possibilityId);
+      if (sealed) {
+        const sources = this.repos.possibilities.listSources(input.possibilityId);
+        this.emit?.({
+          type: "possibility_concluded",
+          possibility: { ...sealed, sources },
+          fact,
+        });
+      }
+    }
     if (fact) this.emit?.({ type: "goal_satisfied", goal: updated, fact });
     this.syncTaskCompletion(goal.taskId);
     return updated;
@@ -235,7 +344,7 @@ export class GraphService {
         : task.status;
     if (next !== task.status) {
       this.repos.tasks.updateStatus(taskId, next);
-      this.emit?.({ type: "task_status", status: next });
+      this.emit?.({ type: "task_status", status: next, taskId });
     }
   }
 
@@ -259,6 +368,7 @@ export class GraphService {
       state: input.state ?? "unknown",
     };
     this.repos.assets.create(asset);
+    this.emit?.({ type: "asset_updated", asset });
     return asset;
   }
 
@@ -266,8 +376,31 @@ export class GraphService {
     return this.repos.assets.listByProject(projectId);
   }
 
+  getAsset(id: string): Asset | undefined {
+    return this.repos.assets.get(id);
+  }
+
   setAssetState(assetId: string, state: AssetState): void {
     this.repos.assets.updateState(assetId, state);
+    const updated = this.repos.assets.get(assetId);
+    if (updated) this.emit?.({ type: "asset_updated", asset: updated });
+  }
+
+  updateAsset(
+    assetId: string,
+    patch: { state?: AssetState; meta?: Record<string, unknown> },
+  ): Asset {
+    const existing = this.repos.assets.get(assetId);
+    if (!existing) throw new Error(`asset ${assetId} does not exist`);
+    if (patch.state !== undefined) {
+      this.repos.assets.updateState(assetId, patch.state);
+    }
+    if (patch.meta !== undefined) {
+      this.repos.assets.updateMeta(assetId, patch.meta);
+    }
+    const updated = this.repos.assets.get(assetId) as Asset;
+    this.emit?.({ type: "asset_updated", asset: updated });
+    return updated;
   }
 
   // -------------------------------------------------------------------------
@@ -388,7 +521,7 @@ export class GraphService {
     };
     this.repos.possibilities.insert(possibility);
     this.repos.possibilities.addSources(possibility.id, sources, input.taskId);
-    this.emit?.({ type: "possibility_added", possibility });
+    this.emit?.({ type: "possibility_added", possibility: { ...possibility, sources } });
     return possibility;
   }
 
@@ -433,7 +566,8 @@ export class GraphService {
     }
     this.repos.possibilities.conclude(input.possibilityId, { factId: input.factId }, now());
     const possibility = this.repos.possibilities.get(input.possibilityId) as Possibility;
-    this.emit?.({ type: "possibility_concluded", possibility, fact });
+    const sources = this.repos.possibilities.listSources(input.possibilityId);
+    this.emit?.({ type: "possibility_concluded", possibility: { ...possibility, sources }, fact });
     return possibility;
   }
 
@@ -543,11 +677,13 @@ export class GraphService {
 /** Structural type of the event emitter, kept local to avoid a circular import. */
 export type GraphEventLike =
   | { type: "fact_added"; fact: Fact }
-  | { type: "possibility_added"; possibility: Possibility }
-  | { type: "possibility_concluded"; possibility: Possibility; fact: Fact }
+  | { type: "possibility_added"; possibility: Possibility & { sources?: string[] } }
+  | { type: "possibility_concluded"; possibility: Possibility & { sources?: string[] }; fact: Fact }
   | { type: "ref_moved"; ref: Ref; reason: string }
+  | { type: "goal_added"; goal: Goal }
   | { type: "goal_satisfied"; goal: Goal; fact: Fact }
-  | { type: "task_status"; status: TaskStatus };
+  | { type: "asset_updated"; asset: Asset }
+  | { type: "task_status"; status: TaskStatus; taskId?: string };
 
 /**
  * Resolve references against a set of full ids.

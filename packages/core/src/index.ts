@@ -6,6 +6,7 @@
  */
 
 export { Suisei, type SuiseiOptions } from "./suisei.ts";
+export { DEFAULT_RUNTIME_SETTINGS, loadRuntimeSettings, saveRuntimeSettings } from "./settings.ts";
 
 export * from "./types.ts";
 export { computeFactId, verifyFactId, newId, now } from "./ids.ts";
@@ -27,6 +28,7 @@ export type {
   BranchRepository,
   RefRepository,
   SeenFactRepository,
+  SettingsRepository,
 } from "./repositories/interfaces.ts";
 
 export {
@@ -101,7 +103,7 @@ export {
   type SupervisorRuntimeOptions,
 } from "./orchestrator/supervisor-runtime.ts";
 
-export { ApiServer, type ApiOptions } from "./api/server.ts";
+export { ApiServer, type ApiOptions, type ApiRuntimeHooks } from "./api/server.ts";
 
 export {
   createPluginRegistry,

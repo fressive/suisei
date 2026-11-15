@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type cytoscape from "cytoscape";
 import type { Core } from "cytoscape";
 import type { TaskGraph } from "../api.ts";
+import type { GraphLayoutName, SelectedNode, UiPreferences } from "../state.ts";
 
 /**
  * Graph visualization.
@@ -12,14 +13,19 @@ import type { TaskGraph } from "../api.ts";
  *     `to_fact_id`, so there is no endpoint for a topological layout to
  *     anchor them to — without an explicit node they would simply not appear.
  *  2. **The layout degrades as the node count grows.** So Facts are grouped
- *     by `path` (a namespace label), and the default view collapses
- *     everything except the active exploration line and its neighbourhood.
+ *     by `path` (a namespace label), and operators can filter by path, toggle
+ *     reserved/asset/unclaimed nodes, and switch Cytoscape layouts.
  */
 
 interface GraphViewProps {
+  taskId?: string | null;
   graph: TaskGraph;
-  selectedFactId: string | null;
-  onSelectFact: (factId: string | null) => void;
+  selectedNode: SelectedNode;
+  onSelectNode: (node: SelectedNode) => void;
+  uiPrefs: UiPreferences;
+  onUpdateUiPrefs: (next: UiPreferences) => void;
+  pathFilter: string;
+  onChangePathFilter: (path: string) => void;
 }
 
 interface NodeData {
@@ -31,14 +37,12 @@ interface NodeData {
   claimed?: boolean;
 }
 
-/** A Cytoscape node definition with Suisei's data attached. */
 interface GraphNode {
   group: "nodes";
   data: NodeData & { id: string };
   classes?: string;
 }
 
-/** A Cytoscape edge definition. */
 interface GraphEdge {
   group: "edges";
   data: {
@@ -50,6 +54,8 @@ interface GraphEdge {
   };
 }
 
+type GraphElement = GraphNode | GraphEdge;
+
 const COLORS = {
   fact: "#4a9db8",
   factReserved: "#7a6ea8",
@@ -59,15 +65,8 @@ const COLORS = {
   goalSatisfied: "#3d7a58",
   asset: "#8a8f98",
   edge: "#3a4150",
-  edgeActive: "#4a9db8",
 };
 
-/**
- * Cytoscape stylesheet.
- *
- * Kept out of the component so the lazy-loaded bundle stays readable and the
- * visual language can be adjusted in one place.
- */
 const STYLESHEET: cytoscape.StylesheetStyle[] = [
   {
     selector: "node",
@@ -85,6 +84,8 @@ const STYLESHEET: cytoscape.StylesheetStyle[] = [
       width: 26,
       height: 26,
       shape: "ellipse",
+      "transition-property": "opacity, border-color",
+      "transition-duration": 120,
     },
   },
   {
@@ -129,7 +130,7 @@ const STYLESHEET: cytoscape.StylesheetStyle[] = [
   {
     selector: "node[kind = 'possibility'][claimed]",
     style: {
-      "background-opacity": 0.8,
+      "background-opacity": 0.85,
       "background-color": COLORS.possibilityClaimed,
     },
   },
@@ -169,72 +170,159 @@ const STYLESHEET: cytoscape.StylesheetStyle[] = [
       "border-color": "#e8eaf0",
       "border-width": 3,
       "overlay-color": "#e8eaf0",
-      "overlay-opacity": 0.1,
+      "overlay-opacity": 0.12,
       "overlay-padding": 6,
+    },
+  },
+  {
+    selector: ".dimmed",
+    style: {
+      opacity: 0.2,
+      "text-opacity": 0.15,
     },
   },
 ];
 
-/** Cose layout tuned for the graph shapes Suisei produces. */
-const LAYOUT: cytoscape.LayoutOptions = {
-  name: "cose",
-  animate: false,
-  padding: 40,
-  nodeRepulsion: () => 9000,
-  idealEdgeLength: () => 110,
-  edgeElasticity: () => 120,
-  nestingFactor: 1.2,
-  gravity: 40,
-  numIter: 900,
-};
+function buildLayoutOptions(name: GraphLayoutName, fit: boolean): cytoscape.LayoutOptions {
+  if (name === "breadthfirst") {
+    return {
+      name: "breadthfirst",
+      directed: true,
+      animate: false,
+      fit,
+      padding: 40,
+      spacingFactor: 1.35,
+      avoidOverlap: true,
+    };
+  }
+  if (name === "concentric") {
+    return {
+      name: "concentric",
+      animate: false,
+      fit,
+      padding: 40,
+      minNodeSpacing: 45,
+      avoidOverlap: true,
+    };
+  }
+  return {
+    name: "cose",
+    animate: false,
+    fit,
+    padding: 40,
+    nodeRepulsion: () => 9000,
+    idealEdgeLength: () => 110,
+    edgeElasticity: () => 120,
+    nestingFactor: 1.2,
+    gravity: 40,
+    numIter: 900,
+  };
+}
+
+function parseCyId(id: string): SelectedNode {
+  if (id.startsWith("fact:")) return { kind: "fact", id: id.slice(5) };
+  if (id.startsWith("pos:")) return { kind: "possibility", id: id.slice(4) };
+  if (id.startsWith("goal:")) return { kind: "goal", id: id.slice(5) };
+  if (id.startsWith("asset:")) return { kind: "asset", id: id.slice(6) };
+  return null;
+}
+
+function toCyId(node: NonNullable<SelectedNode>): string {
+  if (node.kind === "possibility") return `pos:${node.id}`;
+  return `${node.kind}:${node.id}`;
+}
+
+function truncateLabel(text: string, maxLen = 46): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1)}…`;
+}
 
 export function GraphView({
+  taskId,
   graph,
-  selectedFactId,
-  onSelectFact,
+  selectedNode,
+  onSelectNode,
+  uiPrefs,
+  onUpdateUiPrefs,
+  pathFilter,
+  onChangePathFilter,
 }: GraphViewProps): React.ReactElement {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const cyRef = useRef<Core | null>(null);
+  const onSelectRef = useRef(onSelectNode);
+  onSelectRef.current = onSelectNode;
 
-  // Build the element set from the graph snapshot.
-  const elements = useMemo(() => {
+  const [cyReady, setCyReady] = useState(false);
+  const [relayoutTick, setRelayoutTick] = useState(0);
+  const lastLayoutSignatureRef = useRef<string>("");
+
+  const availablePaths = useMemo(() => {
+    const set = new Set<string>();
+    for (const fact of graph.facts) {
+      if (fact.path) set.add(fact.path);
+    }
+    for (const p of graph.possibilities) {
+      if (p.path) set.add(p.path);
+    }
+    return [...set].sort();
+  }, [graph.facts, graph.possibilities]);
+
+  const { elements, topologySignature, hiddenReservedCount } = useMemo(() => {
     const nodes: GraphNode[] = [];
     const edges: GraphEdge[] = [];
+    const nodeIds = new Set<string>();
+    let hiddenReserved = 0;
 
     for (const goal of graph.goals) {
+      const id = `goal:${goal.id}`;
+      nodeIds.add(id);
       nodes.push({
         group: "nodes",
         data: {
-          id: `goal:${goal.id}`,
-          label: goal.description,
+          id,
+          label: truncateLabel(goal.description),
           kind: "goal",
           path: "__goal__",
-          detail: `checker: ${goal.checkerKind}${goal.checkerName ? ` / ${goal.checkerName}` : ""}`,
+          detail: `${goal.checkerKind}${goal.checkerName ? ` / ${goal.checkerName}` : ""}`,
           satisfied: goal.satisfied,
         },
       });
     }
 
-    for (const asset of graph.assets) {
-      nodes.push({
-        group: "nodes",
-        data: {
-          id: `asset:${asset.id}`,
-          label: asset.name,
-          kind: "asset",
-          path: "",
-          detail: `${asset.kind} / ${asset.state}`,
-        },
-      });
+    if (uiPrefs.showAssets) {
+      for (const asset of graph.assets) {
+        const id = `asset:${asset.id}`;
+        nodeIds.add(id);
+        nodes.push({
+          group: "nodes",
+          data: {
+            id,
+            label: truncateLabel(asset.name, 32),
+            kind: "asset",
+            path: "",
+            detail: `${asset.kind} / ${asset.state}`,
+          },
+        });
+      }
     }
 
     for (const fact of graph.facts) {
       const reserved = fact.path.startsWith("__");
+      if (!uiPrefs.showReserved && reserved) {
+        hiddenReserved += 1;
+        continue;
+      }
+      if (pathFilter && fact.path !== pathFilter) {
+        continue;
+      }
+      const id = `fact:${fact.id}`;
+      nodeIds.add(id);
       nodes.push({
         group: "nodes",
         data: {
-          id: `fact:${fact.id}`,
-          label: fact.content,
+          id,
+          label: truncateLabel(fact.content),
           kind: "fact",
           path: fact.path,
           detail: fact.path,
@@ -244,31 +332,40 @@ export function GraphView({
     }
 
     for (const possibility of graph.possibilities) {
-      // A concluded Possibility becomes an edge between its sources and
-      // its result. An open one becomes a phantom node.
+      if (pathFilter && possibility.path !== pathFilter) {
+        continue;
+      }
       const concluded = Boolean(possibility.toFactId || possibility.toGoalId);
       if (concluded) {
         const target = possibility.toFactId
           ? `fact:${possibility.toFactId}`
           : `goal:${possibility.toGoalId}`;
+        if (!nodeIds.has(target)) continue;
         for (const source of possibility.sources ?? []) {
+          const sourceCy = `fact:${source}`;
+          if (!nodeIds.has(sourceCy)) continue;
           edges.push({
             group: "edges",
             data: {
               id: `edge:${possibility.id}:${source}`,
-              source: `fact:${source}`,
+              source: sourceCy,
               target,
-              label: possibility.description,
+              label: truncateLabel(possibility.description, 32),
               path: possibility.path,
             },
           });
         }
       } else {
+        if (!uiPrefs.showUnclaimed && !possibility.owner) {
+          continue;
+        }
+        const posId = `pos:${possibility.id}`;
+        nodeIds.add(posId);
         nodes.push({
           group: "nodes",
           data: {
-            id: `pos:${possibility.id}`,
-            label: possibility.description,
+            id: posId,
+            label: truncateLabel(possibility.description),
             kind: "possibility",
             path: possibility.path,
             detail: possibility.owner ? `进行中: ${possibility.owner}` : "未认领",
@@ -276,12 +373,14 @@ export function GraphView({
           },
         });
         for (const source of possibility.sources ?? []) {
+          const sourceCy = `fact:${source}`;
+          if (!nodeIds.has(sourceCy)) continue;
           edges.push({
             group: "edges",
             data: {
               id: `edge:${possibility.id}:${source}`,
-              source: `fact:${source}`,
-              target: `pos:${possibility.id}`,
+              source: sourceCy,
+              target: posId,
               label: "",
               path: possibility.path,
             },
@@ -290,24 +389,46 @@ export function GraphView({
       }
     }
 
-    // Fact → Asset.
-    for (const fact of graph.facts) {
-      if (!fact.assetId) continue;
-      edges.push({
-        group: "edges",
-        data: {
-          id: `asset-edge:${fact.id}`,
-          source: `fact:${fact.id}`,
-          target: `asset:${fact.assetId}`,
-          label: "",
-          path: "",
-        },
-      });
+    if (uiPrefs.showAssets) {
+      for (const fact of graph.facts) {
+        if (!fact.assetId) continue;
+        const sourceCy = `fact:${fact.id}`;
+        const targetCy = `asset:${fact.assetId}`;
+        if (!nodeIds.has(sourceCy) || !nodeIds.has(targetCy)) continue;
+        edges.push({
+          group: "edges",
+          data: {
+            id: `asset-edge:${fact.id}`,
+            source: sourceCy,
+            target: targetCy,
+            label: "",
+            path: "",
+          },
+        });
+      }
     }
 
-    return [...nodes, ...edges];
-  }, [graph]);
+    const allElements: GraphElement[] = [...nodes, ...edges];
+    const sigIds = allElements
+      .map((el) => el.data.id)
+      .sort()
+      .join("|");
+    return {
+      elements: allElements,
+      topologySignature: `${taskId ?? ""}::${uiPrefs.layout}::${sigIds}`,
+      hiddenReservedCount: hiddenReserved,
+    };
+  }, [
+    graph,
+    pathFilter,
+    taskId,
+    uiPrefs.layout,
+    uiPrefs.showAssets,
+    uiPrefs.showReserved,
+    uiPrefs.showUnclaimed,
+  ]);
 
+  // Create the Cytoscape instance once; element updates are applied incrementally via batch().
   useEffect(() => {
     if (!containerRef.current) return;
     let cancelled = false;
@@ -319,45 +440,313 @@ export function GraphView({
       if (cancelled || !containerRef.current) return;
       cy = cytoscape({
         container: containerRef.current,
-        elements,
+        elements: [],
         style: STYLESHEET,
-        layout: LAYOUT,
+        minZoom: 0.15,
+        maxZoom: 3,
       });
       cyRef.current = cy;
 
-      cy.on("tap", "node", (event) => {
-        const id = event.target.id();
-        onSelectFact(id.startsWith("fact:") ? id.slice(5) : null);
+      cy.on("tap", (event) => {
+        if (event.target === cy) {
+          onSelectRef.current(null);
+        }
       });
+      cy.on("tap", "node", (event) => {
+        const parsed = parseCyId(event.target.id());
+        onSelectRef.current(parsed);
+      });
+
+      setCyReady(true);
     })();
 
     return () => {
       cancelled = true;
+      setCyReady(false);
+      lastLayoutSignatureRef.current = "";
       cy?.destroy();
       cyRef.current = null;
     };
-  }, [elements, onSelectFact]);
+  }, []);
 
-  // Highlight the selected Fact and its neighbourhood.
+  // Incrementally sync elements and only re-run layout on topology/layout changes.
   useEffect(() => {
     const cy = cyRef.current;
+    if (!cy || !cyReady) return;
+
+    const nextById = new Map(elements.map((el) => [el.data.id, el]));
+    const toAdd: GraphElement[] = [];
+
+    cy.batch(() => {
+      cy.elements().forEach((existing) => {
+        const nextEl = nextById.get(existing.id());
+        if (!nextEl) {
+          existing.remove();
+          return;
+        }
+        existing.data(nextEl.data);
+        if (nextEl.group === "nodes") {
+          if (nextEl.classes === "reserved") {
+            existing.addClass("reserved");
+          } else {
+            existing.removeClass("reserved");
+          }
+        }
+      });
+
+      for (const el of elements) {
+        if (cy.getElementById(el.data.id).length === 0) {
+          toAdd.push(el);
+        }
+      }
+      if (toAdd.length > 0) {
+        cy.add(toAdd as cytoscape.ElementDefinition[]);
+      }
+    });
+
+    const fullSignature = `${topologySignature}::relayout=${relayoutTick}`;
+    if (lastLayoutSignatureRef.current !== fullSignature) {
+      lastLayoutSignatureRef.current = fullSignature;
+      if (elements.length > 0) {
+        const layout = cy.layout(buildLayoutOptions(uiPrefs.layout, uiPrefs.autoFit));
+        layout.run();
+      }
+    }
+  }, [cyReady, elements, relayoutTick, topologySignature, uiPrefs.autoFit, uiPrefs.layout]);
+
+  // Highlight selected node and its direct neighbourhood, dimming non-neighbours.
+  useEffect(() => {
+    const cy = cyRef.current;
+    if (!cy || !cyReady) return;
+
+    const cyId = selectedNode ? toCyId(selectedNode) : null;
+    cy.batch(() => {
+      cy.elements().removeClass("dimmed");
+      cy.elements(":selected").unselect();
+      if (!cyId) return;
+      const target = cy.getElementById(cyId);
+      if (target.length === 0) return;
+      target.select();
+      const neighbourhood = target.closedNeighborhood();
+      cy.elements().difference(neighbourhood).addClass("dimmed");
+    });
+  }, [cyReady, elements, selectedNode]);
+
+  const handleFit = (): void => {
+    cyRef.current?.fit(undefined, 40);
+  };
+
+  const handleZoom = (factor: number): void => {
+    const cy = cyRef.current;
     if (!cy) return;
-    cy.elements().removeClass("dimmed");
-    if (!selectedFactId) return;
-    const node = cy.getElementById(`fact:${selectedFactId}`);
-    if (node.length === 0) return;
-    node.addClass("dimmed");
-    node.connectedEdges().addClass("dimmed");
-    node.connectedEdges().connectedNodes().removeClass("dimmed");
-  });
+    cy.zoom({
+      level: cy.zoom() * factor,
+      renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 },
+    });
+  };
+
+  const visibleNodeCount = elements.filter((el) => el.group === "nodes").length;
 
   return (
     // min-h-0 lets this shrink inside the flex column. Without it the
     // element's automatic minimum size is its content size, so the graph
     // would push the page taller than the viewport instead of scrolling
     // within it.
-    <div className="min-h-0 flex-1 overflow-hidden rounded-lg border border-[var(--color-border)] bg-[var(--color-panel)]">
+    <div className="relative min-h-0 flex-1 overflow-hidden rounded-lg border border-[var(--color-border)] bg-[var(--color-panel)]">
       <div ref={containerRef} className="h-full w-full" />
+
+      {/* Top canvas control bar */}
+      <div className="pointer-events-none absolute inset-x-2.5 top-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="pointer-events-auto flex flex-wrap items-center gap-1.5 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)]/90 px-2 py-1 text-[11px] backdrop-blur-sm">
+          <select
+            aria-label="图谱布局"
+            value={uiPrefs.layout}
+            onChange={(event) =>
+              onUpdateUiPrefs({
+                ...uiPrefs,
+                layout: event.target.value as GraphLayoutName,
+              })
+            }
+            className="cursor-pointer rounded border border-[var(--color-border)] bg-[var(--color-panel)] px-1.5 py-0.5 text-[11px] text-[var(--color-text)] focus:border-[var(--color-accent)] focus:outline-none"
+          >
+            <option value="cose">力导向 (cose)</option>
+            <option value="breadthfirst">层次树 (breadthfirst)</option>
+            <option value="concentric">同心圆 (concentric)</option>
+          </select>
+
+          <select
+            aria-label="按 Path 过滤"
+            value={pathFilter}
+            onChange={(event) => onChangePathFilter(event.target.value)}
+            className="max-w-36 cursor-pointer rounded border border-[var(--color-border)] bg-[var(--color-panel)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-text)] focus:border-[var(--color-accent)] focus:outline-none"
+          >
+            <option value="">全部 Path ({availablePaths.length})</option>
+            {availablePaths.map((p) => (
+              <option key={p} value={p}>
+                {p}
+              </option>
+            ))}
+          </select>
+
+          <TogglePill
+            active={uiPrefs.showAssets}
+            onClick={() => onUpdateUiPrefs({ ...uiPrefs, showAssets: !uiPrefs.showAssets })}
+            label="资产"
+          />
+          <TogglePill
+            active={uiPrefs.showReserved}
+            onClick={() => onUpdateUiPrefs({ ...uiPrefs, showReserved: !uiPrefs.showReserved })}
+            label="保留节点"
+          />
+          <TogglePill
+            active={uiPrefs.showUnclaimed}
+            onClick={() => onUpdateUiPrefs({ ...uiPrefs, showUnclaimed: !uiPrefs.showUnclaimed })}
+            label="未认领方向"
+          />
+          <TogglePill
+            active={uiPrefs.autoFit}
+            onClick={() => onUpdateUiPrefs({ ...uiPrefs, autoFit: !uiPrefs.autoFit })}
+            label="自动适配"
+          />
+        </div>
+
+        <div className="pointer-events-auto flex items-center gap-1 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)]/90 px-1.5 py-1 text-[11px] backdrop-blur-sm">
+          <ToolbarButton onClick={() => setRelayoutTick((v) => v + 1)} title="重新计算布局">
+            重排
+          </ToolbarButton>
+          <ToolbarButton onClick={handleFit} title="缩放适配全部节点">
+            适配
+          </ToolbarButton>
+          <ToolbarButton onClick={() => handleZoom(1.25)} title="放大">
+            +
+          </ToolbarButton>
+          <ToolbarButton onClick={() => handleZoom(0.8)} title="缩小">
+            −
+          </ToolbarButton>
+        </div>
+      </div>
+
+      {/* Empty graph / filtered empty prompt */}
+      {visibleNodeCount === 0 && (
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6">
+          <div className="pointer-events-auto max-w-xs rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/90 px-4 py-3 text-center backdrop-blur-sm">
+            <p className="text-xs font-medium text-[var(--color-text)]">当前视图无可展示节点</p>
+            <p className="mt-1 text-[11px] text-[var(--color-muted)]">
+              {pathFilter
+                ? `当前 Path 过滤 "${pathFilter}" 下暂无节点。`
+                : hiddenReservedCount > 0
+                  ? `已隐藏 ${hiddenReservedCount} 个保留 Fact（如 __origin__）。`
+                  : "可在右侧录入初始 Fact、声明 Possibility 或添加 Goal。"}
+            </p>
+            <div className="mt-2.5 flex justify-center gap-2">
+              {pathFilter && (
+                <button
+                  type="button"
+                  onClick={() => onChangePathFilter("")}
+                  className="cursor-pointer rounded border border-[var(--color-border)] bg-[var(--color-panel-2)] px-2 py-1 text-[11px] text-[var(--color-text)] hover:border-[var(--color-accent)]"
+                >
+                  清除 Path 过滤
+                </button>
+              )}
+              {!uiPrefs.showReserved && hiddenReservedCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onUpdateUiPrefs({ ...uiPrefs, showReserved: true })}
+                  className="cursor-pointer rounded border border-[var(--color-accent)]/50 bg-[var(--color-accent)]/15 px-2 py-1 text-[11px] text-[var(--color-accent)]"
+                >
+                  显示保留节点
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Compact legend at bottom-left */}
+      <div className="pointer-events-none absolute bottom-2.5 left-2.5 flex flex-wrap items-center gap-3 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)]/80 px-2.5 py-1 text-[10px] text-[var(--color-muted)] backdrop-blur-sm">
+        <LegendItem color={COLORS.fact} label="Fact" />
+        {uiPrefs.showReserved && <LegendItem color={COLORS.factReserved} label="系统 Fact" />}
+        <LegendItem color={COLORS.possibility} label="开放方向" dashed />
+        <LegendItem color={COLORS.goal} label="Goal" />
+        {uiPrefs.showAssets && <LegendItem color={COLORS.asset} label="资产" />}
+        {selectedNode && (
+          <button
+            type="button"
+            onClick={() => onSelectNode(null)}
+            className="pointer-events-auto cursor-pointer font-mono text-[10px] text-[var(--color-accent)] hover:underline"
+          >
+            清除选中
+          </button>
+        )}
+      </div>
     </div>
+  );
+}
+
+function TogglePill({
+  active,
+  label,
+  onClick,
+}: {
+  active: boolean;
+  label: string;
+  onClick: () => void;
+}): React.ReactElement {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`cursor-pointer rounded px-1.5 py-0.5 text-[10px] transition-colors ${
+        active
+          ? "border border-[var(--color-accent)]/50 bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
+          : "border border-transparent bg-[var(--color-panel)] text-[var(--color-muted)] hover:text-[var(--color-text)]"
+      }`}
+    >
+      {label}
+    </button>
+  );
+}
+
+function ToolbarButton({
+  children,
+  title,
+  onClick,
+}: {
+  children: React.ReactNode;
+  title: string;
+  onClick: () => void;
+}): React.ReactElement {
+  return (
+    <button
+      type="button"
+      title={title}
+      onClick={onClick}
+      className="cursor-pointer rounded px-1.5 py-0.5 text-[11px] text-[var(--color-text)] hover:bg-[var(--color-panel-2)]"
+    >
+      {children}
+    </button>
+  );
+}
+
+function LegendItem({
+  color,
+  label,
+  dashed = false,
+}: {
+  color: string;
+  label: string;
+  dashed?: boolean;
+}): React.ReactElement {
+  return (
+    <span className="inline-flex items-center gap-1">
+      <span
+        className="inline-block h-2 w-2 rounded-full"
+        style={{
+          backgroundColor: dashed ? "transparent" : color,
+          border: `1.5px ${dashed ? "dashed" : "solid"} ${color}`,
+        }}
+      />
+      <span>{label}</span>
+    </span>
   );
 }

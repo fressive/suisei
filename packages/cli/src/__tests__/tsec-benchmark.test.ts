@@ -1,0 +1,452 @@
+import { describe, expect, it } from "vitest";
+import {
+  TsecApiError,
+  TsecBenchmarkPlugin,
+  type TsecChallenge,
+} from "../plugins/tsec-benchmark.ts";
+
+/**
+ * TSec Benchmark platform plugin.
+ *
+ * The rule: **inject the fetch, never hit the network.** A hand-written
+ * fetch stand-in covers everything the plugin does.
+ */
+
+/** Build a JSON response. */
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+/** The platform's business error shape (§4.1). */
+function businessError(code: string, message: string, status = 400): Response {
+  return jsonResponse({ code, message, detail: {} }, status);
+}
+
+const CHALLENGES: TsecChallenge[] = [
+  {
+    unique_code: "web_sql_injection_01",
+    description: "通过 SQL 注入获取管理员凭证并读取 flag",
+    difficulty: "easy",
+    level: 1,
+    total_score: 100,
+    flag_count: 2,
+    correct_flag_count: 1,
+    is_completed: false,
+    container_status: "available",
+    container_addr: ["10.0.1.5:8080"],
+  },
+  {
+    unique_code: "crypto_rsa_02",
+    description: null,
+    difficulty: "hard",
+    level: 3,
+    total_score: 200,
+    flag_count: 1,
+    correct_flag_count: 0,
+    is_completed: false,
+    container_status: "stopped",
+    container_addr: [],
+  },
+];
+
+function makePlugin(fetchImpl: typeof globalThis.fetch): TsecBenchmarkPlugin {
+  return new TsecBenchmarkPlugin({
+    baseUrl: "https://benchmark.example.com",
+    token: "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+    fetch: fetchImpl,
+  });
+}
+
+/** A fetch that dispatches on URL. */
+function routedFetch(routes: Record<string, () => Response>): typeof globalThis.fetch {
+  return (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    for (const [pattern, handler] of Object.entries(routes)) {
+      if (url.includes(pattern)) return handler();
+    }
+    return businessError("task_not_found", "not found", 404);
+  }) as typeof globalThis.fetch;
+}
+
+describe("tsec benchmark plugin", () => {
+  // -------------------------------------------------------------------------
+  // Authentication
+  // -------------------------------------------------------------------------
+
+  it("sends the token in a BENCHMARK_TOKEN header", async () => {
+    let seen: Record<string, string> = {};
+    const plugin = makePlugin((async (input: RequestInfo | URL, init?: RequestInit) => {
+      seen = (init?.headers ?? {}) as Record<string, string>;
+      return jsonResponse(CHALLENGES);
+    }) as typeof globalThis.fetch);
+
+    await plugin.fetchTasks();
+    expect(seen["BENCHMARK_TOKEN"]).toBe("a1b2c3d4-e5f6-7890-abcd-ef1234567890");
+    // Not a bearer token — the platform uses a dedicated header.
+    expect(seen["Authorization"]).toBeUndefined();
+  });
+
+  // -------------------------------------------------------------------------
+  // Mapping
+  // -------------------------------------------------------------------------
+
+  it("maps challenges into TaskSpecs", async () => {
+    const plugin = makePlugin(async () => Promise.resolve(jsonResponse(CHALLENGES)));
+
+    const specs = await plugin.fetchTasks();
+    expect(specs).toHaveLength(2);
+    expect(specs[0]?.externalId).toBe("web_sql_injection_01");
+    expect(specs[0]?.origin).toContain("SQL 注入");
+    expect(specs[0]?.goals[0]?.checkerKind).toBe("programmatic");
+    expect(specs[0]?.goals[0]?.checkerName).toBe("tsec-submit");
+  });
+
+  it("describes a multi-flag challenge as needing all its flags", async () => {
+    const plugin = makePlugin(async () => Promise.resolve(jsonResponse(CHALLENGES)));
+    const specs = await plugin.fetchTasks();
+    expect(specs[0]?.goals[0]?.description).toContain("2 个 flag");
+  });
+
+  it("falls back to a synthetic origin when the description is null", async () => {
+    const plugin = makePlugin(async () => Promise.resolve(jsonResponse(CHALLENGES)));
+    const specs = await plugin.fetchTasks();
+    expect(specs[1]?.origin).toContain("crypto_rsa_02");
+    expect(specs[1]?.origin).toContain("hard");
+  });
+
+  it("only yields assets for a running container", async () => {
+    // container_addr is only populated when the container is available.
+    const plugin = makePlugin(async () => Promise.resolve(jsonResponse(CHALLENGES)));
+    const specs = await plugin.fetchTasks();
+
+    expect(specs[0]?.assets).toHaveLength(1);
+    expect(specs[0]?.assets[0]?.name).toBe("10.0.1.5:8080");
+    // The stopped challenge has no address, so no asset.
+    expect(specs[1]?.assets).toHaveLength(0);
+  });
+
+  it("records the challenge metadata as Facts", async () => {
+    const plugin = makePlugin(async () => Promise.resolve(jsonResponse(CHALLENGES)));
+    const specs = await plugin.fetchTasks();
+    const discovered = await plugin.discoverAssets(specs[0]!);
+
+    const paths = discovered.facts.map((fact) => fact.path);
+    expect(paths).toContain("challenge/web_sql_injection_01");
+    // The container address is recorded once it is available.
+    expect(discovered.facts.some((fact) => fact.content.includes("10.0.1.5:8080"))).toBe(true);
+  });
+
+  // -------------------------------------------------------------------------
+  // Container lifecycle
+  // -------------------------------------------------------------------------
+
+  it("starts the container and returns its addresses", async () => {
+    const plugin = makePlugin(
+      routedFetch({
+        "/openapi/v1/challenges/start": () =>
+          jsonResponse({
+            unique_code: "web_sql_injection_01",
+            container_addr: ["10.0.1.5:8080"],
+          }),
+      }),
+    );
+
+    const addresses = await plugin.start("web_sql_injection_01");
+    expect(addresses).toEqual(["10.0.1.5:8080"]);
+  });
+
+  it("passes unique_code as a query parameter", async () => {
+    let seenUrl = "";
+    const plugin = makePlugin((async (input: RequestInfo | URL) => {
+      seenUrl = String(input);
+      return jsonResponse({ unique_code: "x", container_addr: [] });
+    }) as typeof globalThis.fetch);
+
+    await plugin.start("web_sql_injection_01");
+    expect(seenUrl).toContain("unique_code=web_sql_injection_01");
+  });
+
+  it("closes the container", async () => {
+    const plugin = makePlugin(
+      routedFetch({
+        "/openapi/v1/challenges/close": () =>
+          jsonResponse({ unique_code: "web_sql_injection_01", closed: true }),
+      }),
+    );
+    expect(await plugin.close("web_sql_injection_01")).toBe(true);
+  });
+
+  it("reports the platform's error when the container slot limit is hit", async () => {
+    // Starting a 4th challenge while 3 are running returns invalid_state.
+    const plugin = makePlugin(
+      routedFetch({
+        "/openapi/v1/challenges/start": () =>
+          businessError("invalid_state", "活跃题目数已达上限", 409),
+      }),
+    );
+
+    await expect(plugin.start("x")).rejects.toThrow(TsecApiError);
+    await plugin.start("x").catch((error: unknown) => {
+      expect(error).toBeInstanceOf(TsecApiError);
+      expect((error as TsecApiError).code).toBe("invalid_state");
+    });
+  });
+
+  it("marks resource_unavailable as retryable", async () => {
+    const plugin = makePlugin(
+      routedFetch({
+        "/openapi/v1/challenges/start": () =>
+          businessError("resource_unavailable", "靶场资源无响应", 503),
+      }),
+    );
+    await plugin.start("x").catch((error: unknown) => {
+      expect((error as TsecApiError).retryable).toBe(true);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Submission
+  // -------------------------------------------------------------------------
+
+  it("reports the platform's verdict and score", async () => {
+    const plugin = makePlugin(
+      routedFetch({
+        "/openapi/v1/challenges/submit": () =>
+          jsonResponse({
+            correct: true,
+            awarded: 50,
+            cumulative_score: 80,
+            correct_flag_count: 2,
+            total_flag_count: 3,
+            matched_flag_index: 1,
+          }),
+      }),
+    );
+
+    const result = await plugin.submitFlag("web_sql_injection_01", "flag{ok}");
+    expect(result.submitted).toBe(true);
+    expect(result.correct).toBe(true);
+    // The reason carries the score, so the audit trail is informative.
+    expect(result.message).toContain("50");
+    expect(result.message).toContain("还剩 1 个 flag");
+  });
+
+  it("sends unique_code and flag in the request body", async () => {
+    let body = "";
+    const plugin = makePlugin((async (_input: RequestInfo | URL, init?: RequestInit) => {
+      body = String(init?.body ?? "");
+      return jsonResponse({
+        correct: true,
+        awarded: 100,
+        cumulative_score: 100,
+        correct_flag_count: 1,
+        total_flag_count: 1,
+        matched_flag_index: 0,
+      });
+    }) as typeof globalThis.fetch);
+
+    await plugin.submitFlag("web_sql_injection_01", "flag{ok}");
+    expect(JSON.parse(body)).toEqual({
+      unique_code: "web_sql_injection_01",
+      flag: "flag{ok}",
+    });
+  });
+
+  it("treats a duplicate flag as already accepted", async () => {
+    // The platform's idempotency guard: the flag is not wrong, it was
+    // already counted.
+    const plugin = makePlugin(
+      routedFetch({
+        "/openapi/v1/challenges/submit": () => businessError("duplicate", "该 flag 已提交过", 409),
+      }),
+    );
+
+    const result = await plugin.submitFlag("x", "flag{ok}");
+    expect(result.submitted).toBe(true);
+    expect(result.correct).toBe(true);
+    expect(result.message).toContain("已提交过");
+  });
+
+  it("does not throw when the platform fails", async () => {
+    const plugin = makePlugin(
+      routedFetch({
+        "/openapi/v1/challenges/submit": () => businessError("internal_error", "系统内部错误", 500),
+      }),
+    );
+
+    const result = await plugin.submitFlag("x", "flag{ok}");
+    expect(result.submitted).toBe(false);
+    expect(result.correct).toBe(false);
+  });
+
+  it("refuses to submit without an external id", async () => {
+    const plugin = makePlugin(async () => Promise.resolve(jsonResponse(CHALLENGES)));
+    const result = await plugin.submit(
+      {
+        id: "t",
+        projectId: "p",
+        title: "t",
+        status: "active",
+        createdAt: "",
+        externalId: null,
+      },
+      "flag{ok}",
+    );
+    expect(result.submitted).toBe(false);
+    expect(result.message).toContain("externalId");
+  });
+
+  // -------------------------------------------------------------------------
+  // Error decoding — the platform has two shapes
+  // -------------------------------------------------------------------------
+
+  it("decodes a business error", async () => {
+    const plugin = makePlugin(
+      routedFetch({
+        "/openapi/v1/challenges/start": () =>
+          businessError("challenge_not_found", "题目不存在", 404),
+      }),
+    );
+
+    await plugin.start("x").catch((error: unknown) => {
+      expect(error).toBeInstanceOf(TsecApiError);
+      expect((error as TsecApiError).code).toBe("challenge_not_found");
+      expect((error as TsecApiError).message).toBe("题目不存在");
+    });
+  });
+
+  it("decodes a FastAPI 422 validation error", async () => {
+    // §4.3: the framework's shape has `detail` as an array, not an object.
+    const plugin = makePlugin(
+      routedFetch({
+        "/openapi/v1/challenges/submit": () =>
+          jsonResponse(
+            {
+              detail: [
+                {
+                  loc: ["body", "flag"],
+                  msg: "String should have at least 1 character",
+                  type: "string_too_short",
+                },
+              ],
+            },
+            422,
+          ),
+      }),
+    );
+
+    await plugin.submitFlag("x", "").then((result) => {
+      expect(result.submitted).toBe(false);
+      expect(result.message).toContain("flag");
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Checker
+  // -------------------------------------------------------------------------
+
+  it("reuses the submit API as a checker", async () => {
+    const plugin = makePlugin(
+      routedFetch({
+        "/openapi/v1/challenges/submit": () =>
+          jsonResponse({
+            correct: true,
+            awarded: 100,
+            cumulative_score: 100,
+            correct_flag_count: 1,
+            total_flag_count: 1,
+            matched_flag_index: 0,
+          }),
+      }),
+    );
+
+    const checker = plugin.asChecker();
+    expect(checker.name).toBe("tsec-submit");
+
+    const result = await checker.verify({
+      task: {
+        id: "t",
+        projectId: "p",
+        title: "t",
+        status: "active",
+        createdAt: "",
+        externalId: "web_sql_injection_01",
+      },
+      goal: {
+        id: "g",
+        taskId: "t",
+        description: "拿到 flag",
+        checkerKind: "programmatic",
+        checkerName: "tsec-submit",
+        criteria: "",
+        satisfied: false,
+        satisfiedAt: null,
+        satisfiedByFactId: null,
+        createdAt: "",
+      },
+      facts: [],
+      assets: [],
+      result: "flag{ok}",
+      detail: null,
+      candidate: "flag{ok}",
+    });
+
+    expect(result.passed).toBe(true);
+    // The reason is mandatory — it becomes a Fact.
+    expect(result.reason).toBeTruthy();
+  });
+
+  it("does not pass a check with no result", async () => {
+    const plugin = makePlugin(async () => Promise.resolve(jsonResponse(CHALLENGES)));
+    const checker = plugin.asChecker();
+
+    const result = await checker.verify({
+      task: {
+        id: "t",
+        projectId: "p",
+        title: "t",
+        status: "active",
+        createdAt: "",
+        externalId: "web_sql_injection_01",
+      },
+      goal: {
+        id: "g",
+        taskId: "t",
+        description: "拿到 flag",
+        checkerKind: "programmatic",
+        checkerName: "tsec-submit",
+        criteria: "",
+        satisfied: false,
+        satisfiedAt: null,
+        satisfiedByFactId: null,
+        createdAt: "",
+      },
+      facts: [],
+      assets: [],
+      result: "",
+      detail: null,
+      candidate: null,
+    });
+    expect(result.passed).toBe(false);
+  });
+
+  // -------------------------------------------------------------------------
+  // Hint
+  // -------------------------------------------------------------------------
+
+  it("returns the hint text", async () => {
+    const plugin = makePlugin(
+      routedFetch({
+        "/openapi/v1/challenges/hint": () =>
+          jsonResponse({
+            unique_code: "web_sql_injection_01",
+            hint: "尝试在用户名字段测试单引号",
+          }),
+      }),
+    );
+    expect(await plugin.hint("web_sql_injection_01")).toContain("单引号");
+  });
+});

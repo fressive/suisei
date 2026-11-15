@@ -339,7 +339,7 @@ export class CheckerService {
       case "programmatic":
         return goal.checkerName ? this.registry.getProgrammatic(goal.checkerName) : undefined;
       case "llm":
-        return goal.checkerName ? this.registry.getJudge(goal.checkerName) : undefined;
+        return this.registry.getJudge(goal.checkerName || "default");
       case "manual":
         // Manual goals are never auto-satisfied.
         return undefined;

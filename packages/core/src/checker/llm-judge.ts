@@ -1,5 +1,6 @@
 import { createSubagentSession, runPrompt } from "../agent/pi-runtime.ts";
 import { extractJsonObject } from "../agent/parse-submission.ts";
+import type { Task, ThinkingLevel } from "../types.ts";
 import type { GoalChecker, CheckContext, CheckResult } from "./types.ts";
 
 /**
@@ -26,7 +27,10 @@ export interface LlmJudgeOptions {
   criteria?: string;
   /** Model for the judge. Should differ from the exploring agent's model. */
   model?: string;
-  thinkingLevel?: "off" | "low" | "medium" | "high";
+  /** Dynamic model resolver (e.g. live settings + project overrides). */
+  resolveModel?: (task: Task) => string | undefined;
+  thinkingLevel?: ThinkingLevel;
+  resolveThinkingLevel?: () => ThinkingLevel | undefined;
   /** Maximum Facts handed to the judge. */
   maxFacts?: number;
   /** Fixed working directory. Overrides `resolveCwd`. */
@@ -44,7 +48,9 @@ export class LlmJudgeChecker implements GoalChecker {
   readonly name: string;
   private readonly criteria: string;
   private readonly model?: string;
-  private readonly thinkingLevel?: LlmJudgeOptions["thinkingLevel"];
+  private readonly resolveModel: ((task: Task) => string | undefined) | undefined;
+  private readonly thinkingLevel?: ThinkingLevel;
+  private readonly resolveThinkingLevel: (() => ThinkingLevel | undefined) | undefined;
   private readonly maxFacts: number;
   private readonly cwd: string | undefined;
   private readonly resolveCwd: ((taskId: string) => string) | undefined;
@@ -53,7 +59,9 @@ export class LlmJudgeChecker implements GoalChecker {
     this.name = options.name;
     this.criteria = options.criteria ?? "";
     this.model = options.model;
+    this.resolveModel = options.resolveModel;
     this.thinkingLevel = options.thinkingLevel;
+    this.resolveThinkingLevel = options.resolveThinkingLevel;
     this.maxFacts = options.maxFacts ?? 60;
     this.cwd = options.cwd;
     this.resolveCwd = options.resolveCwd;
@@ -77,11 +85,13 @@ export class LlmJudgeChecker implements GoalChecker {
     }
 
     const prompt = buildJudgePrompt(ctx, criteria, this.maxFacts);
+    const model = this.model || this.resolveModel?.(ctx.task);
+    const thinkingLevel = this.thinkingLevel || this.resolveThinkingLevel?.();
 
     const handle = await createSubagentSession({
       cwd: this.cwdFor(ctx.goal.taskId),
-      ...(this.model ? { model: this.model } : {}),
-      ...(this.thinkingLevel ? { thinkingLevel: this.thinkingLevel } : {}),
+      ...(model ? { model } : {}),
+      ...(thinkingLevel ? { thinkingLevel } : {}),
       // The judge reads; it does not run commands.
       tools: ["read"],
     });

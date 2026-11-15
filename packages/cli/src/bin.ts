@@ -3,6 +3,8 @@ import { Suisei } from "@suisei/core";
 import { loadConfig } from "./config.ts";
 import { createMentionsChecker } from "./checkers.ts";
 import { registerCtfPlatform } from "./plugins/ctf-platform.ts";
+import type { InputPlugin, OutputPlugin } from "@suisei/core";
+import { registerTsecBenchmark } from "./plugins/tsec-benchmark.ts";
 
 /**
  * The Suisei CLI.
@@ -34,6 +36,16 @@ function flag(name: string): string | undefined {
   return value && !value.startsWith("--") ? value : undefined;
 }
 
+/**
+ * A boolean switch, e.g. `--yes`.
+ *
+ * `flag()` reads the value *after* the flag, which a bare switch does not
+ * have — so a switch needs its own helper.
+ */
+function switchFlag(name: string): boolean {
+  return args.includes(`--${name}`);
+}
+
 function flags(name: string): string[] {
   const values: string[] = [];
   args.forEach((arg, index) => {
@@ -51,7 +63,11 @@ function usage(): void {
 用法:
   suisei project create <title>
   suisei project list
-  suisei platform fetch [--url <平台API>] [--token <token>] [--project <project-id>]
+  suisei platform fetch [--kind ctf|tsec] [--url <平台API>] [--token <token>] [--project <project-id>]
+                         # tsec 用 BENCHMARK_BASE_URL / BENCHMARK_TOKEN
+  suisei tsec start <task-id>     启动 TSec 靶场容器，拿到入口地址
+  suisei tsec close <task-id>     关闭容器，释放资源
+  suisei tsec hint <task-id>      获取提示（会扣分，需 --yes 确认）
   suisei task create <project-id> <title> [--goal "<描述>" ...] [--kind programmatic|llm|manual] [--checker <name>] [--criteria "<标准>"]
   suisei task list [project-id]
   suisei task show <task-id>
@@ -64,7 +80,8 @@ function usage(): void {
   SUISEI_DB         数据库文件路径
   SUISEI_AGENT_MODEL / SUISEI_PLANNER_MODEL / SUISEI_JUDGE_MODEL
   SUISEI_PORT / SUISEI_HOST
-  CTF_API_URL / CTF_API_TOKEN / CTF_TEAM_ID   平台插件`);
+  CTF_API_URL / CTF_API_TOKEN / CTF_TEAM_ID   平台插件
+  BENCHMARK_BASE_URL / BENCHMARK_TOKEN           TSec Benchmark 插件`);
 }
 
 async function main(): Promise<number> {
@@ -85,6 +102,19 @@ async function main(): Promise<number> {
   app.checkerRegistry.register(
     createMentionsChecker("mentions-http", "http web 服务器 服务 banner"),
   );
+
+  // Register the platform plugins' checkers up front. A Goal names its
+  // checker in the graph, so the checker has to exist by the time anything
+  // judges it — not only when the platform happens to be fetched from.
+  const tsecBaseUrl = process.env["BENCHMARK_BASE_URL"];
+  const tsecToken = process.env["BENCHMARK_TOKEN"];
+  if (tsecBaseUrl && tsecToken) {
+    const tsec = registerTsecBenchmark(app.plugins, {
+      baseUrl: tsecBaseUrl,
+      token: tsecToken,
+    });
+    app.checkerRegistry.register(tsec.asChecker());
+  }
 
   try {
     switch (command) {
@@ -116,15 +146,126 @@ async function main(): Promise<number> {
         return 1;
       }
 
+      case "tsec": {
+        const sub = args[1];
+        const baseUrl = flag("url") ?? process.env["BENCHMARK_BASE_URL"];
+        const token = flag("token") ?? process.env["BENCHMARK_TOKEN"];
+        if (!baseUrl || !token) {
+          console.error("需要 --url 和 --token，或设置 BENCHMARK_BASE_URL / BENCHMARK_TOKEN");
+          return 1;
+        }
+        const plugin = registerTsecBenchmark(app.plugins, { baseUrl, token });
+        app.checkerRegistry.register(plugin.asChecker());
+
+        if (sub === "start") {
+          const taskId = args[2];
+          if (!taskId) {
+            usage();
+            return 1;
+          }
+          const task = app.graph.getTask(taskId);
+          if (!task) {
+            console.error(`任务 ${taskId} 不存在`);
+            return 1;
+          }
+          const uniqueCode = task.externalId;
+          if (!uniqueCode) {
+            console.error(`任务 ${taskId} 没有 externalId，不是来自 TSec 平台的题目`);
+            return 1;
+          }
+          try {
+            const addresses = await plugin.start(uniqueCode);
+            if (addresses.length === 0) {
+              console.log("容器已启动，但平台还没有返回入口地址（可能仍在拉起，稍后重试）");
+            } else {
+              console.log(`容器已启动，入口地址: ${addresses.join(", ")}`);
+              // Record the addresses as Assets so the agent can see them in
+              // its context, and as a Fact so the trail is auditable.
+              const projectId = task.projectId;
+              for (const address of addresses) {
+                const asset = app.graph.createAsset({
+                  projectId,
+                  kind: "host",
+                  name: address,
+                  meta: { unique_code: uniqueCode },
+                  state: "alive",
+                });
+                app.graph.addFact({
+                  taskId,
+                  content: `靶场容器已就绪，入口地址 ${address}`,
+                  path: `recon/${uniqueCode}`,
+                  assetId: asset.id,
+                  origin: "external",
+                });
+              }
+            }
+            return 0;
+          } catch (error) {
+            console.error(
+              `启动容器失败: ${error instanceof Error ? error.message : String(error)}`,
+            );
+            return 1;
+          }
+        }
+
+        if (sub === "close") {
+          const taskId = args[2];
+          if (!taskId) {
+            usage();
+            return 1;
+          }
+          const task = app.graph.getTask(taskId);
+          if (!task?.externalId) {
+            console.error(`任务 ${taskId} 没有 externalId`);
+            return 1;
+          }
+          try {
+            const closed = await plugin.close(task.externalId);
+            console.log(closed ? "容器已关闭，资源已释放" : "平台未确认关闭");
+            return closed ? 0 : 1;
+          } catch (error) {
+            console.error(
+              `关闭容器失败: ${error instanceof Error ? error.message : String(error)}`,
+            );
+            return 1;
+          }
+        }
+
+        if (sub === "hint") {
+          const taskId = args[2];
+          if (!taskId) {
+            usage();
+            return 1;
+          }
+          const task = app.graph.getTask(taskId);
+          if (!task?.externalId) {
+            console.error(`任务 ${taskId} 没有 externalId`);
+            return 1;
+          }
+          if (!switchFlag("yes")) {
+            console.error("提示会按比例扣分。确认请加 --yes");
+            return 1;
+          }
+          try {
+            const hint = await plugin.hint(task.externalId);
+            console.log(hint ?? "(该题目没有提示)");
+            return 0;
+          } catch (error) {
+            console.error(
+              `获取提示失败: ${error instanceof Error ? error.message : String(error)}`,
+            );
+            return 1;
+          }
+        }
+
+        usage();
+        return 1;
+      }
+
       case "platform": {
         const sub = args[1];
         if (sub === "fetch") {
-          const baseUrl = flag("url") ?? process.env["CTF_API_URL"];
-          const token = flag("token") ?? process.env["CTF_API_TOKEN"];
-          if (!baseUrl || !token) {
-            console.error("需要 --url 和 --token，或设置 CTF_API_URL / CTF_API_TOKEN");
-            return 1;
-          }
+          const which = flag("kind") ?? "ctf";
           const projectId = flag("project");
           const project = projectId ? app.graph.getProject(projectId) : app.graph.listProjects()[0];
           if (!project) {
@@ -132,13 +273,34 @@ async function main(): Promise<number> {
             return 1;
           }
 
-          const plugin = registerCtfPlatform(app.plugins, {
-            baseUrl,
-            token,
-            ...(process.env["CTF_TEAM_ID"] ? { teamId: process.env["CTF_TEAM_ID"] } : {}),
-          });
-          // The platform's submit API doubles as its checker.
-          app.checkerRegistry.register(plugin.asChecker());
+          // Pick the platform. Each one registers its own checker, because
+          // the submit API is the checker (spec §7.3).
+          let plugin: InputPlugin & OutputPlugin;
+          if (which === "tsec") {
+            const baseUrl = flag("url") ?? process.env["BENCHMARK_BASE_URL"];
+            const token = flag("token") ?? process.env["BENCHMARK_TOKEN"];
+            if (!baseUrl || !token) {
+              console.error("需要 --url 和 --token，或设置 BENCHMARK_BASE_URL / BENCHMARK_TOKEN");
+              return 1;
+            }
+            const tsec = registerTsecBenchmark(app.plugins, { baseUrl, token });
+            app.checkerRegistry.register(tsec.asChecker());
+            plugin = tsec;
+          } else {
+            const baseUrl = flag("url") ?? process.env["CTF_API_URL"];
+            const token = flag("token") ?? process.env["CTF_API_TOKEN"];
+            if (!baseUrl || !token) {
+              console.error("需要 --url 和 --token，或设置 CTF_API_URL / CTF_API_TOKEN");
+              return 1;
+            }
+            const ctf = registerCtfPlatform(app.plugins, {
+              baseUrl,
+              token,
+              ...(process.env["CTF_TEAM_ID"] ? { teamId: process.env["CTF_TEAM_ID"] } : {}),
+            });
+            app.checkerRegistry.register(ctf.asChecker());
+            plugin = ctf;
+          }
 
           const specs = await plugin.fetchTasks();
           console.log(`从平台获取到 ${specs.length} 个任务`);
@@ -147,6 +309,10 @@ async function main(): Promise<number> {
               projectId: project.id,
               title: spec.title,
               origin: spec.origin,
+              // The platform's identifier travels with the Task, so the
+              // plugin can submit answers and drive the platform's own
+              // lifecycle for it later.
+              externalId: spec.externalId,
               goals: spec.goals.map((goal) => ({
                 description: goal.description,
                 checkerKind: goal.checkerKind,
@@ -155,22 +321,24 @@ async function main(): Promise<number> {
               })),
             });
             // Register the challenge's assets and initial Facts.
-            const discovered = await plugin.discoverAssets(spec);
-            for (const asset of discovered.assets) {
-              const created = app.graph.createAsset({
-                projectId: project.id,
-                kind: asset.kind,
-                name: asset.name,
-                ...(asset.meta ? { meta: asset.meta } : {}),
-              });
-              for (const fact of discovered.facts) {
-                app.graph.addFact({
-                  taskId: task.id,
-                  content: fact.content,
-                  path: fact.path,
-                  assetId: created.id,
-                  origin: fact.origin ?? "external",
+            const discovered = await plugin.discoverAssets?.(spec);
+            if (discovered) {
+              for (const asset of discovered.assets) {
+                const created = app.graph.createAsset({
+                  projectId: project.id,
+                  kind: asset.kind,
+                  name: asset.name,
+                  ...(asset.meta ? { meta: asset.meta } : {}),
                 });
+                for (const fact of discovered.facts) {
+                  app.graph.addFact({
+                    taskId: task.id,
+                    content: fact.content,
+                    path: fact.path,
+                    assetId: created.id,
+                    origin: fact.origin ?? "external",
+                  });
+                }
               }
             }
             console.log(`  ${task.id}  ${task.title}`);

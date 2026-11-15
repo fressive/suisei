@@ -4,11 +4,13 @@ import type {
   AssetKind,
   AssetState,
   Branch,
+  CheckerKind,
   Fact,
   Goal,
   Possibility,
   PossibilityWithSources,
   Project,
+  ProjectSettings,
   Ref,
   ReflogEntry,
   Task,
@@ -24,6 +26,7 @@ import type {
   RefRepository,
   Repositories,
   SeenFactRepository,
+  SettingsRepository,
   TaskRepository,
 } from "../interfaces.ts";
 import {
@@ -39,6 +42,28 @@ import {
   toTask,
 } from "./mappers.ts";
 
+/**
+ * Delete a task and all rows referencing it in foreign-key order.
+ *
+ * `facts.asset_id`, `possibilities.to_fact_id`, and `branches.head_fact_id`
+ * do not specify `ON DELETE CASCADE`, so deleting children explicitly in
+ * dependency order prevents foreign key constraint errors.
+ */
+function deleteTaskRows(db: Database, taskId: string): number {
+  db.run("DELETE FROM reflog WHERE task_id = ?", taskId);
+  db.run(
+    "DELETE FROM agent_seen_facts WHERE fact_id IN (SELECT id FROM facts WHERE task_id = ?)",
+    taskId,
+  );
+  db.run("DELETE FROM refs WHERE task_id = ?", taskId);
+  db.run("DELETE FROM branches WHERE task_id = ?", taskId);
+  db.run("DELETE FROM possibility_sources WHERE task_id = ?", taskId);
+  db.run("DELETE FROM possibilities WHERE task_id = ?", taskId);
+  db.run("DELETE FROM goals WHERE task_id = ?", taskId);
+  db.run("DELETE FROM facts WHERE task_id = ?", taskId);
+  return db.run("DELETE FROM tasks WHERE id = ?", taskId);
+}
+
 // ---------------------------------------------------------------------------
 // Projects
 // ---------------------------------------------------------------------------
@@ -52,9 +77,11 @@ class SqliteProjectRepository implements ProjectRepository {
 
   create(project: Project): void {
     this.db.run(
-      "INSERT INTO projects (id, title, created_at) VALUES (?, ?, ?)",
+      "INSERT INTO projects (id, title, description, settings, created_at) VALUES (?, ?, ?, ?, ?)",
       project.id,
       project.title,
+      project.description,
+      stringifyMeta(project.settings as Record<string, unknown>),
       project.createdAt,
     );
   }
@@ -66,6 +93,40 @@ class SqliteProjectRepository implements ProjectRepository {
 
   list(): Project[] {
     return this.db.all("SELECT * FROM projects ORDER BY created_at ASC").map(toProject);
+  }
+
+  update(
+    id: string,
+    patch: { title?: string; description?: string; settings?: ProjectSettings },
+  ): void {
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    if (patch.title !== undefined) {
+      sets.push("title = ?");
+      params.push(patch.title);
+    }
+    if (patch.description !== undefined) {
+      sets.push("description = ?");
+      params.push(patch.description);
+    }
+    if (patch.settings !== undefined) {
+      sets.push("settings = ?");
+      params.push(stringifyMeta(patch.settings as Record<string, unknown>));
+    }
+    if (sets.length === 0) return;
+    params.push(id);
+    this.db.run(`UPDATE projects SET ${sets.join(", ")} WHERE id = ?`, ...params);
+  }
+
+  delete(id: string): boolean {
+    return this.db.transaction(() => {
+      const tasks = this.db.all("SELECT id FROM tasks WHERE project_id = ?", id);
+      for (const row of tasks) {
+        deleteTaskRows(this.db, String(row["id"]));
+      }
+      this.db.run("DELETE FROM assets WHERE project_id = ?", id);
+      return this.db.run("DELETE FROM projects WHERE id = ?", id) > 0;
+    });
   }
 }
 
@@ -82,12 +143,13 @@ class SqliteTaskRepository implements TaskRepository {
 
   create(task: Task): void {
     this.db.run(
-      "INSERT INTO tasks (id, project_id, title, status, created_at) VALUES (?, ?, ?, ?, ?)",
+      "INSERT INTO tasks (id, project_id, title, status, created_at, external_id) VALUES (?, ?, ?, ?, ?, ?)",
       task.id,
       task.projectId,
       task.title,
       task.status,
       task.createdAt,
+      task.externalId,
     );
   }
 
@@ -108,6 +170,10 @@ class SqliteTaskRepository implements TaskRepository {
 
   updateStatus(id: string, status: TaskStatus): void {
     this.db.run("UPDATE tasks SET status = ? WHERE id = ?", status, id);
+  }
+
+  delete(id: string): boolean {
+    return this.db.transaction(() => deleteTaskRows(this.db, id) > 0);
   }
 }
 
@@ -148,6 +214,29 @@ class SqliteGoalRepository implements GoalRepository {
     return this.db
       .all("SELECT * FROM goals WHERE task_id = ? ORDER BY created_at ASC", taskId)
       .map(toGoal);
+  }
+
+  update(
+    id: string,
+    patch: { checkerKind?: CheckerKind; checkerName?: string | null; criteria?: string },
+  ): void {
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    if (patch.checkerKind !== undefined) {
+      sets.push("checker_kind = ?");
+      params.push(patch.checkerKind);
+    }
+    if (patch.checkerName !== undefined) {
+      sets.push("checker_name = ?");
+      params.push(patch.checkerName);
+    }
+    if (patch.criteria !== undefined) {
+      sets.push("criteria = ?");
+      params.push(patch.criteria);
+    }
+    if (sets.length === 0) return;
+    params.push(id);
+    this.db.run(`UPDATE goals SET ${sets.join(", ")} WHERE id = ?`, ...params);
   }
 
   markSatisfied(id: string, factId: string, at: string): void {
@@ -558,6 +647,48 @@ class SqliteSeenFactRepository implements SeenFactRepository {
 }
 
 // ---------------------------------------------------------------------------
+// Application settings
+// ---------------------------------------------------------------------------
+
+class SqliteSettingsRepository implements SettingsRepository {
+  private readonly db: Database;
+
+  constructor(db: Database) {
+    this.db = db;
+  }
+
+  get(key: string): string | undefined {
+    const row = this.db.get("SELECT value FROM app_settings WHERE key = ?", key);
+    return row && typeof row["value"] === "string" ? row["value"] : undefined;
+  }
+
+  getAll(): Record<string, string> {
+    const rows = this.db.all("SELECT key, value FROM app_settings ORDER BY key ASC");
+    const result: Record<string, string> = {};
+    for (const row of rows) {
+      if (typeof row["key"] === "string" && typeof row["value"] === "string") {
+        result[row["key"]] = row["value"];
+      }
+    }
+    return result;
+  }
+
+  set(key: string, value: string, at: string): void {
+    this.db.run(
+      `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      key,
+      value,
+      at,
+    );
+  }
+
+  delete(key: string): void {
+    this.db.run("DELETE FROM app_settings WHERE key = ?", key);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Factory
 // ---------------------------------------------------------------------------
 
@@ -573,5 +704,6 @@ export function createSqliteRepositories(db: Database): Repositories {
     branches: new SqliteBranchRepository(db),
     refs: new SqliteRefRepository(db),
     seen: new SqliteSeenFactRepository(db),
+    settings: new SqliteSettingsRepository(db),
   };
 }

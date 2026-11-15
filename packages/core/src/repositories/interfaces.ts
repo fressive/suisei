@@ -9,6 +9,7 @@ import type {
   Possibility,
   PossibilityWithSources,
   Project,
+  ProjectSettings,
   Ref,
   ReflogEntry,
   Task,
@@ -31,6 +32,11 @@ export interface ProjectRepository {
   create(project: Project): void;
   get(id: string): Project | undefined;
   list(): Project[];
+  update(
+    id: string,
+    patch: { title?: string; description?: string; settings?: ProjectSettings },
+  ): void;
+  delete(id: string): boolean;
 }
 
 export interface TaskRepository {
@@ -39,6 +45,7 @@ export interface TaskRepository {
   listByProject(projectId: string): Task[];
   list(): Task[];
   updateStatus(id: string, status: TaskStatus): void;
+  delete(id: string): boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -49,6 +56,10 @@ export interface GoalRepository {
   create(goal: Goal): void;
   get(id: string): Goal | undefined;
   listByTask(taskId: string): Goal[];
+  update(
+    id: string,
+    patch: { checkerKind?: CheckerKind; checkerName?: string | null; criteria?: string },
+  ): void;
   /** Mark a Goal satisfied. Does not write the sealing Fact — see GraphService. */
   markSatisfied(id: string, factId: string, at: string): void;
 }
@@ -147,6 +158,17 @@ export interface SeenFactRepository {
 }
 
 // ---------------------------------------------------------------------------
+// Application settings
+// ---------------------------------------------------------------------------
+
+export interface SettingsRepository {
+  get(key: string): string | undefined;
+  getAll(): Record<string, string>;
+  set(key: string, value: string, at: string): void;
+  delete(key: string): void;
+}
+
+// ---------------------------------------------------------------------------
 // Aggregated repository set
 // ---------------------------------------------------------------------------
 
@@ -160,6 +182,7 @@ export interface Repositories {
   branches: BranchRepository;
   refs: RefRepository;
   seen: SeenFactRepository;
+  settings: SettingsRepository;
 }
 
 /** Options accepted when creating a Goal. */

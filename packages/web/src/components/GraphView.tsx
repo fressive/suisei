@@ -352,7 +352,11 @@ export function GraphView({
   });
 
   return (
-    <div className="h-full w-full overflow-hidden rounded-lg border border-[var(--color-border)] bg-[var(--color-panel)]">
+    // min-h-0 lets this shrink inside the flex column. Without it the
+    // element's automatic minimum size is its content size, so the graph
+    // would push the page taller than the viewport instead of scrolling
+    // within it.
+    <div className="min-h-0 flex-1 overflow-hidden rounded-lg border border-[var(--color-border)] bg-[var(--color-panel)]">
       <div ref={containerRef} className="h-full w-full" />
     </div>
   );

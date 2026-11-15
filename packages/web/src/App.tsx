@@ -97,7 +97,9 @@ export function App(): React.ReactElement {
   const task = tasks.find((candidate) => candidate.id === taskId);
 
   return (
-    <div className="flex h-full flex-col">
+    // h-full + overflow-hidden: the app fills the viewport exactly, and
+    // nothing inside it can make the document scroll.
+    <div className="flex h-full flex-col overflow-hidden">
       <header className="flex items-center gap-4 border-b border-[var(--color-border)] px-4 py-2.5">
         <h1 className="font-mono text-sm font-semibold tracking-wider text-[var(--color-accent)]">
           SUISEI
@@ -118,7 +120,11 @@ export function App(): React.ReactElement {
       )}
 
       <div className="grid min-h-0 flex-1 grid-cols-[240px_minmax(0,1fr)_340px]">
-        <aside className="overflow-y-auto border-r border-[var(--color-border)] p-3">
+        {/* min-h-0 on every grid item: a grid item's default min-height is
+            "auto", so its content would otherwise size the row instead of
+            being clipped by it. Without this the graph pushes the page
+            taller than the viewport and the whole document scrolls. */}
+        <aside className="min-h-0 overflow-y-auto border-r border-[var(--color-border)] p-3">
           <SectionTitle>项目</SectionTitle>
           <ul className="mb-4 space-y-0.5">
             {projects.map((project) => (
@@ -189,7 +195,7 @@ export function App(): React.ReactElement {
           )}
         </aside>
 
-        <main className="min-w-0 p-3">
+        <main className="flex min-h-0 min-w-0 flex-col p-3">
           <GraphView
             graph={
               graph ?? {
@@ -204,7 +210,7 @@ export function App(): React.ReactElement {
             selectedFactId={selectedFactId}
             onSelectFact={handleSelectFact}
           />
-          <div className="mt-2 flex items-center gap-2 text-xs text-[var(--color-muted)]">
+          <div className="mt-2 flex shrink-0 items-center gap-2 text-xs text-[var(--color-muted)]">
             <span>
               {graph?.facts.length ?? 0} 事实 · {graph?.possibilities.length ?? 0} 方向 ·{" "}
               {graph?.goals.length ?? 0} 目标
@@ -213,7 +219,7 @@ export function App(): React.ReactElement {
           </div>
         </main>
 
-        <aside className="overflow-y-auto border-l border-[var(--color-border)] p-3">
+        <aside className="min-h-0 overflow-y-auto border-l border-[var(--color-border)] p-3">
           <SectionTitle>目标 (Goal)</SectionTitle>
           <ul className="mb-5 space-y-2">
             {(graph?.goals ?? []).map((goal) => (

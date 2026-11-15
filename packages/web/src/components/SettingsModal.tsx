@@ -1,15 +1,25 @@
 import { useEffect, useState } from "react";
-import { api, type RuntimeSettings, type SettingsResponse, type ThinkingLevel } from "../api.ts";
+import {
+  api,
+  type ModelCatalogResponse,
+  type RuntimeSettings,
+  type SchedulePolicy,
+  type SettingsResponse,
+  type ThinkingLevel,
+} from "../api.ts";
 import type { GraphLayoutName, UiPreferences } from "../state.ts";
+import { extractProviderFromModelRef, ModelInput } from "./ModelPicker.tsx";
 import { Button, Field, Modal, Select, TextInput } from "./ui.tsx";
 
 interface SettingsModalProps {
   open: boolean;
   settingsMeta: SettingsResponse | null;
+  modelCatalog?: ModelCatalogResponse | null;
   uiPrefs: UiPreferences;
   onUpdateUiPrefs: (next: UiPreferences) => void;
   onSettingsSaved: (updated: SettingsResponse) => void;
   onRefreshSettings: () => Promise<void>;
+  onOpenModels?: () => void;
   onClose: () => void;
 }
 
@@ -18,10 +28,12 @@ type SettingsTab = "runtime" | "ui" | "checkers" | "env";
 export function SettingsModal({
   open,
   settingsMeta,
+  modelCatalog = null,
   uiPrefs,
   onUpdateUiPrefs,
   onSettingsSaved,
   onRefreshSettings,
+  onOpenModels,
   onClose,
 }: SettingsModalProps): React.ReactElement | null {
   const [tab, setTab] = useState<SettingsTab>("runtime");
@@ -54,9 +66,33 @@ export function SettingsModal({
       form.maxConcurrentPerTask < 1 ||
       form.maxConcurrentPerProvider < 1 ||
       form.maxRounds < 1 ||
-      form.maxDispatchPerRound < 1
+      form.maxDispatchPerRound < 1 ||
+      form.platformMaxContainers < 1 ||
+      form.maxConcurrentTasks < 1
     ) {
-      setError("并发上限、轮数与派发数量均需 >= 1");
+      setError("并发上限、平台最大容器数、轮数与派发数量均需 >= 1");
+      return;
+    }
+    if (form.maxConcurrentRemoteTasks < 0 || form.maxConcurrentLocalTasks < 0) {
+      setError("含远程/不含远程任务并发上限不能小于 0");
+      return;
+    }
+    if (form.maxConcurrentRemoteTasks > form.platformMaxContainers) {
+      setError(
+        `含远程环境任务并发上限 (${form.maxConcurrentRemoteTasks}) 不能超过平台最大容器数 (${form.platformMaxContainers})`,
+      );
+      return;
+    }
+    if (form.maxConcurrentRemoteTasks > form.maxConcurrentTasks) {
+      setError(
+        `含远程环境任务并发上限 (${form.maxConcurrentRemoteTasks}) 不能超过调度总并发上限 (${form.maxConcurrentTasks})`,
+      );
+      return;
+    }
+    if (form.maxConcurrentLocalTasks > form.maxConcurrentTasks) {
+      setError(
+        `不含远程环境任务并发上限 (${form.maxConcurrentLocalTasks}) 不能超过调度总并发上限 (${form.maxConcurrentTasks})`,
+      );
       return;
     }
 
@@ -74,7 +110,7 @@ export function SettingsModal({
         : {
             runtime: result.runtime,
             checkers: { programmatic: [], llm: [] },
-            plugins: { inputs: [], outputs: [] },
+            plugins: { inputs: [], outputs: [], providers: [] },
             concurrency: { global: 0, perTask: {}, perProvider: {} },
             environment: {},
           };
@@ -180,17 +216,32 @@ export function SettingsModal({
         {tab === "runtime" && form && (
           <div className="space-y-4">
             <div className="rounded border border-[var(--color-border)] bg-[var(--color-bg)]/50 p-3">
-              <div className="mb-2.5 text-[11px] font-medium text-[var(--color-text)]">
-                分角色模型配置
+              <div className="mb-2.5 flex items-center justify-between gap-2">
+                <div className="text-[11px] font-medium text-[var(--color-text)]">
+                  分角色模型配置
+                </div>
+                {onOpenModels && (
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() => {
+                      onClose();
+                      onOpenModels();
+                    }}
+                  >
+                    管理 Provider / API Key / 测试 →
+                  </Button>
+                )}
               </div>
               <div className="space-y-2.5">
                 <Field
                   label="探索 Subagent 模型 (agentModel)"
                   hint="留空则使用 Pi 默认模型或环境变量 SUISEI_AGENT_MODEL"
                 >
-                  <TextInput
+                  <ModelInput
                     value={form.agentModel}
-                    onChange={(e) => setForm({ ...form, agentModel: e.target.value })}
+                    onChange={(next) => setForm({ ...form, agentModel: next })}
+                    catalog={modelCatalog}
                     placeholder="例如：openai/gpt-5-mini"
                   />
                 </Field>
@@ -199,9 +250,10 @@ export function SettingsModal({
                   label="主控 Planner 模型 (plannerModel)"
                   hint="负责读取图谱、声明新方向与派发决策"
                 >
-                  <TextInput
+                  <ModelInput
                     value={form.plannerModel}
-                    onChange={(e) => setForm({ ...form, plannerModel: e.target.value })}
+                    onChange={(next) => setForm({ ...form, plannerModel: next })}
+                    catalog={modelCatalog}
                     placeholder="例如：openai/gpt-5"
                   />
                 </Field>
@@ -210,12 +262,27 @@ export function SettingsModal({
                   label="独立评判 Judge 模型 (judgeModel)"
                   hint="spec §6.2 约束：建议与探索模型使用不同 provider，避免自证"
                 >
-                  <TextInput
+                  <ModelInput
                     value={form.judgeModel}
-                    onChange={(e) => setForm({ ...form, judgeModel: e.target.value })}
-                    placeholder="例如：anthropic/claude-opus-4-8"
+                    onChange={(next) => setForm({ ...form, judgeModel: next })}
+                    catalog={modelCatalog}
+                    placeholder="例如：anthropic/claude-opus-4-5"
                   />
                 </Field>
+
+                {(() => {
+                  const agentProv = extractProviderFromModelRef(form.agentModel, modelCatalog);
+                  const judgeProv = extractProviderFromModelRef(form.judgeModel, modelCatalog);
+                  if (agentProv && judgeProv && agentProv === judgeProv) {
+                    return (
+                      <div className="rounded border border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 px-2.5 py-1.5 text-[10px] text-[var(--color-warn)]">
+                        提示：探索 Agent 与 Judge 当前使用同一 Provider（{agentProv}），spec §6.2
+                        建议更换不同 Provider 以保证独立评判。
+                      </div>
+                    );
+                  }
+                  return null;
+                })()}
 
                 <div className="grid grid-cols-2 gap-2.5">
                   <Field label="Provider 限流分组名">
@@ -323,6 +390,125 @@ export function SettingsModal({
                 </Field>
               </div>
             </div>
+
+            <div className="rounded border border-[var(--color-border)] bg-[var(--color-bg)]/50 p-3">
+              <div className="mb-2 text-[11px] font-medium text-[var(--color-text)]">
+                任务队列自动调度与并发约束
+              </div>
+
+              <div className="mb-3 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)]/40 px-2.5 py-1.5">
+                <ToggleRow
+                  label="启用队列自动调度 (TaskScheduler)"
+                  description="开启后，有空余槽位时自动按队列顺序启动 pending / active 任务并托管远程容器启停"
+                  checked={form.autoScheduleEnabled}
+                  onChange={(checked) => setForm({ ...form, autoScheduleEnabled: checked })}
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <Field label="调度队列策略">
+                  <Select
+                    value={form.schedulePolicy}
+                    onChange={(e) =>
+                      setForm({ ...form, schedulePolicy: e.target.value as SchedulePolicy })
+                    }
+                  >
+                    <option value="fifo">FIFO 先进先出队列（默认）</option>
+                    <option value="solves_desc">按解题数从高到低（预留扩展）</option>
+                    <option value="solves_asc">按解题数从低到高（预留扩展）</option>
+                    <option value="difficulty_asc">按难度从低到高（预留扩展）</option>
+                    <option value="difficulty_desc">按难度从高到低（预留扩展）</option>
+                  </Select>
+                </Field>
+
+                <Field label="平台最大容器数" hint="物理/平台可同时存活容器总上限">
+                  <TextInput
+                    type="number"
+                    min={1}
+                    value={form.platformMaxContainers}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        platformMaxContainers: Math.max(1, Number(e.target.value) || 1),
+                      })
+                    }
+                  />
+                </Field>
+
+                <Field label="同时调度任务总量上限" hint="含远程 + 不含远程同时运行总和上限">
+                  <TextInput
+                    type="number"
+                    min={1}
+                    value={form.maxConcurrentTasks}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        maxConcurrentTasks: Math.max(1, Number(e.target.value) || 1),
+                      })
+                    }
+                  />
+                </Field>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <Field
+                    label="含远程并发上限"
+                    hint={`<= min(${form.platformMaxContainers}, ${form.maxConcurrentTasks})`}
+                  >
+                    <TextInput
+                      type="number"
+                      min={0}
+                      max={Math.min(form.platformMaxContainers, form.maxConcurrentTasks)}
+                      value={form.maxConcurrentRemoteTasks}
+                      onChange={(e) => {
+                        const raw = Number(e.target.value);
+                        setForm({
+                          ...form,
+                          maxConcurrentRemoteTasks: Number.isFinite(raw)
+                            ? Math.max(0, Math.floor(raw))
+                            : 0,
+                        });
+                      }}
+                    />
+                  </Field>
+                  <Field label="不含远程并发上限" hint={`<= ${form.maxConcurrentTasks}`}>
+                    <TextInput
+                      type="number"
+                      min={0}
+                      max={form.maxConcurrentTasks}
+                      value={form.maxConcurrentLocalTasks}
+                      onChange={(e) => {
+                        const raw = Number(e.target.value);
+                        setForm({
+                          ...form,
+                          maxConcurrentLocalTasks: Number.isFinite(raw)
+                            ? Math.max(0, Math.floor(raw))
+                            : 0,
+                        });
+                      }}
+                    />
+                  </Field>
+                </div>
+              </div>
+
+              {(form.maxConcurrentRemoteTasks > form.platformMaxContainers ||
+                form.maxConcurrentRemoteTasks > form.maxConcurrentTasks ||
+                form.maxConcurrentLocalTasks > form.maxConcurrentTasks) && (
+                <div className="mt-2 rounded border border-[var(--color-danger)]/50 bg-[var(--color-danger)]/10 px-2.5 py-1.5 text-[11px] text-[var(--color-danger)]">
+                  配置冲突：含远程环境并发需 {"<="} 平台最大容器数与总量上限，不含远程环境并发需{" "}
+                  {"<="} 总量上限。
+                </div>
+              )}
+              {form.maxConcurrentRemoteTasks <= form.platformMaxContainers &&
+                form.maxConcurrentRemoteTasks <= form.maxConcurrentTasks &&
+                form.maxConcurrentLocalTasks <= form.maxConcurrentTasks &&
+                form.maxConcurrentRemoteTasks + form.maxConcurrentLocalTasks >
+                  form.maxConcurrentTasks && (
+                  <div className="mt-2 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)]/40 px-2.5 py-1.5 text-[10px] text-[var(--color-muted)]">
+                    提示：混合执行时仍严格受总并发上限 ({form.maxConcurrentTasks})
+                    约束，实际总运行数不会超过 {form.maxConcurrentTasks}。
+                  </div>
+                )}
+            </div>
           </div>
         )}
 
@@ -386,16 +572,69 @@ export function SettingsModal({
               <TagList items={settingsMeta?.checkers.llm ?? []} emptyText="暂无注册" />
             </div>
 
+            <div className="rounded border border-[var(--color-border)] bg-[var(--color-bg)]/50 p-3">
+              <div className="mb-2 text-[11px] font-medium text-[var(--color-text)]">
+                平台插件提供方 (Platform Providers)
+              </div>
+              {settingsMeta?.plugins.providers?.length ? (
+                <ul className="space-y-2">
+                  {settingsMeta.plugins.providers.map((provider) => (
+                    <li
+                      key={provider.kind}
+                      className="rounded border border-[var(--color-border)] bg-[var(--color-panel-2)]/50 px-2.5 py-2 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <span className="font-medium text-[var(--color-text)]">
+                            {provider.label}
+                          </span>
+                          <span className="ml-2 font-mono text-[10px] text-[var(--color-muted)]">
+                            {provider.kind}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1 font-mono text-[9px]">
+                          {provider.checkerName && (
+                            <span className="rounded border border-[var(--color-accent)]/40 bg-[var(--color-accent)]/10 px-1.5 py-0.5 text-[var(--color-accent)]">
+                              checker: {provider.checkerName}
+                            </span>
+                          )}
+                          {provider.supportsContainer && (
+                            <span className="rounded border border-[var(--color-ok)]/40 bg-[var(--color-ok)]/10 px-1.5 py-0.5 text-[var(--color-ok)]">
+                              容器启停
+                            </span>
+                          )}
+                          {provider.supportsHint && (
+                            <span className="rounded border border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 px-1.5 py-0.5 text-[var(--color-warn)]">
+                              提示获取
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      {provider.description && (
+                        <p className="mt-1 text-[11px] text-[var(--color-muted)]">
+                          {provider.description}
+                        </p>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <span className="text-xs text-[var(--color-muted)]">
+                  暂无注册（请在项目设置中配置或通过 CLI 服务启动）
+                </span>
+              )}
+            </div>
+
             <div className="grid grid-cols-2 gap-3">
               <div className="rounded border border-[var(--color-border)] bg-[var(--color-bg)]/50 p-3">
                 <div className="mb-2 text-[11px] font-medium text-[var(--color-text)]">
-                  输入侧插件
+                  环境变量级输入插件
                 </div>
                 <TagList items={settingsMeta?.plugins.inputs ?? []} emptyText="无" />
               </div>
               <div className="rounded border border-[var(--color-border)] bg-[var(--color-bg)]/50 p-3">
                 <div className="mb-2 text-[11px] font-medium text-[var(--color-text)]">
-                  输出侧插件
+                  环境变量级输出插件
                 </div>
                 <TagList items={settingsMeta?.plugins.outputs ?? []} emptyText="无" />
               </div>
@@ -429,8 +668,8 @@ export function SettingsModal({
               }
             />
             <p className="pt-2 font-sans text-[10px] leading-relaxed text-[var(--color-muted)]">
-              提示：模型运行设置保存于 SQLite 数据库中；数据库路径、API 密钥（如
-              OPENAI_API_KEY）与网络监听地址通过环境变量配置。
+              提示：模型默认选择、并发预算、自定义 Provider 与 API Key 保存于 SQLite
+              数据库中；也可通过环境变量（如 OPENAI_API_KEY）配置凭据与监听地址。
             </p>
           </div>
         )}

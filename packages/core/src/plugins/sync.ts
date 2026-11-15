@@ -1,0 +1,360 @@
+import { GraphService } from "../graph/graph-service.ts";
+import type { Repositories } from "../repositories/interfaces.ts";
+import type { Project, Task } from "../types.ts";
+import type {
+  InputPlugin,
+  PlatformContainerPlugin,
+  PlatformProvider,
+  PluginRegistry,
+} from "./types.ts";
+
+export interface PlatformSyncSummary {
+  fetched: number;
+  created: number;
+  existing: number;
+  assetsAdded: number;
+  factsAdded: number;
+  taskIds: string[];
+}
+
+export interface ContainerRecordSummary {
+  assetsAdded: number;
+  factsAdded: number;
+}
+
+/**
+ * Pull tasks, assets, and initial external facts from an InputPlugin into a project.
+ *
+ * Existing tasks matched by `externalId` are preserved rather than duplicated,
+ * while newly discovered assets and facts are appended idempotently.
+ */
+export async function syncPlatformTasks(
+  graph: GraphService,
+  repos: Repositories,
+  projectId: string,
+  plugin: InputPlugin,
+): Promise<PlatformSyncSummary> {
+  const project = graph.getProject(projectId);
+  if (!project) {
+    throw new Error(`project ${projectId} does not exist`);
+  }
+
+  const specs = await plugin.fetchTasks();
+  const existingTasks = graph.listTasks(projectId);
+  const taskByExternalId = new Map<string, Task>();
+  for (const task of existingTasks) {
+    if (task.externalId) {
+      taskByExternalId.set(task.externalId, task);
+    }
+  }
+
+  let created = 0;
+  let existing = 0;
+  let assetsAdded = 0;
+  let factsAdded = 0;
+  const taskIds: string[] = [];
+
+  for (const spec of specs) {
+    let task = spec.externalId ? taskByExternalId.get(spec.externalId) : undefined;
+    if (!task) {
+      task = graph.createTask({
+        projectId,
+        title: spec.title,
+        origin: spec.origin,
+        externalId: spec.externalId,
+        status: "pending",
+        ...(spec.meta ? { meta: spec.meta } : {}),
+        goals: spec.goals.map((goal) => ({
+          description: goal.description,
+          checkerKind: goal.checkerKind,
+          checkerName: goal.checkerName ?? null,
+          criteria: goal.criteria ?? "",
+        })),
+      });
+      if (spec.externalId) {
+        taskByExternalId.set(spec.externalId, task);
+      }
+      created += 1;
+    } else {
+      existing += 1;
+      if (spec.meta) {
+        const merged = {
+          ...spec.meta,
+          ...task.meta,
+          ...(task.meta?.requiresContainer !== undefined
+            ? { requiresContainer: task.meta.requiresContainer }
+            : {}),
+        };
+        task = graph.updateTaskMeta(task.id, merged);
+      }
+    }
+    taskIds.push(task.id);
+
+    const discovered = (await plugin.discoverAssets?.(spec)) ?? {
+      assets: spec.assets,
+      facts: [],
+    };
+
+    const assetIdByName = new Map<string, string>();
+    for (const assetSpec of discovered.assets) {
+      const existingAsset = repos.assets.findByName(projectId, assetSpec.kind, assetSpec.name);
+      if (existingAsset) {
+        assetIdByName.set(assetSpec.name, existingAsset.id);
+        if (assetSpec.meta) {
+          graph.updateAsset(existingAsset.id, {
+            meta: { ...existingAsset.meta, ...assetSpec.meta },
+          });
+        }
+      } else {
+        const createdAsset = graph.createAsset({
+          projectId,
+          kind: assetSpec.kind,
+          name: assetSpec.name,
+          ...(assetSpec.meta ? { meta: assetSpec.meta } : {}),
+        });
+        assetIdByName.set(assetSpec.name, createdAsset.id);
+        assetsAdded += 1;
+      }
+    }
+
+    for (const factSpec of discovered.facts) {
+      const linkedAssetId = factSpec.asset ? (assetIdByName.get(factSpec.asset) ?? null) : null;
+      const added = graph.addFact({
+        taskId: task.id,
+        content: factSpec.content,
+        path: factSpec.path,
+        ...(linkedAssetId ? { assetId: linkedAssetId } : {}),
+        origin: factSpec.origin ?? "external",
+      });
+      if (added) factsAdded += 1;
+    }
+  }
+
+  return {
+    fetched: specs.length,
+    created,
+    existing,
+    assetsAdded,
+    factsAdded,
+    taskIds,
+  };
+}
+
+/**
+ * Record live container addresses returned by a platform into Project Assets
+ * and the Task's Fact graph.
+ */
+export function recordContainerAddresses(
+  graph: GraphService,
+  repos: Repositories,
+  task: Task,
+  addresses: string[],
+): ContainerRecordSummary {
+  let assetsAdded = 0;
+  let factsAdded = 0;
+  const code = task.externalId;
+  const path = code ? `recon/${code}` : "recon/container";
+
+  for (const address of addresses) {
+    const clean = address.trim();
+    if (!clean) continue;
+
+    const existingAsset = repos.assets.findByName(task.projectId, "host", clean);
+    const nextMeta = {
+      ...existingAsset?.meta,
+      ...(code ? { unique_code: code } : {}),
+      container_status: "available",
+    };
+
+    const asset = existingAsset
+      ? graph.updateAsset(existingAsset.id, { state: "alive", meta: nextMeta })
+      : (() => {
+          assetsAdded += 1;
+          return graph.createAsset({
+            projectId: task.projectId,
+            kind: "host",
+            name: clean,
+            state: "alive",
+            meta: nextMeta,
+          });
+        })();
+
+    const added = graph.addFact({
+      taskId: task.id,
+      content: `靶场容器已就绪，入口地址 ${clean}`,
+      path,
+      assetId: asset.id,
+      origin: "external",
+    });
+    if (added) factsAdded += 1;
+  }
+
+  return { assetsAdded, factsAdded };
+}
+
+export interface ResolvedPlatform {
+  provider: PlatformProvider;
+  plugin: PlatformContainerPlugin | null;
+}
+
+/**
+ * Resolve the configured platform provider and authenticated plugin instance
+ * for a Project, if any.
+ */
+export function resolveProjectPlatform(
+  project: Project,
+  plugins?: PluginRegistry,
+): ResolvedPlatform | null {
+  if (!plugins) return null;
+  const saved = project.settings.platform;
+  if (!saved?.kind) return null;
+  const provider = plugins.providers.get(saved.kind);
+  if (!provider) return null;
+  const plugin =
+    saved.baseUrl && saved.token
+      ? provider.createPlugin({
+          baseUrl: saved.baseUrl,
+          token: saved.token,
+          ...(saved.teamId ? { teamId: saved.teamId } : {}),
+        })
+      : null;
+  return { provider, plugin };
+}
+
+/**
+ * Resolve the platform provider and plugin associated with a Task,
+ * checking its Project configuration first and falling back to checker names.
+ */
+export function resolveTaskPlatform(
+  task: Task,
+  graph: GraphService,
+  plugins?: PluginRegistry,
+): ResolvedPlatform | null {
+  if (!plugins) return null;
+
+  const project = graph.getProject(task.projectId);
+  if (project) {
+    const resolved = resolveProjectPlatform(project, plugins);
+    if (resolved) return resolved;
+  }
+
+  if (!task.externalId) return null;
+  const goals = graph.listGoals(task.id);
+  const checkerNames = new Set(
+    goals.map((goal) => goal.checkerName).filter((name): name is string => Boolean(name)),
+  );
+  for (const provider of plugins.providers.values()) {
+    if (provider.checkerName && checkerNames.has(provider.checkerName)) {
+      const envPlugin = plugins.inputs.get(provider.kind) as PlatformContainerPlugin | undefined;
+      return { provider, plugin: envPlugin ?? null };
+    }
+  }
+  return null;
+}
+
+/**
+ * Ensure a remote challenge container is started and its addresses are recorded
+ * as alive host assets and external facts before task execution.
+ */
+export async function prepareTaskContainer(
+  graph: GraphService,
+  repos: Repositories,
+  task: Task,
+  plugins?: PluginRegistry,
+): Promise<{ started: boolean; addresses: string[]; containerStatus?: string }> {
+  if (!task.externalId) {
+    return { started: false, addresses: [] };
+  }
+  const resolved = resolveTaskPlatform(task, graph, plugins);
+  const plugin = resolved?.plugin;
+  if (!resolved?.provider.supportsContainer || !plugin) {
+    return { started: false, addresses: [] };
+  }
+
+  if (plugin.getChallengeStatus) {
+    try {
+      const existing = await plugin.getChallengeStatus(task.externalId);
+      if (existing.containerStatus === "available" && existing.addresses?.length) {
+        recordContainerAddresses(graph, repos, task, existing.addresses);
+        return {
+          started: false,
+          addresses: existing.addresses,
+          containerStatus: existing.containerStatus,
+        };
+      }
+    } catch {
+      // Fall through to explicit startContainer call.
+    }
+  }
+
+  if (!plugin.startContainer) {
+    return { started: false, addresses: [] };
+  }
+  const res = await plugin.startContainer(task.externalId);
+  if (res.addresses.length > 0) {
+    recordContainerAddresses(graph, repos, task, res.addresses);
+  }
+  return {
+    started: true,
+    addresses: res.addresses,
+    containerStatus: res.status ?? (res.addresses.length > 0 ? "available" : "pending"),
+  };
+}
+
+/**
+ * Mark host assets linked to `task.externalId` as `container_status = "stopped"`
+ * so cached overviews no longer report closed containers as available.
+ */
+export function markContainerAssetsStopped(graph: GraphService, task: Task): number {
+  const code = task.externalId;
+  if (!code) return 0;
+  let updated = 0;
+  for (const asset of graph.listAssets(task.projectId)) {
+    if (
+      asset.meta["unique_code"] === code &&
+      asset.meta["container_status"] &&
+      asset.meta["container_status"] !== "stopped"
+    ) {
+      graph.updateAsset(asset.id, {
+        meta: { ...asset.meta, container_status: "stopped" },
+      });
+      updated += 1;
+    }
+  }
+  return updated;
+}
+
+/**
+ * Attempt to close the remote container associated with a finished/completed Task
+ * so platform container quota is released for subsequent queued tasks.
+ */
+export async function closeTaskContainerIfActive(
+  graph: GraphService,
+  task: Task,
+  plugins?: PluginRegistry,
+): Promise<boolean> {
+  if (!task.externalId) return false;
+  const resolved = resolveTaskPlatform(task, graph, plugins);
+  const plugin = resolved?.plugin;
+  if (!resolved?.provider.supportsContainer || !plugin?.closeContainer) {
+    return false;
+  }
+
+  if (plugin.getChallengeStatus) {
+    try {
+      const status = await plugin.getChallengeStatus(task.externalId);
+      if (status.containerStatus === "stopped" || status.containerStatus === "none") {
+        markContainerAssetsStopped(graph, task);
+        return false;
+      }
+    } catch {
+      // Proceed to close attempt.
+    }
+  }
+
+  const closed = await plugin.closeContainer(task.externalId);
+  if (closed.closed) {
+    markContainerAssetsStopped(graph, task);
+  }
+  return closed.closed;
+}

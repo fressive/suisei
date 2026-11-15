@@ -1,4 +1,9 @@
 import type {
+  AgentKind,
+  AgentRunRecord,
+  AgentRunStatus,
+  AgentRunSummary,
+  AgentTranscriptMessage,
   Asset,
   AssetKind,
   AssetState,
@@ -10,11 +15,14 @@ import type {
   Possibility,
   Project,
   ProjectSettings,
+  QueueEntryStatus,
   Ref,
   ReflogEntry,
   Task,
+  TaskMeta,
   TaskStatus,
 } from "../../types.ts";
+import type { StoredQueueEntry } from "../interfaces.ts";
 
 /**
  * Row <-> domain mapping. SQLite columns are snake_case; the domain is
@@ -76,6 +84,18 @@ export function toTask(row: Row): Task {
     status: str(row, "status") as TaskStatus,
     createdAt: str(row, "created_at"),
     externalId: strOrNull(row, "external_id"),
+    meta: parseMeta(row["meta"]) as TaskMeta,
+  };
+}
+
+export function toQueueEntry(row: Row): StoredQueueEntry {
+  return {
+    taskId: str(row, "task_id"),
+    projectId: str(row, "project_id"),
+    position: Number(row["position"] ?? 0),
+    status: str(row, "status") as QueueEntryStatus,
+    addedAt: str(row, "added_at"),
+    dispatchedAt: strOrNull(row, "dispatched_at"),
   };
 }
 
@@ -167,5 +187,85 @@ export function toReflogEntry(row: Row): ReflogEntry {
     toBranch: str(row, "to_branch"),
     reason: strOrNull(row, "reason"),
     at: str(row, "at"),
+  };
+}
+
+function parseJsonArray<T>(raw: unknown): T[] {
+  if (typeof raw !== "string" || raw.length === 0) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function toAgentRun(row: Row): AgentRunRecord {
+  const roundRaw = row["round"];
+  return {
+    id: str(row, "id"),
+    taskId: str(row, "task_id"),
+    kind: str(row, "kind") as AgentKind,
+    parentAgentId: strOrNull(row, "parent_agent_id"),
+    possibilityId: strOrNull(row, "possibility_id"),
+    possibilityDescription: strOrNull(row, "possibility_description"),
+    possibilityPath: strOrNull(row, "possibility_path"),
+    derivedFromCreator: strOrNull(row, "derived_from_creator"),
+    round: typeof roundRaw === "number" ? roundRaw : null,
+    model: strOrNull(row, "model"),
+    status: str(row, "status") as AgentRunStatus,
+    startedAt: str(row, "started_at"),
+    finishedAt: strOrNull(row, "finished_at"),
+    error: strOrNull(row, "error"),
+    factIds: parseJsonArray<string>(row["fact_ids"]),
+    spawnedPossibilityIds: parseJsonArray<string>(row["spawned_possibility_ids"]),
+    claimedGoalIds: parseJsonArray<string>(row["claimed_goal_ids"]),
+    messages: parseJsonArray<AgentTranscriptMessage>(row["messages"]),
+  };
+}
+
+export function summarizeAgentRun(run: AgentRunRecord): AgentRunSummary {
+  let thinkingCount = 0;
+  let toolCallCount = 0;
+  let totalTokens = 0;
+  for (const msg of run.messages) {
+    if (msg.usage?.totalTokens) {
+      totalTokens += msg.usage.totalTokens;
+    }
+    for (const block of msg.blocks) {
+      if (block.type === "thinking") thinkingCount += 1;
+      else if (block.type === "toolCall") toolCallCount += 1;
+    }
+  }
+  const startMs = Date.parse(run.startedAt);
+  const endMs = run.finishedAt ? Date.parse(run.finishedAt) : Number.NaN;
+  const durationMs =
+    !Number.isNaN(startMs) && !Number.isNaN(endMs) ? Math.max(0, endMs - startMs) : null;
+
+  return {
+    id: run.id,
+    taskId: run.taskId,
+    kind: run.kind,
+    parentAgentId: run.parentAgentId,
+    possibilityId: run.possibilityId,
+    ...(run.possibilityDescription !== undefined
+      ? { possibilityDescription: run.possibilityDescription }
+      : {}),
+    ...(run.possibilityPath !== undefined ? { possibilityPath: run.possibilityPath } : {}),
+    ...(run.derivedFromCreator !== undefined ? { derivedFromCreator: run.derivedFromCreator } : {}),
+    round: run.round,
+    model: run.model,
+    status: run.status,
+    startedAt: run.startedAt,
+    finishedAt: run.finishedAt,
+    ...(run.error !== undefined ? { error: run.error } : {}),
+    factIds: run.factIds,
+    spawnedPossibilityIds: run.spawnedPossibilityIds,
+    claimedGoalIds: run.claimedGoalIds,
+    messageCount: run.messages.length,
+    thinkingCount,
+    toolCallCount,
+    totalTokens,
+    durationMs,
   };
 }

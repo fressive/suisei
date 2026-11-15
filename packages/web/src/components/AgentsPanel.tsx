@@ -1,0 +1,776 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  api,
+  type AgentKind,
+  type AgentMessageBlock,
+  type AgentRunDetail,
+  type AgentRunStatus,
+  type AgentRunSummary,
+  type AgentTranscriptMessage,
+} from "../api.ts";
+import type { SelectedNode } from "../state.ts";
+import { Button } from "./ui.tsx";
+
+interface AgentsPanelProps {
+  taskId: string;
+  agents: AgentRunSummary[];
+  loading: boolean;
+  selectedAgentId: string | null;
+  onSelectAgent: (agentId: string) => void;
+  onRefresh: () => void;
+  onLocateGraphNode?: (node: NonNullable<SelectedNode>) => void;
+  liveRevision?: number;
+}
+
+type TranscriptFilter = "all" | "messages" | "thinking" | "tools";
+type AgentStatusFilter = "all" | AgentRunStatus;
+
+interface AgentTreeNode {
+  agent: AgentRunSummary;
+  depth: number;
+  parent: AgentRunSummary | null;
+}
+
+const AGENT_STATUS_META: Record<AgentRunStatus, { label: string; color: string; pulse?: boolean }> =
+  {
+    running: { label: "running", color: "var(--color-ok)", pulse: true },
+    completed: { label: "completed", color: "var(--color-accent)" },
+    failed: { label: "failed", color: "var(--color-danger)" },
+    timeout: { label: "timeout", color: "var(--color-warn)" },
+  };
+
+const AGENT_KIND_META: Record<AgentKind, { label: string; color: string }> = {
+  planner: { label: "Planner", color: "#a78bfa" },
+  subagent: { label: "Subagent", color: "var(--color-accent)" },
+  judge: { label: "Judge", color: "#34d399" },
+};
+
+function formatDuration(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined) return "—";
+  if (ms < 1000) return `${ms}ms`;
+  const sec = ms / 1000;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const min = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  return `${min}m${rem}s`;
+}
+
+function formatClock(isoOrMs: string | number | null | undefined): string {
+  if (!isoOrMs) return "—";
+  const d = new Date(isoOrMs);
+  if (Number.isNaN(d.getTime())) return String(isoOrMs);
+  return d.toLocaleTimeString();
+}
+
+function formatJson(value: unknown): string {
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+function buildAgentTree(agents: AgentRunSummary[]): AgentTreeNode[] {
+  const byId = new Map(agents.map((a) => [a.id, a]));
+  const childrenMap = new Map<string, AgentRunSummary[]>();
+  const roots: AgentRunSummary[] = [];
+
+  for (const agent of agents) {
+    if (agent.parentAgentId && byId.has(agent.parentAgentId) && agent.parentAgentId !== agent.id) {
+      const list = childrenMap.get(agent.parentAgentId) ?? [];
+      list.push(agent);
+      childrenMap.set(agent.parentAgentId, list);
+    } else {
+      roots.push(agent);
+    }
+  }
+
+  const visited = new Set<string>();
+  const flattened: AgentTreeNode[] = [];
+
+  const visit = (agent: AgentRunSummary, depth: number): void => {
+    if (visited.has(agent.id)) return;
+    visited.add(agent.id);
+    const parent = agent.parentAgentId ? (byId.get(agent.parentAgentId) ?? null) : null;
+    flattened.push({ agent, depth, parent });
+    const children = childrenMap.get(agent.id) ?? [];
+    for (const child of children) {
+      visit(child, depth + 1);
+    }
+  };
+
+  for (const root of roots) {
+    visit(root, 0);
+  }
+  for (const agent of agents) {
+    if (!visited.has(agent.id)) {
+      visit(agent, 0);
+    }
+  }
+
+  return flattened;
+}
+
+export function AgentsPanel({
+  taskId,
+  agents,
+  loading,
+  selectedAgentId,
+  onSelectAgent,
+  onRefresh,
+  onLocateGraphNode,
+  liveRevision = 0,
+}: AgentsPanelProps): React.ReactElement {
+  const [statusFilter, setStatusFilter] = useState<AgentStatusFilter>("all");
+  const [transcriptFilter, setTranscriptFilter] = useState<TranscriptFilter>("all");
+  const [expandThinking, setExpandThinking] = useState(true);
+  const [expandTools, setExpandTools] = useState(true);
+  const [detail, setDetail] = useState<AgentRunDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+
+  const treeNodes = useMemo(() => buildAgentTree(agents), [agents]);
+
+  const filteredTree = useMemo(() => {
+    if (statusFilter === "all") return treeNodes;
+    return treeNodes.filter((node) => node.agent.status === statusFilter);
+  }, [statusFilter, treeNodes]);
+
+  // Auto-select the first visible or running agent when none is chosen.
+  useEffect(() => {
+    if (agents.length === 0) return;
+    if (selectedAgentId && agents.some((a) => a.id === selectedAgentId)) return;
+    const running = agents.find((a) => a.status === "running");
+    onSelectAgent((running ?? agents[0])!.id);
+  }, [agents, onSelectAgent, selectedAgentId]);
+
+  const fetchDetail = useCallback(
+    async (agentId: string, silent = false) => {
+      if (!silent) {
+        setDetailLoading(true);
+      }
+      setDetailError(null);
+      try {
+        const res = await api.taskAgent(taskId, agentId);
+        setDetail(res);
+      } catch (err) {
+        setDetailError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (!silent) {
+          setDetailLoading(false);
+        }
+      }
+    },
+    [taskId],
+  );
+
+  useEffect(() => {
+    if (!selectedAgentId) {
+      setDetail(null);
+      return;
+    }
+    void fetchDetail(selectedAgentId, false);
+  }, [fetchDetail, selectedAgentId]);
+
+  // Keep detail synchronized smoothly when SSE `agent_updated` bumps liveRevision.
+  useEffect(() => {
+    if (!selectedAgentId || liveRevision === 0) return;
+    void fetchDetail(selectedAgentId, true);
+  }, [fetchDetail, liveRevision, selectedAgentId]);
+
+  const counts = useMemo(() => {
+    let planners = 0;
+    let subagents = 0;
+    let running = 0;
+    for (const a of agents) {
+      if (a.kind === "planner") planners += 1;
+      else if (a.kind === "subagent") subagents += 1;
+      if (a.status === "running") running += 1;
+    }
+    return { planners, subagents, running };
+  }, [agents]);
+
+  const toolResultsByCallId = useMemo(() => {
+    const map = new Map<string, AgentTranscriptMessage>();
+    for (const msg of detail?.agent.messages ?? []) {
+      if (msg.role === "toolResult" && msg.toolCallId) {
+        map.set(msg.toolCallId, msg);
+      }
+    }
+    return map;
+  }, [detail?.agent.messages]);
+
+  const matchedToolResultIds = useMemo(() => {
+    const matched = new Set<string>();
+    for (const msg of detail?.agent.messages ?? []) {
+      for (const block of msg.blocks) {
+        if (block.type === "toolCall" && block.id && toolResultsByCallId.has(block.id)) {
+          matched.add(block.id);
+        }
+      }
+    }
+    return matched;
+  }, [detail?.agent.messages, toolResultsByCallId]);
+
+  const activeAgent = detail?.agent ?? null;
+
+  return (
+    <div className="flex min-h-0 flex-1 overflow-hidden rounded-lg border border-[var(--color-border)] bg-[var(--color-panel)]">
+      {/* Left column: Agent hierarchy & derivation list */}
+      <div className="flex min-h-0 w-80 shrink-0 flex-col border-r border-[var(--color-border)] bg-[var(--color-panel)]">
+        <div className="shrink-0 space-y-2 border-b border-[var(--color-border)] p-3">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-semibold text-[var(--color-text)]">Agent 派生列表</div>
+              <div className="font-mono text-[10px] text-[var(--color-muted)]">
+                Planner {counts.planners} · Subagent {counts.subagents}
+                {counts.running > 0 ? ` · 运行中 ${counts.running}` : ""}
+              </div>
+            </div>
+            <Button size="xs" variant="secondary" disabled={loading} onClick={onRefresh}>
+              {loading ? "加载…" : "↻ 刷新"}
+            </Button>
+          </div>
+
+          <div className="flex flex-wrap gap-1">
+            {(["all", "running", "completed", "failed", "timeout"] as const).map((status) => (
+              <button
+                key={status}
+                type="button"
+                onClick={() => setStatusFilter(status)}
+                className={`cursor-pointer rounded px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
+                  statusFilter === status
+                    ? "bg-[var(--color-accent)]/20 text-[var(--color-accent)]"
+                    : "text-[var(--color-muted)] hover:bg-[var(--color-panel-2)]"
+                }`}
+              >
+                {status === "all" ? `全部 (${agents.length})` : status}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-y-auto p-2">
+          {filteredTree.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-[var(--color-border)] p-4 text-center text-xs text-[var(--color-muted)]">
+              {agents.length === 0
+                ? "当前任务尚未记录 Planner / Subagent 运行记录。点击「启动探索」后，这里会实时显示 Agent 派生树与完整思考/工具日志。"
+                : "没有符合当前状态筛选条件的 Agent。"}
+            </div>
+          ) : (
+            <ul className="space-y-1">
+              {filteredTree.map(({ agent, depth, parent }) => {
+                const selected = agent.id === selectedAgentId;
+                const statusMeta = AGENT_STATUS_META[agent.status];
+                const kindMeta = AGENT_KIND_META[agent.kind];
+                const indentPx = Math.min(depth, 5) * 14;
+
+                return (
+                  <li key={agent.id} style={{ paddingLeft: `${indentPx}px` }}>
+                    <button
+                      type="button"
+                      onClick={() => onSelectAgent(agent.id)}
+                      className={`w-full cursor-pointer rounded-md border px-2.5 py-2 text-left text-xs transition-colors ${
+                        selected
+                          ? "border-[var(--color-accent)]/70 bg-[var(--color-panel-2)] text-[var(--color-text)]"
+                          : "border-transparent bg-[var(--color-bg)]/40 hover:border-[var(--color-border)] hover:bg-[var(--color-panel-2)]/60"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          {depth > 0 && (
+                            <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                              └─
+                            </span>
+                          )}
+                          <span
+                            className="shrink-0 rounded px-1 py-0.5 font-mono text-[9px] font-semibold uppercase"
+                            style={{
+                              color: kindMeta.color,
+                              backgroundColor: `color-mix(in srgb, ${kindMeta.color} 15%, transparent)`,
+                            }}
+                          >
+                            {kindMeta.label}
+                          </span>
+                          {agent.round !== null && (
+                            <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                              R{agent.round}
+                            </span>
+                          )}
+                          <span className="truncate font-mono text-[10px] text-[var(--color-text)]">
+                            {agent.id}
+                          </span>
+                        </div>
+
+                        <span
+                          className="inline-flex shrink-0 items-center gap-1 rounded px-1 py-0.5 font-mono text-[9px]"
+                          style={{
+                            color: statusMeta.color,
+                            border: `1px solid ${statusMeta.color}40`,
+                          }}
+                        >
+                          {statusMeta.pulse && (
+                            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
+                          )}
+                          {statusMeta.label}
+                        </span>
+                      </div>
+
+                      {agent.possibilityDescription && (
+                        <div className="mt-1 line-clamp-2 text-[11px] text-[var(--color-text)]/90">
+                          {agent.possibilityDescription}
+                        </div>
+                      )}
+
+                      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-[var(--color-muted)]">
+                        {parent ? (
+                          <span className="truncate text-[var(--color-accent)]/90">
+                            派生自 {parent.kind === "planner" ? "Planner" : "Agent"}{" "}
+                            {parent.id.slice(0, 10)}
+                          </span>
+                        ) : agent.derivedFromCreator ? (
+                          <span>来源 {agent.derivedFromCreator}</span>
+                        ) : null}
+                      </div>
+
+                      <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[10px] text-[var(--color-muted)]">
+                        <span>💬 {agent.messageCount}</span>
+                        <span>🧠 {agent.thinkingCount}</span>
+                        <span>🔧 {agent.toolCallCount}</span>
+                        {agent.factIds.length > 0 && (
+                          <span className="text-[var(--color-ok)]">
+                            Fact +{agent.factIds.length}
+                          </span>
+                        )}
+                        {agent.spawnedPossibilityIds.length > 0 && (
+                          <span className="text-[var(--color-warn)]">
+                            方向 +{agent.spawnedPossibilityIds.length}
+                          </span>
+                        )}
+                        <span className="ml-auto">{formatDuration(agent.durationMs)}</span>
+                      </div>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      </div>
+
+      {/* Right column: Detailed lineage & transcript viewer */}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--color-bg)]/40">
+        {!selectedAgentId ? (
+          <div className="flex flex-1 items-center justify-center p-6 text-xs text-[var(--color-muted)]">
+            从左侧选择任意 Planner 或 Subagent 查看派生关系与详细执行日志。
+          </div>
+        ) : detailLoading && !activeAgent ? (
+          <div className="flex flex-1 items-center justify-center p-6 text-xs text-[var(--color-muted)]">
+            正在加载 Agent 执行记录…
+          </div>
+        ) : detailError && !activeAgent ? (
+          <div className="m-4 rounded border border-[var(--color-danger)]/50 bg-[var(--color-danger)]/10 p-3 text-xs text-[var(--color-danger)]">
+            加载失败: {detailError}
+          </div>
+        ) : activeAgent ? (
+          <>
+            {/* Agent detail header & lineage card */}
+            <div className="shrink-0 space-y-2.5 border-b border-[var(--color-border)] bg-[var(--color-panel)]/70 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <span
+                    className="rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase"
+                    style={{
+                      color: AGENT_KIND_META[activeAgent.kind].color,
+                      backgroundColor: `color-mix(in srgb, ${AGENT_KIND_META[activeAgent.kind].color} 15%, transparent)`,
+                    }}
+                  >
+                    {AGENT_KIND_META[activeAgent.kind].label}
+                  </span>
+                  <span className="font-mono text-xs font-semibold text-[var(--color-text)]">
+                    {activeAgent.id}
+                  </span>
+                  <span
+                    className="rounded px-1.5 py-0.5 font-mono text-[10px]"
+                    style={{
+                      color: AGENT_STATUS_META[activeAgent.status].color,
+                      border: `1px solid ${AGENT_STATUS_META[activeAgent.status].color}40`,
+                    }}
+                  >
+                    {AGENT_STATUS_META[activeAgent.status].label}
+                  </span>
+                  {activeAgent.model && (
+                    <span className="rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-muted)]">
+                      {activeAgent.model}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-[var(--color-muted)]">
+                  <span>开始 {formatClock(activeAgent.startedAt)}</span>
+                  {activeAgent.finishedAt && (
+                    <span>结束 {formatClock(activeAgent.finishedAt)}</span>
+                  )}
+                  <span>消息 {activeAgent.messages.length}</span>
+                </div>
+              </div>
+
+              {activeAgent.error && (
+                <div className="rounded border border-[var(--color-danger)]/50 bg-[var(--color-danger)]/10 px-2.5 py-1.5 font-mono text-[11px] text-[var(--color-danger)]">
+                  错误: {activeAgent.error}
+                </div>
+              )}
+
+              {/* Lineage links: Parent, Possibility, Produced Facts, Child Agents */}
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                {detail?.parentAgent && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectAgent(detail.parentAgent!.id)}
+                    className="cursor-pointer rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-2 py-0.5 font-mono text-[10px] text-[var(--color-accent)] hover:border-[var(--color-accent)]"
+                  >
+                    ↑ 派生自 {detail.parentAgent.kind}:{detail.parentAgent.id.slice(0, 12)}
+                  </button>
+                )}
+
+                {detail?.possibility && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onLocateGraphNode?.({ kind: "possibility", id: detail.possibility!.id })
+                    }
+                    className="cursor-pointer rounded border border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 px-2 py-0.5 text-[10px] text-[var(--color-warn)] hover:bg-[var(--color-warn)]/20"
+                    title="在探索图谱中定位此方向"
+                  >
+                    方向 [{detail.possibility.path}]: {detail.possibility.description}
+                  </button>
+                )}
+
+                {detail?.producedFacts.map((fact) => (
+                  <button
+                    key={fact.id}
+                    type="button"
+                    onClick={() => onLocateGraphNode?.({ kind: "fact", id: fact.id })}
+                    className="cursor-pointer rounded border border-[var(--color-ok)]/40 bg-[var(--color-ok)]/10 px-2 py-0.5 font-mono text-[10px] text-[var(--color-ok)] hover:bg-[var(--color-ok)]/20"
+                    title={fact.content}
+                  >
+                    +Fact [{fact.path}]
+                  </button>
+                ))}
+
+                {detail?.childAgents.map((child) => (
+                  <button
+                    key={child.id}
+                    type="button"
+                    onClick={() => onSelectAgent(child.id)}
+                    className="cursor-pointer rounded border border-[var(--color-accent)]/40 bg-[var(--color-accent)]/10 px-2 py-0.5 font-mono text-[10px] text-[var(--color-accent)] hover:bg-[var(--color-accent)]/20"
+                  >
+                    ↓ 派生子 Agent {child.id.slice(0, 12)}
+                  </button>
+                ))}
+              </div>
+
+              {/* Transcript filter bar */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--color-border)]/60 pt-2">
+                <div className="flex flex-wrap items-center gap-1">
+                  {(
+                    [
+                      { id: "all", label: "全部记录" },
+                      { id: "messages", label: "仅对话" },
+                      { id: "thinking", label: "仅思考" },
+                      { id: "tools", label: "仅工具调用" },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setTranscriptFilter(item.id)}
+                      className={`cursor-pointer rounded px-2 py-0.5 text-[11px] transition-colors ${
+                        transcriptFilter === item.id
+                          ? "bg-[var(--color-accent)]/20 font-medium text-[var(--color-accent)]"
+                          : "text-[var(--color-muted)] hover:bg-[var(--color-panel-2)]"
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <Button size="xs" variant="ghost" onClick={() => setExpandThinking((v) => !v)}>
+                    {expandThinking ? "折叠思考" : "展开思考"}
+                  </Button>
+                  <Button size="xs" variant="ghost" onClick={() => setExpandTools((v) => !v)}>
+                    {expandTools ? "折叠工具详情" : "展开工具详情"}
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() => void fetchDetail(activeAgent.id, false)}
+                  >
+                    ↻ 刷新详情
+                  </Button>
+                </div>
+              </div>
+            </div>
+
+            {/* Transcript stream */}
+            <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-3">
+              {activeAgent.messages.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-[var(--color-border)] p-6 text-center text-xs text-[var(--color-muted)]">
+                  {activeAgent.status === "running"
+                    ? "Agent 正在启动或等待首轮响应，消息与工具调用将自动刷新…"
+                    : "暂无记录到的对话历史。"}
+                </div>
+              ) : (
+                activeAgent.messages.map((msg, idx) => {
+                  // Hide already-paired toolResult messages in "all"/"tools" because they render
+                  // inline right inside their parent toolCall card for clarity.
+                  if (
+                    msg.role === "toolResult" &&
+                    msg.toolCallId &&
+                    matchedToolResultIds.has(msg.toolCallId) &&
+                    transcriptFilter !== "all"
+                  ) {
+                    return null;
+                  }
+
+                  const visibleBlocks = filterMessageBlocks(
+                    msg,
+                    transcriptFilter,
+                    matchedToolResultIds,
+                  );
+                  if (visibleBlocks === null) return null;
+
+                  return (
+                    <MessageCard
+                      key={`${msg.timestamp}-${idx}`}
+                      message={msg}
+                      blocks={visibleBlocks}
+                      toolResultsByCallId={toolResultsByCallId}
+                      expandThinking={expandThinking || transcriptFilter === "thinking"}
+                      expandTools={expandTools || transcriptFilter === "tools"}
+                    />
+                  );
+                })
+              )}
+            </div>
+          </>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function filterMessageBlocks(
+  msg: AgentTranscriptMessage,
+  filter: TranscriptFilter,
+  matchedToolResultIds: Set<string>,
+): AgentMessageBlock[] | null {
+  if (filter === "all") {
+    if (msg.role === "toolResult" && msg.toolCallId && matchedToolResultIds.has(msg.toolCallId)) {
+      return null;
+    }
+    return msg.blocks;
+  }
+  if (filter === "messages") {
+    if (msg.role === "toolResult") return null;
+    const textBlocks = msg.blocks.filter((b) => b.type === "text" || b.type === "image");
+    return textBlocks.length > 0 ? textBlocks : null;
+  }
+  if (filter === "thinking") {
+    if (msg.role !== "assistant") return null;
+    const thinkingBlocks = msg.blocks.filter((b) => b.type === "thinking");
+    return thinkingBlocks.length > 0 ? thinkingBlocks : null;
+  }
+  // filter === "tools"
+  if (msg.role === "toolResult") {
+    return msg.toolCallId && matchedToolResultIds.has(msg.toolCallId) ? null : msg.blocks;
+  }
+  const toolBlocks = msg.blocks.filter((b) => b.type === "toolCall");
+  return toolBlocks.length > 0 ? toolBlocks : null;
+}
+
+function MessageCard({
+  message,
+  blocks,
+  toolResultsByCallId,
+  expandThinking,
+  expandTools,
+}: {
+  message: AgentTranscriptMessage;
+  blocks: AgentMessageBlock[];
+  toolResultsByCallId: Map<string, AgentTranscriptMessage>;
+  expandThinking: boolean;
+  expandTools: boolean;
+}): React.ReactElement {
+  const roleLabel =
+    message.role === "user"
+      ? "USER PROMPT"
+      : message.role === "assistant"
+        ? "ASSISTANT"
+        : message.role === "toolResult"
+          ? `TOOL RESULT · ${message.toolName ?? ""}`
+          : "SYSTEM";
+
+  const roleColor =
+    message.role === "user"
+      ? "var(--color-accent)"
+      : message.role === "assistant"
+        ? "var(--color-ok)"
+        : message.role === "toolResult"
+          ? "var(--color-warn)"
+          : "var(--color-muted)";
+
+  return (
+    <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-panel)] p-3 text-xs">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-border)]/50 pb-1.5 font-mono text-[10px]">
+        <div className="flex items-center gap-2">
+          <span className="font-semibold" style={{ color: roleColor }}>
+            {roleLabel}
+          </span>
+          {message.model && <span className="text-[var(--color-muted)]">{message.model}</span>}
+          {message.stopReason && (
+            <span className="rounded bg-[var(--color-bg)] px-1 py-0.5 text-[9px] text-[var(--color-muted)]">
+              stop: {message.stopReason}
+            </span>
+          )}
+          {message.isError && (
+            <span className="rounded bg-[var(--color-danger)]/20 px-1 py-0.5 text-[9px] text-[var(--color-danger)]">
+              error
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 text-[var(--color-muted)]">
+          {message.usage && (
+            <span>
+              tokens {message.usage.totalTokens} (in {message.usage.input} / out{" "}
+              {message.usage.output})
+            </span>
+          )}
+          {message.durationMs !== undefined && <span>{formatDuration(message.durationMs)}</span>}
+          <span>{formatClock(message.timestamp)}</span>
+        </div>
+      </div>
+
+      {message.errorMessage && (
+        <div className="mb-2 rounded border border-[var(--color-danger)]/40 bg-[var(--color-danger)]/10 p-2 font-mono text-[11px] text-[var(--color-danger)]">
+          {message.errorMessage}
+        </div>
+      )}
+
+      <div className="space-y-2">
+        {blocks.map((block, index) => {
+          if (block.type === "thinking") {
+            return (
+              <details
+                key={index}
+                open={expandThinking}
+                className="rounded border border-purple-500/30 bg-purple-950/20 px-2.5 py-2"
+              >
+                <summary className="cursor-pointer select-none font-mono text-[10px] font-semibold text-purple-300">
+                  🧠 THINKING {block.redacted ? "(redacted)" : `(${block.thinking.length} chars)`}
+                </summary>
+                <pre className="mt-2 whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-purple-100/90">
+                  {block.thinking || "(empty)"}
+                </pre>
+              </details>
+            );
+          }
+
+          if (block.type === "toolCall") {
+            const pairedResult = block.id ? toolResultsByCallId.get(block.id) : undefined;
+            return (
+              <details
+                key={index}
+                open={expandTools}
+                className="rounded border border-amber-500/35 bg-amber-950/15 px-2.5 py-2"
+              >
+                <summary className="flex cursor-pointer select-none flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-amber-200">
+                  <span>
+                    🔧 TOOL CALL: <strong className="text-amber-300">{block.name}</strong>
+                    {block.id && (
+                      <span className="ml-1.5 text-[var(--color-muted)]">({block.id})</span>
+                    )}
+                  </span>
+                  {pairedResult && (
+                    <span
+                      className={
+                        pairedResult.isError
+                          ? "text-[var(--color-danger)]"
+                          : "text-[var(--color-ok)]"
+                      }
+                    >
+                      {pairedResult.isError ? "✖ Error" : "✓ Result"}
+                      {pairedResult.durationMs !== undefined
+                        ? ` · ${formatDuration(pairedResult.durationMs)}`
+                        : ""}
+                    </span>
+                  )}
+                </summary>
+
+                <div className="mt-2 space-y-2">
+                  <div>
+                    <div className="mb-1 font-mono text-[9px] uppercase text-[var(--color-muted)]">
+                      Arguments
+                    </div>
+                    <pre className="max-h-60 overflow-auto rounded bg-[var(--color-bg)] p-2 font-mono text-[11px] text-[var(--color-text)]">
+                      {formatJson(block.arguments)}
+                    </pre>
+                  </div>
+
+                  {pairedResult && (
+                    <div>
+                      <div className="mb-1 font-mono text-[9px] uppercase text-[var(--color-muted)]">
+                        Result ({pairedResult.toolName ?? block.name})
+                      </div>
+                      <pre
+                        className={`max-h-72 overflow-auto rounded bg-[var(--color-bg)] p-2 font-mono text-[11px] whitespace-pre-wrap break-words ${
+                          pairedResult.isError
+                            ? "text-[var(--color-danger)]"
+                            : "text-[var(--color-text)]"
+                        }`}
+                      >
+                        {renderToolResultText(pairedResult)}
+                      </pre>
+                    </div>
+                  )}
+                </div>
+              </details>
+            );
+          }
+
+          if (block.type === "image") {
+            return (
+              <div
+                key={index}
+                className="rounded border border-[var(--color-border)] bg-[var(--color-bg)] p-2 font-mono text-[10px] text-[var(--color-muted)]"
+              >
+                [Image: {block.mimeType}]
+              </div>
+            );
+          }
+
+          return (
+            <pre
+              key={index}
+              className="whitespace-pre-wrap break-words rounded bg-[var(--color-bg)]/60 p-2.5 font-mono text-[11px] leading-relaxed text-[var(--color-text)]"
+            >
+              {block.text}
+            </pre>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function renderToolResultText(result: AgentTranscriptMessage): string {
+  const parts = result.blocks.map((block) => {
+    if (block.type === "text") return block.text;
+    if (block.type === "image") return `[Image: ${block.mimeType}]`;
+    return formatJson(block);
+  });
+  return parts.join("\n") || "(no output)";
+}

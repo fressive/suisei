@@ -1,4 +1,5 @@
 import type {
+  AgentRunRecord,
   Asset,
   AssetKind,
   AssetState,
@@ -10,9 +11,11 @@ import type {
   PossibilityWithSources,
   Project,
   ProjectSettings,
+  QueueEntryStatus,
   Ref,
   ReflogEntry,
   Task,
+  TaskMeta,
   TaskStatus,
 } from "../types.ts";
 
@@ -45,6 +48,7 @@ export interface TaskRepository {
   listByProject(projectId: string): Task[];
   list(): Task[];
   updateStatus(id: string, status: TaskStatus): void;
+  updateMeta(id: string, meta: TaskMeta): void;
   delete(id: string): boolean;
 }
 
@@ -169,6 +173,45 @@ export interface SettingsRepository {
 }
 
 // ---------------------------------------------------------------------------
+// Agent execution runs & transcripts
+// ---------------------------------------------------------------------------
+
+export interface AgentRunRepository {
+  create(run: AgentRunRecord): void;
+  update(
+    id: string,
+    patch: Partial<Omit<AgentRunRecord, "id" | "taskId" | "kind" | "startedAt">>,
+  ): void;
+  get(id: string): AgentRunRecord | undefined;
+  listByTask(taskId: string): AgentRunRecord[];
+  listAll(): AgentRunRecord[];
+}
+
+export interface StoredQueueEntry {
+  taskId: string;
+  projectId: string;
+  position: number;
+  status: QueueEntryStatus;
+  addedAt: string;
+  dispatchedAt: string | null;
+}
+
+export interface SchedulerQueueRepository {
+  list(): StoredQueueEntry[];
+  listByProject(projectId: string): StoredQueueEntry[];
+  get(taskId: string): StoredQueueEntry | undefined;
+  enqueue(
+    items: Array<{ taskId: string; projectId: string; addedAt: string }>,
+    options?: { front?: boolean },
+  ): StoredQueueEntry[];
+  remove(taskIds: string[]): number;
+  clear(projectId?: string): number;
+  reorder(orderedTaskIds: string[], projectId?: string): StoredQueueEntry[];
+  markDispatched(taskId: string, dispatchedAt: string): void;
+  markQueued(taskId: string): void;
+}
+
+// ---------------------------------------------------------------------------
 // Aggregated repository set
 // ---------------------------------------------------------------------------
 
@@ -183,6 +226,8 @@ export interface Repositories {
   refs: RefRepository;
   seen: SeenFactRepository;
   settings: SettingsRepository;
+  agentRuns: AgentRunRepository;
+  schedulerQueue: SchedulerQueueRepository;
 }
 
 /** Options accepted when creating a Goal. */

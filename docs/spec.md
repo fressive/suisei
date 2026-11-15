@@ -319,6 +319,14 @@ provider 维度的限制很重要：多个 Subagent 打同一个 provider 的同
 解析需要鲁棒：LLM 常在 JSON 前后输出解释文字。参考 Cairn 的做法（`output_parser.py`）：先整体解析 → 再试
 `json` 围栏块 → 最后逐个 `{` 位置用 `raw_decode` 扫描。
 
+**落图顺序**：Fact 必须先写入，再校验 Possibility。Subagent 汇报的新方向往往引用它**本轮刚产出**的
+Fact；若先校验，这些引用无法解析，整条方向会被丢弃 —— agent 的推理链就此从图上消失。
+Fact 的 id 是 `sha256(task_id + "\0" + content)` 的纯函数，agent 拿到 `task_id` 即可自行推算出
+新事实的 id，从而用自己刚发现的事实作为新方向的依据。
+
+事实引用支持三种形式：完整 id、id 前缀（prompt 中显示的就是前 8 位）、以及事实内容的一个片段
+（最后兜底，仅在恰好匹配一条时采用）。无法解析的引用必须记为 rejected 并给出原因，不得静默丢弃。
+
 **(b) 进度文件（旁路）。** 实时追加的过程记录，格式见
 `intent.md`。**它不是 Fact 来源**，只用于恢复现场和 supervisor 判断停滞。
 

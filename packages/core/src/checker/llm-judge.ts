@@ -1,3 +1,4 @@
+import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createSubagentSession, runPrompt } from "../agent/pi-runtime.ts";
 import { extractJsonObject } from "../agent/parse-submission.ts";
 import type { Task, ThinkingLevel } from "../types.ts";
@@ -29,6 +30,8 @@ export interface LlmJudgeOptions {
   model?: string;
   /** Dynamic model resolver (e.g. live settings + project overrides). */
   resolveModel?: (task: Task) => string | undefined;
+  /** Shared Pi ModelRuntime resolver for custom providers and credentials. */
+  getModelRuntime?: () => Promise<ModelRuntime>;
   thinkingLevel?: ThinkingLevel;
   resolveThinkingLevel?: () => ThinkingLevel | undefined;
   /** Maximum Facts handed to the judge. */
@@ -49,6 +52,7 @@ export class LlmJudgeChecker implements GoalChecker {
   private readonly criteria: string;
   private readonly model?: string;
   private readonly resolveModel: ((task: Task) => string | undefined) | undefined;
+  private readonly getModelRuntime: (() => Promise<ModelRuntime>) | undefined;
   private readonly thinkingLevel?: ThinkingLevel;
   private readonly resolveThinkingLevel: (() => ThinkingLevel | undefined) | undefined;
   private readonly maxFacts: number;
@@ -60,6 +64,7 @@ export class LlmJudgeChecker implements GoalChecker {
     this.criteria = options.criteria ?? "";
     this.model = options.model;
     this.resolveModel = options.resolveModel;
+    this.getModelRuntime = options.getModelRuntime;
     this.thinkingLevel = options.thinkingLevel;
     this.resolveThinkingLevel = options.resolveThinkingLevel;
     this.maxFacts = options.maxFacts ?? 60;
@@ -87,10 +92,12 @@ export class LlmJudgeChecker implements GoalChecker {
     const prompt = buildJudgePrompt(ctx, criteria, this.maxFacts);
     const model = this.model || this.resolveModel?.(ctx.task);
     const thinkingLevel = this.thinkingLevel || this.resolveThinkingLevel?.();
+    const modelRuntime = this.getModelRuntime ? await this.getModelRuntime() : undefined;
 
     const handle = await createSubagentSession({
       cwd: this.cwdFor(ctx.goal.taskId),
       ...(model ? { model } : {}),
+      ...(modelRuntime ? { modelRuntime } : {}),
       ...(thinkingLevel ? { thinkingLevel } : {}),
       // The judge reads; it does not run commands.
       tools: ["read"],

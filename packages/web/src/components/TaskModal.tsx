@@ -7,6 +7,7 @@ import {
   type Project,
   type SettingsResponse,
   type Task,
+  type TaskStatus,
 } from "../api.ts";
 import { Button, Field, Modal, Select, TextArea, TextInput } from "./ui.tsx";
 
@@ -55,6 +56,10 @@ export function TaskModal({
   const [projectId, setProjectId] = useState("");
   const [title, setTitle] = useState("");
   const [origin, setOrigin] = useState("");
+  const [initialStatus, setInitialStatus] = useState<TaskStatus>("pending");
+  const [requiresContainerMode, setRequiresContainerMode] = useState<"auto" | "true" | "false">(
+    "auto",
+  );
   const [goals, setGoals] = useState<GoalDraft[]>([]);
   const [assets, setAssets] = useState<AssetDraft[]>([]);
   const [creating, setCreating] = useState(false);
@@ -70,6 +75,8 @@ export function TaskModal({
     setProjectId(initialProjectId);
     setTitle("");
     setOrigin("");
+    setInitialStatus("pending");
+    setRequiresContainerMode("auto");
     setGoals([emptyGoalFromProject(project)]);
     setAssets([]);
     setError(null);
@@ -137,6 +144,10 @@ export function TaskModal({
         projectId,
         title: trimmedTitle,
         origin: origin.trim() || trimmedTitle,
+        status: initialStatus,
+        ...(requiresContainerMode !== "auto"
+          ? { meta: { requiresContainer: requiresContainerMode === "true" } }
+          : {}),
         goals: validGoals.map((g) => ({
           description: g.description.trim(),
           checkerKind: g.checkerKind,
@@ -199,7 +210,7 @@ export function TaskModal({
             </div>
           )}
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-3 gap-3">
             <Field label="所属项目" required>
               <Select value={projectId} onChange={(e) => handleProjectChange(e.target.value)}>
                 {projects.map((project) => (
@@ -218,7 +229,34 @@ export function TaskModal({
                 autoFocus
               />
             </Field>
+
+            <Field label="初始状态">
+              <Select
+                value={initialStatus}
+                onChange={(e) => setInitialStatus(e.target.value as TaskStatus)}
+              >
+                <option value="pending">pending (待运行)</option>
+                <option value="active">active (就绪)</option>
+                <option value="stopped">stopped (暂不运行)</option>
+              </Select>
+            </Field>
           </div>
+
+          <Field
+            label="自动调度环境分类"
+            hint="用于自动调度并发名额计算（含远程环境任务受平台最大容器数限制）"
+          >
+            <Select
+              value={requiresContainerMode}
+              onChange={(e) =>
+                setRequiresContainerMode(e.target.value as "auto" | "true" | "false")
+              }
+            >
+              <option value="auto">自动识别（依据关联资产 / 平台容器插件）</option>
+              <option value="true">含远程环境 / 需要容器</option>
+              <option value="false">不含远程环境（本地静态分析）</option>
+            </Select>
+          </Field>
 
           <Field
             label="任务起点 (Origin)"

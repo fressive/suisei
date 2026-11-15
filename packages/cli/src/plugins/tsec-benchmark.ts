@@ -5,6 +5,9 @@ import {
   type GoalChecker,
   type InputPlugin,
   type OutputPlugin,
+  type PlatformContainerPlugin,
+  type PlatformContainerStatus,
+  type PlatformProvider,
   type PluginRegistry,
   type SubmitResult,
   type Task,
@@ -97,7 +100,7 @@ export class TsecApiError extends Error {
   }
 }
 
-export class TsecBenchmarkPlugin implements InputPlugin, OutputPlugin {
+export class TsecBenchmarkPlugin implements InputPlugin, OutputPlugin, PlatformContainerPlugin {
   readonly name = "tsec-benchmark";
   private readonly baseUrl: string;
   private readonly token: string;
@@ -308,6 +311,35 @@ export class TsecBenchmarkPlugin implements InputPlugin, OutputPlugin {
     return this.request<TsecChallenge[]>("/openapi/v1/challenges");
   }
 
+  async startContainer(externalId: string): Promise<{ addresses: string[]; status?: string }> {
+    const addresses = await this.start(externalId);
+    return {
+      addresses,
+      status: addresses.length > 0 ? "available" : "pending",
+    };
+  }
+
+  async closeContainer(externalId: string): Promise<{ closed: boolean }> {
+    const closed = await this.close(externalId);
+    return { closed };
+  }
+
+  async getHint(externalId: string): Promise<string | null> {
+    return this.hint(externalId);
+  }
+
+  async getChallengeStatus(externalId: string): Promise<PlatformContainerStatus> {
+    const challenge = await this.getChallenge(externalId);
+    return {
+      externalId: challenge.unique_code,
+      containerStatus: challenge.container_status,
+      addresses: challenge.container_addr,
+      flagCount: challenge.flag_count,
+      correctFlagCount: challenge.correct_flag_count,
+      isCompleted: challenge.is_completed,
+    };
+  }
+
   // -------------------------------------------------------------------------
   // Checker
   // -------------------------------------------------------------------------
@@ -373,6 +405,12 @@ export class TsecBenchmarkPlugin implements InputPlugin, OutputPlugin {
         },
       ],
       assets: this.toAssets(challenge),
+      meta: {
+        requiresContainer: true,
+        difficulty: challenge.difficulty,
+        level: challenge.level,
+        score: challenge.total_score,
+      },
     };
   }
 
@@ -499,3 +537,18 @@ export function registerTsecBenchmark(
   registry.checkers.set("tsec-submit", plugin.asChecker());
   return plugin;
 }
+
+export const tsecBenchmarkProvider: PlatformProvider = {
+  kind: "tsec-benchmark",
+  label: "TSec Benchmark",
+  description: "支持题目同步、靶场容器启停、获取提示及多 Flag 自动提交校验。",
+  checkerName: "tsec-submit",
+  supportsContainer: true,
+  supportsHint: true,
+  supportsTeamId: false,
+  createPlugin: (config) =>
+    new TsecBenchmarkPlugin({
+      baseUrl: config.baseUrl,
+      token: config.token,
+    }),
+};

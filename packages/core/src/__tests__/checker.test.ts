@@ -58,6 +58,7 @@ describe("checker service", () => {
 
     expect(outcome.passed).toBe(true);
     expect(graph.getGoal(goal.id)?.satisfied).toBe(true);
+    expect(graph.getTask(task.id)?.status).toBe("finished");
     // The judgment reason is recorded as a Fact.
     const facts = graph.listFacts(task.id);
     const judgment = facts.find((f) => f.path === `validation/${goal.id}`);
@@ -231,6 +232,57 @@ describe("checker service", () => {
     expect(outcome.sealingPossibilityId).toBeTruthy();
     expect(outcome.sealingPossibilityId).not.toBe(possibility.id);
     expect(graph.getPossibility(outcome.sealingPossibilityId!)?.toGoalId).toBe(goal.id);
+  });
+
+  it("transitions to finished when all non-manual goals pass checker and reverts if a goal is added", async () => {
+    const project = graph.createProject("P");
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "Multi-goal",
+      origin: "origin",
+      goals: [
+        { description: "g1", checkerKind: "programmatic", checkerName: "ctf-submit" },
+        { description: "g2", checkerKind: "llm", criteria: "evidence exists" },
+      ],
+    });
+    const [g1, g2] = graph.listGoals(task.id);
+    registry.register({
+      name: "ctf-submit",
+      async verify() {
+        return { passed: true, reason: "flag ok" };
+      },
+    });
+
+    await checker.check({ taskId: task.id, goalId: g1!.id, result: "flag{1}" });
+    expect(graph.getTask(task.id)?.status).toBe("active");
+
+    await checker.commitVerdict({
+      taskId: task.id,
+      goalId: g2!.id,
+      passed: true,
+      reason: "llm judge approved",
+      checkedBy: "llm-judge",
+    });
+    expect(graph.getTask(task.id)?.status).toBe("finished");
+
+    // Adding a new open Goal must reopen the task to active.
+    graph.addGoal({ taskId: task.id, description: "g3", checkerKind: "manual" });
+    expect(graph.getTask(task.id)?.status).toBe("active");
+  });
+
+  it("keeps status completed (not finished) for operator manual verdict", async () => {
+    const task = setupTask("manual");
+    const goal = graph.listGoals(task.id)[0]!;
+
+    await checker.commitVerdict({
+      taskId: task.id,
+      goalId: goal.id,
+      passed: true,
+      reason: "operator approved manually",
+      checkedBy: "operator",
+    });
+    expect(graph.getGoal(goal.id)?.satisfied).toBe(true);
+    expect(graph.getTask(task.id)?.status).toBe("completed");
   });
 });
 

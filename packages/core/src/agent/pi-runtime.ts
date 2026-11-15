@@ -1,7 +1,10 @@
 import {
   createAgentSession,
+  ModelRuntime,
+  resolveCliModel,
   SessionManager,
   type AgentSession,
+  type CreateAgentSessionOptions,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 
@@ -20,8 +23,12 @@ import {
 export interface PiSessionOptions {
   /** Working directory — the Task workspace. */
   cwd: string;
-  /** Override the model. */
+  /** Override the model (e.g. `"openai/gpt-5"` or bare `"gpt-5"`). */
   model?: string;
+  /** Pre-resolved Pi Model object (takes precedence over `model` string). */
+  resolvedModel?: CreateAgentSessionOptions["model"];
+  /** Shared Pi ModelRuntime (with persisted custom providers & API keys). */
+  modelRuntime?: ModelRuntime;
   /** Override the thinking level. */
   thinkingLevel?: "off" | "low" | "medium" | "high";
   /** Extra system prompt appended to Pi's default. */
@@ -53,12 +60,35 @@ export async function createSubagentSession(
   options: PiSessionOptions,
 ): Promise<AgentSessionHandle> {
   const sessionManager = options.persist ? undefined : SessionManager.inMemory();
+  const needsCustomResolution = Boolean(!options.resolvedModel && options.model);
+  const modelRuntime =
+    options.modelRuntime ??
+    (needsCustomResolution ? await ModelRuntime.create({ allowModelNetwork: false }) : undefined);
+
+  let resolvedModel = options.resolvedModel;
+  let resolvedThinking: string | undefined = options.thinkingLevel;
+
+  if (!resolvedModel && options.model && modelRuntime) {
+    const resolved = resolveCliModel({
+      cliModel: options.model,
+      ...(options.thinkingLevel ? { cliThinking: options.thinkingLevel } : {}),
+      modelRuntime,
+    });
+    if (resolved.error || !resolved.model) {
+      throw new Error(resolved.error ?? `无法解析模型 "${options.model}"`);
+    }
+    resolvedModel = resolved.model;
+    if (!resolvedThinking && resolved.thinkingLevel) {
+      resolvedThinking = resolved.thinkingLevel;
+    }
+  }
 
   const { session } = await createAgentSession({
     cwd: options.cwd,
+    ...(modelRuntime ? { modelRuntime } : {}),
     ...(sessionManager ? { sessionManager } : {}),
-    ...(options.model ? { model: options.model as never } : {}),
-    ...(options.thinkingLevel ? { thinkingLevel: options.thinkingLevel as never } : {}),
+    ...(resolvedModel ? { model: resolvedModel } : {}),
+    ...(resolvedThinking ? { thinkingLevel: resolvedThinking as never } : {}),
     ...(options.tools ? { tools: options.tools } : {}),
     ...(options.customTools ? { customTools: options.customTools } : {}),
   });

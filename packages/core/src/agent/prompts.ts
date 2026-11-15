@@ -11,6 +11,15 @@ import type { AssembledContext } from "../context/context.ts";
 
 export interface PromptInput {
   possibility: Possibility;
+  /**
+   * The Task's id.
+   *
+   * The agent needs it to derive the id of the facts it is about to report —
+   * a fact id is `sha256(task_id + "\0" + content)`, so with the task id it
+   * can compute the id before the fact is written and cite its own new
+   * findings as the source of a new direction.
+   */
+  taskId: string;
   context: AssembledContext;
   goals: Goal[];
   assets: Array<{ id: string; name: string; kind: string; state: string }>;
@@ -137,8 +146,21 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
       "- 只有能被独立复核的结论才作为 Fact 汇报。过程中的观察、未验证的猜测一律不汇报。",
       "- 每条 Fact 必须是客观陈述，不是建议或计划。",
       "- `path` 是分类标签 (如 `recon/host-a`、`cred/db`、`lateral`)，显式指定，不要从因果推导。",
-      "- Possibility 是待验证的假设，`from` 引用已有事实 id。",
-      "- 你的最终回复必须是下面格式的 JSON，且**只包含 JSON**：",
+      "- Possibility 是待验证的假设，`from` 引用支撑它的事实 id。",
+      "",
+      "### 如何引用事实 id",
+      "",
+      '事实 id 是 `sha256(task_id + "\\0" + content)` 的十六进制值，`task_id` 见下。',
+      "你可以自己算出**本次汇报里新事实**的 id —— 这样就能用自己刚发现的事实作为新方向的依据，",
+      "而不必退回到只引用旧事实。",
+      "",
+      `task_id: \`${input.taskId}\``,
+      "",
+      "也可以直接引用上下文中已给出的事实 id（显示的是前 8 位，够用了）。",
+      "",
+      "### 最终回复格式",
+      "",
+      "你的最终回复必须是下面格式的 JSON，且**只包含 JSON**：",
       "",
       "```json",
       "{",

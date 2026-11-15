@@ -1,10 +1,17 @@
 import { now } from "./ids.ts";
 import { DEFAULT_CONCURRENCY } from "./orchestrator/concurrency.ts";
 import type { SettingsRepository } from "./repositories/interfaces.ts";
-import type { RuntimeSettings, ThinkingLevel } from "./types.ts";
+import type { RuntimeSettings, SchedulePolicy, ThinkingLevel } from "./types.ts";
 
 const SETTINGS_PREFIX = "runtime.";
 const VALID_THINKING_LEVELS = new Set<string>(["", "off", "low", "medium", "high"]);
+const VALID_SCHEDULE_POLICIES = new Set<string>([
+  "fifo",
+  "solves_desc",
+  "solves_asc",
+  "difficulty_asc",
+  "difficulty_desc",
+]);
 
 export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   agentModel: "",
@@ -18,6 +25,12 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   timeoutMs: 15 * 60 * 1000,
   maxRounds: 10,
   maxDispatchPerRound: 3,
+  autoScheduleEnabled: true,
+  schedulePolicy: "fifo",
+  platformMaxContainers: 5,
+  maxConcurrentTasks: 4,
+  maxConcurrentRemoteTasks: 2,
+  maxConcurrentLocalTasks: 2,
 };
 
 function keyFor(field: keyof RuntimeSettings): string {
@@ -29,6 +42,39 @@ function readPositiveInt(raw: string | undefined, fallback: number, min = 1): nu
   const parsed = Number(raw);
   if (!Number.isFinite(parsed) || parsed < min) return fallback;
   return Math.floor(parsed);
+}
+
+function readBoolean(raw: string | undefined, fallback: boolean): boolean {
+  if (raw === undefined) return fallback;
+  if (raw === "true" || raw === "1") return true;
+  if (raw === "false" || raw === "0") return false;
+  return fallback;
+}
+
+/**
+ * Validate cross-field scheduler concurrency constraints before persisting.
+ */
+export function validateSchedulerSettings(settings: {
+  platformMaxContainers: number;
+  maxConcurrentTasks: number;
+  maxConcurrentRemoteTasks: number;
+  maxConcurrentLocalTasks: number;
+}): void {
+  if (settings.maxConcurrentRemoteTasks > settings.platformMaxContainers) {
+    throw new Error(
+      `含远程环境任务并发上限 (${settings.maxConcurrentRemoteTasks}) 不能超过平台最大容器数 (${settings.platformMaxContainers})`,
+    );
+  }
+  if (settings.maxConcurrentRemoteTasks > settings.maxConcurrentTasks) {
+    throw new Error(
+      `含远程环境任务并发上限 (${settings.maxConcurrentRemoteTasks}) 不能超过总并发上限 (${settings.maxConcurrentTasks})`,
+    );
+  }
+  if (settings.maxConcurrentLocalTasks > settings.maxConcurrentTasks) {
+    throw new Error(
+      `不含远程环境任务并发上限 (${settings.maxConcurrentLocalTasks}) 不能超过总并发上限 (${settings.maxConcurrentTasks})`,
+    );
+  }
 }
 
 /**
@@ -54,6 +100,12 @@ export function loadRuntimeSettings(
   const thinkingLevel = VALID_THINKING_LEVELS.has(thinkingRaw ?? "")
     ? ((thinkingRaw ?? "") as ThinkingLevel | "")
     : base.thinkingLevel;
+
+  const policyRaw =
+    keyFor("schedulePolicy") in stored ? stored[keyFor("schedulePolicy")] : base.schedulePolicy;
+  const schedulePolicy = VALID_SCHEDULE_POLICIES.has(policyRaw ?? "")
+    ? ((policyRaw ?? "fifo") as SchedulePolicy)
+    : base.schedulePolicy;
 
   return {
     agentModel: stringField("agentModel"),
@@ -83,6 +135,31 @@ export function loadRuntimeSettings(
       base.maxDispatchPerRound,
       1,
     ),
+    autoScheduleEnabled: readBoolean(
+      stored[keyFor("autoScheduleEnabled")],
+      base.autoScheduleEnabled,
+    ),
+    schedulePolicy,
+    platformMaxContainers: readPositiveInt(
+      stored[keyFor("platformMaxContainers")],
+      base.platformMaxContainers,
+      1,
+    ),
+    maxConcurrentTasks: readPositiveInt(
+      stored[keyFor("maxConcurrentTasks")],
+      base.maxConcurrentTasks,
+      1,
+    ),
+    maxConcurrentRemoteTasks: readPositiveInt(
+      stored[keyFor("maxConcurrentRemoteTasks")],
+      base.maxConcurrentRemoteTasks,
+      0,
+    ),
+    maxConcurrentLocalTasks: readPositiveInt(
+      stored[keyFor("maxConcurrentLocalTasks")],
+      base.maxConcurrentLocalTasks,
+      0,
+    ),
   };
 }
 
@@ -94,25 +171,33 @@ export function saveRuntimeSettings(
   patch: Partial<RuntimeSettings>,
   initial: Partial<RuntimeSettings> = {},
 ): RuntimeSettings {
-  const at = now();
+  const current = loadRuntimeSettings(repo, initial);
+  const candidate: RuntimeSettings = { ...current };
+  const writes: Array<[string, string]> = [];
 
-  const writeString = (
+  const checkString = (
     field: "agentModel" | "plannerModel" | "judgeModel" | "provider",
     value: unknown,
   ): void => {
     if (value === undefined) return;
     if (typeof value !== "string") throw new Error(`${field} must be a string`);
-    repo.set(keyFor(field), value.trim(), at);
+    const trimmed = value.trim();
+    candidate[field] = trimmed;
+    writes.push([keyFor(field), trimmed]);
   };
 
-  const writePositiveInt = (
+  const checkInt = (
     field:
       | "maxConcurrentSubagents"
       | "maxConcurrentPerTask"
       | "maxConcurrentPerProvider"
       | "timeoutMs"
       | "maxRounds"
-      | "maxDispatchPerRound",
+      | "maxDispatchPerRound"
+      | "platformMaxContainers"
+      | "maxConcurrentTasks"
+      | "maxConcurrentRemoteTasks"
+      | "maxConcurrentLocalTasks",
     value: unknown,
     min = 1,
   ): void => {
@@ -120,13 +205,15 @@ export function saveRuntimeSettings(
     if (typeof value !== "number" || !Number.isFinite(value) || value < min) {
       throw new Error(`${field} must be a number >= ${min}`);
     }
-    repo.set(keyFor(field), String(Math.floor(value)), at);
+    const floored = Math.floor(value);
+    candidate[field] = floored;
+    writes.push([keyFor(field), String(floored)]);
   };
 
-  writeString("agentModel", patch.agentModel);
-  writeString("plannerModel", patch.plannerModel);
-  writeString("judgeModel", patch.judgeModel);
-  writeString("provider", patch.provider);
+  checkString("agentModel", patch.agentModel);
+  checkString("plannerModel", patch.plannerModel);
+  checkString("judgeModel", patch.judgeModel);
+  checkString("provider", patch.provider);
 
   if (patch.thinkingLevel !== undefined) {
     if (
@@ -135,15 +222,48 @@ export function saveRuntimeSettings(
     ) {
       throw new Error("thinkingLevel must be one of '', 'off', 'low', 'medium', 'high'");
     }
-    repo.set(keyFor("thinkingLevel"), patch.thinkingLevel, at);
+    candidate.thinkingLevel = patch.thinkingLevel;
+    writes.push([keyFor("thinkingLevel"), patch.thinkingLevel]);
   }
 
-  writePositiveInt("maxConcurrentSubagents", patch.maxConcurrentSubagents, 1);
-  writePositiveInt("maxConcurrentPerTask", patch.maxConcurrentPerTask, 1);
-  writePositiveInt("maxConcurrentPerProvider", patch.maxConcurrentPerProvider, 1);
-  writePositiveInt("timeoutMs", patch.timeoutMs, 1000);
-  writePositiveInt("maxRounds", patch.maxRounds, 1);
-  writePositiveInt("maxDispatchPerRound", patch.maxDispatchPerRound, 1);
+  if (patch.autoScheduleEnabled !== undefined) {
+    if (typeof patch.autoScheduleEnabled !== "boolean") {
+      throw new Error("autoScheduleEnabled must be a boolean");
+    }
+    candidate.autoScheduleEnabled = patch.autoScheduleEnabled;
+    writes.push([keyFor("autoScheduleEnabled"), String(patch.autoScheduleEnabled)]);
+  }
+
+  if (patch.schedulePolicy !== undefined) {
+    if (
+      typeof patch.schedulePolicy !== "string" ||
+      !VALID_SCHEDULE_POLICIES.has(patch.schedulePolicy)
+    ) {
+      throw new Error(
+        "schedulePolicy must be one of 'fifo', 'solves_desc', 'solves_asc', 'difficulty_asc', 'difficulty_desc'",
+      );
+    }
+    candidate.schedulePolicy = patch.schedulePolicy;
+    writes.push([keyFor("schedulePolicy"), patch.schedulePolicy]);
+  }
+
+  checkInt("maxConcurrentSubagents", patch.maxConcurrentSubagents, 1);
+  checkInt("maxConcurrentPerTask", patch.maxConcurrentPerTask, 1);
+  checkInt("maxConcurrentPerProvider", patch.maxConcurrentPerProvider, 1);
+  checkInt("timeoutMs", patch.timeoutMs, 1000);
+  checkInt("maxRounds", patch.maxRounds, 1);
+  checkInt("maxDispatchPerRound", patch.maxDispatchPerRound, 1);
+  checkInt("platformMaxContainers", patch.platformMaxContainers, 1);
+  checkInt("maxConcurrentTasks", patch.maxConcurrentTasks, 1);
+  checkInt("maxConcurrentRemoteTasks", patch.maxConcurrentRemoteTasks, 0);
+  checkInt("maxConcurrentLocalTasks", patch.maxConcurrentLocalTasks, 0);
+
+  validateSchedulerSettings(candidate);
+
+  const at = now();
+  for (const [k, v] of writes) {
+    repo.set(k, v, at);
+  }
 
   return loadRuntimeSettings(repo, initial);
 }

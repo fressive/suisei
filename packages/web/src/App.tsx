@@ -1,19 +1,28 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
+  type AgentRunSummary,
   type GraphEvent,
+  type ModelCatalogResponse,
+  type PlatformSyncResult,
   type Project,
   type SettingsResponse,
   type SseStatus,
   type Task,
   type TaskGraph,
+  type TaskPlatformInfo,
+  type TaskRunInfo,
   type TaskStatus,
 } from "./api.ts";
+import { AgentsPanel } from "./components/AgentsPanel.tsx";
 import { GraphView } from "./components/GraphView.tsx";
 import { InspectorPanel, type LogEntry } from "./components/InspectorPanel.tsx";
+import { ModelsModal } from "./components/ModelsModal.tsx";
 import { ProjectModal } from "./components/ProjectModal.tsx";
+import { ProjectView } from "./components/ProjectView.tsx";
 import { SettingsModal } from "./components/SettingsModal.tsx";
 import { TaskModal } from "./components/TaskModal.tsx";
+import { TaskPlatformBar } from "./components/TaskPlatformBar.tsx";
 import { Button, ConfirmModal, SectionTitle, StatusBadge } from "./components/ui.tsx";
 import {
   applyEvent,
@@ -44,6 +53,15 @@ function formatEventLog(event: GraphEvent): LogEntry | null {
         message: event.running ? "编排循环已启动" : "编排循环已结束",
         at,
       };
+    case "agent_updated":
+      if (event.agent.status === "running" && event.agent.messageCount > 0) {
+        return null;
+      }
+      return {
+        level: event.agent.status === "failed" ? "error" : "info",
+        message: `Agent ${event.agent.id.slice(0, 12)} (${event.agent.kind}) → ${event.agent.status}`,
+        at,
+      };
     default:
       return null;
   }
@@ -54,13 +72,24 @@ export function App(): React.ReactElement {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [mainView, setMainView] = useState<"project" | "task">("task");
+  const [taskCenterTab, setTaskCenterTab] = useState<"graph" | "agents">("graph");
   const [taskRunning, setTaskRunning] = useState(false);
+  const [taskRunInfo, setTaskRunInfo] = useState<TaskRunInfo | null>(null);
+  const [taskPlatform, setTaskPlatform] = useState<TaskPlatformInfo | null>(null);
   const [graph, setGraph] = useState<TaskGraph | null>(null);
+  const [taskAgents, setTaskAgents] = useState<AgentRunSummary[]>([]);
+  const [agentsLoading, setAgentsLoading] = useState(false);
+  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
+  const [agentDetailRevision, setAgentDetailRevision] = useState(0);
+  const selectedAgentIdRef = useRef<string | null>(null);
+  selectedAgentIdRef.current = selectedAgentId;
   const [selectedNode, setSelectedNode] = useState<SelectedNode>(null);
   const [pathFilter, setPathFilter] = useState("");
   const [sseStatus, setSseStatus] = useState<SseStatus>("connecting");
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [settingsMeta, setSettingsMeta] = useState<SettingsResponse | null>(null);
+  const [modelCatalog, setModelCatalog] = useState<ModelCatalogResponse | null>(null);
   const [uiPrefs, setUiPrefs] = useState<UiPreferences>(() => loadUiPreferences());
   const [error, setError] = useState<string | null>(null);
 
@@ -69,9 +98,11 @@ export function App(): React.ReactElement {
     open: false,
     project: null,
   });
+  const [syncingProjectId, setSyncingProjectId] = useState<string | null>(null);
   const [taskModalOpen, setTaskModalOpen] = useState(false);
   const [reopenTaskAfterProject, setReopenTaskAfterProject] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [modelsModalOpen, setModelsModalOpen] = useState(false);
   const [deleteTaskConfirmOpen, setDeleteTaskConfirmOpen] = useState(false);
   const [deletingTask, setDeletingTask] = useState(false);
   const [taskActionBusy, setTaskActionBusy] = useState(false);
@@ -90,16 +121,29 @@ export function App(): React.ReactElement {
     }
   }, []);
 
+  const refreshModelCatalog = useCallback(async (): Promise<ModelCatalogResponse | null> => {
+    try {
+      const catalog = await api.models();
+      setModelCatalog(catalog);
+      return catalog;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  }, []);
+
   const loadOverview = useCallback(async () => {
     try {
-      const [projectList, taskList, settings] = await Promise.all([
+      const [projectList, taskList, settings, catalog] = await Promise.all([
         api.projects(),
         api.tasks(),
         api.settings().catch(() => null),
+        api.models().catch(() => null),
       ]);
       setProjects(projectList);
       setTasks(taskList);
       if (settings) setSettingsMeta(settings);
+      if (catalog) setModelCatalog(catalog);
       setSelectedProjectId((curr) =>
         curr && !projectList.some((p) => p.id === curr) ? null : curr,
       );
@@ -121,34 +165,67 @@ export function App(): React.ReactElement {
       const [detail, snapshot] = await Promise.all([api.task(taskId), api.graph(taskId)]);
       setTasks((prev) => prev.map((t) => (t.id === detail.task.id ? detail.task : t)));
       setTaskRunning(Boolean(detail.running));
+      setTaskRunInfo(detail.runInfo ?? null);
+      setTaskPlatform(detail.platform ?? null);
       setGraph(snapshot);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
   }, []);
 
+  const refreshTasksOnly = useCallback(async () => {
+    try {
+      const taskList = await api.tasks();
+      setTasks(taskList);
+    } catch {
+      // ignore transient error
+    }
+  }, []);
+
+  const refreshTaskAgents = useCallback(async (taskId: string) => {
+    setAgentsLoading(true);
+    try {
+      const res = await api.taskAgents(taskId);
+      setTaskAgents(res.agents);
+    } catch {
+      // ignore transient agent fetch failure
+    } finally {
+      setAgentsLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (!selectedTaskId) {
       setGraph(null);
+      setTaskAgents([]);
+      setSelectedAgentId(null);
       setTaskRunning(false);
+      setTaskRunInfo(null);
+      setTaskPlatform(null);
       return;
     }
 
     let cancelled = false;
     setSelectedNode(null);
+    setSelectedAgentId(null);
+    setAgentDetailRevision(0);
     setPathFilter("");
     setLogs([]);
 
     void (async () => {
       try {
-        const [detail, snapshot] = await Promise.all([
+        const [detail, snapshot, agentsRes] = await Promise.all([
           api.task(selectedTaskId),
           api.graph(selectedTaskId),
+          api.taskAgents(selectedTaskId).catch(() => ({ agents: [] as AgentRunSummary[] })),
         ]);
         if (cancelled) return;
         setTasks((prev) => prev.map((t) => (t.id === detail.task.id ? detail.task : t)));
         setTaskRunning(Boolean(detail.running));
+        setTaskRunInfo(detail.runInfo ?? null);
+        setTaskPlatform(detail.platform ?? null);
         setGraph(snapshot);
+        setTaskAgents(agentsRes.agents);
       } catch (err) {
         if (!cancelled) {
           setError(err instanceof Error ? err.message : String(err));
@@ -167,6 +244,18 @@ export function App(): React.ReactElement {
           );
         } else if (event.type === "task_run" && event.taskId === selectedTaskId) {
           setTaskRunning(event.running);
+          setTaskRunInfo(event.running ? (event.runInfo ?? null) : null);
+        } else if (event.type === "agent_updated" && event.agent.taskId === selectedTaskId) {
+          setTaskAgents((prev) => {
+            const idx = prev.findIndex((item) => item.id === event.agent.id);
+            if (idx === -1) return [...prev, event.agent];
+            const next = [...prev];
+            next[idx] = event.agent;
+            return next;
+          });
+          if (selectedAgentIdRef.current === event.agent.id) {
+            setAgentDetailRevision((rev) => rev + 1);
+          }
         }
 
         const logEntry = formatEventLog(event);
@@ -196,6 +285,16 @@ export function App(): React.ReactElement {
     return counts;
   }, [tasks]);
 
+  const runningCountsByProject = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const task of tasks) {
+      if (task.status === "running") {
+        counts.set(task.projectId, (counts.get(task.projectId) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [tasks]);
+
   const projectById = useMemo(() => {
     return new Map(projects.map((p) => [p.id, p]));
   }, [projects]);
@@ -205,24 +304,38 @@ export function App(): React.ReactElement {
     (activeTask ? projectById.get(activeTask.projectId) : null) ??
     (selectedProjectId ? projectById.get(selectedProjectId) : null) ??
     null;
+  const focusedProject =
+    (selectedProjectId ? projectById.get(selectedProjectId) : null) ?? activeProject ?? null;
 
   const handleSelectProject = (projectId: string | null): void => {
     setSelectedProjectId(projectId);
     if (!projectId) {
+      setMainView("task");
       if (!selectedTaskId && tasks[0]) {
         setSelectedTaskId(tasks[0].id);
       }
       return;
     }
+    setMainView("project");
     const matching = tasks.filter((t) => t.projectId === projectId);
     if (!matching.some((t) => t.id === selectedTaskId)) {
       setSelectedTaskId(matching[0]?.id ?? null);
     }
   };
 
+  const handleSelectTask = (taskId: string): void => {
+    setSelectedTaskId(taskId);
+    setMainView("task");
+  };
+
   const handleToggleTaskStatus = async (): Promise<void> => {
     if (!activeTask) return;
-    const nextStatus: TaskStatus = activeTask.status === "active" ? "stopped" : "active";
+    const shouldStop =
+      taskRunning ||
+      activeTask.status === "running" ||
+      activeTask.status === "active" ||
+      activeTask.status === "pending";
+    const nextStatus: TaskStatus = shouldStop ? "stopped" : "active";
     setTaskActionBusy(true);
     setError(null);
     try {
@@ -242,6 +355,9 @@ export function App(): React.ReactElement {
     try {
       await api.runTask(activeTask.id);
       setTaskRunning(true);
+      setTasks((prev) =>
+        prev.map((t) => (t.id === activeTask.id ? { ...t, status: "running" } : t)),
+      );
       setLogs((prev) => [
         { level: "info", message: "已触发后台编排运行", at: new Date().toLocaleTimeString() },
         ...prev,
@@ -281,6 +397,7 @@ export function App(): React.ReactElement {
     });
     setSelectedProjectId(saved.id);
     if (isNew) {
+      setMainView("project");
       const matching = tasks.filter((t) => t.projectId === saved.id);
       if (matching.length === 0) setSelectedTaskId(null);
     }
@@ -296,6 +413,7 @@ export function App(): React.ReactElement {
     setTasks(remainingTasks);
     if (selectedProjectId === projectId) {
       setSelectedProjectId(null);
+      setMainView("task");
     }
     if (activeTask?.projectId === projectId) {
       setSelectedTaskId(remainingTasks[0]?.id ?? null);
@@ -306,6 +424,50 @@ export function App(): React.ReactElement {
     setTasks((prev) => [task, ...prev]);
     setSelectedProjectId(task.projectId);
     setSelectedTaskId(task.id);
+    setMainView("task");
+  };
+
+  const appendLog = useCallback((level: "info" | "warn" | "error", message: string) => {
+    setLogs((prev) =>
+      [{ level, message, at: new Date().toLocaleTimeString() }, ...prev].slice(0, 80),
+    );
+  }, []);
+
+  const handlePlatformSynced = useCallback(
+    async (result: PlatformSyncResult) => {
+      setProjects((prev) => prev.map((p) => (p.id === result.project.id ? result.project : p)));
+      const updatedTasks = await api.tasks().catch(() => null);
+      if (updatedTasks) {
+        setTasks(updatedTasks);
+      }
+      if (result.taskIds[0]) {
+        setSelectedProjectId(result.project.id);
+        setSelectedTaskId((curr) =>
+          curr && result.taskIds.includes(curr) ? curr : (result.taskIds[0] ?? curr),
+        );
+      }
+      if (selectedTaskId && result.taskIds.includes(selectedTaskId)) {
+        await refreshTaskDetail(selectedTaskId);
+      }
+      appendLog(
+        "info",
+        `平台同步完成：拉取 ${result.fetched} 题（新建 ${result.created}，已存在 ${result.existing}）`,
+      );
+    },
+    [appendLog, refreshTaskDetail, selectedTaskId],
+  );
+
+  const handleQuickSyncProject = async (project: Project): Promise<void> => {
+    setSyncingProjectId(project.id);
+    setError(null);
+    try {
+      const result = await api.syncProjectPlatform(project.id);
+      await handlePlatformSynced(result);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSyncingProjectId(null);
+    }
   };
 
   const handleRefreshAll = useCallback(async () => {
@@ -349,15 +511,45 @@ export function App(): React.ReactElement {
             </span>
           </div>
 
-          {activeProject && (
+          {focusedProject && (
+            <div className="hidden items-center gap-1 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)] p-0.5 text-[11px] md:flex">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedProjectId(focusedProject.id);
+                  setMainView("project");
+                }}
+                className={`cursor-pointer rounded px-2 py-0.5 transition-colors ${
+                  mainView === "project"
+                    ? "bg-[var(--color-accent)]/20 font-medium text-[var(--color-accent)]"
+                    : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
+                }`}
+              >
+                项目视图
+              </button>
+              <button
+                type="button"
+                onClick={() => setMainView("task")}
+                className={`cursor-pointer rounded px-2 py-0.5 transition-colors ${
+                  mainView === "task"
+                    ? "bg-[var(--color-accent)]/20 font-medium text-[var(--color-accent)]"
+                    : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
+                }`}
+              >
+                任务图谱
+              </button>
+            </div>
+          )}
+
+          {focusedProject && (
             <button
               type="button"
-              onClick={() => setProjectModal({ open: true, project: activeProject })}
+              onClick={() => setProjectModal({ open: true, project: focusedProject })}
               title="打开当前项目设置"
-              className="hidden cursor-pointer items-center gap-1.5 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)] px-2 py-0.5 text-[11px] text-[var(--color-text)] hover:border-[var(--color-accent)]/60 md:inline-flex"
+              className="hidden cursor-pointer items-center gap-1.5 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)] px-2 py-0.5 text-[11px] text-[var(--color-text)] hover:border-[var(--color-accent)]/60 lg:inline-flex"
             >
               <span className="text-[var(--color-muted)]">项目:</span>
-              <span className="max-w-36 truncate font-medium">{activeProject.title}</span>
+              <span className="max-w-36 truncate font-medium">{focusedProject.title}</span>
               <span className="text-[10px] text-[var(--color-muted)]">⚙</span>
             </button>
           )}
@@ -367,13 +559,13 @@ export function App(): React.ReactElement {
           {activeTask && (
             <div className="flex items-center gap-1.5 rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-2 py-1">
               <StatusBadge status={activeTask.status} />
-              {taskRunning && (
+              {(taskRunning || activeTask.status === "running") && (
                 <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[var(--color-ok)]">
                   <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
-                  运行中
+                  {taskRunInfo ? `第 ${taskRunInfo.round}/${taskRunInfo.maxRounds} 轮` : "运行中"}
                 </span>
               )}
-              {activeTask.status === "active" && (
+              {(activeTask.status === "active" || activeTask.status === "pending") && (
                 <Button
                   size="xs"
                   variant="primary"
@@ -389,12 +581,17 @@ export function App(): React.ReactElement {
                 disabled={taskActionBusy}
                 onClick={() => void handleToggleTaskStatus()}
               >
-                {activeTask.status === "active" ? "停止" : "重启为 active"}
+                {taskRunning ||
+                activeTask.status === "running" ||
+                activeTask.status === "active" ||
+                activeTask.status === "pending"
+                  ? "停止"
+                  : "恢复为 active"}
               </Button>
               <Button
                 size="xs"
                 variant="danger"
-                disabled={taskActionBusy}
+                disabled={taskActionBusy || taskRunning || activeTask.status === "running"}
                 onClick={() => setDeleteTaskConfirmOpen(true)}
               >
                 删除
@@ -422,6 +619,14 @@ export function App(): React.ReactElement {
           </Button>
           <Button size="sm" variant="primary" onClick={() => setTaskModalOpen(true)}>
             + 新建任务
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => setModelsModalOpen(true)}
+            title="模型、Provider 与 API Key 管理"
+          >
+            ✦ 模型
           </Button>
           <Button
             size="sm"
@@ -483,6 +688,7 @@ export function App(): React.ReactElement {
               {projects.map((project) => {
                 const selected = selectedProjectId === project.id;
                 const count = taskCountsByProject.get(project.id) ?? 0;
+                const runningCount = runningCountsByProject.get(project.id) ?? 0;
                 return (
                   <li key={project.id} className="group flex items-stretch gap-1">
                     <button
@@ -495,17 +701,45 @@ export function App(): React.ReactElement {
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="truncate font-medium">{project.title}</span>
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          {runningCount > 0 && (
+                            <span
+                              title={`${runningCount} 个任务运行中`}
+                              className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--color-ok)]"
+                            />
+                          )}
+                          <span className="truncate font-medium">{project.title}</span>
+                        </span>
                         <span className="shrink-0 font-mono text-[10px] text-[var(--color-muted)]">
                           {count}
                         </span>
                       </div>
-                      {(project.settings.scope || project.description) && (
-                        <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--color-muted)]">
-                          {project.settings.scope || project.description}
+                      {(project.settings.platform?.kind ||
+                        project.settings.scope ||
+                        project.description) && (
+                        <div className="mt-0.5 flex items-center gap-1.5 truncate font-mono text-[10px] text-[var(--color-muted)]">
+                          {project.settings.platform?.kind && (
+                            <span className="shrink-0 rounded bg-[var(--color-accent)]/15 px-1 text-[9px] text-[var(--color-accent)]">
+                              {project.settings.platform.kind}
+                            </span>
+                          )}
+                          <span className="truncate">
+                            {project.settings.scope || project.description}
+                          </span>
                         </div>
                       )}
                     </button>
+                    {project.settings.platform?.kind && (
+                      <button
+                        type="button"
+                        title="同步平台题目"
+                        disabled={syncingProjectId === project.id}
+                        onClick={() => void handleQuickSyncProject(project)}
+                        className="cursor-pointer rounded px-1.5 text-[11px] text-[var(--color-accent)] hover:bg-[var(--color-panel-2)] disabled:opacity-40"
+                      >
+                        {syncingProjectId === project.id ? "…" : "↻"}
+                      </button>
+                    )}
                     <button
                       type="button"
                       title="项目设置"
@@ -557,7 +791,7 @@ export function App(): React.ReactElement {
                     <li key={task.id}>
                       <button
                         type="button"
-                        onClick={() => setSelectedTaskId(task.id)}
+                        onClick={() => handleSelectTask(task.id)}
                         className={`w-full cursor-pointer rounded px-2.5 py-2 text-left text-xs transition-colors ${
                           selected
                             ? "border border-[var(--color-accent)]/50 bg-[var(--color-panel-2)] text-[var(--color-text)]"
@@ -609,9 +843,22 @@ export function App(): React.ReactElement {
           </div>
         </aside>
 
-        {/* Center canvas: Graph */}
+        {/* Center canvas: Project Overview or Task Graph */}
         <main className="flex min-h-0 min-w-0 flex-col bg-[var(--color-bg)]">
-          {activeTask && graph ? (
+          {mainView === "project" && focusedProject ? (
+            <ProjectView
+              project={focusedProject}
+              onSelectTask={(taskId) => handleSelectTask(taskId)}
+              onOpenProjectSettings={(project) => setProjectModal({ open: true, project })}
+              onOpenSchedulerSettings={() => setSettingsModalOpen(true)}
+              onCreateTask={() => setTaskModalOpen(true)}
+              onSyncProject={(project) => handleQuickSyncProject(project)}
+              syncingProject={syncingProjectId === focusedProject.id}
+              onTaskStateChanged={refreshTasksOnly}
+              onLog={appendLog}
+              onError={setError}
+            />
+          ) : activeTask && graph ? (
             <div className="flex min-h-0 flex-1 flex-col gap-2.5 p-3">
               {/* Task summary strip */}
               <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-panel)] px-3 py-2 text-xs">
@@ -651,18 +898,82 @@ export function App(): React.ReactElement {
                     <strong className="text-[var(--color-text)]">{graph.assets.length}</strong>
                   </span>
                 </div>
+
+                {/* Sibling switcher: Graph vs Agents panel */}
+                <div className="flex shrink-0 items-center rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setTaskCenterTab("graph")}
+                    className={`cursor-pointer rounded px-2.5 py-1 font-medium transition-colors ${
+                      taskCenterTab === "graph"
+                        ? "bg-[var(--color-panel-2)] text-[var(--color-text)] shadow-sm"
+                        : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
+                    }`}
+                  >
+                    探索图谱
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTaskCenterTab("agents")}
+                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded px-2.5 py-1 font-medium transition-colors ${
+                      taskCenterTab === "agents"
+                        ? "bg-[var(--color-panel-2)] text-[var(--color-text)] shadow-sm"
+                        : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
+                    }`}
+                  >
+                    {taskAgents.some((a) => a.status === "running") && (
+                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
+                    )}
+                    <span>Agent 面板</span>
+                    <span className="rounded bg-[var(--color-panel)] px-1 py-0.2 font-mono text-[10px] text-[var(--color-muted)]">
+                      {taskAgents.length}
+                    </span>
+                  </button>
+                </div>
               </div>
 
-              <GraphView
-                taskId={activeTask.id}
-                graph={graph}
-                selectedNode={selectedNode}
-                onSelectNode={setSelectedNode}
-                uiPrefs={uiPrefs}
-                onUpdateUiPrefs={handleUpdateUiPrefs}
-                pathFilter={pathFilter}
-                onChangePathFilter={setPathFilter}
-              />
+              {taskPlatform && (
+                <TaskPlatformBar
+                  task={activeTask}
+                  platform={taskPlatform}
+                  assets={graph.assets}
+                  onRefreshTask={() => refreshTaskDetail(activeTask.id)}
+                  onOpenProjectSettings={() => {
+                    if (activeProject) {
+                      setProjectModal({ open: true, project: activeProject });
+                    }
+                  }}
+                  onLog={appendLog}
+                  onError={setError}
+                />
+              )}
+
+              {taskCenterTab === "agents" ? (
+                <AgentsPanel
+                  taskId={activeTask.id}
+                  agents={taskAgents}
+                  loading={agentsLoading}
+                  selectedAgentId={selectedAgentId}
+                  onSelectAgent={setSelectedAgentId}
+                  onRefresh={() => void refreshTaskAgents(activeTask.id)}
+                  onLocateGraphNode={(node) => {
+                    setSelectedNode(node);
+                    setTaskCenterTab("graph");
+                  }}
+                  liveRevision={agentDetailRevision}
+                />
+              ) : (
+                <GraphView
+                  taskId={activeTask.id}
+                  graph={graph}
+                  selectedNode={selectedNode}
+                  onSelectNode={setSelectedNode}
+                  uiPrefs={uiPrefs}
+                  onUpdateUiPrefs={handleUpdateUiPrefs}
+                  pathFilter={pathFilter}
+                  onChangePathFilter={setPathFilter}
+                />
+              )}
             </div>
           ) : (
             <div className="flex flex-1 items-center justify-center p-8">
@@ -679,6 +990,11 @@ export function App(): React.ReactElement {
                     : "选择左侧任务查看实时探索图谱，或新建一个带 Goal 与初始资产的探索任务。"}
                 </p>
                 <div className="mt-4 flex flex-wrap justify-center gap-2">
+                  {focusedProject && (
+                    <Button variant="secondary" size="md" onClick={() => setMainView("project")}>
+                      打开项目视图
+                    </Button>
+                  )}
                   <Button
                     variant={projects.length === 0 ? "primary" : "secondary"}
                     size="md"
@@ -728,11 +1044,13 @@ export function App(): React.ReactElement {
           projectModal.project ? (taskCountsByProject.get(projectModal.project.id) ?? 0) : 0
         }
         settingsMeta={settingsMeta}
+        modelCatalog={modelCatalog}
         onClose={() => {
           setProjectModal({ open: false, project: null });
           setReopenTaskAfterProject(false);
         }}
         onSaved={handleProjectSaved}
+        onSynced={(result) => void handlePlatformSynced(result)}
         onDeleted={handleProjectDeleted}
       />
 
@@ -753,11 +1071,22 @@ export function App(): React.ReactElement {
       <SettingsModal
         open={settingsModalOpen}
         settingsMeta={settingsMeta}
+        modelCatalog={modelCatalog}
         uiPrefs={uiPrefs}
         onUpdateUiPrefs={handleUpdateUiPrefs}
         onSettingsSaved={setSettingsMeta}
         onRefreshSettings={refreshSettings}
+        onOpenModels={() => setModelsModalOpen(true)}
         onClose={() => setSettingsModalOpen(false)}
+      />
+
+      <ModelsModal
+        open={modelsModalOpen}
+        catalog={modelCatalog}
+        settingsMeta={settingsMeta}
+        onRefreshCatalog={refreshModelCatalog}
+        onSettingsSaved={setSettingsMeta}
+        onClose={() => setModelsModalOpen(false)}
       />
 
       <ConfirmModal

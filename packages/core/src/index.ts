@@ -17,6 +17,7 @@ export { GraphService } from "./graph/graph-service.ts";
 export type { GraphEventLike } from "./graph/graph-service.ts";
 
 export { createSqliteRepositories } from "./repositories/sqlite/index.ts";
+export { summarizeAgentRun } from "./repositories/sqlite/mappers.ts";
 export type {
   Repositories,
   ProjectRepository,
@@ -29,6 +30,9 @@ export type {
   RefRepository,
   SeenFactRepository,
   SettingsRepository,
+  AgentRunRepository,
+  SchedulerQueueRepository,
+  StoredQueueEntry,
 } from "./repositories/interfaces.ts";
 
 export {
@@ -58,6 +62,7 @@ export {
 } from "./agent/pi-runtime.ts";
 
 export { buildDiscoveryPrompt, type PromptInput } from "./agent/prompts.ts";
+export { serializeAgentMessages, trackSessionTranscript } from "./agent/transcript.ts";
 export { ProgressLog, type ProgressEntry } from "./agent/progress-log.ts";
 export { createProgressTool, type ProgressToolOptions } from "./agent/progress-tool.ts";
 
@@ -80,7 +85,7 @@ export {
   type DispatchResult,
   type DispatchOptions,
 } from "./orchestrator/orchestrator.ts";
-export { TaskRunner, type RunSummary } from "./orchestrator/task-runner.ts";
+export { TaskRunner, type RunSummary, type TaskRunCallbacks } from "./orchestrator/task-runner.ts";
 export { LlmPlanner, parsePlan, type Plan, type Planner } from "./orchestrator/planner.ts";
 export { inferAssetKind } from "./orchestrator/orchestrator.ts";
 export {
@@ -89,6 +94,14 @@ export {
   type ConcurrencyConfig,
 } from "./orchestrator/concurrency.ts";
 export { WorkspaceManager } from "./orchestrator/workspace.ts";
+export {
+  TaskScheduler,
+  classifyRemoteTask,
+  sortQueuedEntries,
+  type TaskSchedulerOptions,
+  type EnqueueTasksResult,
+  type RemoveTasksResult,
+} from "./orchestrator/scheduler.ts";
 
 export {
   decide,
@@ -104,12 +117,27 @@ export {
 } from "./orchestrator/supervisor-runtime.ts";
 
 export { ApiServer, type ApiOptions, type ApiRuntimeHooks } from "./api/server.ts";
+export {
+  buildProjectOverview,
+  parseProgressEntries,
+  type BuildProjectOverviewOptions,
+  type ProgressEntrySummary,
+  type ProjectActivityItem,
+  type ProjectActivityKind,
+  type ProjectContainerInfo,
+  type ProjectOverview,
+  type ProjectOverviewStats,
+  type ProjectPlatformSummary,
+  type ProjectTaskSummary,
+  type RuntimeLogEntry,
+} from "./api/project-overview.ts";
 
 export {
   createPluginRegistry,
   registerInputPlugin,
   registerOutputPlugin,
   registerChecker,
+  registerPlatformProvider,
   checkerFromSubmit,
   type InputPlugin,
   type OutputPlugin,
@@ -118,4 +146,31 @@ export {
   type SubmitResult,
   type ProgressEvent,
   type PluginRegistry,
+  type PlatformConfigInput,
+  type PlatformContainerStatus,
+  type PlatformContainerPlugin,
+  type PlatformProvider,
 } from "./plugins/types.ts";
+export {
+  syncPlatformTasks,
+  recordContainerAddresses,
+  type PlatformSyncSummary,
+  type ContainerRecordSummary,
+} from "./plugins/sync.ts";
+
+export {
+  ModelService,
+  SUPPORTED_MODEL_APIS,
+  MODEL_PROVIDERS_SETTING_KEY,
+  MODEL_AUTH_SETTING_KEY,
+  maskApiKey,
+  type ModelServiceOptions,
+  type CustomModelCost,
+  type CustomModelConfig,
+  type CustomProviderConfig,
+  type CustomProviderInput,
+  type ModelCatalogEntry,
+  type ProviderCatalogEntry,
+  type ModelCatalogResponse,
+  type ModelTestResult,
+} from "./models/model-service.ts";

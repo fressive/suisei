@@ -15,19 +15,63 @@ export function SectionTitle({ children }: { children: React.ReactNode }): React
   );
 }
 
+const STATUS_META: Record<TaskStatus, { color: string; label: string; title: string }> = {
+  running: { color: "var(--color-ok)", label: "running", title: "正在执行后台编排运行" },
+  pending: { color: "var(--color-warn)", label: "pending", title: "待启动运行" },
+  active: { color: "var(--color-accent)", label: "active", title: "就绪 / 可继续运行" },
+  stopped: { color: "var(--color-danger)", label: "stopped", title: "已停止" },
+  completed: { color: "var(--color-ok)", label: "completed", title: "全部目标已完成" },
+  finished: { color: "#10b981", label: "finished ✓", title: "全部目标已通过 checker 校验" },
+};
+
 export function StatusBadge({ status }: { status: TaskStatus }): React.ReactElement {
-  const color =
-    status === "completed"
-      ? "var(--color-ok)"
-      : status === "stopped"
-        ? "var(--color-danger)"
-        : "var(--color-accent)";
+  const meta = STATUS_META[status] ?? STATUS_META.active;
   return (
     <span
-      className="shrink-0 rounded px-1.5 py-0.5 font-mono text-[9px] uppercase"
-      style={{ color, border: `1px solid ${color}40` }}
+      title={meta.title}
+      className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[9px] uppercase"
+      style={{ color: meta.color, border: `1px solid ${meta.color}40` }}
     >
-      {status}
+      {status === "running" && (
+        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
+      )}
+      {meta.label}
+    </span>
+  );
+}
+
+export function containerStatusStyle(status: string | undefined): { label: string; color: string } {
+  switch (status) {
+    case "available":
+      return { label: "容器运行中", color: "var(--color-ok)" };
+    case "pending":
+      return { label: "容器拉起中", color: "var(--color-warn)" };
+    case "stop_pending":
+      return { label: "正在关闭", color: "var(--color-warn)" };
+    case "stopped":
+      return { label: "容器已停止", color: "var(--color-muted)" };
+    default:
+      return { label: "状态未查询", color: "var(--color-muted)" };
+  }
+}
+
+export function ContainerStatusBadge({
+  status,
+}: {
+  status: string | undefined;
+}): React.ReactElement {
+  const meta = containerStatusStyle(status);
+  return (
+    <span
+      className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px]"
+      style={{
+        color: meta.color,
+        border: `1px solid ${meta.color}50`,
+        backgroundColor: "color-mix(in srgb, currentColor 10%, transparent)",
+      }}
+    >
+      {status === "available" && <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-ok)]" />}
+      {meta.label}
     </span>
   );
 }

@@ -2,10 +2,13 @@ import { useEffect, useState } from "react";
 import {
   api,
   type CheckerKind,
+  type ModelCatalogResponse,
+  type PlatformSyncResult,
   type Project,
   type ProjectSettings,
   type SettingsResponse,
 } from "../api.ts";
+import { ModelInput } from "./ModelPicker.tsx";
 import { Button, ConfirmModal, Field, Modal, Select, TextArea, TextInput } from "./ui.tsx";
 
 interface ProjectModalProps {
@@ -13,8 +16,10 @@ interface ProjectModalProps {
   project: Project | null; // null = create mode, non-null = edit/settings mode
   taskCount?: number;
   settingsMeta: SettingsResponse | null;
+  modelCatalog?: ModelCatalogResponse | null;
   onClose: () => void;
   onSaved: (project: Project, isNew: boolean) => void;
+  onSynced?: (result: PlatformSyncResult) => void;
   onDeleted: (projectId: string) => void;
 }
 
@@ -23,12 +28,17 @@ export function ProjectModal({
   project,
   taskCount = 0,
   settingsMeta,
+  modelCatalog = null,
   onClose,
   onSaved,
+  onSynced,
   onDeleted,
 }: ProjectModalProps): React.ReactElement | null {
+  const [createdInSession, setCreatedInSession] = useState<Project | null>(null);
+  const effectiveProject = project ?? createdInSession;
   const isEdit = project !== null;
-  const [tab, setTab] = useState<"general" | "defaults">("general");
+
+  const [tab, setTab] = useState<"general" | "platform" | "defaults">("general");
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [scope, setScope] = useState("");
@@ -38,6 +48,18 @@ export function ProjectModal({
   const [agentModel, setAgentModel] = useState("");
   const [plannerModel, setPlannerModel] = useState("");
   const [judgeModel, setJudgeModel] = useState("");
+
+  // Platform plugin state
+  const [platformKind, setPlatformKind] = useState("none");
+  const [platformBaseUrl, setPlatformBaseUrl] = useState("");
+  const [platformToken, setPlatformToken] = useState("");
+  const [platformTeamId, setPlatformTeamId] = useState("");
+  const [platformMaxContainers, setPlatformMaxContainers] = useState("");
+  const [showToken, setShowToken] = useState(false);
+  const [syncOnCreate, setSyncOnCreate] = useState(true);
+  const [syncing, setSyncing] = useState(false);
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
+
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -45,9 +67,15 @@ export function ProjectModal({
 
   useEffect(() => {
     if (!open) return;
+    setCreatedInSession(null);
     setTab("general");
     setError(null);
+    setSyncMessage(null);
     setConfirmDelete(false);
+    setShowToken(false);
+    setPlatformToken("");
+    setSyncOnCreate(true);
+
     if (project) {
       setTitle(project.title);
       setDescription(project.description ?? "");
@@ -58,6 +86,15 @@ export function ProjectModal({
       setAgentModel(project.settings.agentModel ?? "");
       setPlannerModel(project.settings.plannerModel ?? "");
       setJudgeModel(project.settings.judgeModel ?? "");
+      setPlatformKind(project.settings.platform?.kind ?? "none");
+      setPlatformBaseUrl(project.settings.platform?.baseUrl ?? "");
+      setPlatformTeamId(project.settings.platform?.teamId ?? "");
+      setPlatformMaxContainers(
+        project.settings.platform?.maxContainers !== undefined &&
+          project.settings.platform?.maxContainers !== null
+          ? String(project.settings.platform.maxContainers)
+          : "",
+      );
     } else {
       setTitle("");
       setDescription("");
@@ -68,8 +105,19 @@ export function ProjectModal({
       setAgentModel("");
       setPlannerModel("");
       setJudgeModel("");
+      setPlatformKind("none");
+      setPlatformBaseUrl("");
+      setPlatformTeamId("");
+      setPlatformMaxContainers("");
     }
   }, [open, project]);
+
+  const providers = settingsMeta?.plugins.providers ?? [];
+  const selectedProvider = providers.find((p) => p.kind === platformKind) ?? null;
+  const savedPlatform = effectiveProject?.settings.platform;
+  const hasSavedTokenForKind = Boolean(
+    savedPlatform?.hasToken && savedPlatform.kind === platformKind,
+  );
 
   const availableCheckers =
     defaultCheckerKind === "programmatic"
@@ -78,14 +126,8 @@ export function ProjectModal({
         ? (settingsMeta?.checkers.llm ?? [])
         : [];
 
-  const handleSave = async (): Promise<void> => {
-    const trimmedTitle = title.trim();
-    if (!trimmedTitle) {
-      setError("请输入项目名称");
-      return;
-    }
-
-    const nextSettings: ProjectSettings = {
+  const buildSettingsPayload = (): ProjectSettings => {
+    const base: ProjectSettings = {
       scope: scope.trim(),
       defaultCheckerKind,
       defaultCheckerName: defaultCheckerKind === "manual" ? "" : defaultCheckerName.trim(),
@@ -95,29 +137,130 @@ export function ProjectModal({
       judgeModel: judgeModel.trim(),
     };
 
+    if (platformKind === "none") {
+      base.platform = { kind: "none", baseUrl: "" };
+    } else {
+      let parsedMaxContainers: number | null = null;
+      if (platformMaxContainers.trim()) {
+        const num = Number(platformMaxContainers.trim());
+        if (!Number.isFinite(num) || num < 1) {
+          setTab("platform");
+          throw new Error("项目远程容器并发上限需为 >= 1 的整数");
+        }
+        parsedMaxContainers = Math.floor(num);
+      }
+      base.platform = {
+        kind: platformKind,
+        baseUrl: platformBaseUrl.trim(),
+        ...(platformToken.trim() ? { token: platformToken.trim() } : {}),
+        teamId: platformTeamId.trim(),
+        maxContainers: parsedMaxContainers,
+      };
+    }
+    return base;
+  };
+
+  const persistProject = async (): Promise<{ saved: Project; isNew: boolean }> => {
+    const trimmedTitle = title.trim();
+    if (!trimmedTitle) {
+      setTab("general");
+      throw new Error("请输入项目名称");
+    }
+
+    const nextSettings = buildSettingsPayload();
+    if (effectiveProject) {
+      const updated = await api.updateProject(effectiveProject.id, {
+        title: trimmedTitle,
+        description: description.trim(),
+        settings: nextSettings,
+      });
+      if (!project) {
+        setCreatedInSession(updated);
+      }
+      onSaved(updated, false);
+      return { saved: updated, isNew: false };
+    }
+
+    const created = await api.createProject({
+      title: trimmedTitle,
+      description: description.trim(),
+      settings: nextSettings,
+    });
+    setCreatedInSession(created);
+    onSaved(created, true);
+    return { saved: created, isNew: true };
+  };
+
+  const handleSave = async (): Promise<void> => {
     setSaving(true);
     setError(null);
+    setSyncMessage(null);
     try {
-      if (project) {
-        const updated = await api.updateProject(project.id, {
-          title: trimmedTitle,
-          description: description.trim(),
-          settings: nextSettings,
-        });
-        onSaved(updated, false);
-      } else {
-        const created = await api.createProject({
-          title: trimmedTitle,
-          description: description.trim(),
-          settings: nextSettings,
-        });
-        onSaved(created, true);
+      const shouldSyncImmediately = !effectiveProject && platformKind !== "none" && syncOnCreate;
+      if (shouldSyncImmediately) {
+        if (!platformBaseUrl.trim() || (!platformToken.trim() && !hasSavedTokenForKind)) {
+          setTab("platform");
+          throw new Error("勾选“立即从平台拉取任务”时，需要填写平台 API 地址和 Token");
+        }
       }
+
+      const { saved } = await persistProject();
+
+      if (shouldSyncImmediately) {
+        setSyncing(true);
+        const syncResult = await api.syncProjectPlatform(saved.id, {
+          kind: platformKind,
+          baseUrl: platformBaseUrl.trim(),
+          ...(platformToken.trim() ? { token: platformToken.trim() } : {}),
+          ...(platformTeamId.trim() ? { teamId: platformTeamId.trim() } : {}),
+        });
+        onSaved(syncResult.project, false);
+        onSynced?.(syncResult);
+      }
+
       onClose();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       setSaving(false);
+      setSyncing(false);
+    }
+  };
+
+  const handleSyncNow = async (): Promise<void> => {
+    if (platformKind === "none") {
+      setError("请先选择一个平台插件");
+      return;
+    }
+    if (!platformBaseUrl.trim() || (!platformToken.trim() && !hasSavedTokenForKind)) {
+      setError("请填写平台 API 地址和 Token");
+      return;
+    }
+
+    setSyncing(true);
+    setError(null);
+    setSyncMessage(null);
+    try {
+      const { saved } = await persistProject();
+      const syncResult = await api.syncProjectPlatform(saved.id, {
+        kind: platformKind,
+        baseUrl: platformBaseUrl.trim(),
+        ...(platformToken.trim() ? { token: platformToken.trim() } : {}),
+        ...(platformTeamId.trim() ? { teamId: platformTeamId.trim() } : {}),
+      });
+      setPlatformToken("");
+      if (!project) {
+        setCreatedInSession(syncResult.project);
+      }
+      onSaved(syncResult.project, false);
+      onSynced?.(syncResult);
+      setSyncMessage(
+        `同步成功：共拉取 ${syncResult.fetched} 个题目（新建 ${syncResult.created}，已存在 ${syncResult.existing}，新增 ${syncResult.assetsAdded} 资产 / ${syncResult.factsAdded} 事实）`,
+      );
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setSyncing(false);
     }
   };
 
@@ -142,11 +285,13 @@ export function ProjectModal({
     <>
       <Modal
         open={open}
-        title={isEdit ? `项目设置 · ${project.title}` : "新建项目"}
+        title={
+          isEdit || createdInSession ? `项目设置 · ${effectiveProject?.title ?? title}` : "新建项目"
+        }
         subtitle={
-          isEdit
-            ? `项目 ID: ${project.id} · 创建于 ${new Date(project.createdAt).toLocaleString("zh-CN")}`
-            : "项目代表一场比赛或一次渗透测试，可包含多个任务与共享资产"
+          effectiveProject
+            ? `项目 ID: ${effectiveProject.id} · 创建于 ${new Date(effectiveProject.createdAt).toLocaleString("zh-CN")}`
+            : "项目可本地创建，也可绑定 CTF / Benchmark 平台插件一键同步题目"
         }
         widthClass="max-w-xl"
         onClose={onClose}
@@ -158,18 +303,30 @@ export function ProjectModal({
                   variant="danger"
                   size="sm"
                   onClick={() => setConfirmDelete(true)}
-                  disabled={saving || deleting}
+                  disabled={saving || syncing || deleting}
                 >
                   删除项目
                 </Button>
               )}
             </div>
             <div className="flex items-center gap-2">
-              <Button variant="ghost" onClick={onClose} disabled={saving}>
+              <Button variant="ghost" onClick={onClose} disabled={saving || syncing}>
                 取消
               </Button>
-              <Button variant="primary" onClick={() => void handleSave()} disabled={saving}>
-                {saving ? "保存中…" : isEdit ? "保存设置" : "创建项目"}
+              <Button
+                variant="primary"
+                onClick={() => void handleSave()}
+                disabled={saving || syncing}
+              >
+                {saving || syncing
+                  ? syncing
+                    ? "保存并同步中…"
+                    : "保存中…"
+                  : effectiveProject
+                    ? "保存设置"
+                    : platformKind !== "none" && syncOnCreate
+                      ? "创建并同步题目"
+                      : "创建项目"}
               </Button>
             </div>
           </div>
@@ -182,38 +339,38 @@ export function ProjectModal({
             </div>
           )}
 
+          {syncMessage && (
+            <div className="rounded border border-[var(--color-ok)]/50 bg-[var(--color-ok)]/15 px-3 py-2 text-xs text-[var(--color-ok)]">
+              {syncMessage}
+            </div>
+          )}
+
           <div className="flex gap-1 border-b border-[var(--color-border)] pb-2">
-            <button
-              type="button"
+            <ProjectTabButton
+              active={tab === "general"}
               onClick={() => setTab("general")}
-              className={`cursor-pointer rounded px-2.5 py-1 text-xs transition-colors ${
-                tab === "general"
-                  ? "bg-[var(--color-panel-2)] font-medium text-[var(--color-text)]"
-                  : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
-              }`}
-            >
-              基本信息与范围
-            </button>
-            <button
-              type="button"
+              label="基本信息与范围"
+            />
+            <ProjectTabButton
+              active={tab === "platform"}
+              onClick={() => setTab("platform")}
+              label="平台插件与同步"
+              badge={platformKind !== "none" ? platformKind : undefined}
+            />
+            <ProjectTabButton
+              active={tab === "defaults"}
               onClick={() => setTab("defaults")}
-              className={`cursor-pointer rounded px-2.5 py-1 text-xs transition-colors ${
-                tab === "defaults"
-                  ? "bg-[var(--color-panel-2)] font-medium text-[var(--color-text)]"
-                  : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
-              }`}
-            >
-              默认判定与模型覆盖
-            </button>
+              label="默认判定与模型覆盖"
+            />
           </div>
 
-          {tab === "general" ? (
+          {tab === "general" && (
             <div className="space-y-3">
               <Field label="项目名称" required>
                 <TextInput
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
-                  placeholder="例如：CTF 2026 / 某内网渗透测试"
+                  placeholder="例如：TSec 2026 / CTF 比赛 / 某内网渗透测试"
                   autoFocus
                 />
               </Field>
@@ -239,7 +396,178 @@ export function ProjectModal({
                 />
               </Field>
             </div>
-          ) : (
+          )}
+
+          {tab === "platform" && (
+            <div className="space-y-3">
+              <Field
+                label="平台插件类型"
+                hint="绑定平台后可直接同步题目、挂载专属 Flag Checker，并支持靶场容器控制"
+              >
+                <Select
+                  value={platformKind}
+                  onChange={(e) => {
+                    const nextKind = e.target.value;
+                    setPlatformKind(nextKind);
+                    setSyncMessage(null);
+                    if (nextKind === "none") {
+                      setPlatformToken("");
+                    }
+                  }}
+                >
+                  <option value="none">不使用平台插件（仅手动创建任务）</option>
+                  {providers.map((provider) => (
+                    <option key={provider.kind} value={provider.kind}>
+                      {provider.label} ({provider.kind})
+                    </option>
+                  ))}
+                  {platformKind !== "none" && !selectedProvider && (
+                    <option value={platformKind}>{platformKind} (未在当前服务注册)</option>
+                  )}
+                </Select>
+              </Field>
+
+              {providers.length === 0 && (
+                <div className="rounded border border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 px-3 py-2 text-[11px] text-[var(--color-warn)]">
+                  当前后端实例未注册平台 Provider（通过 `suisei serve` 启动时会自动注册内置插件）。
+                </div>
+              )}
+
+              {platformKind !== "none" && (
+                <div className="space-y-3 rounded border border-[var(--color-border)] bg-[var(--color-bg)]/60 p-3">
+                  {selectedProvider && (
+                    <div className="space-y-1.5 border-b border-[var(--color-border)] pb-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-[var(--color-text)]">
+                          {selectedProvider.label}
+                        </span>
+                        <div className="flex flex-wrap gap-1 font-mono text-[9px]">
+                          {selectedProvider.checkerName && (
+                            <span className="rounded border border-[var(--color-accent)]/40 bg-[var(--color-accent)]/10 px-1.5 py-0.5 text-[var(--color-accent)]">
+                              checker: {selectedProvider.checkerName}
+                            </span>
+                          )}
+                          {selectedProvider.supportsContainer && (
+                            <span className="rounded border border-[var(--color-ok)]/40 bg-[var(--color-ok)]/10 px-1.5 py-0.5 text-[var(--color-ok)]">
+                              支持容器启停
+                            </span>
+                          )}
+                          {selectedProvider.supportsHint && (
+                            <span className="rounded border border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 px-1.5 py-0.5 text-[var(--color-warn)]">
+                              支持提示获取
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      {selectedProvider.description && (
+                        <p className="text-[11px] text-[var(--color-muted)]">
+                          {selectedProvider.description}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  <Field label="平台 API 地址 (Base URL)" required>
+                    <TextInput
+                      value={platformBaseUrl}
+                      onChange={(e) => setPlatformBaseUrl(e.target.value)}
+                      placeholder={
+                        platformKind === "tsec-benchmark"
+                          ? "例如：https://benchmark.example.com"
+                          : "例如：https://ctf.example.com/api"
+                      }
+                    />
+                  </Field>
+
+                  <Field
+                    label={hasSavedTokenForKind ? "访问凭据 (Token · 已保存)" : "访问凭据 (Token)"}
+                    hint={
+                      hasSavedTokenForKind
+                        ? "服务器已保存凭据；留空将保留原 Token，输入新值可覆盖。"
+                        : "TSec Benchmark 对应 BENCHMARK_TOKEN，CTF 对应 Bearer Token。"
+                    }
+                  >
+                    <div className="flex gap-1.5">
+                      <TextInput
+                        type={showToken ? "text" : "password"}
+                        value={platformToken}
+                        onChange={(e) => setPlatformToken(e.target.value)}
+                        placeholder={
+                          hasSavedTokenForKind ? "已保存凭据（留空保持不变）" : "输入平台访问 Token"
+                        }
+                      />
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => setShowToken((prev) => !prev)}
+                      >
+                        {showToken ? "隐藏" : "显示"}
+                      </Button>
+                    </div>
+                  </Field>
+
+                  {selectedProvider?.supportsTeamId && (
+                    <Field label="Team ID（可选）">
+                      <TextInput
+                        value={platformTeamId}
+                        onChange={(e) => setPlatformTeamId(e.target.value)}
+                        placeholder="多队伍竞赛时可选填 team_id"
+                      />
+                    </Field>
+                  )}
+
+                  {selectedProvider?.supportsContainer && (
+                    <Field
+                      label="该项目远程容器并发上限（可选）"
+                      hint="留空继承全局自动调度设置；设置后同时受全局含远程上限与平台最大容器数约束"
+                    >
+                      <TextInput
+                        type="number"
+                        min={1}
+                        value={platformMaxContainers}
+                        onChange={(e) => setPlatformMaxContainers(e.target.value)}
+                        placeholder={
+                          settingsMeta?.runtime.platformMaxContainers
+                            ? `继承全局上限 (含远程 ${settingsMeta.runtime.maxConcurrentRemoteTasks} / 平台 ${settingsMeta.runtime.platformMaxContainers})`
+                            : "留空继承全局"
+                        }
+                      />
+                    </Field>
+                  )}
+
+                  {!effectiveProject ? (
+                    <label className="flex cursor-pointer items-center gap-2 pt-1 text-xs text-[var(--color-text)]">
+                      <input
+                        type="checkbox"
+                        checked={syncOnCreate}
+                        onChange={(e) => setSyncOnCreate(e.target.checked)}
+                        className="h-3.5 w-3.5 accent-[var(--color-accent)]"
+                      />
+                      <span>创建项目后立即从平台拉取题目、目标 Checker 与初始资产</span>
+                    </label>
+                  ) : (
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--color-border)] pt-2.5">
+                      <div className="font-mono text-[10px] text-[var(--color-muted)]">
+                        {savedPlatform?.lastSyncedAt
+                          ? `上次同步: ${new Date(savedPlatform.lastSyncedAt).toLocaleString("zh-CN")}`
+                          : "尚未同步题目"}
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        onClick={() => void handleSyncNow()}
+                        disabled={syncing || saving}
+                      >
+                        {syncing ? "同步中…" : "保存配置并同步题目"}
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {tab === "defaults" && (
             <div className="space-y-3">
               <div className="rounded border border-[var(--color-border)] bg-[var(--color-bg)]/60 p-3">
                 <div className="mb-2 text-[11px] font-medium text-[var(--color-text)]">
@@ -272,7 +600,7 @@ export function ProjectModal({
                       placeholder={
                         defaultCheckerKind === "manual"
                           ? "人工类型无需名称"
-                          : (availableCheckers[0] ?? "例如 ctf-submit / default")
+                          : (availableCheckers[0] ?? "例如 tsec-submit / ctf-submit / default")
                       }
                     />
                     <datalist id="project-checker-options">
@@ -304,9 +632,10 @@ export function ProjectModal({
                 </div>
                 <div className="space-y-2.5">
                   <Field label="探索 Agent 模型 (agentModel)">
-                    <TextInput
+                    <ModelInput
                       value={agentModel}
-                      onChange={(e) => setAgentModel(e.target.value)}
+                      onChange={setAgentModel}
+                      catalog={modelCatalog}
                       placeholder={
                         settingsMeta?.runtime.agentModel
                           ? `继承全局: ${settingsMeta.runtime.agentModel}`
@@ -315,9 +644,10 @@ export function ProjectModal({
                     />
                   </Field>
                   <Field label="主控 Planner 模型 (plannerModel)">
-                    <TextInput
+                    <ModelInput
                       value={plannerModel}
-                      onChange={(e) => setPlannerModel(e.target.value)}
+                      onChange={setPlannerModel}
+                      catalog={modelCatalog}
                       placeholder={
                         settingsMeta?.runtime.plannerModel
                           ? `继承全局: ${settingsMeta.runtime.plannerModel}`
@@ -329,9 +659,10 @@ export function ProjectModal({
                     label="独立评判 Judge 模型 (judgeModel)"
                     hint="建议与探索 Agent 使用不同 provider，确保评判独立性"
                   >
-                    <TextInput
+                    <ModelInput
                       value={judgeModel}
-                      onChange={(e) => setJudgeModel(e.target.value)}
+                      onChange={setJudgeModel}
+                      catalog={modelCatalog}
                       placeholder={
                         settingsMeta?.runtime.judgeModel
                           ? `继承全局: ${settingsMeta.runtime.judgeModel}`
@@ -356,5 +687,36 @@ export function ProjectModal({
         onClose={() => setConfirmDelete(false)}
       />
     </>
+  );
+}
+
+function ProjectTabButton({
+  active,
+  label,
+  badge,
+  onClick,
+}: {
+  active: boolean;
+  label: string;
+  badge?: string;
+  onClick: () => void;
+}): React.ReactElement {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`inline-flex cursor-pointer items-center gap-1.5 rounded px-2.5 py-1 text-xs transition-colors ${
+        active
+          ? "bg-[var(--color-panel-2)] font-medium text-[var(--color-text)]"
+          : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
+      }`}
+    >
+      <span>{label}</span>
+      {badge && (
+        <span className="rounded bg-[var(--color-accent)]/15 px-1 font-mono text-[9px] text-[var(--color-accent)]">
+          {badge}
+        </span>
+      )}
+    </button>
   );
 }

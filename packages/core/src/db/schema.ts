@@ -8,7 +8,7 @@
  * Never edit an applied migration in place.
  */
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 5;
 
 export const MIGRATIONS: string[] = [
   // --- v1: initial schema -------------------------------------------------
@@ -156,5 +156,45 @@ CREATE TABLE app_settings (
 ALTER TABLE tasks ADD COLUMN external_id TEXT;
 
 CREATE UNIQUE INDEX idx_tasks_external_id ON tasks(external_id) WHERE external_id IS NOT NULL;
+`,
+  // --- v4: persisted agent execution lineage & conversation transcripts ----
+  `
+CREATE TABLE agent_runs (
+    id                      TEXT PRIMARY KEY,
+    task_id                 TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    kind                    TEXT NOT NULL,
+    parent_agent_id         TEXT,
+    possibility_id          TEXT,
+    possibility_description TEXT,
+    possibility_path        TEXT,
+    derived_from_creator    TEXT,
+    round                   INTEGER,
+    model                   TEXT,
+    status                  TEXT NOT NULL DEFAULT 'running',
+    started_at              TEXT NOT NULL,
+    finished_at             TEXT,
+    error                   TEXT,
+    fact_ids                TEXT NOT NULL DEFAULT '[]',
+    spawned_possibility_ids TEXT NOT NULL DEFAULT '[]',
+    claimed_goal_ids        TEXT NOT NULL DEFAULT '[]',
+    messages                TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX idx_agent_runs_task ON agent_runs(task_id);
+CREATE INDEX idx_agent_runs_parent ON agent_runs(parent_agent_id);
+`,
+  // --- v5: extensible task metadata & persistent scheduler queue -----------
+  `
+ALTER TABLE tasks ADD COLUMN meta TEXT NOT NULL DEFAULT '{}';
+
+CREATE TABLE scheduler_queue (
+    task_id       TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    project_id    TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    position      INTEGER NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'queued',
+    added_at      TEXT NOT NULL,
+    dispatched_at TEXT
+);
+CREATE INDEX idx_scheduler_queue_pos ON scheduler_queue(position);
+CREATE INDEX idx_scheduler_queue_project ON scheduler_queue(project_id);
 `,
 ];

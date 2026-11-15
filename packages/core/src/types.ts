@@ -11,8 +11,103 @@
 // Enumerations
 // ---------------------------------------------------------------------------
 
-/** A Task is one problem instance: a CTF challenge or an asset line. */
-export type TaskStatus = "active" | "stopped" | "completed";
+/**
+ * A Task is one problem instance: a CTF challenge or an asset line.
+ * - `pending`: created / queued, waiting for first run
+ * - `active`: ready / paused between runs
+ * - `running`: actively executing in TaskRunner
+ * - `stopped`: manually halted; will not run until resumed
+ * - `completed`: all Goals satisfied
+ * - `finished`: all Goals verified and passed through Checker
+ */
+export type TaskStatus = "pending" | "active" | "running" | "stopped" | "completed" | "finished";
+
+export type AgentKind = "planner" | "subagent" | "judge";
+export type AgentRunStatus = "running" | "completed" | "failed" | "timeout";
+
+export type AgentMessageBlock =
+  | { type: "text"; text: string }
+  | { type: "thinking"; thinking: string; redacted?: boolean }
+  | { type: "toolCall"; id: string; name: string; arguments: Record<string, unknown> }
+  | { type: "image"; mimeType: string; data?: string };
+
+export interface AgentTranscriptMessage {
+  role: "system" | "user" | "assistant" | "toolResult";
+  timestamp: number;
+  model?: string;
+  provider?: string;
+  stopReason?: string;
+  errorMessage?: string;
+  durationMs?: number;
+  toolCallId?: string;
+  toolName?: string;
+  isError?: boolean;
+  usage?: {
+    input: number;
+    output: number;
+    reasoning?: number;
+    totalTokens: number;
+    cost?: number;
+  };
+  blocks: AgentMessageBlock[];
+}
+
+export interface AgentRunSummary {
+  id: string;
+  taskId: string;
+  kind: AgentKind;
+  parentAgentId: string | null;
+  possibilityId: string | null;
+  possibilityDescription?: string | null;
+  possibilityPath?: string | null;
+  derivedFromCreator?: string | null;
+  round: number | null;
+  model: string | null;
+  status: AgentRunStatus;
+  startedAt: string;
+  finishedAt: string | null;
+  error?: string | null;
+  factIds: string[];
+  spawnedPossibilityIds: string[];
+  claimedGoalIds: string[];
+  messageCount: number;
+  thinkingCount: number;
+  toolCallCount: number;
+  totalTokens: number;
+  durationMs: number | null;
+}
+
+export interface AgentRunRecord {
+  id: string;
+  taskId: string;
+  kind: AgentKind;
+  parentAgentId: string | null;
+  possibilityId: string | null;
+  possibilityDescription?: string | null;
+  possibilityPath?: string | null;
+  derivedFromCreator?: string | null;
+  round: number | null;
+  model: string | null;
+  status: AgentRunStatus;
+  startedAt: string;
+  finishedAt: string | null;
+  error?: string | null;
+  factIds: string[];
+  spawnedPossibilityIds: string[];
+  claimedGoalIds: string[];
+  messages: AgentTranscriptMessage[];
+}
+
+export type TaskRunPhase = "initializing" | "planning" | "dispatching" | "checking";
+
+export interface TaskRunInfo {
+  taskId: string;
+  startedAt: string;
+  round: number;
+  maxRounds: number;
+  phase: TaskRunPhase;
+  lastMessage?: string;
+}
 
 /** How a Goal's completion is judged. */
 export type CheckerKind = "programmatic" | "llm" | "manual";
@@ -32,6 +127,81 @@ export type BranchState = "active" | "abandoned" | "done";
 /** Thinking level passed to Pi sessions. */
 export type ThinkingLevel = "off" | "low" | "medium" | "high";
 
+/** Platform plugin binding saved inside Project settings. */
+export interface ProjectPlatformConfig {
+  /** Registered provider id, e.g. "tsec-benchmark" | "ctf-platform". */
+  kind: string;
+  baseUrl: string;
+  /** Stored in SQLite; stripped from API responses (replaced by `hasToken`). */
+  token?: string;
+  /** Redacted indicator returned by HTTP API responses. */
+  hasToken?: boolean;
+  teamId?: string;
+  /** Optional per-project container concurrency quota imposed by the platform. */
+  maxContainers?: number;
+  lastSyncedAt?: string;
+}
+
+/** Scheduling strategy used by TaskScheduler when selecting next queued tasks. */
+export type SchedulePolicy =
+  | "fifo"
+  | "solves_desc"
+  | "solves_asc"
+  | "difficulty_asc"
+  | "difficulty_desc";
+
+/** Extensible per-Task scheduling and challenge metadata. */
+export interface TaskMeta {
+  /** Explicit override indicating whether running this Task needs a remote environment/container. */
+  requiresContainer?: boolean;
+  /** Difficulty label (e.g. easy / medium / hard) for future difficulty-based scheduling. */
+  difficulty?: string;
+  /** Numeric level/tier from platform challenges. */
+  level?: number;
+  /** Point value / max score from platform challenges. */
+  score?: number;
+  /** Solve count from platform challenges for future solve-count scheduling. */
+  solveCount?: number;
+  /** Challenge category (web / pwn / misc / ...). */
+  category?: string;
+}
+
+export type QueueEntryStatus = "queued" | "dispatched";
+
+export interface TaskQueueEntry {
+  taskId: string;
+  projectId: string;
+  position: number;
+  status: QueueEntryStatus;
+  requiresRemote: boolean;
+  addedAt: string;
+  dispatchedAt: string | null;
+}
+
+export interface SchedulerState {
+  enabled: boolean;
+  policy: SchedulePolicy;
+  limits: {
+    platformMaxContainers: number;
+    total: number;
+    remote: number;
+    local: number;
+  };
+  running: {
+    total: number;
+    remote: number;
+    local: number;
+  };
+  queuedCount: number;
+  queue: Array<
+    TaskQueueEntry & {
+      taskTitle: string;
+      taskStatus: TaskStatus;
+      meta?: TaskMeta;
+    }
+  >;
+}
+
 /** Project-level defaults and scope settings. */
 export interface ProjectSettings {
   agentModel?: string;
@@ -41,6 +211,7 @@ export interface ProjectSettings {
   defaultCheckerName?: string;
   defaultCriteria?: string;
   scope?: string;
+  platform?: ProjectPlatformConfig;
 }
 
 /** Global runtime and execution settings, editable via API/WebUI. */
@@ -56,6 +227,18 @@ export interface RuntimeSettings {
   timeoutMs: number;
   maxRounds: number;
   maxDispatchPerRound: number;
+  /** Automatically dispatch queued Tasks within concurrency limits. */
+  autoScheduleEnabled: boolean;
+  /** Task selection policy for queued Tasks ("fifo" initially; extensible for solves/difficulty). */
+  schedulePolicy: SchedulePolicy;
+  /** Maximum simultaneous containers permitted by the platform environment. */
+  platformMaxContainers: number;
+  /** Hard ceiling on total Tasks scheduled concurrently across remote and local queues. */
+  maxConcurrentTasks: number;
+  /** Maximum concurrent Tasks requiring a remote environment (must be <= platformMaxContainers and <= maxConcurrentTasks). */
+  maxConcurrentRemoteTasks: number;
+  /** Maximum concurrent Tasks without a remote environment (customizable, must be <= maxConcurrentTasks). */
+  maxConcurrentLocalTasks: number;
 }
 
 /**
@@ -99,6 +282,8 @@ export interface Task {
    * created directly in Suisei.
    */
   externalId: string | null;
+  /** Optional extensible metadata (container requirement, difficulty, score, solveCount). */
+  meta?: TaskMeta;
 }
 
 export interface Goal {
@@ -229,7 +414,15 @@ export type GraphEvent =
   | { type: "goal_satisfied"; goal: Goal; fact: Fact }
   | { type: "asset_updated"; asset: Asset }
   | { type: "task_status"; status: TaskStatus; taskId?: string }
-  | { type: "task_run"; taskId: string; running: boolean }
-  | { type: "log"; level: "info" | "warn" | "error"; message: string; taskId?: string };
+  | { type: "task_run"; taskId: string; running: boolean; runInfo?: TaskRunInfo }
+  | { type: "agent_updated"; agent: AgentRunSummary }
+  | { type: "scheduler_updated"; state: SchedulerState }
+  | {
+      type: "log";
+      level: "info" | "warn" | "error";
+      message: string;
+      taskId?: string;
+      projectId?: string;
+    };
 
 export type GraphEventListener = (event: GraphEvent) => void;

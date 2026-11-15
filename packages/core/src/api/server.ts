@@ -4,18 +4,50 @@ import { resolve, sep } from "node:path";
 import { GraphService } from "../graph/graph-service.ts";
 import { CheckerService } from "../checker/checker-service.ts";
 import { CheckerRegistry } from "../checker/types.ts";
-import type { PluginRegistry } from "../plugins/types.ts";
+import { now } from "../ids.ts";
+import {
+  markContainerAssetsStopped,
+  recordContainerAddresses,
+  resolveProjectPlatform,
+  resolveTaskPlatform,
+  syncPlatformTasks,
+} from "../plugins/sync.ts";
+import type {
+  PlatformContainerPlugin,
+  PlatformProvider,
+  PluginRegistry,
+} from "../plugins/types.ts";
 import type { WorkspaceManager } from "../orchestrator/workspace.ts";
+import {
+  TaskScheduler,
+  type EnqueueTasksResult,
+  type RemoveTasksResult,
+} from "../orchestrator/scheduler.ts";
 import { ProgressLog } from "../agent/progress-log.ts";
+import { ModelService, type CustomProviderInput } from "../models/model-service.ts";
 import { loadRuntimeSettings, saveRuntimeSettings } from "../settings.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
+import { summarizeAgentRun } from "../repositories/sqlite/mappers.ts";
+import {
+  buildProjectOverview,
+  parseProgressEntries,
+  type RuntimeLogEntry,
+} from "./project-overview.ts";
 import type {
   AssetKind,
   AssetState,
   CheckerKind,
+  Fact,
   GraphEvent,
+  Possibility,
+  Project,
   ProjectSettings,
   RuntimeSettings,
+  SchedulerState,
+  Task,
+  TaskMeta,
+  TaskRunInfo,
+  TaskStatus,
 } from "../types.ts";
 
 /**
@@ -39,6 +71,14 @@ export interface ApiRuntimeHooks {
   };
   startTaskRun: (taskId: string, options?: { maxRounds?: number }) => void;
   isTaskRunning: (taskId: string) => boolean;
+  getTaskRunInfo?: (taskId: string) => TaskRunInfo | undefined;
+  listActiveRuns?: () => TaskRunInfo[];
+  getSchedulerState?: (projectId?: string) => SchedulerState;
+  enqueueSchedulerTasks?: (taskIds: string[], options?: { front?: boolean }) => EnqueueTasksResult;
+  removeSchedulerTasks?: (taskIds: string[]) => RemoveTasksResult;
+  reorderSchedulerQueue?: (orderedTaskIds: string[], projectId?: string) => SchedulerState;
+  clearSchedulerQueue?: (projectId?: string) => RemoveTasksResult;
+  notifySchedulerConfigChanged?: () => void;
 }
 
 export interface ApiOptions {
@@ -48,6 +88,7 @@ export interface ApiOptions {
   checkerRegistry?: CheckerRegistry;
   plugins?: PluginRegistry;
   workspaces?: WorkspaceManager;
+  models?: ModelService;
   runtime?: ApiRuntimeHooks;
   /** Static file serving for the built web app. */
   webRoot?: string;
@@ -82,19 +123,62 @@ interface RequestContext {
 const VALID_CHECKER_KINDS = new Set<CheckerKind>(["programmatic", "llm", "manual"]);
 const VALID_ASSET_KINDS = new Set<AssetKind>(["host", "domain", "url", "service", "credential"]);
 const VALID_ASSET_STATES = new Set<AssetState>(["unknown", "alive", "suspicious", "compromised"]);
+const VALID_MUTABLE_TASK_STATUSES = new Set<TaskStatus>([
+  "pending",
+  "active",
+  "stopped",
+  "completed",
+  "finished",
+]);
+const VALID_INITIAL_TASK_STATUSES = new Set<TaskStatus>(["pending", "active", "stopped"]);
+const MAX_RECENT_LOGS = 300;
 
 export class ApiServer {
   private readonly server: Server;
   private readonly routes: Route[] = [];
   private readonly listeners = new Set<(event: GraphEvent) => void>();
+  private readonly recentLogs: RuntimeLogEntry[] = [];
+  private logSeq = 0;
   private readonly log: (level: "info" | "warn" | "error", message: string) => void;
   private boundAddress: { host: string; port: number } | null = null;
 
   private readonly options: ApiOptions;
+  private readonly models: ModelService;
+  private readonly fallbackScheduler: TaskScheduler | undefined;
 
   constructor(options: ApiOptions) {
     this.options = options;
+    this.models = options.models ?? new ModelService({ settings: options.repos.settings });
     this.log = options.log ?? (() => undefined);
+    if (!options.runtime?.getSchedulerState) {
+      this.fallbackScheduler = new TaskScheduler({
+        graph: options.graph,
+        repos: options.repos,
+        getSettings: () =>
+          options.runtime
+            ? options.runtime.getSettings()
+            : loadRuntimeSettings(options.repos.settings),
+        getPlatformProvider: (kind) => options.plugins?.providers.get(kind),
+        canDispatch: () => Boolean(options.runtime?.startTaskRun),
+        isTaskRunning: (taskId) =>
+          options.runtime?.isTaskRunning(taskId) ??
+          options.graph.getTask(taskId)?.status === "running",
+        listRunningTaskIds: () => {
+          const active = options.runtime?.listActiveRuns?.();
+          if (active) return active.map((item) => item.taskId);
+          return options.graph
+            .listTasks()
+            .filter((t) => t.status === "running")
+            .map((t) => t.id);
+        },
+        startTask: (taskId) => {
+          options.runtime?.startTaskRun(taskId);
+        },
+        onStateChange: (state) => {
+          this.emit({ type: "scheduler_updated", state });
+        },
+      });
+    }
     this.registerRoutes();
     // Broadcast every graph event to the SSE clients. Subscribing here —
     // rather than relying on the caller to wire it — keeps the API correct
@@ -115,6 +199,22 @@ export class ApiServer {
 
   /** Broadcast an event to all SSE clients. */
   emit(event: GraphEvent): void {
+    if (event.type === "log") {
+      const resolvedProjectId =
+        event.projectId ??
+        (event.taskId ? this.options.graph.getTask(event.taskId)?.projectId : undefined);
+      this.recentLogs.push({
+        id: `log_${++this.logSeq}`,
+        at: now(),
+        level: event.level,
+        message: event.message,
+        ...(event.taskId ? { taskId: event.taskId } : {}),
+        ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+      });
+      if (this.recentLogs.length > MAX_RECENT_LOGS) {
+        this.recentLogs.splice(0, this.recentLogs.length - MAX_RECENT_LOGS);
+      }
+    }
     for (const listener of this.listeners) {
       try {
         listener(event);
@@ -170,7 +270,9 @@ export class ApiServer {
     // Projects
     // -----------------------------------------------------------------------
 
-    this.route("GET", "/api/projects", () => this.options.graph.listProjects());
+    this.route("GET", "/api/projects", () =>
+      this.options.graph.listProjects().map(sanitizeProject),
+    );
 
     this.route("POST", "/api/projects", (ctx) => {
       const body = ctx.body as {
@@ -180,10 +282,15 @@ export class ApiServer {
       };
       const title = typeof body?.title === "string" ? body.title.trim() : "";
       if (!title) throw new HttpError(400, "title is required");
-      return this.options.graph.createProject(title, {
+      const settings =
+        body.settings && typeof body.settings === "object"
+          ? normalizeProjectSettings(body.settings)
+          : undefined;
+      const created = this.options.graph.createProject(title, {
         ...(typeof body.description === "string" ? { description: body.description } : {}),
-        ...(body.settings && typeof body.settings === "object" ? { settings: body.settings } : {}),
+        ...(settings ? { settings } : {}),
       });
+      return sanitizeProject(created);
     });
 
     this.route("GET", "/api/projects/:pid", (ctx) => {
@@ -191,10 +298,54 @@ export class ApiServer {
       const project = this.options.graph.getProject(projectId);
       if (!project) throw new HttpError(404, "project not found");
       return {
-        project,
+        project: sanitizeProject(project),
         tasks: this.options.graph.listTasks(projectId),
         assets: this.options.graph.listAssets(projectId),
       };
+    });
+
+    this.route("GET", "/api/projects/:pid/overview", async (ctx) => {
+      const projectId = ctx.params["pid"] as string;
+      const project = this.options.graph.getProject(projectId);
+      if (!project) throw new HttpError(404, "project not found");
+      const resolved = resolveProjectPlatform(project, this.options.plugins);
+      const includeContainers = ctx.query.get("containers") !== "0";
+      const overview = await buildProjectOverview({
+        project,
+        graph: this.options.graph,
+        repos: this.options.repos,
+        ...(this.options.workspaces ? { workspaces: this.options.workspaces } : {}),
+        platformProvider: resolved?.provider ?? null,
+        ...(this.options.plugins
+          ? { getPlatformProvider: (kind: string) => this.options.plugins?.providers.get(kind) }
+          : {}),
+        platformPlugin: resolved?.plugin ?? null,
+        includeContainers,
+        isTaskRunning: (taskId) =>
+          this.options.runtime?.isTaskRunning(taskId) ??
+          this.options.graph.getTask(taskId)?.status === "running",
+        getTaskRunInfo: (taskId) => this.options.runtime?.getTaskRunInfo?.(taskId),
+        concurrency: this.options.runtime?.getConcurrencyStats() ?? {
+          global: 0,
+          perTask: {},
+          perProvider: {},
+        },
+        recentLogs: this.recentLogs,
+        nowIso: now(),
+      });
+      return {
+        ...overview,
+        project: sanitizeProject(overview.project),
+      };
+    });
+
+    this.route("GET", "/api/projects/:pid/events", (ctx) => {
+      const projectId = ctx.params["pid"] as string;
+      if (!this.options.graph.getProject(projectId)) {
+        throw new HttpError(404, "project not found");
+      }
+      this.streamEvents(ctx.res, { projectId });
+      return undefined;
     });
 
     this.route("PATCH", "/api/projects/:pid", (ctx) => {
@@ -208,12 +359,16 @@ export class ApiServer {
         settings?: ProjectSettings;
       };
       try {
-        return this.options.graph.updateProject(projectId, {
+        const settings =
+          body?.settings !== undefined ? normalizeProjectSettings(body.settings) : undefined;
+        const updated = this.options.graph.updateProject(projectId, {
           ...(body?.title !== undefined ? { title: body.title } : {}),
           ...(body?.description !== undefined ? { description: body.description } : {}),
-          ...(body?.settings !== undefined ? { settings: body.settings } : {}),
+          ...(settings !== undefined ? { settings } : {}),
         });
+        return sanitizeProject(updated);
       } catch (error) {
+        if (error instanceof HttpError) throw error;
         throw new HttpError(400, error instanceof Error ? error.message : String(error));
       }
     });
@@ -223,6 +378,86 @@ export class ApiServer {
       const deleted = this.options.graph.deleteProject(projectId);
       if (!deleted) throw new HttpError(404, "project not found");
       return { ok: true, id: projectId };
+    });
+
+    this.route("POST", "/api/projects/:pid/sync", async (ctx) => {
+      const projectId = ctx.params["pid"] as string;
+      const project = this.options.graph.getProject(projectId);
+      if (!project) throw new HttpError(404, "project not found");
+
+      const body = (ctx.body ?? {}) as {
+        kind?: string;
+        baseUrl?: string;
+        token?: string;
+        teamId?: string;
+        saveConfig?: boolean;
+      };
+      const saved = project.settings.platform;
+      const kind = (body.kind ?? saved?.kind ?? "").trim();
+      if (!kind || kind === "none") {
+        throw new HttpError(400, "请先选择平台插件类型");
+      }
+
+      const provider = this.options.plugins?.providers.get(kind);
+      if (!provider) {
+        throw new HttpError(400, `平台插件 "${kind}" 未注册`);
+      }
+
+      const sameKind = saved?.kind === kind;
+      const baseUrl = (body.baseUrl ?? (sameKind ? saved?.baseUrl : undefined) ?? "").trim();
+      const token = (body.token ?? (sameKind ? saved?.token : undefined) ?? "").trim();
+      const teamId =
+        body.teamId !== undefined
+          ? body.teamId.trim() || undefined
+          : sameKind
+            ? saved?.teamId
+            : undefined;
+
+      if (!baseUrl || !token) {
+        throw new HttpError(400, "同步平台题目需要填写平台 API 地址 (URL) 和访问 Token");
+      }
+
+      const plugin = provider.createPlugin({
+        baseUrl,
+        token,
+        ...(teamId ? { teamId } : {}),
+      });
+
+      const summary = await syncPlatformTasks(
+        this.options.graph,
+        this.options.repos,
+        projectId,
+        plugin,
+      );
+      const updatedProject =
+        body.saveConfig === false
+          ? project
+          : this.options.graph.updateProject(projectId, {
+              settings: {
+                platform: {
+                  kind,
+                  baseUrl,
+                  token,
+                  ...(teamId ? { teamId } : {}),
+                  ...(sameKind && saved?.maxContainers !== undefined
+                    ? { maxContainers: saved.maxContainers }
+                    : {}),
+                  lastSyncedAt: now(),
+                },
+              },
+            });
+
+      this.emit({
+        type: "log",
+        level: "info",
+        projectId,
+        message: `项目 ${project.title} 从 ${provider.label} 同步了 ${summary.fetched} 个题目（新建 ${summary.created}）`,
+      });
+
+      return {
+        ...summary,
+        project: sanitizeProject(updatedProject),
+      };
     });
 
     // -----------------------------------------------------------------------
@@ -306,12 +541,153 @@ export class ApiServer {
       const taskId = ctx.params["tid"] as string;
       const task = this.options.graph.getTask(taskId);
       if (!task) throw new HttpError(404, "task not found");
+      const resolved = resolveTaskPlatform(task, this.options.graph, this.options.plugins);
       return {
         task,
         goals: this.options.graph.listGoals(taskId),
         assets: this.options.graph.listAssets(task.projectId),
         running: this.options.runtime?.isTaskRunning(taskId) ?? false,
+        runInfo: this.options.runtime?.getTaskRunInfo?.(taskId) ?? null,
+        platform: resolved
+          ? {
+              kind: resolved.provider.kind,
+              label: resolved.provider.label,
+              configured: Boolean(resolved.plugin),
+              externalId: task.externalId,
+              supportsContainer: Boolean(resolved.provider.supportsContainer),
+              supportsHint: Boolean(resolved.provider.supportsHint),
+            }
+          : null,
       };
+    });
+
+    this.route("GET", "/api/tasks/:tid/platform/status", async (ctx) => {
+      const taskId = ctx.params["tid"] as string;
+      const { task, plugin } = this.requireTaskPlatformPlugin(taskId);
+      if (!task.externalId) {
+        throw new HttpError(400, "该任务没有关联平台题目 externalId");
+      }
+      if (!plugin.getChallengeStatus) {
+        throw new HttpError(501, "当前平台插件不支持状态查询");
+      }
+      try {
+        const status = await plugin.getChallengeStatus(task.externalId);
+        if (status.containerStatus === "available" && status.addresses?.length) {
+          recordContainerAddresses(this.options.graph, this.options.repos, task, status.addresses);
+        } else if (status.containerStatus === "stopped") {
+          markContainerAssetsStopped(this.options.graph, task);
+        }
+        return status;
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    this.route("POST", "/api/tasks/:tid/platform/container", async (ctx) => {
+      const taskId = ctx.params["tid"] as string;
+      const { task, provider, plugin } = this.requireTaskPlatformPlugin(taskId);
+      if (!task.externalId) {
+        throw new HttpError(400, "该任务没有关联平台题目 externalId");
+      }
+      const body = ctx.body as { action?: string } | undefined;
+      const action = body?.action;
+      if (action !== "start" && action !== "close") {
+        throw new HttpError(400, "action must be start | close");
+      }
+
+      try {
+        if (action === "start") {
+          if (!plugin.startContainer) {
+            throw new HttpError(501, `${provider.label} 不支持容器启动控制`);
+          }
+          const result = await plugin.startContainer(task.externalId);
+          const recorded =
+            result.addresses.length > 0
+              ? recordContainerAddresses(
+                  this.options.graph,
+                  this.options.repos,
+                  task,
+                  result.addresses,
+                )
+              : { assetsAdded: 0, factsAdded: 0 };
+
+          this.emit({
+            type: "log",
+            level: "info",
+            taskId,
+            projectId: task.projectId,
+            message:
+              result.addresses.length > 0
+                ? `靶场容器已启动，入口地址: ${result.addresses.join(", ")}`
+                : "容器已请求启动，等待分配入口地址",
+          });
+
+          return {
+            action: "start",
+            addresses: result.addresses,
+            containerStatus:
+              result.status ?? (result.addresses.length > 0 ? "available" : "pending"),
+            ...recorded,
+          };
+        }
+
+        if (!plugin.closeContainer) {
+          throw new HttpError(501, `${provider.label} 不支持容器关闭控制`);
+        }
+        const closedResult = await plugin.closeContainer(task.externalId);
+        if (closedResult.closed) {
+          markContainerAssetsStopped(this.options.graph, task);
+        }
+        this.emit({
+          type: "log",
+          level: "info",
+          taskId,
+          projectId: task.projectId,
+          message: closedResult.closed ? "靶场容器已关闭，释放槽位" : "平台未确认关闭容器",
+        });
+        return {
+          action: "close",
+          closed: closedResult.closed,
+          containerStatus: closedResult.closed ? "stopped" : "unknown",
+        };
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    this.route("POST", "/api/tasks/:tid/platform/hint", async (ctx) => {
+      const taskId = ctx.params["tid"] as string;
+      const { task, provider, plugin } = this.requireTaskPlatformPlugin(taskId);
+      if (!task.externalId) {
+        throw new HttpError(400, "该任务没有关联平台题目 externalId");
+      }
+      if (!plugin.getHint) {
+        throw new HttpError(501, `${provider.label} 不支持获取提示`);
+      }
+      try {
+        const hint = await plugin.getHint(task.externalId);
+        if (hint) {
+          this.options.graph.addFact({
+            taskId: task.id,
+            content: `平台提示 (${task.externalId}): ${hint}`,
+            path: `recon/${task.externalId}`,
+            origin: "external",
+            discoveredBy: "operator",
+          });
+          this.emit({
+            type: "log",
+            level: "info",
+            taskId,
+            projectId: task.projectId,
+            message: `已获取题目提示并写入图谱: ${hint}`,
+          });
+        }
+        return { hint };
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
     });
 
     this.route("POST", "/api/tasks", async (ctx) => {
@@ -319,6 +695,8 @@ export class ApiServer {
         projectId?: string;
         title?: string;
         origin?: string;
+        status?: TaskStatus;
+        meta?: TaskMeta;
         goals?: Array<{
           description: string;
           checkerKind?: CheckerKind;
@@ -338,6 +716,9 @@ export class ApiServer {
       }
       const title = typeof body.title === "string" ? body.title.trim() : "";
       if (!title) throw new HttpError(400, "title is required");
+      if (body.status !== undefined && !VALID_INITIAL_TASK_STATUSES.has(body.status)) {
+        throw new HttpError(400, "initial status must be pending | active | stopped");
+      }
 
       for (const goal of body.goals ?? []) {
         if (!goal.description?.trim()) {
@@ -348,10 +729,13 @@ export class ApiServer {
         }
       }
 
+      const cleanMeta = sanitizeTaskMeta(body.meta);
       const task = this.options.graph.createTask({
         projectId: body.projectId,
         title,
         origin: body.origin?.trim() || title,
+        status: body.status ?? "pending",
+        ...(cleanMeta ? { meta: cleanMeta } : {}),
         goals: (body.goals ?? []).map((goal) => ({
           description: goal.description.trim(),
           checkerKind: goal.checkerKind ?? "manual",
@@ -378,17 +762,39 @@ export class ApiServer {
       return task;
     });
 
+    this.route("PATCH", "/api/tasks/:tid/meta", (ctx) => {
+      const taskId = ctx.params["tid"] as string;
+      if (!this.options.graph.getTask(taskId)) {
+        throw new HttpError(404, "task not found");
+      }
+      const body = ctx.body as Partial<TaskMeta> | undefined;
+      if (!body || typeof body !== "object") {
+        throw new HttpError(400, "meta payload is required");
+      }
+      const patch = sanitizeTaskMeta(body) ?? {};
+      const updated = this.options.graph.updateTaskMeta(taskId, patch);
+      this.emit({ type: "scheduler_updated", state: this.getSchedulerState() });
+      return updated;
+    });
+
     this.route("PATCH", "/api/tasks/:tid/status", (ctx) => {
       const taskId = ctx.params["tid"] as string;
       if (!this.options.graph.getTask(taskId)) {
         throw new HttpError(404, "task not found");
       }
       const body = ctx.body as { status?: string };
-      const status = body?.status;
-      if (status !== "active" && status !== "stopped" && status !== "completed") {
-        throw new HttpError(400, "status must be active | stopped | completed");
+      const status = body?.status as TaskStatus | undefined;
+      if (!status || !VALID_MUTABLE_TASK_STATUSES.has(status)) {
+        throw new HttpError(
+          400,
+          "status must be pending | active | stopped | completed | finished",
+        );
+      }
+      if (this.options.runtime?.isTaskRunning(taskId) && status !== "stopped") {
+        throw new HttpError(409, "cannot change status of a running task except to stopped");
       }
       this.options.graph.setTaskStatus(taskId, status);
+      this.fallbackScheduler?.onTaskStatusChanged(taskId, status);
       return this.options.graph.getTask(taskId);
     });
 
@@ -397,8 +803,12 @@ export class ApiServer {
       if (this.options.runtime?.isTaskRunning(taskId)) {
         throw new HttpError(409, "cannot delete a running task");
       }
+      const hadQueue = Boolean(this.options.repos.schedulerQueue.get(taskId));
       const deleted = this.options.graph.deleteTask(taskId);
       if (!deleted) throw new HttpError(404, "task not found");
+      if (hadQueue) {
+        this.emit({ type: "scheduler_updated", state: this.getSchedulerState() });
+      }
       return { ok: true, id: taskId };
     });
 
@@ -612,14 +1022,63 @@ export class ApiServer {
         throw new HttpError(404, "task not found");
       }
       if (!this.options.workspaces) {
-        return { content: "" };
+        return { content: "", entries: [] };
       }
-      const progress = new ProgressLog(this.options.workspaces.taskRoot(taskId));
-      return { content: progress.read() };
+      const content = new ProgressLog(this.options.workspaces.taskRoot(taskId)).read();
+      return { content, entries: parseProgressEntries(content) };
+    });
+
+    this.route("GET", "/api/tasks/:tid/agents", (ctx) => {
+      const taskId = ctx.params["tid"] as string;
+      if (!this.options.graph.getTask(taskId)) {
+        throw new HttpError(404, "task not found");
+      }
+      const runs = this.options.repos.agentRuns.listByTask(taskId);
+      return {
+        agents: runs.map(summarizeAgentRun),
+      };
+    });
+
+    this.route("GET", "/api/tasks/:tid/agents/:aid", (ctx) => {
+      const taskId = ctx.params["tid"] as string;
+      const agentId = ctx.params["aid"] as string;
+      if (!this.options.graph.getTask(taskId)) {
+        throw new HttpError(404, "task not found");
+      }
+      const agent = this.options.repos.agentRuns.get(agentId);
+      if (!agent || agent.taskId !== taskId) {
+        throw new HttpError(404, "agent run not found");
+      }
+      const allRuns = this.options.repos.agentRuns.listByTask(taskId);
+      const parentRaw = agent.parentAgentId
+        ? (allRuns.find((item) => item.id === agent.parentAgentId) ??
+          this.options.repos.agentRuns.get(agent.parentAgentId))
+        : undefined;
+      const childAgents = allRuns
+        .filter((item) => item.parentAgentId === agent.id)
+        .map(summarizeAgentRun);
+      const possibility = agent.possibilityId
+        ? (this.options.graph.getPossibility(agent.possibilityId) ?? null)
+        : null;
+      const producedFacts = agent.factIds
+        .map((id) => this.options.graph.getFact(id))
+        .filter((item): item is Fact => Boolean(item));
+      const spawnedPossibilities = agent.spawnedPossibilityIds
+        .map((id) => this.options.graph.getPossibility(id))
+        .filter((item): item is Possibility => Boolean(item));
+
+      return {
+        agent,
+        parentAgent: parentRaw ? summarizeAgentRun(parentRaw) : null,
+        childAgents,
+        possibility,
+        producedFacts,
+        spawnedPossibilities,
+      };
     });
 
     this.route("GET", "/api/tasks/:tid/events", (ctx) => {
-      this.streamEvents(ctx.res, ctx.params["tid"] as string);
+      this.streamEvents(ctx.res, { taskId: ctx.params["tid"] as string });
       return undefined;
     });
 
@@ -641,6 +1100,15 @@ export class ApiServer {
         plugins: {
           inputs: [...(this.options.plugins?.inputs.keys() ?? [])],
           outputs: [...(this.options.plugins?.outputs.keys() ?? [])],
+          providers: [...(this.options.plugins?.providers.values() ?? [])].map((provider) => ({
+            kind: provider.kind,
+            label: provider.label,
+            description: provider.description ?? "",
+            checkerName: provider.checkerName ?? null,
+            supportsContainer: Boolean(provider.supportsContainer),
+            supportsHint: Boolean(provider.supportsHint),
+            supportsTeamId: Boolean(provider.supportsTeamId),
+          })),
         },
         concurrency: this.options.runtime?.getConcurrencyStats() ?? {
           global: 0,
@@ -663,7 +1131,206 @@ export class ApiServer {
         const runtime = this.options.runtime
           ? this.options.runtime.updateSettings(body)
           : saveRuntimeSettings(this.options.repos.settings, body);
+        if (this.options.runtime?.notifySchedulerConfigChanged) {
+          this.options.runtime.notifySchedulerConfigChanged();
+        } else {
+          this.fallbackScheduler?.notifyConfigChanged();
+        }
         return { runtime };
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    // -----------------------------------------------------------------------
+    // Auto-Scheduler & Queue
+    // -----------------------------------------------------------------------
+
+    this.route("GET", "/api/scheduler", (ctx) => {
+      const projectId = ctx.query.get("projectId")?.trim() || undefined;
+      return this.getSchedulerState(projectId);
+    });
+
+    this.route("PATCH", "/api/scheduler/config", (ctx) => {
+      const body = ctx.body as Partial<RuntimeSettings> | undefined;
+      if (!body || typeof body !== "object") {
+        throw new HttpError(400, "scheduler config payload is required");
+      }
+      const patch: Partial<RuntimeSettings> = {};
+      if (body.autoScheduleEnabled !== undefined) {
+        patch.autoScheduleEnabled = body.autoScheduleEnabled;
+      }
+      if (body.schedulePolicy !== undefined) {
+        patch.schedulePolicy = body.schedulePolicy;
+      }
+      if (body.platformMaxContainers !== undefined) {
+        patch.platformMaxContainers = body.platformMaxContainers;
+      }
+      if (body.maxConcurrentTasks !== undefined) {
+        patch.maxConcurrentTasks = body.maxConcurrentTasks;
+      }
+      if (body.maxConcurrentRemoteTasks !== undefined) {
+        patch.maxConcurrentRemoteTasks = body.maxConcurrentRemoteTasks;
+      }
+      if (body.maxConcurrentLocalTasks !== undefined) {
+        patch.maxConcurrentLocalTasks = body.maxConcurrentLocalTasks;
+      }
+      try {
+        const runtime = this.options.runtime
+          ? this.options.runtime.updateSettings(patch)
+          : saveRuntimeSettings(this.options.repos.settings, patch);
+        if (this.options.runtime?.notifySchedulerConfigChanged) {
+          this.options.runtime.notifySchedulerConfigChanged();
+        } else {
+          this.fallbackScheduler?.notifyConfigChanged();
+        }
+        return {
+          runtime,
+          state: this.getSchedulerState(),
+        };
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    this.route("POST", "/api/scheduler/queue/enqueue", (ctx) => {
+      const body = ctx.body as { taskIds?: unknown; front?: boolean } | undefined;
+      if (!body || !Array.isArray(body.taskIds)) {
+        throw new HttpError(400, "taskIds array is required");
+      }
+      const taskIds = body.taskIds.filter(
+        (id): id is string => typeof id === "string" && id.trim().length > 0,
+      );
+      if (taskIds.length === 0) {
+        throw new HttpError(400, "taskIds must contain at least one valid task id");
+      }
+      const opts = body.front ? { front: true } : undefined;
+      return this.options.runtime?.enqueueSchedulerTasks
+        ? this.options.runtime.enqueueSchedulerTasks(taskIds, opts)
+        : this.fallbackScheduler!.enqueue(taskIds, opts);
+    });
+
+    this.route("POST", "/api/scheduler/queue/remove", (ctx) => {
+      const body = ctx.body as { taskIds?: unknown } | undefined;
+      if (!body || !Array.isArray(body.taskIds)) {
+        throw new HttpError(400, "taskIds array is required");
+      }
+      const taskIds = body.taskIds.filter(
+        (id): id is string => typeof id === "string" && id.trim().length > 0,
+      );
+      return this.options.runtime?.removeSchedulerTasks
+        ? this.options.runtime.removeSchedulerTasks(taskIds)
+        : this.fallbackScheduler!.remove(taskIds);
+    });
+
+    this.route("PUT", "/api/scheduler/queue/reorder", (ctx) => {
+      const body = ctx.body as { orderedTaskIds?: unknown; projectId?: string } | undefined;
+      if (!body || !Array.isArray(body.orderedTaskIds)) {
+        throw new HttpError(400, "orderedTaskIds array is required");
+      }
+      const orderedTaskIds = body.orderedTaskIds.filter(
+        (id): id is string => typeof id === "string" && id.trim().length > 0,
+      );
+      const projectId =
+        typeof body.projectId === "string" && body.projectId.trim()
+          ? body.projectId.trim()
+          : undefined;
+      const state = this.options.runtime?.reorderSchedulerQueue
+        ? this.options.runtime.reorderSchedulerQueue(orderedTaskIds, projectId)
+        : this.fallbackScheduler!.reorder(orderedTaskIds, projectId);
+      return { state };
+    });
+
+    this.route("POST", "/api/scheduler/queue/clear", (ctx) => {
+      const body = (ctx.body ?? {}) as { projectId?: string };
+      const projectId =
+        typeof body.projectId === "string" && body.projectId.trim()
+          ? body.projectId.trim()
+          : undefined;
+      return this.options.runtime?.clearSchedulerQueue
+        ? this.options.runtime.clearSchedulerQueue(projectId)
+        : this.fallbackScheduler!.clear(projectId);
+    });
+
+    // -----------------------------------------------------------------------
+    // Model & Provider Management
+    // -----------------------------------------------------------------------
+
+    this.route("GET", "/api/models", async (ctx) => {
+      const catalog = await this.models.listCatalog();
+      const providerFilter = ctx.query.get("provider")?.trim();
+      const configuredOnly = ctx.query.get("configuredOnly") === "1";
+
+      const models = catalog.models.filter((item) => {
+        if (providerFilter && item.provider !== providerFilter) return false;
+        if (configuredOnly && !item.hasAuth) return false;
+        return true;
+      });
+      return {
+        models,
+        providers: catalog.providers,
+        apis: catalog.apis,
+      };
+    });
+
+    this.route("POST", "/api/models/providers", async (ctx) => {
+      const body = ctx.body as CustomProviderInput | undefined;
+      if (!body || typeof body !== "object") {
+        throw new HttpError(400, "provider payload is required");
+      }
+      try {
+        const provider = await this.models.saveCustomProvider(body);
+        return { provider };
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    this.route("DELETE", "/api/models/providers/:pid", async (ctx) => {
+      const providerId = ctx.params["pid"] as string;
+      const result = await this.models.deleteCustomProvider(providerId);
+      if (!result.deleted) {
+        throw new HttpError(404, "custom provider not found");
+      }
+      return result;
+    });
+
+    this.route("PUT", "/api/models/auth/:pid", async (ctx) => {
+      const providerId = ctx.params["pid"] as string;
+      const body = ctx.body as { apiKey?: string } | undefined;
+      const apiKey = typeof body?.apiKey === "string" ? body.apiKey : "";
+      if (!apiKey.trim()) {
+        throw new HttpError(400, "apiKey is required");
+      }
+      try {
+        const provider = await this.models.setProviderApiKey(providerId, apiKey);
+        return { provider };
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    this.route("DELETE", "/api/models/auth/:pid", async (ctx) => {
+      const providerId = ctx.params["pid"] as string;
+      try {
+        return await this.models.deleteProviderApiKey(providerId);
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    this.route("POST", "/api/models/test", async (ctx) => {
+      const body = ctx.body as { model?: string; prompt?: string; timeoutMs?: number } | undefined;
+      const model = typeof body?.model === "string" ? body.model : "";
+      if (!model.trim()) {
+        throw new HttpError(400, "model is required");
+      }
+      try {
+        return await this.models.testModel({
+          model,
+          ...(typeof body?.prompt === "string" ? { prompt: body.prompt } : {}),
+          ...(typeof body?.timeoutMs === "number" ? { timeoutMs: body.timeoutMs } : {}),
+        });
       } catch (error) {
         throw new HttpError(400, error instanceof Error ? error.message : String(error));
       }
@@ -679,7 +1346,7 @@ export class ApiServer {
 
     // CORS, for the dev server.
     res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS");
+    res.setHeader("Access-Control-Allow-Methods", "GET,POST,PATCH,PUT,DELETE,OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type");
     if (req.method === "OPTIONS") {
       res.writeHead(204).end();
@@ -757,7 +1424,7 @@ export class ApiServer {
    * Pushes incremental events. The client applies them locally — the full
    * graph is fetched separately via `/api/tasks/:tid/graph`.
    */
-  private streamEvents(res: ServerResponse, taskId: string): void {
+  private streamEvents(res: ServerResponse, filter: { taskId?: string; projectId?: string }): void {
     res.writeHead(200, {
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-cache",
@@ -766,8 +1433,16 @@ export class ApiServer {
     res.write(": connected\n\n");
 
     const unsubscribe = this.onEvent((event) => {
-      const targetTaskId = eventTaskId(event);
-      if (targetTaskId && targetTaskId !== taskId) return;
+      if (filter.taskId) {
+        const targetTaskId = eventTaskId(event);
+        if (targetTaskId && targetTaskId !== filter.taskId) return;
+        if (event.type === "asset_updated") {
+          const task = this.options.graph.getTask(filter.taskId);
+          if (task && task.projectId !== event.asset.projectId) return;
+        }
+      } else if (filter.projectId) {
+        if (!this.eventBelongsToProject(event, filter.projectId)) return;
+      }
       res.write(`data: ${JSON.stringify(event)}\n\n`);
     });
     // Keep-alive comment frames stop proxies from closing the connection.
@@ -779,6 +1454,25 @@ export class ApiServer {
       clearInterval(heartbeat);
       unsubscribe();
     });
+  }
+
+  private eventBelongsToProject(event: GraphEvent, projectId: string): boolean {
+    if (event.type === "asset_updated") {
+      return event.asset.projectId === projectId;
+    }
+    if (event.type === "scheduler_updated") {
+      return true;
+    }
+    if (event.type === "log") {
+      if (event.projectId) return event.projectId === projectId;
+      if (event.taskId) {
+        return this.options.graph.getTask(event.taskId)?.projectId === projectId;
+      }
+      return true;
+    }
+    const targetTaskId = eventTaskId(event);
+    if (!targetTaskId) return false;
+    return this.options.graph.getTask(targetTaskId)?.projectId === projectId;
   }
 
   /** Serve the built web app. Returns false when the path does not match. */
@@ -815,6 +1509,33 @@ export class ApiServer {
       return false;
     }
   }
+
+  private getSchedulerState(projectId?: string): SchedulerState {
+    return this.options.runtime?.getSchedulerState
+      ? this.options.runtime.getSchedulerState(projectId)
+      : this.fallbackScheduler!.getState(projectId);
+  }
+
+  private requireTaskPlatformPlugin(taskId: string): {
+    task: Task;
+    provider: PlatformProvider;
+    plugin: PlatformContainerPlugin;
+  } {
+    const task = this.options.graph.getTask(taskId);
+    if (!task) throw new HttpError(404, "task not found");
+
+    const resolved = resolveTaskPlatform(task, this.options.graph, this.options.plugins);
+    if (!resolved) {
+      throw new HttpError(400, "当前任务所属项目未关联平台插件");
+    }
+    if (!resolved.plugin) {
+      throw new HttpError(
+        400,
+        `平台插件 "${resolved.provider.label}" 缺少 API URL 或访问 Token，请在项目设置中补充`,
+      );
+    }
+    return { task, provider: resolved.provider, plugin: resolved.plugin };
+  }
 }
 
 class HttpError extends Error {
@@ -842,7 +1563,10 @@ function eventTaskId(event: GraphEvent): string | undefined {
     case "task_run":
     case "log":
       return event.taskId;
+    case "agent_updated":
+      return event.agent.taskId;
     case "asset_updated":
+    case "scheduler_updated":
       return undefined;
   }
 }
@@ -865,4 +1589,68 @@ function resolveWithin(root: string, relative: string): string | null {
   const target = resolve(rootPath, relative);
   if (target !== rootPath && !target.startsWith(rootPath + sep)) return null;
   return target;
+}
+
+/** Validate and normalize incoming ProjectSettings (e.g. `platform.maxContainers`). */
+function normalizeProjectSettings(settings: ProjectSettings): ProjectSettings {
+  const platform = settings.platform;
+  if (!platform) return settings;
+  if (!("maxContainers" in platform)) return settings;
+  const rawMax = (platform as unknown as Record<string, unknown>)["maxContainers"];
+  if (rawMax === undefined || rawMax === null) {
+    return { ...settings, platform: { ...platform, maxContainers: undefined } };
+  }
+  if (typeof rawMax !== "number" || !Number.isFinite(rawMax) || rawMax < 1) {
+    throw new HttpError(400, "platform.maxContainers must be a positive integer >= 1");
+  }
+  return {
+    ...settings,
+    platform: {
+      ...platform,
+      maxContainers: Math.floor(rawMax),
+    },
+  };
+}
+
+/** Pick recognized TaskMeta fields safely. */
+function sanitizeTaskMeta(raw: unknown): TaskMeta | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const input = raw as Record<string, unknown>;
+  const meta: TaskMeta = {};
+  if (typeof input["requiresContainer"] === "boolean") {
+    meta.requiresContainer = input["requiresContainer"];
+  }
+  if (typeof input["difficulty"] === "string" && input["difficulty"].trim()) {
+    meta.difficulty = input["difficulty"].trim();
+  }
+  if (typeof input["level"] === "number" && Number.isFinite(input["level"])) {
+    meta.level = input["level"];
+  }
+  if (typeof input["score"] === "number" && Number.isFinite(input["score"])) {
+    meta.score = input["score"];
+  }
+  if (typeof input["solveCount"] === "number" && Number.isFinite(input["solveCount"])) {
+    meta.solveCount = input["solveCount"];
+  }
+  if (typeof input["category"] === "string" && input["category"].trim()) {
+    meta.category = input["category"].trim();
+  }
+  return Object.keys(meta).length > 0 ? meta : undefined;
+}
+
+/** Redact sensitive platform tokens before returning Project records to the client. */
+function sanitizeProject(project: Project): Project {
+  const platform = project.settings.platform;
+  if (!platform) return project;
+  const { token, ...rest } = platform;
+  return {
+    ...project,
+    settings: {
+      ...project.settings,
+      platform: {
+        ...rest,
+        hasToken: Boolean(token),
+      },
+    },
+  };
 }

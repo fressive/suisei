@@ -1,0 +1,339 @@
+import { createServer } from "node:http";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { createSubagentSession } from "../agent/pi-runtime.ts";
+import { Database } from "../db/database.ts";
+import { maskApiKey, ModelService } from "../models/model-service.ts";
+import { createSqliteRepositories } from "../repositories/sqlite/index.ts";
+
+describe("ModelService", () => {
+  it("lists built-in catalog, persists custom providers/keys, and resolves Pi models", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-models-test-"));
+    const authPath = join(tempDir, "auth.json");
+    const db = new Database(":memory:");
+    const repos = createSqliteRepositories(db);
+    const service = new ModelService({
+      settings: repos.settings,
+      authPath,
+      modelsPath: null,
+      refreshOnCreate: false,
+    });
+
+    try {
+      const initial = await service.listCatalog();
+      expect(initial.models.length).toBeGreaterThan(0);
+      expect(initial.providers.some((p) => p.id === "openai" && p.isBuiltIn)).toBe(true);
+      expect(initial.apis.some((a) => a.id === "openai-completions")).toBe(true);
+
+      // Register a custom OpenAI-compatible provider with API key.
+      const secret = "sk-very-secret-test-key-9876";
+      const savedProvider = await service.saveCustomProvider({
+        id: "my-proxy",
+        name: "My OpenAI Proxy",
+        baseUrl: "https://proxy.example.com/v1",
+        api: "openai-completions",
+        authHeader: true,
+        apiKey: secret,
+        models: [
+          {
+            id: "qwen3-coder-custom",
+            name: "Qwen3 Coder Custom",
+            contextWindow: 65536,
+            maxTokens: 8192,
+            reasoning: true,
+          },
+        ],
+      });
+
+      expect(savedProvider.id).toBe("my-proxy");
+      expect(savedProvider.isCustom).toBe(true);
+      expect(savedProvider.hasAuth).toBe(true);
+      expect(savedProvider.hasSavedKey).toBe(true);
+      expect(savedProvider.maskedKey).toBe(maskApiKey(secret));
+      expect(JSON.stringify(savedProvider)).not.toContain(secret);
+
+      // Resolve custom model through Pi ModelRuntime.
+      const resolved = await service.resolveModel("my-proxy/qwen3-coder-custom");
+      expect(resolved.error).toBeUndefined();
+      expect(resolved.model?.provider).toBe("my-proxy");
+      expect(resolved.model?.id).toBe("qwen3-coder-custom");
+      expect(resolved.model?.baseUrl).toBe("https://proxy.example.com/v1");
+      expect(resolved.model?.reasoning).toBe(true);
+
+      // Hydrate a fresh ModelService from the same SQLite DB (simulating restart).
+      const restarted = new ModelService({
+        settings: repos.settings,
+        authPath,
+        modelsPath: null,
+        refreshOnCreate: false,
+      });
+      const reloadedCatalog = await restarted.listCatalog();
+      const reloadedModel = reloadedCatalog.models.find(
+        (m) => m.ref === "my-proxy/qwen3-coder-custom",
+      );
+      expect(reloadedModel).toBeDefined();
+      expect(reloadedModel?.hasAuth).toBe(true);
+      expect(JSON.stringify(reloadedCatalog)).not.toContain(secret);
+
+      // Set & delete API key for a built-in provider.
+      const updatedOpenAi = await service.setProviderApiKey("openai", "sk-openai-1234567890");
+      expect(updatedOpenAi.hasAuth).toBe(true);
+      expect(updatedOpenAi.hasSavedKey).toBe(true);
+      expect(updatedOpenAi.maskedKey).toBe("sk-o••••7890");
+      expect(updatedOpenAi.authSource).toBe("suisei");
+
+      // Extend built-in provider with extra model without losing built-in catalog entries.
+      const extendedOpenAi = await service.saveCustomProvider({
+        id: "openai",
+        name: "OpenAI Custom Proxy",
+        baseUrl: "https://oai-proxy.example.com/v1",
+        api: "openai-responses",
+        models: [{ id: "gpt-internal-ft", reasoning: false }],
+      });
+      expect(extendedOpenAi.modelCount).toBeGreaterThan(2);
+      const extCatalog = await service.listCatalog();
+      expect(extCatalog.models.some((m) => m.ref === "openai/gpt-internal-ft")).toBe(true);
+      expect(
+        extCatalog.models.some((m) => m.provider === "openai" && m.id !== "gpt-internal-ft"),
+      ).toBe(true);
+
+      // Deleting built-in override restores original built-in catalog cleanly.
+      const delOverride = await service.deleteCustomProvider("openai");
+      expect(delOverride.deleted).toBe(true);
+      const afterRestore = await service.listCatalog();
+      expect(afterRestore.models.some((m) => m.ref === "openai/gpt-internal-ft")).toBe(false);
+      expect(afterRestore.providers.some((p) => p.id === "openai")).toBe(true);
+
+      // Clear built-in API key.
+      const cleared = await service.deleteProviderApiKey("openai");
+      expect(cleared.deleted).toBe(true);
+      expect(cleared.provider?.hasSavedKey).toBe(false);
+
+      // Delete pure custom provider.
+      const delCustom = await service.deleteCustomProvider("my-proxy");
+      expect(delCustom.deleted).toBe(true);
+      expect(delCustom.clearedKey).toBe(true);
+    } finally {
+      db.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("tests custom OpenAI-compatible provider live and passes resolved model into AgentSession", async () => {
+    let seenAuth = "";
+    const server = createServer((req, res) => {
+      seenAuth = req.headers.authorization ?? "";
+      if (req.url === "/v1/chat/completions" && req.method === "POST") {
+        const sse = [
+          `data: ${JSON.stringify({
+            id: "chatcmpl-test",
+            object: "chat.completion.chunk",
+            created: 1700000000,
+            model: "local-test-model",
+            choices: [
+              { index: 0, delta: { role: "assistant", content: "OK" }, finish_reason: null },
+            ],
+          })}\n\n`,
+          `data: ${JSON.stringify({
+            id: "chatcmpl-test",
+            object: "chat.completion.chunk",
+            created: 1700000000,
+            model: "local-test-model",
+            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+            usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 },
+          })}\n\n`,
+          "data: [DONE]\n\n",
+        ].join("");
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.end(sse);
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") {
+      throw new Error("expected tcp address");
+    }
+    const baseUrl = `http://127.0.0.1:${addr.port}/v1`;
+
+    const db = new Database(":memory:");
+    const repos = createSqliteRepositories(db);
+    const cwd = mkdtempSync(join(tmpdir(), "suisei-model-session-"));
+    const service = new ModelService({
+      settings: repos.settings,
+      authPath: join(cwd, "auth.json"),
+      modelsPath: null,
+      refreshOnCreate: false,
+    });
+
+    try {
+      await service.saveCustomProvider({
+        id: "local-mock",
+        name: "Local Mock OpenAI",
+        baseUrl,
+        api: "openai-completions",
+        apiKey: "sk-local-mock-token",
+        models: [{ id: "local-test-model", reasoning: false }],
+      });
+
+      const testResult = await service.testModel({ model: "local-mock/local-test-model" });
+      expect(testResult.error).toBeUndefined();
+      expect(testResult).toMatchObject({
+        ok: true,
+        reply: "OK",
+        provider: "local-mock",
+      });
+      expect(seenAuth).toBe("Bearer sk-local-mock-token");
+
+      const runtime = await service.getRuntime();
+      const handle = await createSubagentSession({
+        cwd,
+        model: "local-mock/local-test-model",
+        modelRuntime: runtime,
+      });
+      try {
+        expect(handle.session.model?.provider).toBe("local-mock");
+        expect(handle.session.model?.id).toBe("local-test-model");
+        expect(handle.session.model?.baseUrl).toBe(baseUrl);
+      } finally {
+        handle.dispose();
+      }
+    } finally {
+      server.close();
+      db.close();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("enables minimal reasoning when testing adaptive-thinking models like minimax/MiniMax-M3.1-Flash", async () => {
+    const requests: Array<{ model: string; thinking?: { type?: string } }> = [];
+    const server = createServer((req, res) => {
+      if (
+        (req.url?.startsWith("/v1/messages") || req.url?.startsWith("/messages")) &&
+        req.method === "POST"
+      ) {
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
+        req.on("end", () => {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+            model: string;
+            thinking?: { type?: string };
+          };
+          requests.push(parsed);
+          if (parsed.thinking?.type !== "adaptive") {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                type: "error",
+                error: {
+                  type: "invalid_request_error",
+                  message:
+                    'invalid params, model "MiniMax-M3.1-Flash" requires adaptive thinking; thinking.type="disabled" (including reasoning.effort=none) is not allowed (2013)',
+                },
+              }),
+            );
+            return;
+          }
+          const sse = [
+            `event: message_start\ndata: ${JSON.stringify({
+              type: "message_start",
+              message: {
+                id: "msg_test",
+                type: "message",
+                role: "assistant",
+                model: parsed.model,
+                content: [],
+                stop_reason: null,
+                usage: { input_tokens: 10, output_tokens: 1 },
+              },
+            })}\n\n`,
+            `event: content_block_start\ndata: ${JSON.stringify({
+              type: "content_block_start",
+              index: 0,
+              content_block: { type: "text", text: "" },
+            })}\n\n`,
+            `event: content_block_delta\ndata: ${JSON.stringify({
+              type: "content_block_delta",
+              index: 0,
+              delta: { type: "text_delta", text: "OK" },
+            })}\n\n`,
+            `event: content_block_stop\ndata: ${JSON.stringify({
+              type: "content_block_stop",
+              index: 0,
+            })}\n\n`,
+            `event: message_delta\ndata: ${JSON.stringify({
+              type: "message_delta",
+              delta: { stop_reason: "end_turn" },
+              usage: { output_tokens: 2 },
+            })}\n\n`,
+            `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+          ].join("");
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.end(sse);
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") {
+      throw new Error("expected tcp address");
+    }
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const db = new Database(":memory:");
+    const repos = createSqliteRepositories(db);
+    const tmpDir = mkdtempSync(join(tmpdir(), "suisei-minimax-test-"));
+    const service = new ModelService({
+      settings: repos.settings,
+      authPath: join(tmpDir, "auth.json"),
+      modelsPath: null,
+      refreshOnCreate: false,
+    });
+
+    try {
+      // Built-in minimax override pointing to mock Anthropic endpoint preserves compat & thinkingLevelMap
+      await service.saveCustomProvider({
+        id: "minimax",
+        name: "MiniMax",
+        baseUrl,
+        api: "anthropic-messages",
+        apiKey: "sk-minimax-test",
+        models: [],
+      });
+
+      const builtinRes = await service.testModel({ model: "minimax/MiniMax-M3.1-Flash" });
+      expect(builtinRes.error).toBeUndefined();
+      expect(builtinRes.ok).toBe(true);
+      expect(builtinRes.reply).toBe("OK");
+      expect(requests).toHaveLength(1);
+      expect(requests[0]?.thinking?.type).toBe("adaptive");
+
+      // Custom anthropic-messages model even without forceAdaptiveThinking falls back on 400 error
+      await service.saveCustomProvider({
+        id: "minimax-custom",
+        name: "MiniMax Custom",
+        baseUrl,
+        api: "anthropic-messages",
+        apiKey: "sk-minimax-custom",
+        models: [{ id: "MiniMax-M3.1-Flash", reasoning: false }],
+      });
+
+      const fallbackRes = await service.testModel({ model: "minimax-custom/MiniMax-M3.1-Flash" });
+      expect(fallbackRes.error).toBeUndefined();
+      expect(fallbackRes.ok).toBe(true);
+      expect(fallbackRes.reply).toBe("OK");
+      expect(requests.at(-1)?.thinking?.type).toBe("adaptive");
+    } finally {
+      server.close();
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

@@ -1,4 +1,4 @@
-import type { AssetKind, Fact, Task } from "../types.ts";
+import type { AssetKind, Fact, Task, TaskMeta } from "../types.ts";
 import type { GoalChecker } from "../checker/types.ts";
 
 /**
@@ -35,6 +35,8 @@ export interface TaskSpec {
   }>;
   /** Free-form attachments (challenge files, etc). */
   attachments?: string[];
+  /** Optional scheduling/challenge metadata (requiresContainer, difficulty, level, score, solveCount). */
+  meta?: TaskMeta;
 }
 
 export interface InputPlugin {
@@ -78,6 +80,45 @@ export interface OutputPlugin {
 }
 
 // ---------------------------------------------------------------------------
+// Platform Providers & Container Lifecycle
+// ---------------------------------------------------------------------------
+
+export interface PlatformConfigInput {
+  baseUrl: string;
+  token: string;
+  teamId?: string;
+}
+
+export interface PlatformContainerStatus {
+  externalId: string;
+  containerStatus?: string;
+  addresses?: string[];
+  flagCount?: number;
+  correctFlagCount?: number;
+  isCompleted?: boolean;
+}
+
+export interface PlatformContainerPlugin extends InputPlugin, OutputPlugin {
+  startContainer?(externalId: string): Promise<{ addresses: string[]; status?: string }>;
+  closeContainer?(externalId: string): Promise<{ closed: boolean }>;
+  getHint?(externalId: string): Promise<string | null>;
+  getChallengeStatus?(externalId: string): Promise<PlatformContainerStatus>;
+  asChecker(): GoalChecker;
+}
+
+export interface PlatformProvider {
+  /** Stable plugin identifier matching ProjectPlatformConfig.kind. */
+  kind: string;
+  label: string;
+  description?: string;
+  checkerName?: string;
+  supportsContainer?: boolean;
+  supportsHint?: boolean;
+  supportsTeamId?: boolean;
+  createPlugin(config: PlatformConfigInput): PlatformContainerPlugin;
+}
+
+// ---------------------------------------------------------------------------
 // Registry
 // ---------------------------------------------------------------------------
 
@@ -85,6 +126,7 @@ export interface PluginRegistry {
   inputs: Map<string, InputPlugin>;
   outputs: Map<string, OutputPlugin>;
   checkers: Map<string, GoalChecker>;
+  providers: Map<string, PlatformProvider>;
 }
 
 export function createPluginRegistry(): PluginRegistry {
@@ -92,6 +134,7 @@ export function createPluginRegistry(): PluginRegistry {
     inputs: new Map(),
     outputs: new Map(),
     checkers: new Map(),
+    providers: new Map(),
   };
 }
 
@@ -105,6 +148,13 @@ export function registerOutputPlugin(registry: PluginRegistry, plugin: OutputPlu
 
 export function registerChecker(registry: PluginRegistry, checker: GoalChecker): void {
   registry.checkers.set(checker.name, checker);
+}
+
+export function registerPlatformProvider(
+  registry: PluginRegistry,
+  provider: PlatformProvider,
+): void {
+  registry.providers.set(provider.kind, provider);
 }
 
 /**

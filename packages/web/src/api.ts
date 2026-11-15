@@ -6,6 +6,67 @@
 
 export type CheckerKind = "programmatic" | "llm" | "manual";
 export type ThinkingLevel = "off" | "low" | "medium" | "high";
+export type SchedulePolicy =
+  | "fifo"
+  | "solves_desc"
+  | "solves_asc"
+  | "difficulty_asc"
+  | "difficulty_desc";
+
+export interface TaskMeta {
+  requiresContainer?: boolean;
+  difficulty?: string;
+  level?: number;
+  score?: number;
+  solveCount?: number;
+  category?: string;
+}
+
+export type QueueEntryStatus = "queued" | "dispatched";
+
+export interface TaskQueueEntry {
+  taskId: string;
+  projectId: string;
+  position: number;
+  status: QueueEntryStatus;
+  requiresRemote: boolean;
+  addedAt: string;
+  dispatchedAt: string | null;
+}
+
+export interface SchedulerState {
+  enabled: boolean;
+  policy: SchedulePolicy;
+  limits: {
+    platformMaxContainers: number;
+    total: number;
+    remote: number;
+    local: number;
+  };
+  running: {
+    total: number;
+    remote: number;
+    local: number;
+  };
+  queuedCount: number;
+  queue: Array<
+    TaskQueueEntry & {
+      taskTitle: string;
+      taskStatus: TaskStatus;
+      meta?: TaskMeta;
+    }
+  >;
+}
+
+export interface ProjectPlatformConfig {
+  kind: string;
+  baseUrl: string;
+  token?: string;
+  hasToken?: boolean;
+  teamId?: string;
+  maxContainers?: number | null;
+  lastSyncedAt?: string;
+}
 
 export interface ProjectSettings {
   agentModel?: string;
@@ -15,6 +76,7 @@ export interface ProjectSettings {
   defaultCheckerName?: string;
   defaultCriteria?: string;
   scope?: string;
+  platform?: ProjectPlatformConfig;
 }
 
 export interface Project {
@@ -25,7 +87,103 @@ export interface Project {
   createdAt: string;
 }
 
-export type TaskStatus = "active" | "stopped" | "completed";
+export type TaskStatus = "pending" | "active" | "running" | "stopped" | "completed" | "finished";
+
+export type AgentKind = "planner" | "subagent" | "judge";
+export type AgentRunStatus = "running" | "completed" | "failed" | "timeout";
+
+export type AgentMessageBlock =
+  | { type: "text"; text: string }
+  | { type: "thinking"; thinking: string; redacted?: boolean }
+  | { type: "toolCall"; id: string; name: string; arguments: Record<string, unknown> }
+  | { type: "image"; mimeType: string; data?: string };
+
+export interface AgentTranscriptMessage {
+  role: "system" | "user" | "assistant" | "toolResult";
+  timestamp: number;
+  model?: string;
+  provider?: string;
+  stopReason?: string;
+  errorMessage?: string;
+  durationMs?: number;
+  toolCallId?: string;
+  toolName?: string;
+  isError?: boolean;
+  usage?: {
+    input: number;
+    output: number;
+    reasoning?: number;
+    totalTokens: number;
+    cost?: number;
+  };
+  blocks: AgentMessageBlock[];
+}
+
+export interface AgentRunSummary {
+  id: string;
+  taskId: string;
+  kind: AgentKind;
+  parentAgentId: string | null;
+  possibilityId: string | null;
+  possibilityDescription?: string | null;
+  possibilityPath?: string | null;
+  derivedFromCreator?: string | null;
+  round: number | null;
+  model: string | null;
+  status: AgentRunStatus;
+  startedAt: string;
+  finishedAt: string | null;
+  error?: string | null;
+  factIds: string[];
+  spawnedPossibilityIds: string[];
+  claimedGoalIds: string[];
+  messageCount: number;
+  thinkingCount: number;
+  toolCallCount: number;
+  totalTokens: number;
+  durationMs: number | null;
+}
+
+export interface AgentRunRecord {
+  id: string;
+  taskId: string;
+  kind: AgentKind;
+  parentAgentId: string | null;
+  possibilityId: string | null;
+  possibilityDescription?: string | null;
+  possibilityPath?: string | null;
+  derivedFromCreator?: string | null;
+  round: number | null;
+  model: string | null;
+  status: AgentRunStatus;
+  startedAt: string;
+  finishedAt: string | null;
+  error?: string | null;
+  factIds: string[];
+  spawnedPossibilityIds: string[];
+  claimedGoalIds: string[];
+  messages: AgentTranscriptMessage[];
+}
+
+export interface AgentRunDetail {
+  agent: AgentRunRecord;
+  parentAgent: AgentRunSummary | null;
+  childAgents: AgentRunSummary[];
+  possibility: Possibility | null;
+  producedFacts: Fact[];
+  spawnedPossibilities: Possibility[];
+}
+
+export type TaskRunPhase = "initializing" | "planning" | "dispatching" | "checking";
+
+export interface TaskRunInfo {
+  taskId: string;
+  startedAt: string;
+  round: number;
+  maxRounds: number;
+  phase: TaskRunPhase;
+  lastMessage?: string;
+}
 
 export interface Task {
   id: string;
@@ -33,6 +191,97 @@ export interface Task {
   title: string;
   status: TaskStatus;
   createdAt: string;
+  externalId?: string | null;
+  meta?: TaskMeta;
+}
+
+export interface ProjectPlatformSummary {
+  kind: string;
+  label: string;
+  configured: boolean;
+  hasToken: boolean;
+  baseUrl?: string;
+  teamId?: string;
+  lastSyncedAt?: string;
+  supportsContainer: boolean;
+  supportsHint: boolean;
+}
+
+export interface ProjectContainerInfo {
+  taskId: string;
+  taskTitle: string;
+  externalId: string;
+  containerStatus: string;
+  addresses: string[];
+  flagCount?: number;
+  correctFlagCount?: number;
+  isCompleted?: boolean;
+  error?: string;
+}
+
+export interface ProgressEntrySummary {
+  timestamp: string;
+  phase: string;
+  goal: string;
+  excluded?: string;
+  evidence?: string;
+  next?: string;
+}
+
+export interface ProjectTaskSummary {
+  task: Task;
+  running: boolean;
+  runInfo: TaskRunInfo | null;
+  goalTotal: number;
+  goalSatisfied: number;
+  factCount: number;
+  possibilityTotal: number;
+  openPossibilityCount: number;
+  latestProgress: ProgressEntrySummary | null;
+  lastActivityAt: string;
+  container: ProjectContainerInfo | null;
+  queuePosition?: number | null;
+  queueStatus?: QueueEntryStatus | null;
+  requiresRemote?: boolean;
+}
+
+export type ProjectActivityKind = "fact" | "possibility" | "goal" | "ref" | "progress" | "log";
+
+export interface ProjectActivityItem {
+  id: string;
+  at: string;
+  kind: ProjectActivityKind;
+  level?: "info" | "warn" | "error";
+  taskId: string | null;
+  taskTitle: string | null;
+  summary: string;
+  detail?: string;
+}
+
+export interface ProjectOverviewStats {
+  totalTasks: number;
+  byStatus: Record<TaskStatus, number>;
+  runningCount: number;
+  totalGoals: number;
+  satisfiedGoals: number;
+  totalAssets: number;
+  aliveAssets: number;
+  activeContainers: number;
+  concurrency: {
+    global: number;
+    perTask: Record<string, number>;
+    perProvider: Record<string, number>;
+  };
+}
+
+export interface ProjectOverview {
+  project: Project;
+  platform: ProjectPlatformSummary | null;
+  stats: ProjectOverviewStats;
+  tasks: ProjectTaskSummary[];
+  containers: ProjectContainerInfo[];
+  recentActivity: ProjectActivityItem[];
+  fetchedAt: string;
 }
 
 export interface Goal {
@@ -137,6 +386,145 @@ export interface RuntimeSettings {
   timeoutMs: number;
   maxRounds: number;
   maxDispatchPerRound: number;
+  autoScheduleEnabled: boolean;
+  schedulePolicy: SchedulePolicy;
+  platformMaxContainers: number;
+  maxConcurrentTasks: number;
+  maxConcurrentRemoteTasks: number;
+  maxConcurrentLocalTasks: number;
+}
+
+export interface PlatformProviderMeta {
+  kind: string;
+  label: string;
+  description: string;
+  checkerName: string | null;
+  supportsContainer: boolean;
+  supportsHint: boolean;
+  supportsTeamId: boolean;
+}
+
+export interface TaskPlatformInfo {
+  kind: string;
+  label: string;
+  configured: boolean;
+  externalId: string | null;
+  supportsContainer: boolean;
+  supportsHint: boolean;
+}
+
+export interface TaskPlatformStatus {
+  externalId: string;
+  containerStatus?: string;
+  addresses?: string[];
+  flagCount?: number;
+  correctFlagCount?: number;
+  isCompleted?: boolean;
+}
+
+export interface PlatformSyncResult {
+  fetched: number;
+  created: number;
+  existing: number;
+  assetsAdded: number;
+  factsAdded: number;
+  taskIds: string[];
+  project: Project;
+}
+
+export interface CustomModelCost {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
+export interface CustomModelConfig {
+  id: string;
+  name?: string;
+  api?: string;
+  reasoning?: boolean;
+  input?: Array<"text" | "image">;
+  contextWindow?: number;
+  maxTokens?: number;
+  cost?: CustomModelCost;
+  headers?: Record<string, string>;
+}
+
+export interface CustomProviderConfig {
+  id: string;
+  name: string;
+  baseUrl: string;
+  api: string;
+  authHeader?: boolean;
+  headers?: Record<string, string>;
+  models: CustomModelConfig[];
+  updatedAt: string;
+}
+
+export interface CustomProviderInput {
+  id: string;
+  name?: string;
+  baseUrl: string;
+  api?: string;
+  authHeader?: boolean;
+  headers?: Record<string, string>;
+  models?: CustomModelConfig[];
+  apiKey?: string;
+}
+
+export interface ModelCatalogEntry {
+  ref: string;
+  id: string;
+  name: string;
+  provider: string;
+  providerName: string;
+  api: string;
+  baseUrl: string;
+  reasoning: boolean;
+  input: Array<"text" | "image">;
+  contextWindow: number;
+  maxTokens: number;
+  cost: CustomModelCost;
+  hasAuth: boolean;
+  isCustom: boolean;
+}
+
+export interface ProviderCatalogEntry {
+  id: string;
+  name: string;
+  baseUrl?: string;
+  hasAuth: boolean;
+  authSource?: string;
+  authLabel?: string;
+  hasSavedKey: boolean;
+  maskedKey?: string;
+  isCustom: boolean;
+  isBuiltIn: boolean;
+  customConfig?: CustomProviderConfig;
+  modelCount: number;
+  availableModelCount: number;
+}
+
+export interface ModelCatalogResponse {
+  models: ModelCatalogEntry[];
+  providers: ProviderCatalogEntry[];
+  apis: Array<{ id: string; label: string }>;
+}
+
+export interface ModelTestResult {
+  ok: boolean;
+  modelRef: string;
+  provider: string;
+  modelId: string;
+  latencyMs: number;
+  reply?: string;
+  usage?: {
+    input: number;
+    output: number;
+    totalTokens: number;
+  };
+  error?: string;
 }
 
 export interface SettingsResponse {
@@ -148,6 +536,7 @@ export interface SettingsResponse {
   plugins: {
     inputs: string[];
     outputs: string[];
+    providers?: PlatformProviderMeta[];
   };
   concurrency: {
     global: number;
@@ -179,10 +568,41 @@ export type GraphEvent =
   | { type: "goal_satisfied"; goal: Goal; fact: Fact }
   | { type: "asset_updated"; asset: Asset }
   | { type: "task_status"; status: TaskStatus; taskId?: string }
-  | { type: "task_run"; taskId: string; running: boolean }
-  | { type: "log"; level: "info" | "warn" | "error"; message: string; taskId?: string };
+  | { type: "task_run"; taskId: string; running: boolean; runInfo?: TaskRunInfo }
+  | { type: "agent_updated"; agent: AgentRunSummary }
+  | { type: "scheduler_updated"; state: SchedulerState }
+  | {
+      type: "log";
+      level: "info" | "warn" | "error";
+      message: string;
+      taskId?: string;
+      projectId?: string;
+    };
 
 export type SseStatus = "connecting" | "open" | "error";
+
+function subscribeEventSource(
+  url: string,
+  onEvent: (event: GraphEvent) => void,
+  onStatus?: (status: SseStatus) => void,
+): () => void {
+  onStatus?.("connecting");
+  const source = new EventSource(url);
+  source.onopen = () => {
+    onStatus?.("open");
+  };
+  source.onmessage = (message) => {
+    try {
+      onEvent(JSON.parse(message.data) as GraphEvent);
+    } catch {
+      // A malformed frame should not kill the stream.
+    }
+  };
+  source.onerror = () => {
+    onStatus?.("error");
+  };
+  return () => source.close();
+}
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
@@ -229,6 +649,11 @@ export const api = {
   project: (projectId: string) =>
     request<{ project: Project; tasks: Task[]; assets: Asset[] }>(`/api/projects/${projectId}`),
 
+  projectOverview: (projectId: string, options?: { includeContainers?: boolean }) => {
+    const query = options?.includeContainers === false ? "?containers=0" : "";
+    return request<ProjectOverview>(`/api/projects/${projectId}/overview${query}`);
+  },
+
   updateProject: (
     projectId: string,
     patch: { title?: string; description?: string; settings?: ProjectSettings },
@@ -241,6 +666,21 @@ export const api = {
   deleteProject: (projectId: string) =>
     request<{ ok: boolean; id: string }>(`/api/projects/${projectId}`, {
       method: "DELETE",
+    }),
+
+  syncProjectPlatform: (
+    projectId: string,
+    input?: {
+      kind?: string;
+      baseUrl?: string;
+      token?: string;
+      teamId?: string;
+      saveConfig?: boolean;
+    },
+  ) =>
+    request<PlatformSyncResult>(`/api/projects/${projectId}/sync`, {
+      method: "POST",
+      body: JSON.stringify(input ?? {}),
     }),
 
   // Assets
@@ -266,14 +706,43 @@ export const api = {
     request<Task[]>(projectId ? `/api/projects/${projectId}/tasks` : "/api/tasks"),
 
   task: (taskId: string) =>
-    request<{ task: Task; goals: Goal[]; assets: Asset[]; running?: boolean }>(
-      `/api/tasks/${taskId}`,
-    ),
+    request<{
+      task: Task;
+      goals: Goal[];
+      assets: Asset[];
+      running?: boolean;
+      runInfo?: TaskRunInfo | null;
+      platform?: TaskPlatformInfo | null;
+    }>(`/api/tasks/${taskId}`),
+
+  taskPlatformStatus: (taskId: string) =>
+    request<TaskPlatformStatus>(`/api/tasks/${taskId}/platform/status`),
+
+  controlTaskContainer: (taskId: string, action: "start" | "close") =>
+    request<{
+      action: "start" | "close";
+      addresses?: string[];
+      closed?: boolean;
+      containerStatus: string;
+      assetsAdded?: number;
+      factsAdded?: number;
+    }>(`/api/tasks/${taskId}/platform/container`, {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    }),
+
+  fetchTaskPlatformHint: (taskId: string) =>
+    request<{ hint: string | null }>(`/api/tasks/${taskId}/platform/hint`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
 
   createTask: (input: {
     projectId: string;
     title: string;
     origin?: string;
+    status?: TaskStatus;
+    meta?: TaskMeta;
     goals?: Array<{
       description: string;
       checkerKind?: CheckerKind;
@@ -289,6 +758,12 @@ export const api = {
     request<Task>("/api/tasks", {
       method: "POST",
       body: JSON.stringify(input),
+    }),
+
+  updateTaskMeta: (taskId: string, meta: Partial<TaskMeta>) =>
+    request<Task>(`/api/tasks/${taskId}/meta`, {
+      method: "PATCH",
+      body: JSON.stringify(meta),
     }),
 
   setTaskStatus: (taskId: string, status: TaskStatus) =>
@@ -373,7 +848,14 @@ export const api = {
 
   reflog: (taskId: string) => request<ReflogEntry[]>(`/api/tasks/${taskId}/reflog`),
 
-  progress: (taskId: string) => request<{ content: string }>(`/api/tasks/${taskId}/progress`),
+  progress: (taskId: string) =>
+    request<{ content: string; entries?: ProgressEntrySummary[] }>(`/api/tasks/${taskId}/progress`),
+
+  taskAgents: (taskId: string) =>
+    request<{ agents: AgentRunSummary[] }>(`/api/tasks/${taskId}/agents`),
+
+  taskAgent: (taskId: string, agentId: string) =>
+    request<AgentRunDetail>(`/api/tasks/${taskId}/agents/${encodeURIComponent(agentId)}`),
 
   // Settings
   settings: () => request<SettingsResponse>("/api/settings"),
@@ -382,6 +864,87 @@ export const api = {
     request<{ runtime: RuntimeSettings }>("/api/settings", {
       method: "PATCH",
       body: JSON.stringify(patch),
+    }),
+
+  // Models & Providers
+  models: (options?: { provider?: string; configuredOnly?: boolean }) => {
+    const query = new URLSearchParams();
+    if (options?.provider) query.set("provider", options.provider);
+    if (options?.configuredOnly) query.set("configuredOnly", "1");
+    const suffix = query.toString();
+    return request<ModelCatalogResponse>(`/api/models${suffix ? `?${suffix}` : ""}`);
+  },
+
+  saveCustomProvider: (input: CustomProviderInput) =>
+    request<{ provider: ProviderCatalogEntry }>("/api/models/providers", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
+  deleteCustomProvider: (providerId: string) =>
+    request<{ deleted: boolean; clearedKey: boolean }>(
+      `/api/models/providers/${encodeURIComponent(providerId)}`,
+      { method: "DELETE" },
+    ),
+
+  setProviderApiKey: (providerId: string, apiKey: string) =>
+    request<{ provider: ProviderCatalogEntry }>(
+      `/api/models/auth/${encodeURIComponent(providerId)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ apiKey }),
+      },
+    ),
+
+  deleteProviderApiKey: (providerId: string) =>
+    request<{ deleted: boolean; provider?: ProviderCatalogEntry }>(
+      `/api/models/auth/${encodeURIComponent(providerId)}`,
+      { method: "DELETE" },
+    ),
+
+  testModel: (input: { model: string; prompt?: string; timeoutMs?: number }) =>
+    request<ModelTestResult>("/api/models/test", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
+  getSchedulerState: (projectId?: string) =>
+    request<SchedulerState>(
+      projectId ? `/api/scheduler?projectId=${encodeURIComponent(projectId)}` : "/api/scheduler",
+    ),
+
+  updateSchedulerConfig: (patch: Partial<RuntimeSettings>) =>
+    request<{ runtime: RuntimeSettings; state: SchedulerState }>("/api/scheduler/config", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+
+  enqueueTasks: (taskIds: string[], options?: { front?: boolean }) =>
+    request<{
+      added: TaskQueueEntry[];
+      skipped: Array<{ taskId: string; reason: string }>;
+      state: SchedulerState;
+    }>("/api/scheduler/queue/enqueue", {
+      method: "POST",
+      body: JSON.stringify({ taskIds, ...(options?.front ? { front: true } : {}) }),
+    }),
+
+  removeQueuedTasks: (taskIds: string[]) =>
+    request<{ removedCount: number; state: SchedulerState }>("/api/scheduler/queue/remove", {
+      method: "POST",
+      body: JSON.stringify({ taskIds }),
+    }),
+
+  reorderQueue: (orderedTaskIds: string[], projectId?: string) =>
+    request<{ state: SchedulerState }>("/api/scheduler/queue/reorder", {
+      method: "PUT",
+      body: JSON.stringify({ orderedTaskIds, ...(projectId ? { projectId } : {}) }),
+    }),
+
+  clearQueue: (projectId?: string) =>
+    request<{ removedCount: number; state: SchedulerState }>("/api/scheduler/queue/clear", {
+      method: "POST",
+      body: JSON.stringify(projectId ? { projectId } : {}),
     }),
 
   /**
@@ -395,21 +958,14 @@ export const api = {
     onEvent: (event: GraphEvent) => void,
     onStatus?: (status: SseStatus) => void,
   ): () => void {
-    onStatus?.("connecting");
-    const source = new EventSource(`/api/tasks/${taskId}/events`);
-    source.onopen = () => {
-      onStatus?.("open");
-    };
-    source.onmessage = (message) => {
-      try {
-        onEvent(JSON.parse(message.data) as GraphEvent);
-      } catch {
-        // A malformed frame should not kill the stream.
-      }
-    };
-    source.onerror = () => {
-      onStatus?.("error");
-    };
-    return () => source.close();
+    return subscribeEventSource(`/api/tasks/${taskId}/events`, onEvent, onStatus);
+  },
+
+  subscribeProject(
+    projectId: string,
+    onEvent: (event: GraphEvent) => void,
+    onStatus?: (status: SseStatus) => void,
+  ): () => void {
+    return subscribeEventSource(`/api/projects/${projectId}/events`, onEvent, onStatus);
   },
 };

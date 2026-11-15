@@ -152,6 +152,8 @@ export class CheckerService {
       discoveredBy: input.checkedBy ?? "checker",
     });
 
+    const verifiedByChecker = goal.checkerKind !== "manual" && input.checkedBy !== "operator";
+
     if (!fact) {
       // The identical judgment was already recorded — reuse it.
       const existing = this.repos.facts
@@ -160,10 +162,10 @@ export class CheckerService {
       if (!existing) {
         throw new Error(`judgment fact for goal ${goal.id} could not be recorded`);
       }
-      return this.finish(goal, result, existing, input.possibilityId);
+      return this.finish(goal, result, existing, input.possibilityId, verifiedByChecker);
     }
 
-    return this.finish(goal, result, fact, input.possibilityId);
+    return this.finish(goal, result, fact, input.possibilityId, verifiedByChecker);
   }
 
   /**
@@ -255,19 +257,21 @@ export class CheckerService {
       discoveredBy: input.checkedBy ?? "checker",
     });
 
+    const verifiedByChecker = goal.checkerKind !== "manual";
+
     if (!fact) {
-      // The identical judgment was already recorded — reuse it rather
-      // than failing the whole check.
+      // The identical judgment was already recorded — reuse it
+      // rather than failing the whole check.
       const existing = this.repos.facts
         .listByTask(goal.taskId)
         .find((f) => f.content === judgmentContent);
       if (!existing) {
         throw new Error(`judgment fact for goal ${goal.id} could not be recorded`);
       }
-      return this.finish(goal, result, existing, input.possibilityId);
+      return this.finish(goal, result, existing, input.possibilityId, verifiedByChecker);
     }
 
-    return this.finish(goal, result, fact, input.possibilityId);
+    return this.finish(goal, result, fact, input.possibilityId, verifiedByChecker);
   }
 
   private buildContext(task: Task, goal: Goal, request: CheckRequest): CheckContext {
@@ -287,6 +291,7 @@ export class CheckerService {
     result: CheckResult,
     fact: Fact,
     possibilityId?: string,
+    verifiedByChecker = false,
   ): CheckOutcome {
     if (!result.passed) {
       // Failed judgment: do NOT seal. The Fact alone rules out the
@@ -324,6 +329,15 @@ export class CheckerService {
       factId: fact.id,
       possibilityId: sealingId,
     });
+    if (verifiedByChecker) {
+      const allGoals = this.repos.goals.listByTask(goal.taskId);
+      if (
+        allGoals.length > 0 &&
+        allGoals.every((item) => item.satisfied && item.checkerKind !== "manual")
+      ) {
+        this.graph.setTaskStatus(goal.taskId, "finished");
+      }
+    }
     const updated = this.repos.goals.get(goal.id) as Goal;
     return {
       passed: true,

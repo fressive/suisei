@@ -74,9 +74,12 @@ const STYLESHEET: cytoscape.StylesheetStyle[] = [
       label: "data(label)",
       "font-size": 10,
       "text-wrap": "wrap",
-      "text-max-width": "150px",
+      "text-max-width": "120px",
       "text-valign": "bottom",
       "text-margin-y": 5,
+      "text-background-color": "#0e1218",
+      "text-background-opacity": 0.82,
+      "text-background-padding": "2px",
       color: "#c8ccd4",
       "background-color": COLORS.fact,
       "border-width": 1,
@@ -183,40 +186,119 @@ const STYLESHEET: cytoscape.StylesheetStyle[] = [
   },
 ];
 
-function buildLayoutOptions(name: GraphLayoutName, fit: boolean): cytoscape.LayoutOptions {
+function buildLayoutOptions(name: GraphLayoutName): cytoscape.LayoutOptions {
   if (name === "breadthfirst") {
     return {
       name: "breadthfirst",
       directed: true,
       animate: false,
-      fit,
-      padding: 40,
-      spacingFactor: 1.35,
+      fit: false,
+      padding: 48,
+      spacingFactor: 1.65,
       avoidOverlap: true,
+      nodeDimensionsIncludeLabels: true,
     };
   }
   if (name === "concentric") {
     return {
       name: "concentric",
       animate: false,
-      fit,
-      padding: 40,
-      minNodeSpacing: 45,
+      fit: false,
+      padding: 48,
+      minNodeSpacing: 76,
       avoidOverlap: true,
+      nodeDimensionsIncludeLabels: true,
     };
   }
   return {
     name: "cose",
     animate: false,
-    fit,
-    padding: 40,
-    nodeRepulsion: () => 9000,
-    idealEdgeLength: () => 110,
+    fit: false,
+    padding: 48,
+    nodeDimensionsIncludeLabels: true,
+    nodeRepulsion: () => 450_000,
+    idealEdgeLength: () => 150,
     edgeElasticity: () => 120,
     nestingFactor: 1.2,
-    gravity: 40,
-    numIter: 900,
+    gravity: 0.25,
+    numIter: 1200,
+    componentSpacing: 96,
+    nodeOverlap: 28,
   };
+}
+
+/**
+ * Deterministic bounding-box de-overlap pass after Cytoscape layout finishes.
+ * Ensures nodes and their wrapped bottom labels never stack on top of one another,
+ * even for disconnected components or dense multi-line labels.
+ */
+function resolveNodeOverlaps(cy: Core, padding = 18): void {
+  const nodes = cy.nodes().toArray();
+  if (nodes.length <= 1) return;
+
+  const items = nodes.map((node) => {
+    const pos = node.position();
+    const bb = node.boundingBox({ includeLabels: true, includeOverlays: false });
+    const halfW = Math.max(20, bb.w / 2 + padding / 2);
+    const halfH = Math.max(20, bb.h / 2 + padding / 2);
+    const centerX = (bb.x1 + bb.x2) / 2;
+    const centerY = (bb.y1 + bb.y2) / 2;
+    return {
+      node,
+      x: pos.x,
+      y: pos.y,
+      offsetX: centerX - pos.x,
+      offsetY: centerY - pos.y,
+      halfW,
+      halfH,
+    };
+  });
+
+  const maxIterations = 48;
+  for (let iter = 0; iter < maxIterations; iter++) {
+    let moved = false;
+    for (let i = 0; i < items.length; i++) {
+      const a = items[i]!;
+      for (let j = i + 1; j < items.length; j++) {
+        const b = items[j]!;
+        const ax = a.x + a.offsetX;
+        const ay = a.y + a.offsetY;
+        const bx = b.x + b.offsetX;
+        const by = b.y + b.offsetY;
+        let dx = bx - ax;
+        let dy = by - ay;
+        const overlapX = a.halfW + b.halfW - Math.abs(dx);
+        const overlapY = a.halfH + b.halfH - Math.abs(dy);
+        if (overlapX <= 0 || overlapY <= 0) continue;
+
+        moved = true;
+        if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) {
+          const angle = i * 2.39996 + j * 0.7;
+          dx = Math.cos(angle);
+          dy = Math.sin(angle);
+        }
+
+        if (overlapX < overlapY) {
+          const dir = dx >= 0 ? 1 : -1;
+          const shift = overlapX / 2 + 1;
+          a.x -= dir * shift;
+          b.x += dir * shift;
+        } else {
+          const dir = dy >= 0 ? 1 : -1;
+          const shift = overlapY / 2 + 1;
+          a.y -= dir * shift;
+          b.y += dir * shift;
+        }
+      }
+    }
+    if (!moved) break;
+  }
+
+  cy.batch(() => {
+    for (const item of items) {
+      item.node.position({ x: item.x, y: item.y });
+    }
+  });
 }
 
 function parseCyId(id: string): SelectedNode {
@@ -232,7 +314,7 @@ function toCyId(node: NonNullable<SelectedNode>): string {
   return `${node.kind}:${node.id}`;
 }
 
-function truncateLabel(text: string, maxLen = 46): string {
+function truncateLabel(text: string, maxLen = 34): string {
   const clean = text.replace(/\s+/g, " ").trim();
   if (clean.length <= maxLen) return clean;
   return `${clean.slice(0, maxLen - 1)}…`;
@@ -433,6 +515,7 @@ export function GraphView({
     if (!containerRef.current) return;
     let cancelled = false;
     let cy: Core | null = null;
+    let resizeObserver: ResizeObserver | null = null;
 
     // Cytoscape is ~400 kB. Load it lazily so the shell paints first.
     void (async () => {
@@ -446,6 +529,13 @@ export function GraphView({
         maxZoom: 3,
       });
       cyRef.current = cy;
+
+      if (typeof ResizeObserver !== "undefined") {
+        resizeObserver = new ResizeObserver(() => {
+          cy?.resize();
+        });
+        resizeObserver.observe(containerRef.current);
+      }
 
       cy.on("tap", (event) => {
         if (event.target === cy) {
@@ -464,6 +554,7 @@ export function GraphView({
       cancelled = true;
       setCyReady(false);
       lastLayoutSignatureRef.current = "";
+      resizeObserver?.disconnect();
       cy?.destroy();
       cyRef.current = null;
     };
@@ -504,12 +595,17 @@ export function GraphView({
       }
     });
 
-    const fullSignature = `${topologySignature}::relayout=${relayoutTick}`;
+    const fullSignature = `${topologySignature}::layout=${uiPrefs.layout}::relayout=${relayoutTick}`;
     if (lastLayoutSignatureRef.current !== fullSignature) {
       lastLayoutSignatureRef.current = fullSignature;
       if (elements.length > 0) {
-        const layout = cy.layout(buildLayoutOptions(uiPrefs.layout, uiPrefs.autoFit));
+        cy.resize();
+        const layout = cy.layout(buildLayoutOptions(uiPrefs.layout));
         layout.run();
+        resolveNodeOverlaps(cy);
+        if (uiPrefs.autoFit) {
+          cy.fit(undefined, 48);
+        }
       }
     }
   }, [cyReady, elements, relayoutTick, topologySignature, uiPrefs.autoFit, uiPrefs.layout]);

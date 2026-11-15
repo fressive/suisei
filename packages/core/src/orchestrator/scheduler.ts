@@ -1,0 +1,600 @@
+import { now } from "../ids.ts";
+import type { GraphService } from "../graph/graph-service.ts";
+import type { PlatformProvider } from "../plugins/types.ts";
+import type { Repositories, StoredQueueEntry } from "../repositories/interfaces.ts";
+import type {
+  Asset,
+  RuntimeSettings,
+  SchedulePolicy,
+  SchedulerState,
+  Task,
+  TaskMeta,
+  TaskQueueEntry,
+  TaskStatus,
+} from "../types.ts";
+
+export interface TaskSchedulerOptions {
+  graph: GraphService;
+  repos: Repositories;
+  getSettings: () => RuntimeSettings;
+  getPlatformProvider?: (kind: string) => PlatformProvider | undefined;
+  canDispatch?: () => boolean;
+  isTaskRunning: (taskId: string) => boolean;
+  listRunningTaskIds: () => string[];
+  prepareTask?: (taskId: string, requiresRemote: boolean) => Promise<void>;
+  startTask: (taskId: string) => void;
+  onStateChange?: (state: SchedulerState) => void;
+  onLog?: (
+    level: "info" | "warn" | "error",
+    message: string,
+    context?: { taskId?: string; projectId?: string },
+  ) => void;
+}
+
+export interface EnqueueTasksResult {
+  added: TaskQueueEntry[];
+  skipped: Array<{ taskId: string; reason: string }>;
+  state: SchedulerState;
+}
+
+export interface RemoveTasksResult {
+  removedCount: number;
+  state: SchedulerState;
+}
+
+const DIFFICULTY_RANK: Record<string, number> = {
+  trivial: 0,
+  beginner: 1,
+  easy: 1,
+  简单: 1,
+  初级: 1,
+  入门: 1,
+  normal: 2,
+  medium: 2,
+  中等: 2,
+  中级: 2,
+  hard: 3,
+  困难: 3,
+  高级: 3,
+  expert: 4,
+  insane: 4,
+  extreme: 4,
+  地狱: 4,
+};
+
+function isRemoteAsset(asset: Asset): boolean {
+  if (typeof asset.meta["container_status"] === "string") {
+    return true;
+  }
+  return asset.kind === "host" || asset.kind === "url" || asset.kind === "service";
+}
+
+/**
+ * Classify whether running a Task requires a remote environment / container.
+ * Explicit `task.meta.requiresContainer` always wins; otherwise falls back to
+ * platform container capability or remote-type assets linked to the task.
+ */
+export function classifyRemoteTask(
+  task: Task,
+  graph: GraphService,
+  getPlatformProvider?: (kind: string) => PlatformProvider | undefined,
+): boolean {
+  if (typeof task.meta?.requiresContainer === "boolean") {
+    return task.meta.requiresContainer;
+  }
+
+  const project = graph.getProject(task.projectId);
+  const platformKind = project?.settings.platform?.kind;
+  if (task.externalId && platformKind) {
+    const provider = getPlatformProvider?.(platformKind);
+    if (provider?.supportsContainer) {
+      return true;
+    }
+  }
+
+  const assets = graph.listAssets(task.projectId);
+  if (assets.length === 0) {
+    return false;
+  }
+  const assetById = new Map(assets.map((asset) => [asset.id, asset]));
+  for (const fact of graph.listFacts(task.id)) {
+    if (!fact.assetId) continue;
+    const asset = assetById.get(fact.assetId);
+    if (asset && isRemoteAsset(asset)) {
+      return true;
+    }
+  }
+
+  if (task.externalId) {
+    for (const asset of assets) {
+      if (asset.meta["unique_code"] === task.externalId && isRemoteAsset(asset)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function difficultyValue(meta: TaskMeta | undefined, unknownRank: number): number {
+  if (typeof meta?.level === "number" && Number.isFinite(meta.level)) {
+    return meta.level;
+  }
+  const raw = meta?.difficulty?.trim().toLowerCase();
+  if (!raw) return unknownRank;
+  if (raw in DIFFICULTY_RANK) {
+    return DIFFICULTY_RANK[raw] ?? unknownRank;
+  }
+  const numeric = Number(raw);
+  return Number.isFinite(numeric) ? numeric : unknownRank;
+}
+
+/**
+ * Order queued candidates according to the active `SchedulePolicy`.
+ * Defaults to strict FIFO (`position` ascending) while honoring solve-count
+ * and difficulty comparators when selected.
+ */
+export function sortQueuedEntries<T extends { position: number; meta?: TaskMeta }>(
+  items: readonly T[],
+  policy: SchedulePolicy,
+): T[] {
+  const copy = [...items];
+  copy.sort((a, b) => {
+    if (policy === "solves_desc") {
+      const sa = typeof a.meta?.solveCount === "number" ? a.meta.solveCount : -1;
+      const sb = typeof b.meta?.solveCount === "number" ? b.meta.solveCount : -1;
+      if (sa !== sb) return sb - sa;
+    } else if (policy === "solves_asc") {
+      const sa =
+        typeof a.meta?.solveCount === "number" ? a.meta.solveCount : Number.MAX_SAFE_INTEGER;
+      const sb =
+        typeof b.meta?.solveCount === "number" ? b.meta.solveCount : Number.MAX_SAFE_INTEGER;
+      if (sa !== sb) return sa - sb;
+    } else if (policy === "difficulty_asc") {
+      const da = difficultyValue(a.meta, Number.MAX_SAFE_INTEGER);
+      const db = difficultyValue(b.meta, Number.MAX_SAFE_INTEGER);
+      if (da !== db) return da - db;
+      const sa = typeof a.meta?.score === "number" ? a.meta.score : Number.MAX_SAFE_INTEGER;
+      const sb = typeof b.meta?.score === "number" ? b.meta.score : Number.MAX_SAFE_INTEGER;
+      if (sa !== sb) return sa - sb;
+    } else if (policy === "difficulty_desc") {
+      const da = difficultyValue(a.meta, -1);
+      const db = difficultyValue(b.meta, -1);
+      if (da !== db) return db - da;
+      const sa = typeof a.meta?.score === "number" ? a.meta.score : -1;
+      const sb = typeof b.meta?.score === "number" ? b.meta.score : -1;
+      if (sa !== sb) return sb - sa;
+    }
+    return a.position - b.position;
+  });
+  return copy;
+}
+
+function isRunnableTaskStatus(status: TaskStatus): boolean {
+  return status === "pending" || status === "active";
+}
+
+function isTerminalTaskStatus(status: TaskStatus): boolean {
+  return status === "stopped" || status === "completed" || status === "finished";
+}
+
+/**
+ * Queue-driven background Task scheduler enforcing global, remote-container,
+ * local-task, and per-project container concurrency limits.
+ */
+export class TaskScheduler {
+  private readonly options: TaskSchedulerOptions;
+  private readonly preparing = new Map<string, { projectId: string; requiresRemote: boolean }>();
+  private inPump = false;
+  private pumpRequested = false;
+
+  constructor(options: TaskSchedulerOptions) {
+    this.options = options;
+  }
+
+  /**
+   * Clean up stale `"dispatched"` queue entries left over from a prior crash,
+   * plus entries whose target Task is already deleted or terminal.
+   */
+  recoverStaleEntries(): void {
+    const entries = this.options.repos.schedulerQueue.list();
+    const toRemove: string[] = [];
+    for (const entry of entries) {
+      const task = this.options.graph.getTask(entry.taskId);
+      if (!task || isTerminalTaskStatus(task.status)) {
+        toRemove.push(entry.taskId);
+        continue;
+      }
+      if (entry.status === "dispatched" && !this.options.isTaskRunning(entry.taskId)) {
+        toRemove.push(entry.taskId);
+      }
+    }
+    if (toRemove.length > 0) {
+      this.options.repos.schedulerQueue.remove(toRemove);
+      this.emitState();
+    }
+  }
+
+  getState(projectId?: string): SchedulerState {
+    const settings = this.options.getSettings();
+    const { running } = this.computeRunningCounts();
+    const entries = projectId
+      ? this.options.repos.schedulerQueue.listByProject(projectId)
+      : this.options.repos.schedulerQueue.list();
+
+    const queue = entries.map((entry) => {
+      const task = this.options.graph.getTask(entry.taskId);
+      const requiresRemote = task
+        ? classifyRemoteTask(task, this.options.graph, this.options.getPlatformProvider)
+        : false;
+      return {
+        ...entry,
+        requiresRemote,
+        taskTitle: task?.title ?? entry.taskId,
+        taskStatus: task?.status ?? ("stopped" as TaskStatus),
+        ...(task?.meta ? { meta: task.meta } : {}),
+      };
+    });
+
+    return {
+      enabled: settings.autoScheduleEnabled,
+      policy: settings.schedulePolicy,
+      limits: {
+        platformMaxContainers: settings.platformMaxContainers,
+        total: settings.maxConcurrentTasks,
+        remote: settings.maxConcurrentRemoteTasks,
+        local: settings.maxConcurrentLocalTasks,
+      },
+      running,
+      queuedCount: queue.filter((item) => item.status === "queued").length,
+      queue,
+    };
+  }
+
+  enqueue(taskIds: string[], options?: { front?: boolean }): EnqueueTasksResult {
+    const items: Array<{ taskId: string; projectId: string; addedAt: string }> = [];
+    const skipped: Array<{ taskId: string; reason: string }> = [];
+    const seen = new Set<string>();
+    const timestamp = now();
+
+    for (const taskId of taskIds) {
+      if (!taskId || seen.has(taskId)) continue;
+      seen.add(taskId);
+
+      const task = this.options.graph.getTask(taskId);
+      if (!task) {
+        skipped.push({ taskId, reason: "任务不存在" });
+        continue;
+      }
+      if (!isRunnableTaskStatus(task.status)) {
+        skipped.push({ taskId, reason: `任务状态为 ${task.status}，仅 pending / active 可入队` });
+        continue;
+      }
+      if (this.options.isTaskRunning(taskId) || this.preparing.has(taskId)) {
+        skipped.push({ taskId, reason: "任务正在运行中" });
+        continue;
+      }
+      items.push({ taskId: task.id, projectId: task.projectId, addedAt: timestamp });
+    }
+
+    const updatedRows =
+      items.length > 0 ? this.options.repos.schedulerQueue.enqueue(items, options) : [];
+    const itemIdSet = new Set(items.map((item) => item.taskId));
+    const added = updatedRows
+      .filter((row) => itemIdSet.has(row.taskId))
+      .map((row) => this.hydrateEntry(row));
+
+    if (added.length > 0) {
+      this.pump();
+      this.emitState();
+    }
+
+    return {
+      added,
+      skipped,
+      state: this.getState(),
+    };
+  }
+
+  remove(taskIds: string[]): RemoveTasksResult {
+    const unique = Array.from(new Set(taskIds.filter(Boolean)));
+    const removedCount = unique.length > 0 ? this.options.repos.schedulerQueue.remove(unique) : 0;
+    if (removedCount > 0) {
+      this.emitState();
+    }
+    return {
+      removedCount,
+      state: this.getState(),
+    };
+  }
+
+  reorder(orderedTaskIds: string[], projectId?: string): SchedulerState {
+    this.options.repos.schedulerQueue.reorder(orderedTaskIds, projectId);
+    this.pump();
+    const state = this.getState();
+    this.options.onStateChange?.(state);
+    return state;
+  }
+
+  clear(projectId?: string): RemoveTasksResult {
+    const removedCount = this.options.repos.schedulerQueue.clear(projectId);
+    if (removedCount > 0) {
+      this.emitState();
+    }
+    return {
+      removedCount,
+      state: this.getState(),
+    };
+  }
+
+  onTaskStatusChanged(taskId: string, status: TaskStatus): void {
+    if (!isTerminalTaskStatus(status)) {
+      return;
+    }
+    const removed = this.options.repos.schedulerQueue.remove([taskId]);
+    if (removed > 0) {
+      this.emitState();
+    }
+    this.pump();
+  }
+
+  onTaskRunFinished(taskId: string): void {
+    this.options.repos.schedulerQueue.remove([taskId]);
+    this.emitState();
+    this.pump();
+  }
+
+  notifyConfigChanged(): void {
+    this.pump();
+    this.emitState();
+  }
+
+  pump(): number {
+    if (this.inPump) {
+      this.pumpRequested = true;
+      return 0;
+    }
+
+    this.inPump = true;
+    let totalDispatched = 0;
+
+    try {
+      do {
+        this.pumpRequested = false;
+        totalDispatched += this.runPumpPass();
+      } while (this.pumpRequested);
+    } finally {
+      this.inPump = false;
+    }
+
+    return totalDispatched;
+  }
+
+  private runPumpPass(): number {
+    const settings = this.options.getSettings();
+    if (
+      !settings.autoScheduleEnabled ||
+      (this.options.canDispatch && !this.options.canDispatch())
+    ) {
+      return 0;
+    }
+
+    const totalLimit = Math.max(1, settings.maxConcurrentTasks);
+    const platformMax = Math.max(1, settings.platformMaxContainers);
+    const remoteLimit = Math.min(
+      Math.max(0, settings.maxConcurrentRemoteTasks),
+      platformMax,
+      totalLimit,
+    );
+    const localLimit = Math.min(Math.max(0, settings.maxConcurrentLocalTasks), totalLimit);
+
+    const { activeIds, running, runningRemoteByProject } = this.computeRunningCounts();
+    let runningTotal = running.total;
+    let runningRemote = running.remote;
+    let runningLocal = running.local;
+
+    const allEntries = this.options.repos.schedulerQueue.list();
+    const staleIds: string[] = [];
+    const candidates: Array<{
+      entry: StoredQueueEntry;
+      position: number;
+      task: Task;
+      meta?: TaskMeta;
+    }> = [];
+
+    for (const entry of allEntries) {
+      const task = this.options.graph.getTask(entry.taskId);
+      if (!task || isTerminalTaskStatus(task.status)) {
+        staleIds.push(entry.taskId);
+        continue;
+      }
+      if (entry.status !== "queued") {
+        continue;
+      }
+      if (!isRunnableTaskStatus(task.status) || activeIds.has(task.id)) {
+        continue;
+      }
+      candidates.push({
+        entry,
+        position: entry.position,
+        task,
+        ...(task.meta ? { meta: task.meta } : {}),
+      });
+    }
+
+    if (staleIds.length > 0) {
+      this.options.repos.schedulerQueue.remove(staleIds);
+    }
+
+    if (runningTotal >= totalLimit || candidates.length === 0) {
+      if (staleIds.length > 0) {
+        this.emitState();
+      }
+      return 0;
+    }
+
+    const ordered = sortQueuedEntries(candidates, settings.schedulePolicy);
+    const toLaunch: Array<{ task: Task; requiresRemote: boolean }> = [];
+    const timestamp = now();
+
+    for (const candidate of ordered) {
+      if (runningTotal >= totalLimit) {
+        break;
+      }
+      const { task } = candidate;
+      const requiresRemote = classifyRemoteTask(
+        task,
+        this.options.graph,
+        this.options.getPlatformProvider,
+      );
+
+      if (requiresRemote) {
+        if (runningRemote >= remoteLimit) {
+          continue;
+        }
+        const project = this.options.graph.getProject(task.projectId);
+        const projectMaxContainers = project?.settings.platform?.maxContainers;
+        if (typeof projectMaxContainers === "number" && projectMaxContainers > 0) {
+          const currentProjectRemote = runningRemoteByProject.get(task.projectId) ?? 0;
+          if (currentProjectRemote >= projectMaxContainers) {
+            continue;
+          }
+        }
+      } else if (runningLocal >= localLimit) {
+        continue;
+      }
+
+      runningTotal += 1;
+      if (requiresRemote) {
+        runningRemote += 1;
+        runningRemoteByProject.set(
+          task.projectId,
+          (runningRemoteByProject.get(task.projectId) ?? 0) + 1,
+        );
+      } else {
+        runningLocal += 1;
+      }
+
+      activeIds.add(task.id);
+      this.preparing.set(task.id, { projectId: task.projectId, requiresRemote });
+      this.options.repos.schedulerQueue.markDispatched(task.id, timestamp);
+      toLaunch.push({ task, requiresRemote });
+    }
+
+    if (toLaunch.length > 0 || staleIds.length > 0) {
+      this.emitState();
+    }
+
+    for (const item of toLaunch) {
+      void this.launchTask(item.task, item.requiresRemote);
+    }
+
+    return toLaunch.length;
+  }
+
+  private async launchTask(task: Task, requiresRemote: boolean): Promise<void> {
+    try {
+      if (this.options.prepareTask) {
+        await this.options.prepareTask(task.id, requiresRemote);
+      }
+      const latestTask = this.options.graph.getTask(task.id);
+      const entry = this.options.repos.schedulerQueue.get(task.id);
+      if (
+        !latestTask ||
+        !isRunnableTaskStatus(latestTask.status) ||
+        !entry ||
+        entry.status !== "dispatched"
+      ) {
+        return;
+      }
+      this.options.startTask(task.id);
+    } catch (err) {
+      this.options.onLog?.(
+        "error",
+        `自动调度准备任务 "${task.title}" 失败，已移出队列: ${err instanceof Error ? err.message : String(err)}`,
+        { taskId: task.id, projectId: task.projectId },
+      );
+      this.options.repos.schedulerQueue.remove([task.id]);
+    } finally {
+      this.preparing.delete(task.id);
+      this.emitState();
+      this.pump();
+    }
+  }
+
+  private computeRunningCounts(): {
+    activeIds: Set<string>;
+    running: { total: number; remote: number; local: number };
+    runningRemoteByProject: Map<string, number>;
+  } {
+    const activeIds = new Set<string>(this.options.listRunningTaskIds());
+    for (const id of this.preparing.keys()) {
+      activeIds.add(id);
+    }
+
+    let remote = 0;
+    let local = 0;
+    const runningRemoteByProject = new Map<string, number>();
+
+    for (const taskId of activeIds) {
+      const prep = this.preparing.get(taskId);
+      if (prep) {
+        if (prep.requiresRemote) {
+          remote += 1;
+          runningRemoteByProject.set(
+            prep.projectId,
+            (runningRemoteByProject.get(prep.projectId) ?? 0) + 1,
+          );
+        } else {
+          local += 1;
+        }
+        continue;
+      }
+      const task = this.options.graph.getTask(taskId);
+      if (!task) {
+        local += 1;
+        continue;
+      }
+      const requiresRemote = classifyRemoteTask(
+        task,
+        this.options.graph,
+        this.options.getPlatformProvider,
+      );
+      if (requiresRemote) {
+        remote += 1;
+        runningRemoteByProject.set(
+          task.projectId,
+          (runningRemoteByProject.get(task.projectId) ?? 0) + 1,
+        );
+      } else {
+        local += 1;
+      }
+    }
+
+    return {
+      activeIds,
+      running: {
+        total: activeIds.size,
+        remote,
+        local,
+      },
+      runningRemoteByProject,
+    };
+  }
+
+  private hydrateEntry(row: StoredQueueEntry): TaskQueueEntry {
+    const task = this.options.graph.getTask(row.taskId);
+    const requiresRemote = task
+      ? classifyRemoteTask(task, this.options.graph, this.options.getPlatformProvider)
+      : false;
+    return {
+      ...row,
+      requiresRemote,
+    };
+  }
+
+  private emitState(): void {
+    if (!this.options.onStateChange) return;
+    this.options.onStateChange(this.getState());
+  }
+}

@@ -1,6 +1,8 @@
 import type { Repositories } from "../repositories/interfaces.ts";
 import { GraphService } from "../graph/graph-service.ts";
 import { CheckerService } from "../checker/checker-service.ts";
+import { newId } from "../ids.ts";
+import type { AgentRunRecord, TaskRunPhase } from "../types.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { LlmPlanner, type Planner } from "./planner.ts";
 import { SupervisorRuntime } from "./supervisor-runtime.ts";
@@ -31,6 +33,14 @@ export interface TaskRunnerOptions {
   maxDispatchPerRound?: number;
   log?: (level: "info" | "warn" | "error", message: string) => void;
   onRound?: (round: number) => void;
+  onPhase?: (phase: TaskRunPhase, round: number, detail?: string) => void;
+  onAgentUpdate?: (run: AgentRunRecord) => void;
+}
+
+export interface TaskRunCallbacks {
+  maxRounds?: number;
+  onRound?: (round: number) => void;
+  onPhase?: (phase: TaskRunPhase, round: number, detail?: string) => void;
 }
 
 export interface RunSummary {
@@ -63,10 +73,14 @@ export class TaskRunner {
     this.options = { ...this.options, ...patch };
   }
 
-  async run(taskId: string, runOptions?: { maxRounds?: number }): Promise<RunSummary> {
+  async run(taskId: string, runOptions?: TaskRunCallbacks): Promise<RunSummary> {
     const { graph, orchestrator, planner } = this.options;
     const maxRounds = runOptions?.maxRounds ?? this.options.maxRounds ?? 10;
     const maxDispatch = this.options.maxDispatchPerRound ?? 3;
+    const emitPhase = (phase: TaskRunPhase, round: number, detail?: string): void => {
+      this.options.onPhase?.(phase, round, detail);
+      runOptions?.onPhase?.(phase, round, detail);
+    };
 
     let rounds = 0;
     let factsAdded = 0;
@@ -76,6 +90,7 @@ export class TaskRunner {
     while (rounds < maxRounds) {
       rounds++;
       this.options.onRound?.(rounds);
+      runOptions?.onRound?.(rounds);
 
       const task = graph.getTask(taskId);
       if (!task) throw new Error(`task ${taskId} does not exist`);
@@ -83,7 +98,7 @@ export class TaskRunner {
         this.log("info", `task ${taskId} 已停止`);
         break;
       }
-      if (task.status === "completed") {
+      if (task.status === "completed" || task.status === "finished") {
         this.log("info", `task ${taskId} 已完成`);
         break;
       }
@@ -97,8 +112,15 @@ export class TaskRunner {
       }
 
       // --- 2. Plan ----------------------------------------------------------
+      emitPhase("planning", rounds, `规划第 ${rounds} 轮探索`);
       const project = graph.getProject(task.projectId);
-      const activePlanner = planner ?? new LlmPlanner();
+      const plannerAgentId = newId("planner");
+      const activePlanner =
+        planner ??
+        new LlmPlanner({
+          repos: this.options.repos,
+          ...(this.options.onAgentUpdate ? { onAgentUpdate: this.options.onAgentUpdate } : {}),
+        });
       let plan: Awaited<ReturnType<Planner["plan"]>> = {
         declare: [],
         dispatch: [],
@@ -111,6 +133,8 @@ export class TaskRunner {
           goals: state.goals,
           facts: state.facts,
           possibilities: state.possibilities,
+          round: rounds,
+          agentId: plannerAgentId,
           ...(project?.settings.plannerModel ? { model: project.settings.plannerModel } : {}),
         });
         if (plan.reasoning) this.log("info", `plan: ${plan.reasoning}`);
@@ -119,18 +143,30 @@ export class TaskRunner {
       }
 
       // Declare the planned Possibilities.
+      const declaredIds: string[] = [];
       for (const declaration of plan.declare) {
         try {
-          graph.declarePossibility({
+          const created = graph.declarePossibility({
             taskId,
             description: declaration.description,
             from: declaration.from,
             path: declaration.path,
             creator: "main-agent",
           });
+          declaredIds.push(created.id);
           possibilitiesDeclared++;
         } catch (error) {
           this.log("warn", `failed to declare "${declaration.description}": ${String(error)}`);
+        }
+      }
+
+      if (declaredIds.length > 0 && this.options.repos.agentRuns.get(plannerAgentId)) {
+        this.options.repos.agentRuns.update(plannerAgentId, {
+          spawnedPossibilityIds: declaredIds,
+        });
+        const updatedPlanner = this.options.repos.agentRuns.get(plannerAgentId);
+        if (updatedPlanner) {
+          this.options.onAgentUpdate?.(updatedPlanner);
         }
       }
 
@@ -155,11 +191,14 @@ export class TaskRunner {
       }
 
       // --- 4. Dispatch concurrently -----------------------------------------
+      emitPhase("dispatching", rounds, `并发派发 ${candidates.length} 个探索方向`);
       const results = await Promise.all(
         candidates.map((possibility) =>
           orchestrator.dispatch({
             taskId,
             possibility,
+            round: rounds,
+            plannerAgentId,
             ...(project?.settings.agentModel ? { agentModel: project.settings.agentModel } : {}),
           }),
         ),
@@ -170,6 +209,7 @@ export class TaskRunner {
       }
 
       // --- 5. Check completion ------------------------------------------------
+      emitPhase("checking", rounds, "检验 Goal 完成条件");
       const goals = graph.listGoals(taskId);
       for (const goal of goals) {
         if (goal.satisfied && !goalsSatisfied.includes(goal.id)) {
@@ -179,7 +219,7 @@ export class TaskRunner {
       graph.syncTaskCompletion(taskId);
 
       const updated = graph.getTask(taskId);
-      if (updated?.status === "completed") {
+      if (updated?.status === "completed" || updated?.status === "finished") {
         this.log("info", `task ${taskId} 全部 Goal 已满足`);
         break;
       }
@@ -189,7 +229,7 @@ export class TaskRunner {
     return {
       taskId,
       rounds,
-      completed: finalTask?.status === "completed",
+      completed: finalTask?.status === "completed" || finalTask?.status === "finished",
       factsAdded,
       possibilitiesDeclared,
       goalsSatisfied,

@@ -1,10 +1,15 @@
 #!/usr/bin/env node
-import { Suisei } from "@suisei/core";
+import {
+  recordContainerAddresses,
+  Suisei,
+  syncPlatformTasks,
+  type InputPlugin,
+  type OutputPlugin,
+} from "@suisei/core";
 import { loadConfig } from "./config.ts";
 import { createMentionsChecker } from "./checkers.ts";
-import { registerCtfPlatform } from "./plugins/ctf-platform.ts";
-import type { InputPlugin, OutputPlugin } from "@suisei/core";
-import { registerTsecBenchmark } from "./plugins/tsec-benchmark.ts";
+import { ctfPlatformProvider, registerCtfPlatform } from "./plugins/ctf-platform.ts";
+import { registerTsecBenchmark, tsecBenchmarkProvider } from "./plugins/tsec-benchmark.ts";
 
 /**
  * The Suisei CLI.
@@ -103,17 +108,29 @@ async function main(): Promise<number> {
     createMentionsChecker("mentions-http", "http web 服务器 服务 banner"),
   );
 
-  // Register the platform plugins' checkers up front. A Goal names its
-  // checker in the graph, so the checker has to exist by the time anything
-  // judges it — not only when the platform happens to be fetched from.
+  // Register platform providers so WebUI & project-bound checkers work without
+  // requiring process-wide env vars up front. Env vars still register global
+  // fallbacks for legacy CLI workflows.
+  app.registerPlatformProvider(tsecBenchmarkProvider);
+  app.registerPlatformProvider(ctfPlatformProvider);
+
   const tsecBaseUrl = process.env["BENCHMARK_BASE_URL"];
   const tsecToken = process.env["BENCHMARK_TOKEN"];
   if (tsecBaseUrl && tsecToken) {
-    const tsec = registerTsecBenchmark(app.plugins, {
+    registerTsecBenchmark(app.plugins, {
       baseUrl: tsecBaseUrl,
       token: tsecToken,
     });
-    app.checkerRegistry.register(tsec.asChecker());
+  }
+
+  const ctfBaseUrl = process.env["CTF_API_URL"];
+  const ctfToken = process.env["CTF_API_TOKEN"];
+  if (ctfBaseUrl && ctfToken) {
+    registerCtfPlatform(app.plugins, {
+      baseUrl: ctfBaseUrl,
+      token: ctfToken,
+      ...(process.env["CTF_TEAM_ID"] ? { teamId: process.env["CTF_TEAM_ID"] } : {}),
+    });
   }
 
   try {
@@ -179,25 +196,8 @@ async function main(): Promise<number> {
               console.log("容器已启动，但平台还没有返回入口地址（可能仍在拉起，稍后重试）");
             } else {
               console.log(`容器已启动，入口地址: ${addresses.join(", ")}`);
-              // Record the addresses as Assets so the agent can see them in
-              // its context, and as a Fact so the trail is auditable.
-              const projectId = task.projectId;
-              for (const address of addresses) {
-                const asset = app.graph.createAsset({
-                  projectId,
-                  kind: "host",
-                  name: address,
-                  meta: { unique_code: uniqueCode },
-                  state: "alive",
-                });
-                app.graph.addFact({
-                  taskId,
-                  content: `靶场容器已就绪，入口地址 ${address}`,
-                  path: `recon/${uniqueCode}`,
-                  assetId: asset.id,
-                  origin: "external",
-                });
-              }
+              // Record the addresses as Assets and Facts so the agent and UI can see them.
+              recordContainerAddresses(app.graph, app.repos, task, addresses);
             }
             return 0;
           } catch (error) {
@@ -302,46 +302,13 @@ async function main(): Promise<number> {
             plugin = ctf;
           }
 
-          const specs = await plugin.fetchTasks();
-          console.log(`从平台获取到 ${specs.length} 个任务`);
-          for (const spec of specs) {
-            const task = app.graph.createTask({
-              projectId: project.id,
-              title: spec.title,
-              origin: spec.origin,
-              // The platform's identifier travels with the Task, so the
-              // plugin can submit answers and drive the platform's own
-              // lifecycle for it later.
-              externalId: spec.externalId,
-              goals: spec.goals.map((goal) => ({
-                description: goal.description,
-                checkerKind: goal.checkerKind,
-                checkerName: goal.checkerName ?? null,
-                criteria: goal.criteria ?? "",
-              })),
-            });
-            // Register the challenge's assets and initial Facts.
-            const discovered = await plugin.discoverAssets?.(spec);
-            if (discovered) {
-              for (const asset of discovered.assets) {
-                const created = app.graph.createAsset({
-                  projectId: project.id,
-                  kind: asset.kind,
-                  name: asset.name,
-                  ...(asset.meta ? { meta: asset.meta } : {}),
-                });
-                for (const fact of discovered.facts) {
-                  app.graph.addFact({
-                    taskId: task.id,
-                    content: fact.content,
-                    path: fact.path,
-                    assetId: created.id,
-                    origin: fact.origin ?? "external",
-                  });
-                }
-              }
-            }
-            console.log(`  ${task.id}  ${task.title}`);
+          const summary = await syncPlatformTasks(app.graph, app.repos, project.id, plugin);
+          console.log(
+            `从平台获取到 ${summary.fetched} 个任务（新建 ${summary.created}，已存在 ${summary.existing}，新增资产 ${summary.assetsAdded}）`,
+          );
+          for (const taskId of summary.taskIds) {
+            const task = app.graph.getTask(taskId);
+            if (task) console.log(`  ${task.id}  ${task.title}`);
           }
           return 0;
         }

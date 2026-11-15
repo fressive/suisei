@@ -17,6 +17,7 @@ import {
   type Ref,
   type Task,
   type TaskGraph,
+  type TaskMeta,
   type TaskStatus,
 } from "../types.ts";
 
@@ -90,7 +91,7 @@ export class GraphService {
       id: newId("prj"),
       title: trimmed,
       description: options?.description?.trim() ?? "",
-      settings: options?.settings ?? {},
+      settings: options?.settings ? mergeProjectSettings({}, options.settings) : {},
       createdAt: now(),
     };
     this.repos.projects.create(project);
@@ -122,7 +123,7 @@ export class GraphService {
       nextPatch.description = patch.description.trim();
     }
     if (patch.settings !== undefined) {
-      nextPatch.settings = { ...existing.settings, ...patch.settings };
+      nextPatch.settings = mergeProjectSettings(existing.settings, patch.settings);
     }
     this.repos.projects.update(id, nextPatch);
     return this.repos.projects.get(id) as Project;
@@ -152,6 +153,8 @@ export class GraphService {
      * Task.
      */
     externalId?: string | null;
+    status?: TaskStatus;
+    meta?: TaskMeta;
     goals: Array<{
       id?: string;
       description: string;
@@ -161,13 +164,16 @@ export class GraphService {
     }>;
   }): Task {
     const createdAt = now();
+    const initialStatus: TaskStatus =
+      input.status && input.status !== "running" ? input.status : "active";
     const task: Task = {
       id: newId("task"),
       projectId: input.projectId,
       title: input.title,
-      status: "active",
+      status: initialStatus,
       createdAt,
       externalId: input.externalId ?? null,
+      meta: input.meta ?? {},
     };
     this.repos.tasks.create(task);
 
@@ -182,7 +188,7 @@ export class GraphService {
       createdAt,
     });
 
-    for (const goal of input.goals) {
+    for (const goal of input.goals ?? []) {
       this.createGoalRecord(task.id, goal, createdAt);
     }
 
@@ -233,6 +239,16 @@ export class GraphService {
 
   listTasks(projectId?: string): Task[] {
     return projectId ? this.repos.tasks.listByProject(projectId) : this.repos.tasks.list();
+  }
+
+  updateTaskMeta(taskId: string, patch: Partial<TaskMeta>): Task {
+    const existing = this.repos.tasks.get(taskId);
+    if (!existing) {
+      throw new Error(`task ${taskId} does not exist`);
+    }
+    const merged: TaskMeta = { ...existing.meta, ...patch };
+    this.repos.tasks.updateMeta(taskId, merged);
+    return this.repos.tasks.get(taskId)!;
   }
 
   setTaskStatus(taskId: string, status: TaskStatus): void {
@@ -338,8 +354,10 @@ export class GraphService {
     const goals = this.repos.goals.listByTask(taskId);
     const allSatisfied = goals.length > 0 && goals.every((goal) => goal.satisfied);
     const next: TaskStatus = allSatisfied
-      ? "completed"
-      : task.status === "completed"
+      ? task.status === "finished"
+        ? "finished"
+        : "completed"
+      : task.status === "completed" || task.status === "finished"
         ? "active"
         : task.status;
     if (next !== task.status) {
@@ -406,6 +424,18 @@ export class GraphService {
   // -------------------------------------------------------------------------
   // Facts
   // -------------------------------------------------------------------------
+
+  /**
+   * Compute a Fact's id without writing it.
+   *
+   * The id is a pure function of the task id and the content, so an agent
+   * can derive the id of a Fact it is *about to report*. That is what lets
+   * it cite its own new findings as the source of a new direction, instead
+   * of only citing facts that already exist.
+   */
+  factId(taskId: string, content: string): string {
+    return computeFactId(taskId, content.trim());
+  }
 
   /**
    * Append a Fact.
@@ -478,6 +508,53 @@ export class GraphService {
       facts.map((fact) => fact.id),
       references,
     );
+  }
+
+  /**
+   * Resolve Fact references, falling back to matching the Fact's content.
+   *
+   * An agent may cite a fact by id, by id prefix, or — when it cannot
+   * compute the id of a fact it is about to report — by a phrase of that
+   * fact's content. The id forms are exact; the content form is a last
+   * resort, and only when it matches exactly one fact.
+   *
+   * Returns the ids that resolved and the references that did not, so the
+   * caller can report the misses instead of silently dropping them.
+   */
+  resolveFactReferences(
+    taskId: string,
+    references: string[],
+  ): { resolved: string[]; unresolved: string[] } {
+    const facts = this.repos.facts.listByTask(taskId);
+    const resolved: string[] = [];
+    const unresolved: string[] = [];
+
+    for (const reference of references) {
+      const trimmed = reference.trim();
+      if (!trimmed) continue;
+
+      try {
+        resolved.push(
+          ...resolveReferences(
+            facts.map((f) => f.id),
+            [trimmed],
+          ),
+        );
+        continue;
+      } catch {
+        // Fall through to the content match.
+      }
+
+      // Content match: the reference is a substring of exactly one fact.
+      const matches = facts.filter((fact) => fact.content.includes(trimmed));
+      if (matches.length === 1 && matches[0]) {
+        resolved.push(matches[0].id);
+      } else {
+        unresolved.push(trimmed);
+      }
+    }
+
+    return { resolved, unresolved };
   }
 
   /**
@@ -715,4 +792,48 @@ export function resolveReferences(knownIds: string[], references: string[]): str
     throw new Error(`source fact ${trimmed} does not exist`);
   }
   return resolved;
+}
+
+function mergeProjectSettings(existing: ProjectSettings, patch: ProjectSettings): ProjectSettings {
+  const next: ProjectSettings = { ...existing, ...patch };
+  if (patch.platform === undefined) {
+    return next;
+  }
+
+  const kind = patch.platform.kind?.trim() ?? "";
+  if (!kind || kind === "none") {
+    delete next.platform;
+    return next;
+  }
+
+  const prev = existing.platform;
+  const sameKind = prev?.kind === kind;
+  const token = patch.platform.token?.trim() || (sameKind ? prev?.token : undefined);
+  const teamId =
+    patch.platform.teamId !== undefined
+      ? patch.platform.teamId.trim() || undefined
+      : sameKind
+        ? prev?.teamId
+        : undefined;
+  const lastSyncedAt = patch.platform.lastSyncedAt ?? (sameKind ? prev?.lastSyncedAt : undefined);
+  const maxContainers =
+    "maxContainers" in patch.platform
+      ? typeof patch.platform.maxContainers === "number" &&
+        Number.isFinite(patch.platform.maxContainers) &&
+        patch.platform.maxContainers >= 1
+        ? Math.floor(patch.platform.maxContainers)
+        : undefined
+      : sameKind
+        ? prev?.maxContainers
+        : undefined;
+
+  next.platform = {
+    kind,
+    baseUrl: patch.platform.baseUrl?.trim() ?? "",
+    ...(token ? { token } : {}),
+    ...(teamId ? { teamId } : {}),
+    ...(maxContainers !== undefined ? { maxContainers } : {}),
+    ...(lastSyncedAt ? { lastSyncedAt } : {}),
+  };
+  return next;
 }

@@ -1,5 +1,6 @@
 import type { Database } from "../../db/database.ts";
 import type {
+  AgentRunRecord,
   Asset,
   AssetKind,
   AssetState,
@@ -14,9 +15,11 @@ import type {
   Ref,
   ReflogEntry,
   Task,
+  TaskMeta,
   TaskStatus,
 } from "../../types.ts";
 import type {
+  AgentRunRepository,
   AssetRepository,
   BranchRepository,
   FactRepository,
@@ -25,18 +28,22 @@ import type {
   ProjectRepository,
   RefRepository,
   Repositories,
+  SchedulerQueueRepository,
   SeenFactRepository,
   SettingsRepository,
+  StoredQueueEntry,
   TaskRepository,
 } from "../interfaces.ts";
 import {
   stringifyMeta,
+  toAgentRun,
   toAsset,
   toBranch,
   toFact,
   toGoal,
   toPossibility,
   toProject,
+  toQueueEntry,
   toRef,
   toReflogEntry,
   toTask,
@@ -50,6 +57,8 @@ import {
  * dependency order prevents foreign key constraint errors.
  */
 function deleteTaskRows(db: Database, taskId: string): number {
+  db.run("DELETE FROM scheduler_queue WHERE task_id = ?", taskId);
+  db.run("DELETE FROM agent_runs WHERE task_id = ?", taskId);
   db.run("DELETE FROM reflog WHERE task_id = ?", taskId);
   db.run(
     "DELETE FROM agent_seen_facts WHERE fact_id IN (SELECT id FROM facts WHERE task_id = ?)",
@@ -143,13 +152,14 @@ class SqliteTaskRepository implements TaskRepository {
 
   create(task: Task): void {
     this.db.run(
-      "INSERT INTO tasks (id, project_id, title, status, created_at, external_id) VALUES (?, ?, ?, ?, ?, ?)",
+      "INSERT INTO tasks (id, project_id, title, status, created_at, external_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?)",
       task.id,
       task.projectId,
       task.title,
       task.status,
       task.createdAt,
       task.externalId,
+      stringifyMeta((task.meta ?? {}) as Record<string, unknown>),
     );
   }
 
@@ -170,6 +180,14 @@ class SqliteTaskRepository implements TaskRepository {
 
   updateStatus(id: string, status: TaskStatus): void {
     this.db.run("UPDATE tasks SET status = ? WHERE id = ?", status, id);
+  }
+
+  updateMeta(id: string, meta: TaskMeta): void {
+    this.db.run(
+      "UPDATE tasks SET meta = ? WHERE id = ?",
+      stringifyMeta(meta as Record<string, unknown>),
+      id,
+    );
   }
 
   delete(id: string): boolean {
@@ -689,6 +707,327 @@ class SqliteSettingsRepository implements SettingsRepository {
 }
 
 // ---------------------------------------------------------------------------
+// Agent execution runs
+// ---------------------------------------------------------------------------
+
+class SqliteAgentRunRepository implements AgentRunRepository {
+  private readonly db: Database;
+
+  constructor(db: Database) {
+    this.db = db;
+  }
+
+  create(run: AgentRunRecord): void {
+    this.db.run(
+      `INSERT INTO agent_runs (
+        id, task_id, kind, parent_agent_id, possibility_id,
+        possibility_description, possibility_path, derived_from_creator,
+        round, model, status, started_at, finished_at, error,
+        fact_ids, spawned_possibility_ids, claimed_goal_ids, messages
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      run.id,
+      run.taskId,
+      run.kind,
+      run.parentAgentId,
+      run.possibilityId,
+      run.possibilityDescription ?? null,
+      run.possibilityPath ?? null,
+      run.derivedFromCreator ?? null,
+      run.round,
+      run.model,
+      run.status,
+      run.startedAt,
+      run.finishedAt,
+      run.error ?? null,
+      JSON.stringify(run.factIds ?? []),
+      JSON.stringify(run.spawnedPossibilityIds ?? []),
+      JSON.stringify(run.claimedGoalIds ?? []),
+      JSON.stringify(run.messages ?? []),
+    );
+  }
+
+  update(
+    id: string,
+    patch: Partial<Omit<AgentRunRecord, "id" | "taskId" | "kind" | "startedAt">>,
+  ): void {
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    if (patch.parentAgentId !== undefined) {
+      sets.push("parent_agent_id = ?");
+      params.push(patch.parentAgentId);
+    }
+    if (patch.possibilityId !== undefined) {
+      sets.push("possibility_id = ?");
+      params.push(patch.possibilityId);
+    }
+    if (patch.possibilityDescription !== undefined) {
+      sets.push("possibility_description = ?");
+      params.push(patch.possibilityDescription);
+    }
+    if (patch.possibilityPath !== undefined) {
+      sets.push("possibility_path = ?");
+      params.push(patch.possibilityPath);
+    }
+    if (patch.derivedFromCreator !== undefined) {
+      sets.push("derived_from_creator = ?");
+      params.push(patch.derivedFromCreator);
+    }
+    if (patch.round !== undefined) {
+      sets.push("round = ?");
+      params.push(patch.round);
+    }
+    if (patch.model !== undefined) {
+      sets.push("model = ?");
+      params.push(patch.model);
+    }
+    if (patch.status !== undefined) {
+      sets.push("status = ?");
+      params.push(patch.status);
+    }
+    if (patch.finishedAt !== undefined) {
+      sets.push("finished_at = ?");
+      params.push(patch.finishedAt);
+    }
+    if (patch.error !== undefined) {
+      sets.push("error = ?");
+      params.push(patch.error);
+    }
+    if (patch.factIds !== undefined) {
+      sets.push("fact_ids = ?");
+      params.push(JSON.stringify(patch.factIds));
+    }
+    if (patch.spawnedPossibilityIds !== undefined) {
+      sets.push("spawned_possibility_ids = ?");
+      params.push(JSON.stringify(patch.spawnedPossibilityIds));
+    }
+    if (patch.claimedGoalIds !== undefined) {
+      sets.push("claimed_goal_ids = ?");
+      params.push(JSON.stringify(patch.claimedGoalIds));
+    }
+    if (patch.messages !== undefined) {
+      sets.push("messages = ?");
+      params.push(JSON.stringify(patch.messages));
+    }
+    if (sets.length === 0) return;
+    params.push(id);
+    this.db.run(`UPDATE agent_runs SET ${sets.join(", ")} WHERE id = ?`, ...params);
+  }
+
+  get(id: string): AgentRunRecord | undefined {
+    const row = this.db.get("SELECT * FROM agent_runs WHERE id = ?", id);
+    return row ? toAgentRun(row) : undefined;
+  }
+
+  listByTask(taskId: string): AgentRunRecord[] {
+    return this.db
+      .all("SELECT * FROM agent_runs WHERE task_id = ? ORDER BY started_at ASC", taskId)
+      .map(toAgentRun);
+  }
+
+  listAll(): AgentRunRecord[] {
+    return this.db.all("SELECT * FROM agent_runs ORDER BY started_at ASC").map(toAgentRun);
+  }
+}
+
+class SqliteSchedulerQueueRepository implements SchedulerQueueRepository {
+  private readonly db: Database;
+
+  constructor(db: Database) {
+    this.db = db;
+  }
+
+  list(): StoredQueueEntry[] {
+    return this.db
+      .all("SELECT * FROM scheduler_queue ORDER BY position ASC, added_at ASC")
+      .map(toQueueEntry);
+  }
+
+  listByProject(projectId: string): StoredQueueEntry[] {
+    return this.db
+      .all(
+        "SELECT * FROM scheduler_queue WHERE project_id = ? ORDER BY position ASC, added_at ASC",
+        projectId,
+      )
+      .map(toQueueEntry);
+  }
+
+  get(taskId: string): StoredQueueEntry | undefined {
+    const row = this.db.get("SELECT * FROM scheduler_queue WHERE task_id = ?", taskId);
+    return row ? toQueueEntry(row) : undefined;
+  }
+
+  private normalizePositions(): void {
+    const rows = this.list();
+    rows.forEach((entry, index) => {
+      if (entry.position !== index) {
+        this.db.run(
+          "UPDATE scheduler_queue SET position = ? WHERE task_id = ?",
+          index,
+          entry.taskId,
+        );
+      }
+    });
+  }
+
+  enqueue(
+    items: Array<{ taskId: string; projectId: string; addedAt: string }>,
+    options?: { front?: boolean },
+  ): StoredQueueEntry[] {
+    if (items.length === 0) return this.list();
+    return this.db.transaction(() => {
+      const existing = this.list();
+      const existingIds = new Set(existing.map((item) => item.taskId));
+      const newItems = items.filter((item) => {
+        if (existingIds.has(item.taskId)) return false;
+        existingIds.add(item.taskId);
+        return true;
+      });
+      if (newItems.length === 0) return existing;
+
+      if (options?.front) {
+        const shift = newItems.length;
+        for (let i = existing.length - 1; i >= 0; i--) {
+          const entry = existing[i]!;
+          this.db.run(
+            "UPDATE scheduler_queue SET position = ? WHERE task_id = ?",
+            entry.position + shift,
+            entry.taskId,
+          );
+        }
+        newItems.forEach((item, index) => {
+          this.db.run(
+            `INSERT INTO scheduler_queue (task_id, project_id, position, status, added_at, dispatched_at)
+             VALUES (?, ?, ?, 'queued', ?, NULL)`,
+            item.taskId,
+            item.projectId,
+            index,
+            item.addedAt,
+          );
+        });
+      } else {
+        let nextPos = existing.length;
+        for (const item of newItems) {
+          this.db.run(
+            `INSERT INTO scheduler_queue (task_id, project_id, position, status, added_at, dispatched_at)
+             VALUES (?, ?, ?, 'queued', ?, NULL)`,
+            item.taskId,
+            item.projectId,
+            nextPos++,
+            item.addedAt,
+          );
+        }
+      }
+      this.normalizePositions();
+      return this.list();
+    });
+  }
+
+  remove(taskIds: string[]): number {
+    if (taskIds.length === 0) return 0;
+    return this.db.transaction(() => {
+      let removed = 0;
+      for (const taskId of taskIds) {
+        removed += this.db.run("DELETE FROM scheduler_queue WHERE task_id = ?", taskId);
+      }
+      if (removed > 0) {
+        this.normalizePositions();
+      }
+      return removed;
+    });
+  }
+
+  clear(projectId?: string): number {
+    return this.db.transaction(() => {
+      const removed = projectId
+        ? this.db.run(
+            "DELETE FROM scheduler_queue WHERE project_id = ? AND status = 'queued'",
+            projectId,
+          )
+        : this.db.run("DELETE FROM scheduler_queue WHERE status = 'queued'");
+      if (removed > 0) {
+        this.normalizePositions();
+      }
+      return removed;
+    });
+  }
+
+  reorder(orderedTaskIds: string[], projectId?: string): StoredQueueEntry[] {
+    return this.db.transaction(() => {
+      const all = this.list();
+      if (all.length <= 1) return all;
+
+      let arranged: StoredQueueEntry[];
+      if (projectId) {
+        const slotIndices: number[] = [];
+        const scopedEntries: StoredQueueEntry[] = [];
+        all.forEach((entry, idx) => {
+          if (entry.projectId === projectId) {
+            slotIndices.push(idx);
+            scopedEntries.push(entry);
+          }
+        });
+        const scopedById = new Map(scopedEntries.map((e) => [e.taskId, e]));
+        const reorderedScoped: StoredQueueEntry[] = [];
+        const placed = new Set<string>();
+        for (const id of orderedTaskIds) {
+          const hit = scopedById.get(id);
+          if (hit && !placed.has(id)) {
+            placed.add(id);
+            reorderedScoped.push(hit);
+          }
+        }
+        for (const entry of scopedEntries) {
+          if (!placed.has(entry.taskId)) {
+            reorderedScoped.push(entry);
+          }
+        }
+        arranged = [...all];
+        slotIndices.forEach((slotIdx, i) => {
+          arranged[slotIdx] = reorderedScoped[i]!;
+        });
+      } else {
+        const byId = new Map(all.map((e) => [e.taskId, e]));
+        const reordered: StoredQueueEntry[] = [];
+        const placed = new Set<string>();
+        for (const id of orderedTaskIds) {
+          const hit = byId.get(id);
+          if (hit && !placed.has(id)) {
+            placed.add(id);
+            reordered.push(hit);
+          }
+        }
+        for (const entry of all) {
+          if (!placed.has(entry.taskId)) {
+            reordered.push(entry);
+          }
+        }
+        arranged = reordered;
+      }
+
+      arranged.forEach((entry, pos) => {
+        this.db.run("UPDATE scheduler_queue SET position = ? WHERE task_id = ?", pos, entry.taskId);
+      });
+      return this.list();
+    });
+  }
+
+  markDispatched(taskId: string, dispatchedAt: string): void {
+    this.db.run(
+      "UPDATE scheduler_queue SET status = 'dispatched', dispatched_at = ? WHERE task_id = ?",
+      dispatchedAt,
+      taskId,
+    );
+  }
+
+  markQueued(taskId: string): void {
+    this.db.run(
+      "UPDATE scheduler_queue SET status = 'queued', dispatched_at = NULL WHERE task_id = ?",
+      taskId,
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Factory
 // ---------------------------------------------------------------------------
 
@@ -705,5 +1044,7 @@ export function createSqliteRepositories(db: Database): Repositories {
     refs: new SqliteRefRepository(db),
     seen: new SqliteSeenFactRepository(db),
     settings: new SqliteSettingsRepository(db),
+    agentRuns: new SqliteAgentRunRepository(db),
+    schedulerQueue: new SqliteSchedulerQueueRepository(db),
   };
 }

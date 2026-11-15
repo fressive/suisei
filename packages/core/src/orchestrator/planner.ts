@@ -1,6 +1,10 @@
+import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createSubagentSession, runPrompt } from "../agent/pi-runtime.ts";
 import { extractJsonObject } from "../agent/parse-submission.ts";
-import type { Fact, Goal, Possibility, ThinkingLevel } from "../types.ts";
+import { serializeAgentMessages, trackSessionTranscript } from "../agent/transcript.ts";
+import { newId, now } from "../ids.ts";
+import type { Repositories } from "../repositories/interfaces.ts";
+import type { AgentRunRecord, Fact, Goal, Possibility, ThinkingLevel } from "../types.ts";
 
 /**
  * Planner — the main agent's decision step (spec §4.1 step 2).
@@ -25,6 +29,12 @@ export interface PlanInput {
   model?: string;
   /** Optional thinking level override. */
   thinkingLevel?: ThinkingLevel;
+  /** TaskRunner round index associated with this planning step. */
+  round?: number;
+  /** Caller-assigned agent run id (used to link spawned subagents). */
+  agentId?: string;
+  /** Optional parent agent id for lineage tracking. */
+  parentAgentId?: string | null;
 }
 
 export interface Plan {
@@ -56,8 +66,14 @@ export interface LlmPlannerOptions {
    * workspace — not the repository the CLI happens to be started from.
    */
   resolveCwd?: (taskId: string) => string;
+  /** Shared Pi ModelRuntime resolver for custom providers and credentials. */
+  getModelRuntime?: () => Promise<ModelRuntime>;
   thinkingLevel?: "off" | "low" | "medium" | "high";
   maxFacts?: number;
+  /** Optional repository bundle for persisting planner runs and transcripts. */
+  repos?: Repositories;
+  /** Optional callback fired when a planner agent run is created or updated. */
+  onAgentUpdate?: (run: AgentRunRecord) => void;
 }
 
 export class LlmPlanner implements Planner {
@@ -84,18 +100,88 @@ export class LlmPlanner implements Planner {
     const prompt = buildPlanPrompt(input, this.options.maxFacts ?? 80);
     const model = input.model || this.options.model;
     const thinkingLevel = input.thinkingLevel || this.options.thinkingLevel;
-    const handle = await createSubagentSession({
-      cwd: this.cwdFor(input.taskId),
-      ...(model ? { model } : {}),
-      ...(thinkingLevel ? { thinkingLevel } : {}),
-      // The planner reasons; it does not run commands.
-      tools: [],
-    });
+    const repos = this.options.repos;
+    const agentId = input.agentId ?? newId("planner");
+    const shouldPersist = Boolean(repos?.tasks.get(input.taskId));
+
+    const emitUpdate = (): void => {
+      if (!repos || !shouldPersist) return;
+      const latest = repos.agentRuns.get(agentId);
+      if (latest) this.options.onAgentUpdate?.(latest);
+    };
+
+    if (repos && shouldPersist) {
+      repos.agentRuns.create({
+        id: agentId,
+        taskId: input.taskId,
+        kind: "planner",
+        parentAgentId: input.parentAgentId ?? null,
+        possibilityId: null,
+        possibilityDescription: null,
+        possibilityPath: null,
+        derivedFromCreator: null,
+        round: input.round ?? null,
+        model: model ?? null,
+        status: "running",
+        startedAt: now(),
+        finishedAt: null,
+        error: null,
+        factIds: [],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [],
+        messages: [],
+      });
+      emitUpdate();
+    }
+
+    let handle: Awaited<ReturnType<typeof createSubagentSession>> | undefined;
+    let untrack: (() => void) | undefined;
     try {
+      const modelRuntime = this.options.getModelRuntime
+        ? await this.options.getModelRuntime()
+        : undefined;
+      handle = await createSubagentSession({
+        cwd: this.cwdFor(input.taskId),
+        ...(model ? { model } : {}),
+        ...(modelRuntime ? { modelRuntime } : {}),
+        ...(thinkingLevel ? { thinkingLevel } : {}),
+        // The planner reasons; it does not run commands.
+        tools: [],
+      });
+
+      if (repos && shouldPersist) {
+        untrack = trackSessionTranscript(handle, (messages) => {
+          repos.agentRuns.update(agentId, { messages });
+          emitUpdate();
+        });
+      }
+
       const text = await runPrompt(handle, prompt);
-      return parsePlan(text) ?? { declare: [], dispatch: [], reasoning: "" };
+      const parsed = parsePlan(text) ?? { declare: [], dispatch: [], reasoning: "" };
+
+      if (repos && shouldPersist) {
+        repos.agentRuns.update(agentId, {
+          status: "completed",
+          finishedAt: now(),
+          messages: serializeAgentMessages(handle.session.messages),
+        });
+        emitUpdate();
+      }
+      return parsed;
+    } catch (error) {
+      if (repos && shouldPersist) {
+        repos.agentRuns.update(agentId, {
+          status: "failed",
+          finishedAt: now(),
+          error: error instanceof Error ? error.message : String(error),
+          ...(handle ? { messages: serializeAgentMessages(handle.session.messages) } : {}),
+        });
+        emitUpdate();
+      }
+      throw error;
     } finally {
-      handle.dispose();
+      untrack?.();
+      handle?.dispose();
     }
   }
 }

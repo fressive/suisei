@@ -3,6 +3,8 @@ import {
   type FactSpec,
   type InputPlugin,
   type OutputPlugin,
+  type PlatformContainerPlugin,
+  type PlatformProvider,
   type PluginRegistry,
   type ProgressEvent,
   type SubmitResult,
@@ -50,7 +52,7 @@ interface PlatformChallenge {
   solved?: boolean;
 }
 
-export class CtfPlatformPlugin implements InputPlugin, OutputPlugin {
+export class CtfPlatformPlugin implements InputPlugin, OutputPlugin, PlatformContainerPlugin {
   readonly name = "ctf-platform";
   private readonly baseUrl: string;
   private readonly token: string;
@@ -205,6 +207,11 @@ export class CtfPlatformPlugin implements InputPlugin, OutputPlugin {
       ],
       assets,
       attachments,
+      meta: {
+        ...(challenge.points !== undefined ? { score: challenge.points } : {}),
+        ...(challenge.category ? { category: challenge.category } : {}),
+        ...(challenge.target ? { requiresContainer: true } : {}),
+      },
     };
   }
 
@@ -240,6 +247,22 @@ export function registerCtfPlatform(
   registry.checkers.set("ctf-submit", plugin.asChecker());
   return plugin;
 }
+
+export const ctfPlatformProvider: PlatformProvider = {
+  kind: "ctf-platform",
+  label: "通用 CTF 平台",
+  description: "通过 /challenges 拉取未解题目与附件资产，并复用 /submit 进行 Flag 校验。",
+  checkerName: "ctf-submit",
+  supportsContainer: false,
+  supportsHint: false,
+  supportsTeamId: true,
+  createPlugin: (config) =>
+    new CtfPlatformPlugin({
+      baseUrl: config.baseUrl,
+      token: config.token,
+      ...(config.teamId ? { teamId: config.teamId } : {}),
+    }),
+};
 
 /**
  * Normalize request headers to a plain object.

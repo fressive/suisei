@@ -1,0 +1,254 @@
+import { useEffect, useState } from "react";
+import {
+  api,
+  type Asset,
+  type Task,
+  type TaskPlatformInfo,
+  type TaskPlatformStatus,
+} from "../api.ts";
+import { Button, ConfirmModal, containerStatusStyle } from "./ui.tsx";
+
+interface TaskPlatformBarProps {
+  task: Task;
+  platform: TaskPlatformInfo;
+  assets: Asset[];
+  onRefreshTask: () => Promise<void>;
+  onOpenProjectSettings: () => void;
+  onLog: (level: "info" | "warn" | "error", message: string) => void;
+  onError: (message: string | null) => void;
+}
+
+export function TaskPlatformBar({
+  task,
+  platform,
+  assets,
+  onRefreshTask,
+  onOpenProjectSettings,
+  onLog,
+  onError,
+}: TaskPlatformBarProps): React.ReactElement | null {
+  const [statusInfo, setStatusInfo] = useState<TaskPlatformStatus | null>(null);
+  const [busyAction, setBusyAction] = useState<"status" | "start" | "close" | "hint" | null>(null);
+  const [hintText, setHintText] = useState<string | null>(null);
+  const [hintConfirmOpen, setHintConfirmOpen] = useState(false);
+
+  useEffect(() => {
+    setStatusInfo(null);
+    setHintText(null);
+    setHintConfirmOpen(false);
+    setBusyAction(null);
+  }, [task.id]);
+
+  if (!platform.externalId && !platform.configured) {
+    return null;
+  }
+
+  const knownAddresses = statusInfo?.addresses?.length
+    ? statusInfo.addresses
+    : assets
+        .filter((asset) => {
+          const code = asset.meta["unique_code"];
+          return (
+            asset.state === "alive" &&
+            (typeof code === "string" ? code === platform.externalId : false)
+          );
+        })
+        .map((asset) => asset.name);
+
+  const badge = containerStatusStyle(
+    statusInfo?.containerStatus ?? (knownAddresses.length > 0 ? "available" : undefined),
+  );
+
+  const handleCheckStatus = async (): Promise<void> => {
+    setBusyAction("status");
+    onError(null);
+    try {
+      const next = await api.taskPlatformStatus(task.id);
+      setStatusInfo(next);
+      onLog(
+        "info",
+        `平台状态 [${next.externalId}]: ${next.containerStatus ?? "unknown"}${
+          next.addresses?.length ? ` (${next.addresses.join(", ")})` : ""
+        }`,
+      );
+      if (next.containerStatus === "available" && next.addresses?.length) {
+        await onRefreshTask();
+      }
+    } catch (cause) {
+      onError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleContainer = async (action: "start" | "close"): Promise<void> => {
+    setBusyAction(action);
+    onError(null);
+    try {
+      const result = await api.controlTaskContainer(task.id, action);
+      setStatusInfo((prev) => ({
+        externalId: platform.externalId ?? task.id,
+        ...prev,
+        containerStatus: result.containerStatus,
+        addresses: action === "start" ? (result.addresses ?? []) : [],
+      }));
+      onLog(
+        "info",
+        action === "start"
+          ? result.addresses?.length
+            ? `已启动靶场容器: ${result.addresses.join(", ")}`
+            : "已发送容器启动请求，若尚未返回地址可稍后点击“查询状态”"
+          : result.closed
+            ? "靶场容器已关闭，槽位已释放"
+            : "已发送关闭容器请求",
+      );
+      await onRefreshTask();
+    } catch (cause) {
+      onError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleFetchHint = async (): Promise<void> => {
+    setBusyAction("hint");
+    onError(null);
+    try {
+      const result = await api.fetchTaskPlatformHint(task.id);
+      setHintText(result.hint ?? "该题目在平台上未提供提示内容。");
+      setHintConfirmOpen(false);
+      onLog("info", result.hint ? `已获取平台提示并写入 Fact 图谱` : "平台返回无可用提示");
+      await onRefreshTask();
+    } catch (cause) {
+      setHintConfirmOpen(false);
+      onError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  return (
+    <>
+      <div className="flex shrink-0 flex-col gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-panel)] px-3 py-2 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <span className="rounded border border-[var(--color-accent)]/40 bg-[var(--color-accent)]/10 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-accent)]">
+              {platform.label}
+            </span>
+            {platform.externalId && (
+              <span className="font-mono text-[11px] text-[var(--color-muted)]">
+                外部题目:{" "}
+                <strong className="text-[var(--color-text)]">{platform.externalId}</strong>
+              </span>
+            )}
+            {platform.supportsContainer && (
+              <span
+                className="rounded px-1.5 py-0.5 font-mono text-[10px]"
+                style={{ color: badge.color, border: `1px solid ${badge.color}40` }}
+              >
+                {badge.label}
+              </span>
+            )}
+            {knownAddresses.map((addr) => (
+              <span
+                key={addr}
+                className="rounded bg-[var(--color-bg)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-ok)]"
+              >
+                {addr}
+              </span>
+            ))}
+            {statusInfo && typeof statusInfo.flagCount === "number" && (
+              <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                Flags: {statusInfo.correctFlagCount ?? 0}/{statusInfo.flagCount}
+                {statusInfo.isCompleted ? " (已完成)" : ""}
+              </span>
+            )}
+          </div>
+
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {!platform.configured ? (
+              <>
+                <span className="font-mono text-[10px] text-[var(--color-warn)]">
+                  缺少平台 URL / Token
+                </span>
+                <Button size="xs" variant="secondary" onClick={onOpenProjectSettings}>
+                  去项目设置
+                </Button>
+              </>
+            ) : (
+              platform.externalId && (
+                <>
+                  {platform.supportsContainer && (
+                    <>
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleCheckStatus()}
+                      >
+                        {busyAction === "status" ? "查询中…" : "查询状态"}
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="primary"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleContainer("start")}
+                      >
+                        {busyAction === "start" ? "启动中…" : "启动容器"}
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="danger"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleContainer("close")}
+                      >
+                        {busyAction === "close" ? "关闭中…" : "关闭容器"}
+                      </Button>
+                    </>
+                  )}
+                  {platform.supportsHint && (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={busyAction !== null}
+                      onClick={() => setHintConfirmOpen(true)}
+                    >
+                      获取提示
+                    </Button>
+                  )}
+                </>
+              )
+            )}
+          </div>
+        </div>
+
+        {hintText && (
+          <div className="flex items-start justify-between gap-2 rounded border border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 px-2.5 py-1.5 text-[11px] text-[var(--color-text)]">
+            <div>
+              <span className="mr-1.5 font-mono text-[10px] text-[var(--color-warn)]">HINT:</span>
+              <span>{hintText}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setHintText(null)}
+              className="cursor-pointer font-mono text-[10px] text-[var(--color-muted)] hover:text-[var(--color-text)]"
+            >
+              收起
+            </button>
+          </div>
+        )}
+      </div>
+
+      <ConfirmModal
+        open={hintConfirmOpen}
+        title="获取平台提示"
+        message={`确定向 ${platform.label} 获取题目 "${platform.externalId ?? task.title}" 的提示吗？平台通常会按比例扣减本题得分，获取后的提示会自动写入当前任务的 Fact 图谱。`}
+        confirmLabel="确认获取"
+        danger={false}
+        busy={busyAction === "hint"}
+        onConfirm={() => void handleFetchHint()}
+        onClose={() => setHintConfirmOpen(false)}
+      />
+    </>
+  );
+}

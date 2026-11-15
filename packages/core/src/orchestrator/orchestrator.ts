@@ -1,15 +1,18 @@
+import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { Repositories } from "../repositories/interfaces.ts";
 import { GraphService } from "../graph/graph-service.ts";
 import { assembleContext } from "../context/context.ts";
 import { CheckerService } from "../checker/checker-service.ts";
 import { createSubagentSession, runPrompt } from "../agent/pi-runtime.ts";
-import { parseSubmission } from "../agent/parse-submission.ts";
 import { buildDiscoveryPrompt } from "../agent/prompts.ts";
 import { ProgressLog } from "../agent/progress-log.ts";
 import { createProgressTool } from "../agent/progress-tool.ts";
 import { createSubmitResultTool } from "../checker/submit-result-tool.ts";
-import { newId } from "../ids.ts";
+import { commitCandidates } from "./commit-candidates.ts";
+import { serializeAgentMessages, trackSessionTranscript } from "../agent/transcript.ts";
+import { newId, now } from "../ids.ts";
 import type {
+  AgentRunRecord,
   Asset,
   AssetKind,
   Fact,
@@ -51,6 +54,10 @@ export interface OrchestratorOptions {
   provider?: string;
   /** Per-Subagent timeout. */
   timeoutMs?: number;
+  /** Shared Pi ModelRuntime resolver for custom providers and credentials. */
+  getModelRuntime?: () => Promise<ModelRuntime>;
+  /** Called when an agent run is created, updated mid-stream, or finished. */
+  onAgentUpdate?: (run: AgentRunRecord) => void;
   /** Called for logging. */
   log?: (level: "info" | "warn" | "error", message: string) => void;
 }
@@ -64,6 +71,10 @@ export interface DispatchOptions {
   agentModel?: string;
   /** Optional thinking level override for this dispatch. */
   thinkingLevel?: ThinkingLevel;
+  /** TaskRunner round index for lineage/display. */
+  round?: number;
+  /** Planner run id that triggered this round, used when Possibility creator is `main-agent`. */
+  plannerAgentId?: string;
 }
 
 export interface DispatchResult {
@@ -206,7 +217,51 @@ export class Orchestrator {
 
     await this.limiter.acquire(possibility.taskId, provider);
 
+    const model = options.agentModel || this.options.agentModel;
+    const thinkingLevel = options.thinkingLevel || this.options.thinkingLevel;
+    const creatorAgent =
+      possibility.creator &&
+      possibility.creator !== "main-agent" &&
+      possibility.creator !== "operator"
+        ? repos.agentRuns.get(possibility.creator)
+        : undefined;
+    const plannerAgent = options.plannerAgentId
+      ? repos.agentRuns.get(options.plannerAgentId)
+      : undefined;
+    const parentAgentId = creatorAgent?.id ?? plannerAgent?.id ?? null;
+    const shouldPersistRun = Boolean(repos.tasks.get(possibility.taskId));
+    const emitAgentUpdate = (): void => {
+      if (!shouldPersistRun) return;
+      const latest = repos.agentRuns.get(agentKey);
+      if (latest) this.options.onAgentUpdate?.(latest);
+    };
+
+    if (shouldPersistRun) {
+      repos.agentRuns.create({
+        id: agentKey,
+        taskId: possibility.taskId,
+        kind: "subagent",
+        parentAgentId,
+        possibilityId: possibility.id,
+        possibilityDescription: possibility.description,
+        possibilityPath: possibility.path,
+        derivedFromCreator: possibility.creator,
+        round: options.round ?? null,
+        model: model ?? null,
+        status: "running",
+        startedAt: now(),
+        finishedAt: null,
+        error: null,
+        factIds: [],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [],
+        messages: [],
+      });
+      emitAgentUpdate();
+    }
+
     let handle: Awaited<ReturnType<typeof createSubagentSession>> | undefined;
+    let untrack: (() => void) | undefined;
     try {
       const workspace = workspaces.ensure(possibility.taskId);
       // The progress log lives at the Task root, beside `workspace/`
@@ -225,6 +280,7 @@ export class Orchestrator {
       const assets = this.taskAssets(possibility.taskId);
       const prompt = buildDiscoveryPrompt({
         possibility,
+        taskId: possibility.taskId,
         context,
         goals,
         assets,
@@ -244,11 +300,13 @@ export class Orchestrator {
         reason: string;
       }> = [];
 
-      const model = options.agentModel || this.options.agentModel;
-      const thinkingLevel = options.thinkingLevel || this.options.thinkingLevel;
+      const modelRuntime = this.options.getModelRuntime
+        ? await this.options.getModelRuntime()
+        : undefined;
       handle = await createSubagentSession({
         cwd: workspace,
         ...(model ? { model } : {}),
+        ...(modelRuntime ? { modelRuntime } : {}),
         ...(thinkingLevel ? { thinkingLevel } : {}),
         customTools: [
           // The progress tool makes the "write progress in real time"
@@ -264,6 +322,13 @@ export class Orchestrator {
           }),
         ],
       });
+
+      if (shouldPersistRun) {
+        untrack = trackSessionTranscript(handle, (messages) => {
+          repos.agentRuns.update(agentKey, { messages });
+          emitAgentUpdate();
+        });
+      }
 
       // Run with a timeout. On timeout the Possibility is released and
       // no Fact is written — a crashed Subagent leaves no half-finished
@@ -281,6 +346,15 @@ export class Orchestrator {
       if (result.timedOut) {
         graph.releasePossibility(possibility.id);
         this.log("warn", `agent ${agentKey} timed out`);
+        if (shouldPersistRun) {
+          repos.agentRuns.update(agentKey, {
+            status: "timeout",
+            finishedAt: now(),
+            error: "timeout",
+            messages: serializeAgentMessages(handle.session.messages),
+          });
+          emitAgentUpdate();
+        }
         return result;
       }
 
@@ -320,14 +394,36 @@ export class Orchestrator {
       if (after && !after.toFactId && !after.toGoalId) {
         graph.releasePossibility(possibility.id);
       }
+
+      if (shouldPersistRun) {
+        repos.agentRuns.update(agentKey, {
+          status: "completed",
+          finishedAt: now(),
+          factIds: result.committed.map((f) => f.id),
+          spawnedPossibilityIds: result.newPossibilities.map((p) => p.id),
+          claimedGoalIds: result.claimedGoalIds,
+          messages: serializeAgentMessages(handle.session.messages),
+        });
+        emitAgentUpdate();
+      }
       return result;
     } catch (error) {
       result.error = error instanceof Error ? error.message : String(error);
       this.log("error", `agent ${agentKey} failed: ${result.error}`);
       // Release the claim so another agent can pick the line up.
       graph.releasePossibility(possibility.id);
+      if (shouldPersistRun) {
+        repos.agentRuns.update(agentKey, {
+          status: "failed",
+          finishedAt: now(),
+          error: result.error,
+          ...(handle ? { messages: serializeAgentMessages(handle.session.messages) } : {}),
+        });
+        emitAgentUpdate();
+      }
       return result;
     } finally {
+      untrack?.();
       handle?.dispose();
       this.limiter.release(possibility.taskId, provider);
     }
@@ -395,145 +491,33 @@ export class Orchestrator {
     text: string,
   ): Promise<void> {
     const { graph, repos } = this.options;
-    const submission = parseSubmission(text);
-    if (!submission) {
-      this.log("warn", `agent ${result.agentKey} returned no parseable submission`);
-      return;
-    }
-
-    const taskId = possibility.taskId;
-    const task = graph.getTask(taskId);
+    const task = graph.getTask(possibility.taskId);
     if (!task) return;
 
-    // --- Validate the facts -------------------------------------------------
-    const validatedFacts: Array<{
-      content: string;
-      path: string;
-      assetId: string | null;
-    }> = [];
-    const rejections: Array<{ content: string; reason: string }> = [];
+    const committed = await commitCandidates({
+      graph,
+      repos,
+      taskId: possibility.taskId,
+      agentKey: result.agentKey,
+      text,
+      resolveAsset: (reference) => this.resolveAsset(task.projectId, reference),
+    });
 
-    for (const candidate of submission.facts) {
-      if (!candidate.content.trim()) {
-        rejections.push({ content: candidate.content, reason: "内容为空" });
-        continue;
-      }
-      if (!candidate.path.trim()) {
-        rejections.push({ content: candidate.content, reason: "缺少 path" });
-        continue;
-      }
-      let assetId: string | null = null;
-      if (candidate.asset) {
-        // An agent that discovers a new host should not have its
-        // finding discarded for naming a target nobody registered
-        // yet. Resolve what we can, and register the rest.
-        const resolved = this.resolveAsset(task.projectId, candidate.asset);
-        assetId = resolved.id;
-      }
-      validatedFacts.push({
-        content: candidate.content.trim(),
-        path: candidate.path.trim(),
-        assetId,
-      });
+    result.committed = committed.written;
+    result.rejected = committed.rejections;
+    for (const id of committed.possibilities) {
+      const declared = graph.getPossibility(id);
+      if (declared) result.newPossibilities.push(declared);
     }
 
-    // --- Validate the possibilities -----------------------------------------
-    const validatedPossibilities: Array<{
-      from: string[];
-      description: string;
-      path: string;
-    }> = [];
-
-    for (const candidate of submission.possibilities) {
-      if (!candidate.description.trim()) {
-        rejections.push({ content: candidate.description, reason: "描述为空" });
-        continue;
-      }
-      // Agents refer to Facts by the short prefix shown in their prompt,
-      // so resolve prefixes rather than requiring full 64-char ids.
-      let from: string[];
-      try {
-        from = graph.resolveFactIds(taskId, candidate.from);
-      } catch (error) {
-        rejections.push({
-          content: candidate.description,
-          reason: error instanceof Error ? error.message : String(error),
-        });
-        continue;
-      }
-      if (from.length === 0) {
-        rejections.push({
-          content: candidate.description,
-          reason: "from 未引用任何存在的 fact",
-        });
-        continue;
-      }
-      validatedPossibilities.push({
-        from,
-        description: candidate.description.trim(),
-        path: candidate.path?.trim() ?? "",
-      });
-    }
-
-    if (rejections.length > 0) {
-      result.rejected = rejections;
+    if (committed.rejections.length > 0) {
       this.log(
         "warn",
-        `agent ${result.agentKey}: 丢弃 ${rejections.length} 条非法候选 (${rejections
+        `agent ${result.agentKey}: 丢弃 ${committed.rejections.length} 条非法候选 (${committed.rejections
           .map((r) => r.reason)
           .join("; ")})`,
       );
     }
-
-    // --- Commit --------------------------------------------------------------
-    // Facts are written first so that a Possibility can reference them.
-    const writtenFacts: Fact[] = [];
-    for (const candidate of validatedFacts) {
-      const fact = graph.addFact({
-        taskId,
-        content: candidate.content,
-        path: candidate.path,
-        assetId: candidate.assetId,
-        origin: "agent",
-        discoveredBy: result.agentKey,
-      });
-      // `undefined` means an identical Fact already exists — content
-      // addressing deduped it. That is a success, not a failure.
-      if (fact) {
-        writtenFacts.push(fact);
-      } else {
-        const existing = repos.facts
-          .listByTask(taskId)
-          .find((f) => f.content === candidate.content);
-        if (existing) writtenFacts.push(existing);
-      }
-    }
-
-    result.committed = writtenFacts;
-
-    // --- Declare the new Possibilities --------------------------------------
-    for (const candidate of validatedPossibilities) {
-      try {
-        const declared = graph.declarePossibility({
-          taskId,
-          description: candidate.description,
-          from: candidate.from,
-          path: candidate.path,
-          creator: result.agentKey,
-        });
-        result.newPossibilities.push(declared);
-      } catch (error) {
-        this.log(
-          "warn",
-          `failed to declare possibility "${candidate.description}": ${String(error)}`,
-        );
-      }
-    }
-
-    // --- Judge the goals -----------------------------------------------------
-    // Handled after the candidate Facts are in the graph, by
-    // `commitPendingJudgments` (tool verdicts) and `judgeOpenGoals`
-    // (the fallback for a Subagent that forgot to submit).
   }
 
   /**

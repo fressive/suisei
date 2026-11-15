@@ -1,0 +1,1713 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  api,
+  type GraphEvent,
+  type Project,
+  type ProjectActivityItem,
+  type ProjectActivityKind,
+  type ProjectContainerInfo,
+  type ProjectOverview,
+  type ProjectTaskSummary,
+  type SchedulePolicy,
+  type SchedulerState,
+  type TaskRunPhase,
+  type TaskStatus,
+} from "../api.ts";
+import { Button, ContainerStatusBadge, SectionTitle, StatusBadge } from "./ui.tsx";
+
+interface ProjectViewProps {
+  project: Project;
+  onSelectTask: (taskId: string) => void;
+  onOpenProjectSettings: (project: Project) => void;
+  onOpenSchedulerSettings?: () => void;
+  onCreateTask: () => void;
+  onSyncProject: (project: Project) => Promise<void>;
+  syncingProject: boolean;
+  onTaskStateChanged: () => Promise<void>;
+  onLog: (level: "info" | "warn" | "error", message: string) => void;
+  onError: (message: string | null) => void;
+}
+
+const POLICY_LABELS: Record<SchedulePolicy, string> = {
+  fifo: "FIFO 队列",
+  solves_desc: "解题数 ↓",
+  solves_asc: "解题数 ↑",
+  difficulty_asc: "难度 ↑",
+  difficulty_desc: "难度 ↓",
+};
+
+type StatusFilter = "all" | TaskStatus;
+type ActivityFilter = "all" | "logs_progress" | "discovery" | "goals_refs";
+
+const PHASE_LABELS: Record<TaskRunPhase, string> = {
+  initializing: "初始化环境",
+  planning: "规划本轮方向",
+  dispatching: "Subagent 并发探索",
+  checking: "检验 Goal 状态",
+};
+
+const ACTIVITY_KIND_META: Record<ProjectActivityKind, { badge: string; color: string }> = {
+  fact: { badge: "FACT", color: "var(--color-accent)" },
+  possibility: { badge: "DIR", color: "var(--color-warn)" },
+  goal: { badge: "GOAL", color: "var(--color-ok)" },
+  ref: { badge: "REF", color: "var(--color-muted)" },
+  progress: { badge: "PROG", color: "var(--color-accent)" },
+  log: { badge: "LOG", color: "var(--color-muted)" },
+};
+
+const OPEN_CONTAINER_STATUSES = new Set(["available", "pending", "stop_pending"]);
+
+function isContainerOpened(status: string | undefined): boolean {
+  return Boolean(status && OPEN_CONTAINER_STATUSES.has(status));
+}
+
+function formatDuration(startedAt: string, nowMs: number): string {
+  const startMs = Date.parse(startedAt);
+  if (Number.isNaN(startMs)) return "00:00";
+  const sec = Math.max(0, Math.floor((nowMs - startMs) / 1000));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+function formatShortTime(iso: string): string {
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return iso;
+  return new Date(ms).toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+function eventToActivity(
+  event: GraphEvent,
+  taskTitleMap: Map<string, string>,
+): ProjectActivityItem | null {
+  const at = new Date().toISOString();
+  const id = `${event.type}:${Date.now()}:${Math.random().toString(36).slice(2, 7)}`;
+
+  switch (event.type) {
+    case "fact_added":
+      return {
+        id,
+        at: event.fact.createdAt || at,
+        kind: "fact",
+        taskId: event.fact.taskId,
+        taskTitle: taskTitleMap.get(event.fact.taskId) ?? null,
+        summary: `发现 Fact [${event.fact.path}]: ${event.fact.content.slice(0, 110)}`,
+        detail: `来源: ${event.fact.origin}`,
+      };
+    case "possibility_added":
+      return {
+        id,
+        at: event.possibility.createdAt || at,
+        kind: "possibility",
+        taskId: event.possibility.taskId,
+        taskTitle: taskTitleMap.get(event.possibility.taskId) ?? null,
+        summary: `声明探索方向 [${event.possibility.path}]: ${event.possibility.description.slice(0, 100)}`,
+      };
+    case "possibility_concluded":
+      return {
+        id,
+        at: event.possibility.concludedAt || at,
+        kind: "possibility",
+        taskId: event.possibility.taskId,
+        taskTitle: taskTitleMap.get(event.possibility.taskId) ?? null,
+        summary: `收口探索方向 [${event.possibility.path}]: ${event.possibility.description.slice(0, 100)}`,
+      };
+    case "goal_satisfied":
+      return {
+        id,
+        at: event.goal.satisfiedAt || at,
+        kind: "goal",
+        level: "info",
+        taskId: event.goal.taskId,
+        taskTitle: taskTitleMap.get(event.goal.taskId) ?? null,
+        summary: `达成目标: ${event.goal.description}`,
+      };
+    case "ref_moved":
+      return {
+        id,
+        at,
+        kind: "ref",
+        taskId: event.ref.taskId,
+        taskTitle: taskTitleMap.get(event.ref.taskId) ?? null,
+        summary: `分支指针 ${event.ref.name} 切换`,
+        detail: event.reason,
+      };
+    case "log":
+      return {
+        id,
+        at,
+        kind: "log",
+        level: event.level,
+        taskId: event.taskId ?? null,
+        taskTitle: event.taskId ? (taskTitleMap.get(event.taskId) ?? null) : null,
+        summary: event.message,
+      };
+    case "task_status":
+      return {
+        id,
+        at,
+        kind: "log",
+        level: "info",
+        taskId: event.taskId ?? null,
+        taskTitle: event.taskId ? (taskTitleMap.get(event.taskId) ?? null) : null,
+        summary: `任务状态变更为 ${event.status}`,
+      };
+    case "task_run":
+      return {
+        id,
+        at,
+        kind: "log",
+        level: "info",
+        taskId: event.taskId,
+        taskTitle: taskTitleMap.get(event.taskId) ?? null,
+        summary: event.running
+          ? event.runInfo
+            ? `第 ${event.runInfo.round}/${event.runInfo.maxRounds} 轮 · ${PHASE_LABELS[event.runInfo.phase]}`
+            : "后台编排运行已启动"
+          : "后台编排运行已结束",
+      };
+    default:
+      return null;
+  }
+}
+
+export function ProjectView({
+  project,
+  onSelectTask,
+  onOpenProjectSettings,
+  onOpenSchedulerSettings,
+  onCreateTask,
+  onSyncProject,
+  syncingProject,
+  onTaskStateChanged,
+  onLog,
+  onError,
+}: ProjectViewProps): React.ReactElement {
+  const [overview, setOverview] = useState<ProjectOverview | null>(null);
+  const [schedulerState, setSchedulerState] = useState<SchedulerState | null>(null);
+  const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(() => new Set());
+  const [schedulerBusy, setSchedulerBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [refreshingContainers, setRefreshingContainers] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [activityFilter, setActivityFilter] = useState<ActivityFilter>("all");
+  const [busyTaskAction, setBusyTaskAction] = useState<Record<string, string>>({});
+  const [busyContainerAction, setBusyContainerAction] = useState<Record<string, string>>({});
+  const [copiedAddr, setCopiedAddr] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const debounceRef = useRef<number | null>(null);
+
+  const loadOverview = useCallback(
+    async (options?: { includeContainers?: boolean; silent?: boolean }) => {
+      const includeContainers = options?.includeContainers ?? true;
+      if (!options?.silent) {
+        if (includeContainers) {
+          setRefreshingContainers(true);
+        }
+      }
+      try {
+        const [next, nextScheduler] = await Promise.all([
+          api.projectOverview(project.id, { includeContainers }),
+          api.getSchedulerState(),
+        ]);
+        setSchedulerState(nextScheduler);
+        setOverview((prev) => {
+          // If containers were skipped on an incremental SSE refresh, keep previously polled container details.
+          if (!includeContainers && prev) {
+            const prevContainers = new Map(prev.containers.map((c) => [c.taskId, c]));
+            const mergedTasks = next.tasks.map((summary) => {
+              const previous = prevContainers.get(summary.task.id);
+              if (!previous) return summary;
+              const mergedAddresses =
+                summary.container && summary.container.addresses.length > 0
+                  ? summary.container.addresses
+                  : previous.addresses;
+              const mergedContainer: ProjectContainerInfo | null = summary.container
+                ? {
+                    ...previous,
+                    ...summary.container,
+                    containerStatus:
+                      summary.container.containerStatus === "unknown"
+                        ? previous.containerStatus
+                        : summary.container.containerStatus,
+                    addresses: mergedAddresses,
+                  }
+                : previous;
+              return { ...summary, container: mergedContainer };
+            });
+            return {
+              ...next,
+              tasks: mergedTasks,
+              containers: mergedTasks
+                .map((item) => item.container)
+                .filter((item): item is ProjectContainerInfo => Boolean(item)),
+              stats: {
+                ...next.stats,
+                activeContainers: mergedTasks.filter(
+                  (item) => item.container?.containerStatus === "available",
+                ).length,
+              },
+            };
+          }
+          return next;
+        });
+      } catch (err) {
+        onError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLoading(false);
+        setRefreshingContainers(false);
+      }
+    },
+    [onError, project.id],
+  );
+
+  useEffect(() => {
+    setLoading(true);
+    setOverview(null);
+    setSelectedTaskIds(new Set());
+    setStatusFilter("all");
+    void loadOverview({ includeContainers: true });
+  }, [loadOverview]);
+
+  const scheduleLightRefresh = useCallback(() => {
+    if (debounceRef.current !== null) {
+      window.clearTimeout(debounceRef.current);
+    }
+    debounceRef.current = window.setTimeout(() => {
+      debounceRef.current = null;
+      void loadOverview({ includeContainers: false, silent: true });
+    }, 350);
+  }, [loadOverview]);
+
+  useEffect(() => {
+    const taskTitleMap = new Map(
+      (overview?.tasks ?? []).map((item) => [item.task.id, item.task.title]),
+    );
+
+    const unsubscribe = api.subscribeProject(project.id, (event) => {
+      if (event.type === "scheduler_updated") {
+        setSchedulerState(event.state);
+        const byTaskId = new Map(event.state.queue.map((item) => [item.taskId, item]));
+        setOverview((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            tasks: prev.tasks.map((summary) => {
+              const q = byTaskId.get(summary.task.id);
+              return {
+                ...summary,
+                queuePosition: q ? q.position : null,
+                queueStatus: q ? q.status : null,
+                ...(q ? { requiresRemote: q.requiresRemote } : {}),
+              };
+            }),
+          };
+        });
+        return;
+      }
+
+      setOverview((prev) => {
+        if (!prev) return prev;
+        let nextTasks = prev.tasks;
+        if (event.type === "task_status" && event.taskId) {
+          nextTasks = prev.tasks.map((item) =>
+            item.task.id === event.taskId
+              ? { ...item, task: { ...item.task, status: event.status } }
+              : item,
+          );
+        } else if (event.type === "task_run") {
+          nextTasks = prev.tasks.map((item) =>
+            item.task.id === event.taskId
+              ? {
+                  ...item,
+                  running: event.running,
+                  runInfo: event.running ? (event.runInfo ?? item.runInfo) : null,
+                }
+              : item,
+          );
+        }
+        const liveItem = eventToActivity(event, taskTitleMap);
+        const nextActivity = liveItem
+          ? [liveItem, ...prev.recentActivity.filter((item) => item.id !== liveItem.id)].slice(
+              0,
+              60,
+            )
+          : prev.recentActivity;
+        return {
+          ...prev,
+          tasks: nextTasks,
+          recentActivity: nextActivity,
+        };
+      });
+
+      if (
+        event.type === "fact_added" ||
+        event.type === "possibility_added" ||
+        event.type === "possibility_concluded" ||
+        event.type === "goal_added" ||
+        event.type === "goal_satisfied" ||
+        event.type === "asset_updated" ||
+        event.type === "task_status" ||
+        event.type === "task_run"
+      ) {
+        scheduleLightRefresh();
+      }
+    });
+
+    return () => {
+      unsubscribe();
+      if (debounceRef.current !== null) {
+        window.clearTimeout(debounceRef.current);
+        debounceRef.current = null;
+      }
+    };
+  }, [overview?.tasks.length, project.id, scheduleLightRefresh]);
+
+  const runningTasks = useMemo(
+    () => (overview?.tasks ?? []).filter((item) => item.running || item.task.status === "running"),
+    [overview?.tasks],
+  );
+
+  useEffect(() => {
+    if (runningTasks.length === 0) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [runningTasks.length]);
+
+  const handleRunTask = async (taskId: string): Promise<void> => {
+    setBusyTaskAction((prev) => ({ ...prev, [taskId]: "run" }));
+    onError(null);
+    try {
+      await api.runTask(taskId);
+      onLog("info", `已启动任务 ${taskId.slice(0, 8)} 后台探索`);
+      await Promise.all([
+        loadOverview({ includeContainers: false, silent: true }),
+        onTaskStateChanged(),
+      ]);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyTaskAction((prev) => {
+        const copy = { ...prev };
+        delete copy[taskId];
+        return copy;
+      });
+    }
+  };
+
+  const handleSetTaskStatus = async (taskId: string, status: TaskStatus): Promise<void> => {
+    setBusyTaskAction((prev) => ({ ...prev, [taskId]: status }));
+    onError(null);
+    try {
+      await api.setTaskStatus(taskId, status);
+      onLog("info", `任务 ${taskId.slice(0, 8)} 状态已更新为 ${status}`);
+      await Promise.all([
+        loadOverview({ includeContainers: false, silent: true }),
+        onTaskStateChanged(),
+      ]);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyTaskAction((prev) => {
+        const copy = { ...prev };
+        delete copy[taskId];
+        return copy;
+      });
+    }
+  };
+
+  const handleContainerAction = async (
+    taskId: string,
+    action: "start" | "close",
+  ): Promise<void> => {
+    setBusyContainerAction((prev) => ({ ...prev, [taskId]: action }));
+    onError(null);
+    try {
+      const result = await api.controlTaskContainer(taskId, action);
+      onLog(
+        "info",
+        action === "start"
+          ? result.addresses?.length
+            ? `容器已启动: ${result.addresses.join(", ")}`
+            : "已发送容器启动请求"
+          : result.closed
+            ? "远程容器已关闭"
+            : "平台已接收关闭请求",
+      );
+      await loadOverview({ includeContainers: true });
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyContainerAction((prev) => {
+        const copy = { ...prev };
+        delete copy[taskId];
+        return copy;
+      });
+    }
+  };
+
+  const handleCopyAddress = async (addr: string): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(addr);
+      setCopiedAddr(addr);
+      window.setTimeout(() => {
+        setCopiedAddr((current) => (current === addr ? null : current));
+      }, 1500);
+    } catch {
+      onLog("warn", `地址: ${addr}`);
+    }
+  };
+
+  const stats = overview?.stats;
+  const tasks = overview?.tasks ?? [];
+  const containers = overview?.containers ?? [];
+  const openContainers = useMemo(() => {
+    const weight = (status: string): number =>
+      status === "available" ? 0 : status === "pending" ? 1 : 2;
+    return containers
+      .filter((item) => isContainerOpened(item.containerStatus))
+      .sort((a, b) => weight(a.containerStatus) - weight(b.containerStatus));
+  }, [containers]);
+  const platform = overview?.platform;
+
+  const projectQueue = useMemo(
+    () => (schedulerState?.queue ?? []).filter((item) => item.projectId === project.id),
+    [project.id, schedulerState?.queue],
+  );
+  const projectQueuedItems = useMemo(
+    () => projectQueue.filter((item) => item.status === "queued"),
+    [projectQueue],
+  );
+  const otherProjectQueueCount = useMemo(
+    () => (schedulerState?.queue ?? []).filter((item) => item.projectId !== project.id).length,
+    [project.id, schedulerState?.queue],
+  );
+
+  const pendingUnqueuedIds = useMemo(
+    () =>
+      tasks
+        .filter(
+          (item) =>
+            !item.running &&
+            item.task.status === "pending" &&
+            item.queueStatus !== "queued" &&
+            item.queueStatus !== "dispatched",
+        )
+        .map((item) => item.task.id),
+    [tasks],
+  );
+
+  const taskSummaryById = useMemo(
+    () => new Map(tasks.map((item) => [item.task.id, item])),
+    [tasks],
+  );
+
+  const selectedRunnableIds = useMemo(
+    () =>
+      Array.from(selectedTaskIds).filter((id) => {
+        const s = taskSummaryById.get(id);
+        if (!s || s.running) return false;
+        return (
+          (s.task.status === "pending" || s.task.status === "active") &&
+          s.queueStatus !== "dispatched"
+        );
+      }),
+    [selectedTaskIds, taskSummaryById],
+  );
+
+  const selectedQueuedIds = useMemo(
+    () =>
+      Array.from(selectedTaskIds).filter((id) => taskSummaryById.get(id)?.queueStatus === "queued"),
+    [selectedTaskIds, taskSummaryById],
+  );
+
+  const filteredTasks = useMemo(() => {
+    if (statusFilter === "all") return tasks;
+    if (statusFilter === "running") {
+      return tasks.filter((item) => item.running || item.task.status === "running");
+    }
+    return tasks.filter((item) => item.task.status === statusFilter);
+  }, [statusFilter, tasks]);
+
+  const syncOverviewQueueFields = useCallback((nextState: SchedulerState) => {
+    const byTaskId = new Map(nextState.queue.map((item) => [item.taskId, item]));
+    setOverview((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        tasks: prev.tasks.map((summary) => {
+          const q = byTaskId.get(summary.task.id);
+          return {
+            ...summary,
+            queuePosition: q ? q.position : null,
+            queueStatus: q ? q.status : null,
+            ...(q ? { requiresRemote: q.requiresRemote } : {}),
+          };
+        }),
+      };
+    });
+  }, []);
+
+  const handleEnqueueTasks = async (taskIds: string[], front = false): Promise<void> => {
+    if (taskIds.length === 0) return;
+    setSchedulerBusy(true);
+    onError(null);
+    try {
+      const res = await api.enqueueTasks(taskIds, { front });
+      setSchedulerState(res.state);
+      syncOverviewQueueFields(res.state);
+      setSelectedTaskIds(new Set());
+      onLog(
+        "info",
+        res.skipped.length > 0
+          ? `已将 ${res.added.length} 个任务${front ? "优先插队" : "加入调度队列"}（跳过 ${res.skipped.length} 个不可调度任务）`
+          : `已将 ${res.added.length} 个任务${front ? "优先插队" : "加入调度队列"}`,
+      );
+      await Promise.all([
+        loadOverview({ includeContainers: false, silent: true }),
+        onTaskStateChanged(),
+      ]);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSchedulerBusy(false);
+    }
+  };
+
+  const handleRemoveQueuedTasks = async (taskIds: string[]): Promise<void> => {
+    if (taskIds.length === 0) return;
+    setSchedulerBusy(true);
+    onError(null);
+    try {
+      const res = await api.removeQueuedTasks(taskIds);
+      setSchedulerState(res.state);
+      syncOverviewQueueFields(res.state);
+      setSelectedTaskIds((prev) => {
+        const next = new Set(prev);
+        for (const id of taskIds) next.delete(id);
+        return next;
+      });
+      onLog("info", `已从调度队列移出 ${res.removedCount} 个任务`);
+      await loadOverview({ includeContainers: false, silent: true });
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSchedulerBusy(false);
+    }
+  };
+
+  const handleToggleAutoSchedule = async (): Promise<void> => {
+    if (!schedulerState) return;
+    setSchedulerBusy(true);
+    onError(null);
+    try {
+      const res = await api.updateSchedulerConfig({
+        autoScheduleEnabled: !schedulerState.enabled,
+      });
+      setSchedulerState(res.state);
+      syncOverviewQueueFields(res.state);
+      onLog(
+        "info",
+        res.state.enabled ? "已开启自动调度队列" : "已暂停自动调度队列（队列顺序保留）",
+      );
+      await Promise.all([
+        loadOverview({ includeContainers: false, silent: true }),
+        onTaskStateChanged(),
+      ]);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSchedulerBusy(false);
+    }
+  };
+
+  const handleClearProjectQueue = async (): Promise<void> => {
+    setSchedulerBusy(true);
+    onError(null);
+    try {
+      const res = await api.clearQueue(project.id);
+      setSchedulerState(res.state);
+      syncOverviewQueueFields(res.state);
+      onLog("info", `已清空本项目 ${res.removedCount} 个排队任务`);
+      await loadOverview({ includeContainers: false, silent: true });
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSchedulerBusy(false);
+    }
+  };
+
+  const handleMoveQueueItem = async (
+    taskId: string,
+    direction: "up" | "down" | "top",
+  ): Promise<void> => {
+    const dispatchedIds = projectQueue
+      .filter((item) => item.status === "dispatched")
+      .map((item) => item.taskId);
+    const queuedIds = projectQueuedItems.map((item) => item.taskId);
+    const idx = queuedIds.indexOf(taskId);
+    if (idx === -1) return;
+
+    const reorderedQueued = [...queuedIds];
+    if (direction === "top") {
+      if (idx === 0) return;
+      reorderedQueued.splice(idx, 1);
+      reorderedQueued.unshift(taskId);
+    } else if (direction === "up") {
+      if (idx === 0) return;
+      const prev = reorderedQueued[idx - 1]!;
+      reorderedQueued[idx - 1] = taskId;
+      reorderedQueued[idx] = prev;
+    } else {
+      if (idx >= reorderedQueued.length - 1) return;
+      const next = reorderedQueued[idx + 1]!;
+      reorderedQueued[idx + 1] = taskId;
+      reorderedQueued[idx] = next;
+    }
+
+    setSchedulerBusy(true);
+    onError(null);
+    try {
+      const res = await api.reorderQueue([...dispatchedIds, ...reorderedQueued], project.id);
+      setSchedulerState(res.state);
+      syncOverviewQueueFields(res.state);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSchedulerBusy(false);
+    }
+  };
+
+  const handleToggleTaskRemote = async (summary: ProjectTaskSummary): Promise<void> => {
+    const taskId = summary.task.id;
+    const nextRequiresRemote = !(summary.requiresRemote ?? false);
+    setBusyTaskAction((prev) => ({ ...prev, [taskId]: "meta" }));
+    onError(null);
+    try {
+      await api.updateTaskMeta(taskId, { requiresContainer: nextRequiresRemote });
+      await loadOverview({ includeContainers: false, silent: true });
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyTaskAction((prev) => {
+        const copy = { ...prev };
+        delete copy[taskId];
+        return copy;
+      });
+    }
+  };
+
+  const toggleTaskSelection = (taskId: string): void => {
+    setSelectedTaskIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(taskId)) next.delete(taskId);
+      else next.add(taskId);
+      return next;
+    });
+  };
+
+  const selectFilteredTasks = (mode: "runnable" | "pending" | "none"): void => {
+    if (mode === "none") {
+      setSelectedTaskIds(new Set());
+      return;
+    }
+    const next = new Set<string>();
+    for (const item of filteredTasks) {
+      if (item.running || item.queueStatus === "dispatched") continue;
+      if (mode === "pending" && item.task.status === "pending") {
+        next.add(item.task.id);
+      } else if (
+        mode === "runnable" &&
+        (item.task.status === "pending" ||
+          item.task.status === "active" ||
+          item.queueStatus === "queued")
+      ) {
+        next.add(item.task.id);
+      }
+    }
+    setSelectedTaskIds(next);
+  };
+
+  const filteredActivity = useMemo(() => {
+    const items = overview?.recentActivity ?? [];
+    if (activityFilter === "all") return items;
+    if (activityFilter === "logs_progress") {
+      return items.filter((item) => item.kind === "log" || item.kind === "progress");
+    }
+    if (activityFilter === "discovery") {
+      return items.filter((item) => item.kind === "fact" || item.kind === "possibility");
+    }
+    return items.filter((item) => item.kind === "goal" || item.kind === "ref");
+  }, [activityFilter, overview?.recentActivity]);
+
+  const statusTabs: Array<{ key: StatusFilter; label: string; count: number }> = [
+    { key: "all", label: "全部", count: tasks.length },
+    { key: "running", label: "running", count: stats?.runningCount ?? 0 },
+    { key: "pending", label: "pending", count: stats?.byStatus.pending ?? 0 },
+    { key: "active", label: "active", count: stats?.byStatus.active ?? 0 },
+    { key: "stopped", label: "stopped", count: stats?.byStatus.stopped ?? 0 },
+    { key: "completed", label: "completed", count: stats?.byStatus.completed ?? 0 },
+    { key: "finished", label: "finished", count: stats?.byStatus.finished ?? 0 },
+  ];
+
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto p-4">
+      <div className="mx-auto flex max-w-6xl flex-col gap-4">
+        {/* Top Project Summary Header */}
+        <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-mono text-[10px] uppercase tracking-wider text-[var(--color-accent)]">
+                  项目总览
+                </span>
+                <h1 className="truncate text-base font-semibold text-[var(--color-text)]">
+                  {project.title}
+                </h1>
+                <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                  {project.id.slice(0, 8)}
+                </span>
+                {platform && (
+                  <span className="rounded bg-[var(--color-accent)]/15 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-accent)]">
+                    {platform.label}
+                  </span>
+                )}
+              </div>
+              {project.description && (
+                <p className="text-xs text-[var(--color-muted)]">{project.description}</p>
+              )}
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[10px] text-[var(--color-muted)]">
+                {project.settings.scope && <span>Scope: {project.settings.scope}</span>}
+                {project.settings.agentModel && <span>Agent: {project.settings.agentModel}</span>}
+                {project.settings.plannerModel && (
+                  <span>Planner: {project.settings.plannerModel}</span>
+                )}
+                {platform?.lastSyncedAt && (
+                  <span>最近同步: {formatShortTime(platform.lastSyncedAt)}</span>
+                )}
+              </div>
+            </div>
+
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <Button size="sm" variant="primary" onClick={onCreateTask}>
+                + 新建任务
+              </Button>
+              {project.settings.platform?.kind && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={syncingProject}
+                  onClick={() =>
+                    void onSyncProject(project).then(() =>
+                      loadOverview({ includeContainers: true }),
+                    )
+                  }
+                >
+                  {syncingProject ? "同步中…" : "↻ 同步题目"}
+                </Button>
+              )}
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={refreshingContainers}
+                onClick={() => void loadOverview({ includeContainers: true })}
+              >
+                {refreshingContainers ? "刷新中…" : "↻ 刷新视图"}
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => onOpenProjectSettings(overview?.project ?? project)}
+              >
+                ⚙ 项目设置
+              </Button>
+            </div>
+          </div>
+
+          {/* KPI Stat Cards */}
+          <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+            <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/60 p-3">
+              <div className="text-[10px] text-[var(--color-muted)]">正在运行任务</div>
+              <div className="mt-1 flex items-baseline justify-between">
+                <span className="font-mono text-lg font-semibold text-[var(--color-ok)]">
+                  {stats?.runningCount ?? 0}
+                </span>
+                <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                  并发槽位 {stats?.concurrency.global ?? 0}
+                </span>
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/60 p-3">
+              <div className="text-[10px] text-[var(--color-muted)]">任务队列分布</div>
+              <div className="mt-1 flex items-baseline justify-between">
+                <span className="font-mono text-lg font-semibold text-[var(--color-text)]">
+                  {stats?.totalTasks ?? 0}
+                </span>
+                <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                  待运行 {stats?.byStatus.pending ?? 0} · 就绪 {stats?.byStatus.active ?? 0}
+                </span>
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/60 p-3">
+              <div className="text-[10px] text-[var(--color-muted)]">Goal 完成度</div>
+              <div className="mt-1 flex items-baseline justify-between">
+                <span className="font-mono text-lg font-semibold text-[var(--color-accent)]">
+                  {stats?.satisfiedGoals ?? 0}/{stats?.totalGoals ?? 0}
+                </span>
+                <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                  已完成 {stats?.byStatus.completed ?? 0} · 校验通过 {stats?.byStatus.finished ?? 0}
+                </span>
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/60 p-3">
+              <div className="text-[10px] text-[var(--color-muted)]">远程容器与资产</div>
+              <div className="mt-1 flex items-baseline justify-between">
+                <span className="font-mono text-lg font-semibold text-[var(--color-text)]">
+                  {stats?.activeContainers ?? 0}/{containers.length}
+                </span>
+                <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                  存活资产 {stats?.aliveAssets ?? 0}/{stats?.totalAssets ?? 0}
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {loading && !overview ? (
+          <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-8 text-center text-xs text-[var(--color-muted)]">
+            正在加载项目实时状态与远程容器信息…
+          </div>
+        ) : (
+          <>
+            {/* Running Tasks Panel */}
+            <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-4">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <SectionTitle>正在运行的任务 ({runningTasks.length})</SectionTitle>
+                  {runningTasks.length > 0 && (
+                    <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[var(--color-ok)]">
+                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
+                      实时监控中
+                    </span>
+                  )}
+                </div>
+                <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                  {overview ? `更新时间 ${formatShortTime(overview.fetchedAt)}` : ""}
+                </span>
+              </div>
+
+              {runningTasks.length === 0 ? (
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-[var(--color-border)] bg-[var(--color-bg)]/40 px-3 py-3 text-xs text-[var(--color-muted)]">
+                  <span>当前没有正在执行后台编排的任务。</span>
+                  {tasks.some(
+                    (item) => item.task.status === "pending" || item.task.status === "active",
+                  ) && (
+                    <Button
+                      size="xs"
+                      variant="primary"
+                      onClick={() => {
+                        const next = tasks.find(
+                          (item) => item.task.status === "pending" || item.task.status === "active",
+                        );
+                        if (next) void handleRunTask(next.task.id);
+                      }}
+                    >
+                      启动首个待运行任务
+                    </Button>
+                  )}
+                </div>
+              ) : (
+                <div className="mt-3 grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+                  {runningTasks.map((summary) => {
+                    const info = summary.runInfo;
+                    const busy = busyTaskAction[summary.task.id];
+                    return (
+                      <div
+                        key={summary.task.id}
+                        className="rounded-lg border border-[var(--color-ok)]/40 bg-[var(--color-bg)]/70 p-3"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => onSelectTask(summary.task.id)}
+                                className="cursor-pointer truncate text-left text-xs font-semibold text-[var(--color-text)] hover:text-[var(--color-accent)]"
+                              >
+                                {summary.task.title}
+                              </button>
+                              <StatusBadge status={summary.task.status} />
+                            </div>
+                            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10px] text-[var(--color-muted)]">
+                              <span>
+                                轮次: {info ? `${info.round}/${info.maxRounds}` : "进行中"}
+                              </span>
+                              <span>阶段: {info ? PHASE_LABELS[info.phase] : "后台执行"}</span>
+                              {info?.startedAt && (
+                                <span className="text-[var(--color-ok)]">
+                                  耗时 {formatDuration(info.startedAt, nowMs)}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <Button
+                              size="xs"
+                              variant="secondary"
+                              onClick={() => onSelectTask(summary.task.id)}
+                            >
+                              图谱
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="danger"
+                              disabled={Boolean(busy)}
+                              onClick={() => void handleSetTaskStatus(summary.task.id, "stopped")}
+                            >
+                              {busy === "stopped" ? "停止中…" : "停止"}
+                            </Button>
+                          </div>
+                        </div>
+
+                        <div className="mt-2 flex flex-wrap items-center gap-3 font-mono text-[10px] text-[var(--color-muted)]">
+                          <span>
+                            Goals: {summary.goalSatisfied}/{summary.goalTotal}
+                          </span>
+                          <span>Facts: {summary.factCount}</span>
+                          <span>开放方向: {summary.openPossibilityCount}</span>
+                        </div>
+
+                        {(info?.lastMessage || summary.latestProgress) && (
+                          <div className="mt-2 rounded bg-[var(--color-panel-2)] px-2 py-1.5 text-[11px] text-[var(--color-text)]">
+                            {info?.lastMessage && (
+                              <div className="truncate font-mono text-[10px] text-[var(--color-ok)]">
+                                {info.lastMessage}
+                              </div>
+                            )}
+                            {summary.latestProgress && (
+                              <div className="mt-0.5 truncate text-[11px] text-[var(--color-muted)]">
+                                [{summary.latestProgress.phase}] {summary.latestProgress.goal}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* Remote Containers Panel */}
+            {(platform?.supportsContainer || openContainers.length > 0) && (
+              <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <SectionTitle>远程容器 ({openContainers.length})</SectionTitle>
+                    <span className="rounded border border-[var(--color-border)] px-1.5 py-0.5 font-mono text-[9px] text-[var(--color-muted)]">
+                      仅显示已开启
+                    </span>
+                    {platform && !platform.configured && (
+                      <span className="font-mono text-[10px] text-[var(--color-warn)]">
+                        缺少平台凭证，仅展示已缓存地址
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {platform && !platform.configured && (
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        onClick={() => onOpenProjectSettings(overview?.project ?? project)}
+                      >
+                        补充平台凭证
+                      </Button>
+                    )}
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      disabled={refreshingContainers}
+                      onClick={() => void loadOverview({ includeContainers: true })}
+                    >
+                      {refreshingContainers ? "查询中…" : "↻ 刷新容器状态"}
+                    </Button>
+                  </div>
+                </div>
+
+                {openContainers.length === 0 ? (
+                  <p className="mt-3 text-xs text-[var(--color-muted)]">
+                    {containers.length === 0
+                      ? "当前暂无已开启的远程容器。"
+                      : `当前暂无已开启的远程容器（已隐藏 ${containers.length} 个未开启或已停止容器）。`}
+                  </p>
+                ) : (
+                  <div className="mt-3 divide-y divide-[var(--color-border)] rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/50">
+                    {openContainers.map((item) => {
+                      const busy = busyContainerAction[item.taskId];
+                      return (
+                        <div
+                          key={item.taskId}
+                          className="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5 text-xs"
+                        >
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => onSelectTask(item.taskId)}
+                                className="cursor-pointer font-medium text-[var(--color-text)] hover:text-[var(--color-accent)]"
+                              >
+                                {item.taskTitle}
+                              </button>
+                              <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                                {item.externalId}
+                              </span>
+                              <ContainerStatusBadge status={item.containerStatus} />
+                              {item.flagCount !== undefined && (
+                                <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                                  Flag {item.correctFlagCount ?? 0}/{item.flagCount}
+                                </span>
+                              )}
+                            </div>
+
+                            {item.addresses.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {item.addresses.map((addr) => (
+                                  <button
+                                    key={addr}
+                                    type="button"
+                                    title="点击复制入口地址"
+                                    onClick={() => void handleCopyAddress(addr)}
+                                    className="cursor-pointer rounded border border-[var(--color-ok)]/40 bg-[var(--color-ok)]/10 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-ok)] hover:bg-[var(--color-ok)]/20"
+                                  >
+                                    {addr} {copiedAddr === addr ? "✓ 已复制" : "⧉"}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+
+                            {item.error && (
+                              <div className="font-mono text-[10px] text-[var(--color-danger)]">
+                                状态查询失败: {item.error}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {platform?.configured && (
+                              <>
+                                {item.containerStatus !== "available" && (
+                                  <Button
+                                    size="xs"
+                                    variant="primary"
+                                    disabled={Boolean(busy)}
+                                    onClick={() => void handleContainerAction(item.taskId, "start")}
+                                  >
+                                    {busy === "start" ? "启动中…" : "启动容器"}
+                                  </Button>
+                                )}
+                                <Button
+                                  size="xs"
+                                  variant="danger"
+                                  disabled={Boolean(busy)}
+                                  onClick={() => void handleContainerAction(item.taskId, "close")}
+                                >
+                                  {busy === "close" ? "关闭中…" : "关闭容器"}
+                                </Button>
+                              </>
+                            )}
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              onClick={() => onSelectTask(item.taskId)}
+                            >
+                              进入图谱 →
+                            </Button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* Scheduler Queue & Concurrency Slots */}
+            {schedulerState && (
+              <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <SectionTitle>自动调度队列 ({projectQueuedItems.length})</SectionTitle>
+                    <span
+                      className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                        schedulerState.enabled
+                          ? "border-[var(--color-ok)]/50 bg-[var(--color-ok)]/15 text-[var(--color-ok)]"
+                          : "border-[var(--color-warn)]/50 bg-[var(--color-warn)]/15 text-[var(--color-warn)]"
+                      }`}
+                    >
+                      {schedulerState.enabled ? "自动调度中" : "自动调度已暂停"}
+                    </span>
+                    <span className="rounded border border-[var(--color-border)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-muted)]">
+                      策略: {POLICY_LABELS[schedulerState.policy] ?? schedulerState.policy}
+                    </span>
+                    {project.settings.platform?.maxContainers && (
+                      <span className="rounded border border-[var(--color-accent)]/40 bg-[var(--color-accent)]/10 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-accent)]">
+                        项目容器上限 {project.settings.platform.maxContainers}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      size="xs"
+                      variant={schedulerState.enabled ? "secondary" : "primary"}
+                      disabled={schedulerBusy}
+                      onClick={() => void handleToggleAutoSchedule()}
+                    >
+                      {schedulerState.enabled ? "暂停自动调度" : "开启自动调度"}
+                    </Button>
+                    {projectQueuedItems.length > 0 && (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        disabled={schedulerBusy}
+                        onClick={() => void handleClearProjectQueue()}
+                      >
+                        清空本项目队列
+                      </Button>
+                    )}
+                    {onOpenSchedulerSettings && (
+                      <Button size="xs" variant="ghost" onClick={onOpenSchedulerSettings}>
+                        并发配置
+                      </Button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="mt-2.5 flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                  <span className="rounded border border-[var(--color-border)] bg-[var(--color-bg)]/70 px-2 py-1 text-[var(--color-text)]">
+                    总并发{" "}
+                    <strong>
+                      {schedulerState.running.total}/{schedulerState.limits.total}
+                    </strong>
+                  </span>
+                  <span className="rounded border border-[var(--color-border)] bg-[var(--color-bg)]/70 px-2 py-1 text-[var(--color-accent)]">
+                    含远程{" "}
+                    <strong>
+                      {schedulerState.running.remote}/
+                      {Math.min(
+                        schedulerState.limits.remote,
+                        schedulerState.limits.platformMaxContainers,
+                      )}
+                    </strong>
+                    <span className="ml-1 text-[var(--color-muted)]">
+                      (平台容器≤{schedulerState.limits.platformMaxContainers})
+                    </span>
+                  </span>
+                  <span className="rounded border border-[var(--color-border)] bg-[var(--color-bg)]/70 px-2 py-1 text-[var(--color-ok)]">
+                    不含远程{" "}
+                    <strong>
+                      {schedulerState.running.local}/{schedulerState.limits.local}
+                    </strong>
+                  </span>
+                  {otherProjectQueueCount > 0 && (
+                    <span className="text-[10px] text-[var(--color-muted)]">
+                      另有 {otherProjectQueueCount} 个其他项目任务在共享队列中
+                    </span>
+                  )}
+                </div>
+
+                {projectQueue.length === 0 ? (
+                  <p className="mt-2.5 text-xs text-[var(--color-muted)]">
+                    本项目暂无排队任务；可在下方“项目任务与状态”中勾选并批量入队，或点击“一键入队全部
+                    pending”。
+                  </p>
+                ) : (
+                  <ul className="mt-2.5 max-h-56 space-y-1.5 overflow-y-auto pr-1">
+                    {projectQueue.map((entry) => {
+                      const queuedIdx = projectQueuedItems.findIndex(
+                        (item) => item.taskId === entry.taskId,
+                      );
+                      const isDispatched = entry.status === "dispatched";
+                      return (
+                        <li
+                          key={entry.taskId}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/50 px-2.5 py-1.5 text-xs"
+                        >
+                          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                            <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                              #{entry.position + 1}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => onSelectTask(entry.taskId)}
+                              className="cursor-pointer truncate text-left font-medium text-[var(--color-text)] hover:text-[var(--color-accent)]"
+                            >
+                              {entry.taskTitle}
+                            </button>
+                            <span
+                              className={`rounded px-1.5 py-0.5 font-mono text-[9px] ${
+                                isDispatched
+                                  ? "bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
+                                  : "bg-[var(--color-panel-2)] text-[var(--color-muted)]"
+                              }`}
+                            >
+                              {isDispatched ? "调度执行中" : "排队等待"}
+                            </span>
+                            <span
+                              className={`rounded border px-1.5 py-0.5 font-mono text-[9px] ${
+                                entry.requiresRemote
+                                  ? "border-[var(--color-accent)]/40 text-[var(--color-accent)]"
+                                  : "border-[var(--color-border)] text-[var(--color-muted)]"
+                              }`}
+                            >
+                              {entry.requiresRemote ? "远程容器" : "本地"}
+                            </span>
+                            {entry.meta?.difficulty && (
+                              <span className="font-mono text-[9px] text-[var(--color-muted)]">
+                                难度: {entry.meta.difficulty}
+                              </span>
+                            )}
+                            {entry.meta?.solveCount !== undefined && (
+                              <span className="font-mono text-[9px] text-[var(--color-muted)]">
+                                解题: {entry.meta.solveCount}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1">
+                            {!isDispatched && (
+                              <>
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  disabled={schedulerBusy || queuedIdx <= 0}
+                                  onClick={() => void handleMoveQueueItem(entry.taskId, "top")}
+                                  title="移到本项目队列最前"
+                                >
+                                  置顶
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  disabled={schedulerBusy || queuedIdx <= 0}
+                                  onClick={() => void handleMoveQueueItem(entry.taskId, "up")}
+                                  title="上移"
+                                >
+                                  ↑
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  disabled={
+                                    schedulerBusy ||
+                                    queuedIdx === -1 ||
+                                    queuedIdx >= projectQueuedItems.length - 1
+                                  }
+                                  onClick={() => void handleMoveQueueItem(entry.taskId, "down")}
+                                  title="下移"
+                                >
+                                  ↓
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  disabled={schedulerBusy}
+                                  onClick={() => void handleRemoveQueuedTasks([entry.taskId])}
+                                >
+                                  移出
+                                </Button>
+                              </>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </section>
+            )}
+
+            {/* Two-column lower section: Task Queue & Project Activity */}
+            <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1.15fr_1fr]">
+              {/* Task List & Status Controls */}
+              <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <SectionTitle>项目任务与状态 ({filteredTasks.length})</SectionTitle>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {statusTabs.map((tab) => (
+                      <button
+                        key={tab.key}
+                        type="button"
+                        onClick={() => setStatusFilter(tab.key)}
+                        className={`cursor-pointer rounded px-2 py-0.5 font-mono text-[10px] transition-colors ${
+                          statusFilter === tab.key
+                            ? "border border-[var(--color-accent)]/60 bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
+                            : "border border-[var(--color-border)] text-[var(--color-muted)] hover:text-[var(--color-text)]"
+                        }`}
+                      >
+                        {tab.label} ({tab.count})
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {filteredTasks.length > 0 && (
+                  <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/40 px-2.5 py-1.5">
+                    <div className="flex flex-wrap items-center gap-1">
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => selectFilteredTasks("runnable")}
+                      >
+                        全选可调度
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => selectFilteredTasks("pending")}
+                      >
+                        全选 pending
+                      </Button>
+                      {selectedTaskIds.size > 0 && (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => selectFilteredTasks("none")}
+                        >
+                          清空勾选 ({selectedTaskIds.size})
+                        </Button>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1">
+                      {selectedRunnableIds.length > 0 && (
+                        <>
+                          <Button
+                            size="xs"
+                            variant="primary"
+                            disabled={schedulerBusy}
+                            onClick={() => void handleEnqueueTasks(selectedRunnableIds)}
+                          >
+                            批量入队 ({selectedRunnableIds.length})
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="secondary"
+                            disabled={schedulerBusy}
+                            onClick={() => void handleEnqueueTasks(selectedRunnableIds, true)}
+                          >
+                            优先插队
+                          </Button>
+                        </>
+                      )}
+                      {selectedQueuedIds.length > 0 && (
+                        <Button
+                          size="xs"
+                          variant="danger"
+                          disabled={schedulerBusy}
+                          onClick={() => void handleRemoveQueuedTasks(selectedQueuedIds)}
+                        >
+                          批量移出 ({selectedQueuedIds.length})
+                        </Button>
+                      )}
+                      {pendingUnqueuedIds.length > 0 && (
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          disabled={schedulerBusy}
+                          onClick={() => void handleEnqueueTasks(pendingUnqueuedIds)}
+                        >
+                          一键入队 pending ({pendingUnqueuedIds.length})
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {filteredTasks.length === 0 ? (
+                  <p className="mt-3 text-xs text-[var(--color-muted)]">当前筛选条件下暂无任务。</p>
+                ) : (
+                  <ul className="mt-3 space-y-2">
+                    {filteredTasks.map((summary) => renderTaskRow(summary))}
+                  </ul>
+                )}
+              </section>
+
+              {/* Project Activity Stream */}
+              <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <SectionTitle>任务 Activity ({filteredActivity.length})</SectionTitle>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {(
+                      [
+                        { key: "all", label: "全部" },
+                        { key: "logs_progress", label: "进度/日志" },
+                        { key: "discovery", label: "Fact/方向" },
+                        { key: "goals_refs", label: "Goal/指针" },
+                      ] as const
+                    ).map((tab) => (
+                      <button
+                        key={tab.key}
+                        type="button"
+                        onClick={() => setActivityFilter(tab.key)}
+                        className={`cursor-pointer rounded px-2 py-0.5 font-mono text-[10px] transition-colors ${
+                          activityFilter === tab.key
+                            ? "border border-[var(--color-accent)]/60 bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
+                            : "border border-[var(--color-border)] text-[var(--color-muted)] hover:text-[var(--color-text)]"
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {filteredActivity.length === 0 ? (
+                  <p className="mt-3 text-xs text-[var(--color-muted)]">
+                    暂无项目活动记录；启动任务或同步平台题目后会实时出现。
+                  </p>
+                ) : (
+                  <ul className="mt-3 max-h-[520px] space-y-2 overflow-y-auto pr-1">
+                    {filteredActivity.map((item) => {
+                      const meta = ACTIVITY_KIND_META[item.kind];
+                      const textColor =
+                        item.level === "error"
+                          ? "var(--color-danger)"
+                          : item.level === "warn"
+                            ? "var(--color-warn)"
+                            : meta.color;
+                      return (
+                        <li
+                          key={item.id}
+                          className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/50 px-2.5 py-2 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span
+                                className="shrink-0 rounded px-1 py-0.5 font-mono text-[9px]"
+                                style={{
+                                  color: textColor,
+                                  border: `1px solid color-mix(in srgb, ${textColor} 40%, transparent)`,
+                                }}
+                              >
+                                {meta.badge}
+                              </span>
+                              {item.taskId && item.taskTitle && (
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectTask(item.taskId!)}
+                                  className="cursor-pointer truncate font-mono text-[10px] text-[var(--color-accent)] hover:underline"
+                                >
+                                  {item.taskTitle}
+                                </button>
+                              )}
+                            </div>
+                            <span className="shrink-0 font-mono text-[10px] text-[var(--color-muted)]">
+                              {formatShortTime(item.at)}
+                            </span>
+                          </div>
+                          <p className="mt-1 break-words text-[11px] leading-snug text-[var(--color-text)]">
+                            {item.summary}
+                          </p>
+                          {item.detail && (
+                            <p className="mt-0.5 truncate font-mono text-[10px] text-[var(--color-muted)]">
+                              {item.detail}
+                            </p>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </section>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+
+  function renderTaskRow(summary: ProjectTaskSummary): React.ReactElement {
+    const task = summary.task;
+    const busy = busyTaskAction[task.id];
+    const isRunning = summary.running || task.status === "running";
+    const canRun = !isRunning && (task.status === "pending" || task.status === "active");
+    const canSelectForQueue =
+      !isRunning &&
+      summary.queueStatus !== "dispatched" &&
+      (canRun || summary.queueStatus === "queued");
+    const isChecked = selectedTaskIds.has(task.id);
+
+    return (
+      <li
+        key={task.id}
+        className={`rounded-lg border p-3 text-xs transition-colors ${
+          isChecked
+            ? "border-[var(--color-accent)]/60 bg-[var(--color-accent)]/5"
+            : "border-[var(--color-border)] bg-[var(--color-bg)]/50"
+        }`}
+      >
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-start gap-2">
+            <input
+              type="checkbox"
+              aria-label={`选择任务 ${task.title}`}
+              checked={isChecked}
+              disabled={!canSelectForQueue}
+              onChange={() => toggleTaskSelection(task.id)}
+              className="mt-0.5 h-3.5 w-3.5 shrink-0 cursor-pointer accent-[var(--color-accent)] disabled:cursor-not-allowed disabled:opacity-40"
+            />
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onSelectTask(task.id)}
+                  className="cursor-pointer truncate text-left font-medium text-[var(--color-text)] hover:text-[var(--color-accent)]"
+                >
+                  {task.title}
+                </button>
+                <StatusBadge status={task.status} />
+                {summary.queueStatus && (
+                  <span
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[9px] ${
+                      summary.queueStatus === "dispatched"
+                        ? "border-[var(--color-accent)]/50 bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
+                        : "border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 text-[var(--color-warn)]"
+                    }`}
+                  >
+                    {summary.queueStatus === "dispatched"
+                      ? "调度执行中"
+                      : `队列 #${(summary.queuePosition ?? 0) + 1}`}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  disabled={isRunning || Boolean(busy)}
+                  onClick={() => void handleToggleTaskRemote(summary)}
+                  title={isRunning ? "运行中不可切换环境类型" : "点击切换 远程容器 / 本地 任务分类"}
+                  className={`cursor-pointer rounded border px-1.5 py-0.5 font-mono text-[9px] disabled:cursor-not-allowed disabled:opacity-60 ${
+                    summary.requiresRemote
+                      ? "border-[var(--color-accent)]/40 text-[var(--color-accent)] hover:bg-[var(--color-accent)]/10"
+                      : "border-[var(--color-border)] text-[var(--color-muted)] hover:text-[var(--color-text)]"
+                  }`}
+                >
+                  {summary.requiresRemote ? "远程容器" : "本地"}
+                </button>
+                {summary.container && isContainerOpened(summary.container.containerStatus) && (
+                  <ContainerStatusBadge status={summary.container.containerStatus} />
+                )}
+              </div>
+
+              <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10px] text-[var(--color-muted)]">
+                <span>
+                  Goals {summary.goalSatisfied}/{summary.goalTotal}
+                </span>
+                <span>Facts {summary.factCount}</span>
+                <span>开放方向 {summary.openPossibilityCount}</span>
+                <span>最近活动 {formatShortTime(summary.lastActivityAt)}</span>
+                {task.meta?.difficulty && <span>难度 {task.meta.difficulty}</span>}
+                {task.meta?.score !== undefined && <span>分值 {task.meta.score}</span>}
+              </div>
+
+              {summary.latestProgress && (
+                <div className="mt-1.5 truncate font-mono text-[10px] text-[var(--color-muted)]">
+                  进度 [{summary.latestProgress.phase}]: {summary.latestProgress.goal}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="flex shrink-0 flex-wrap items-center gap-1">
+            {canRun && !summary.queueStatus && (
+              <Button
+                size="xs"
+                variant="secondary"
+                disabled={schedulerBusy || Boolean(busy)}
+                onClick={() => void handleEnqueueTasks([task.id])}
+              >
+                入队
+              </Button>
+            )}
+            {summary.queueStatus === "queued" && (
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={schedulerBusy || Boolean(busy)}
+                onClick={() => void handleRemoveQueuedTasks([task.id])}
+              >
+                移出队列
+              </Button>
+            )}
+            {canRun && (
+              <Button
+                size="xs"
+                variant="primary"
+                disabled={Boolean(busy)}
+                onClick={() => void handleRunTask(task.id)}
+              >
+                {busy === "run" ? "启动中…" : "启动"}
+              </Button>
+            )}
+            {isRunning && (
+              <Button
+                size="xs"
+                variant="danger"
+                disabled={Boolean(busy)}
+                onClick={() => void handleSetTaskStatus(task.id, "stopped")}
+              >
+                {busy === "stopped" ? "停止中…" : "停止"}
+              </Button>
+            )}
+            {!isRunning && task.status === "stopped" && (
+              <Button
+                size="xs"
+                variant="secondary"
+                disabled={Boolean(busy)}
+                onClick={() => void handleSetTaskStatus(task.id, "active")}
+              >
+                恢复 active
+              </Button>
+            )}
+            {!isRunning && (task.status === "pending" || task.status === "active") && (
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={Boolean(busy)}
+                onClick={() => void handleSetTaskStatus(task.id, "stopped")}
+              >
+                停止
+              </Button>
+            )}
+            {!isRunning && task.status === "active" && (
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={Boolean(busy)}
+                onClick={() => void handleSetTaskStatus(task.id, "pending")}
+              >
+                设为 pending
+              </Button>
+            )}
+            <Button size="xs" variant="secondary" onClick={() => onSelectTask(task.id)}>
+              图谱
+            </Button>
+          </div>
+        </div>
+      </li>
+    );
+  }
+}

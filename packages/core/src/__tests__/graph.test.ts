@@ -300,4 +300,28 @@ describe("graph invariants", () => {
     expect(concluded?.toFactId).toBeNull();
     expect(concluded?.concludedAt).toBeTruthy();
   });
+
+  it("supports pending initial status and running -> completed/active transitions", () => {
+    const project = graph.createProject("Lifecycle Project");
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "Queued task",
+      origin: "queue",
+      status: "pending",
+      goals: [{ description: "get flag", checkerKind: "manual" }],
+    });
+    expect(task.status).toBe("pending");
+
+    graph.setTaskStatus(task.id, "running");
+    expect(graph.getTask(task.id)?.status).toBe("running");
+
+    const goal = graph.listGoals(task.id)[0]!;
+    const fact = graph.addFact({
+      taskId: task.id,
+      content: "done",
+      path: `validation/${goal.id}`,
+    })!;
+    graph.sealGoal({ goalId: goal.id, factId: fact.id });
+    expect(graph.getTask(task.id)?.status).toBe("completed");
+  });
 });

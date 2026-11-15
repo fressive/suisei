@@ -49,11 +49,18 @@ export interface SubmitResultToolOptions {
   checker: CheckerService;
   /** The open Goals of the current Task, so the tool can validate the id. */
   goals: Goal[];
+  /** Optional signal aborted when the enclosing Task stops or satisfies all Goals. */
+  signal?: AbortSignal;
   /**
    * Called when a verdict comes back. The orchestrator uses this to collect
    * pending judgments for the main agent to commit.
    */
   onVerdict?: (request: CheckRequest & { passed: boolean; reason: string }) => void;
+  /**
+   * Returns true if passing this Goal satisfies all remaining open Goals for
+   * the Task, so the tool can tell the Subagent to stop exploring immediately.
+   */
+  shouldStopAfterPass?: (goalId: string) => boolean;
 }
 
 /**
@@ -65,6 +72,17 @@ export function createSubmitResultTool(
   // Cache verdicts so the checker does not run twice for the same result.
   const verdicts = new Map<string, { passed: boolean; reason: string }>();
 
+  const formatVerdictText = (
+    verdict: { passed: boolean; reason: string },
+    goalId: string,
+  ): string => {
+    const base = `checker 判定: ${verdict.passed ? "通过" : "不通过"} — ${verdict.reason}`;
+    if (verdict.passed && options.shouldStopAfterPass?.(goalId)) {
+      return `${base}\n\n全部 Goal 已达成。请立即停止继续探测或调用其他工具，直接输出最终 JSON 总结结束本次探索。`;
+    }
+    return base;
+  };
+
   return {
     name: "submit_result",
     label: "Submit Result",
@@ -72,7 +90,15 @@ export function createSubmitResultTool(
       "提交一个具体结果交给 checker 判定（flag、RCE 漏洞、SQLi 发现等）。checker 会独立复测这个结果并返回通过/不通过及理由。判定结论由主 Agent 记录并封口，你只是拿到结果。",
     promptSnippet: "submit_result(goal_id, result, detail?)",
     parameters: submitResultSchema,
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, signal) {
+      if (options.signal?.aborted || signal?.aborted) {
+        return {
+          content: [{ type: "text", text: "任务已停止或已达成 Goal，请立即停止探索。" }],
+          details: { ok: false, reason: "aborted" },
+          isError: true,
+        };
+      }
+
       const goal = options.goals.find((candidate) => candidate.id === params.goal_id);
       if (!goal) {
         return {
@@ -102,12 +128,7 @@ export function createSubmitResultTool(
       const cached = verdicts.get(cacheKey);
       if (cached) {
         return {
-          content: [
-            {
-              type: "text",
-              text: `checker 判定: ${cached.passed ? "通过" : "不通过"} — ${cached.reason}`,
-            },
-          ],
+          content: [{ type: "text", text: formatVerdictText(cached, params.goal_id) }],
           details: { ...cached, cached: true },
         };
       }
@@ -121,12 +142,7 @@ export function createSubmitResultTool(
       options.onVerdict?.({ goalId: params.goal_id, result, ...verdict });
 
       return {
-        content: [
-          {
-            type: "text",
-            text: `checker 判定: ${verdict.passed ? "通过" : "不通过"} — ${verdict.reason}`,
-          },
-        ],
+        content: [{ type: "text", text: formatVerdictText(verdict, params.goal_id) }],
         details: verdict,
       };
     },

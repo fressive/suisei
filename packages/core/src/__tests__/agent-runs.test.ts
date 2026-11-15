@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -420,6 +420,153 @@ describe("agent runs and transcript serialization", () => {
       expect(projAByTask.has(taskOther.id)).toBe(false);
     } finally {
       db.close();
+    }
+  });
+
+  it("protects live running tasks/agents from colliding CLI instances and EADDRINUSE serve startups", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-lock-protect-"));
+    const dbPath = join(tempDir, "suisei.db");
+    let app1: Suisei | undefined;
+    let app2: Suisei | undefined;
+    let app3: Suisei | undefined;
+    let app4: Suisei | undefined;
+    try {
+      app1 = new Suisei({ databasePath: dbPath, dataRoot: tempDir, log: () => undefined });
+      const { port } = await app1.serve(0, "127.0.0.1");
+      const proj = app1.graph.createProject("LockProj");
+      const task = app1.graph.createTask({
+        projectId: proj.id,
+        title: "Live Task",
+        origin: "o",
+        goals: [{ description: "flag", checkerKind: "manual" }],
+      });
+      app1.graph.setTaskStatus(task.id, "running");
+      app1.repos.agentRuns.create({
+        id: "agent_live",
+        taskId: task.id,
+        kind: "planner",
+        parentAgentId: null,
+        possibilityId: null,
+        round: 1,
+        model: "minimax/MiniMax-M3.1-Flash",
+        status: "running",
+        startedAt: "2026-11-15T13:59:16.000Z",
+        finishedAt: null,
+        factIds: [],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [],
+        messages: [],
+      });
+
+      // A colliding `serve` instance hits EADDRINUSE before recovering stale state.
+      app2 = new Suisei({
+        databasePath: dbPath,
+        dataRoot: tempDir,
+        recoverStale: false,
+        log: () => undefined,
+      });
+      await expect(app2.serve(port, "127.0.0.1")).rejects.toThrow(
+        /EADDRINUSE|address already in use/i,
+      );
+      await app2.close();
+      app2 = undefined;
+
+      // Another process/instance opening while app1 is alive must skip stale cleanup.
+      app3 = new Suisei({ databasePath: dbPath, dataRoot: tempDir, log: () => undefined });
+      expect(app1.graph.getTask(task.id)?.status).toBe("running");
+      expect(app1.repos.agentRuns.get("agent_live")).toMatchObject({
+        status: "running",
+        error: null,
+      });
+      await app3.close();
+      app3 = undefined;
+
+      // Once app1 cleanly releases its lock, the next instance recovers any stale rows.
+      await app1.close();
+      app1 = undefined;
+      app4 = new Suisei({ databasePath: dbPath, dataRoot: tempDir, log: () => undefined });
+      expect(app4.graph.getTask(task.id)?.status).toBe("active");
+      expect(app4.repos.agentRuns.get("agent_live")).toMatchObject({
+        status: "failed",
+        error: "进程异常中断",
+      });
+    } finally {
+      await app4?.close();
+      await app3?.close();
+      await app2?.close();
+      await app1?.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("cleans up a stale lockfile from a dead PID and clears error when an agent run completes", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-dead-lock-"));
+    const dbPath = join(tempDir, "suisei.db");
+    try {
+      const seed = new Suisei({ databasePath: dbPath, dataRoot: tempDir, log: () => undefined });
+      const proj = seed.graph.createProject("DeadLock");
+      const task = seed.graph.createTask({
+        projectId: proj.id,
+        title: "T",
+        origin: "o",
+        goals: [{ description: "g", checkerKind: "manual" }],
+      });
+      seed.repos.agentRuns.create({
+        id: "run_interrupted_then_completed",
+        taskId: task.id,
+        kind: "planner",
+        parentAgentId: null,
+        possibilityId: null,
+        round: 1,
+        model: "openai/gpt-5",
+        status: "failed",
+        startedAt: "2026-11-15T13:59:16.000Z",
+        finishedAt: "2026-11-15T13:59:20.000Z",
+        error: "进程异常中断",
+        factIds: [],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [],
+        messages: [],
+      });
+      // Completing a run without passing `error` clears any stale error string.
+      seed.repos.agentRuns.update("run_interrupted_then_completed", {
+        status: "completed",
+        finishedAt: "2026-11-15T13:59:40.000Z",
+      });
+      expect(seed.repos.agentRuns.get("run_interrupted_then_completed")?.error ?? null).toBeNull();
+
+      seed.repos.agentRuns.create({
+        id: "run_dead_pid",
+        taskId: task.id,
+        kind: "subagent",
+        parentAgentId: null,
+        possibilityId: null,
+        round: 1,
+        model: "openai/gpt-5",
+        status: "running",
+        startedAt: "2026-11-15T14:00:00.000Z",
+        finishedAt: null,
+        factIds: [],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [],
+        messages: [],
+      });
+      await seed.close();
+
+      // Simulate an orphaned lockfile from a crashed process.
+      writeFileSync(`${dbPath}.lock`, JSON.stringify({ pid: 999_999_999 }), "utf8");
+      const recovered = new Suisei({
+        databasePath: dbPath,
+        dataRoot: tempDir,
+        log: () => undefined,
+      });
+      expect(recovered.repos.agentRuns.get("run_dead_pid")).toMatchObject({
+        status: "failed",
+        error: "进程异常中断",
+      });
+      await recovered.close();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
     }
   });
 });

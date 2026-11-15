@@ -192,6 +192,49 @@ describe("submit_result tool", () => {
     expect(collected[0]?.result).toBe("RCE on host-A");
     expect(collected[0]?.passed).toBe(true);
   });
+
+  it("instructs the agent to stop exploring when all goals are covered and rejects when aborted", async () => {
+    const { goal } = setup();
+    let judgeCalls = 0;
+    registry.register({
+      name: "v",
+      async verify() {
+        judgeCalls++;
+        return { passed: true, reason: "flag 正确" };
+      },
+    });
+
+    const controller = new AbortController();
+    const tool = createSubmitResultTool({
+      checker,
+      goals: [goal],
+      signal: controller.signal,
+      shouldStopAfterPass: (goalId) => goalId === goal.id,
+    });
+
+    const res = await tool.execute(
+      "call-stop",
+      { goal_id: goal.id, result: "flag{done}" },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    const text = (res.content[0] as { text: string }).text;
+    expect(text).toContain("通过");
+    expect(text).toContain("立即停止继续探测");
+    expect(judgeCalls).toBe(1);
+
+    controller.abort("goal_satisfied");
+    const abortedRes = await tool.execute(
+      "call-after-abort",
+      { goal_id: goal.id, result: "flag{other}" },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect(abortedRes.isError).toBe(true);
+    expect(judgeCalls).toBe(1);
+  });
 });
 
 describe("commitVerdict", () => {

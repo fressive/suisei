@@ -345,8 +345,9 @@ export class GraphService {
   }
 
   /**
-   * Keep the Task completion invariant (spec §3.3 rule 6): a Task is
-   * `completed` exactly when all of its Goals are satisfied.
+   * Keep the Task completion invariant (spec §3.3 rule 6): a Task transitions
+   * to `finished` when all of its Goals are satisfied, and reopens to `active`
+   * if an open Goal is later added.
    */
   syncTaskCompletion(taskId: string): void {
     const task = this.repos.tasks.get(taskId);
@@ -354,9 +355,7 @@ export class GraphService {
     const goals = this.repos.goals.listByTask(taskId);
     const allSatisfied = goals.length > 0 && goals.every((goal) => goal.satisfied);
     const next: TaskStatus = allSatisfied
-      ? task.status === "finished"
-        ? "finished"
-        : "completed"
+      ? "finished"
       : task.status === "completed" || task.status === "finished"
         ? "active"
         : task.status;
@@ -468,6 +467,63 @@ export class GraphService {
     const inserted = this.repos.facts.insert(fact);
     if (!inserted) return undefined;
     this.emit?.({ type: "fact_added", fact });
+    return fact;
+  }
+
+  /**
+   * Append a non-reserved Fact and attach it to a causal anchor Fact (explicit
+   * `from`, or the task's challenge metadata / `__origin__` root) via a
+   * concluded Possibility edge so external updates never float disconnected.
+   */
+  addAnchoredFact(input: {
+    taskId: string;
+    content: string;
+    path: string;
+    assetId?: string | null;
+    origin?: Fact["origin"];
+    discoveredBy?: string | null;
+    createdAt?: string;
+    from?: string[];
+    edgeDescription?: string;
+    edgeCreator?: string;
+    edgePath?: string;
+  }): Fact | undefined {
+    const fact = this.addFact(input);
+    if (!fact || fact.path.startsWith("__")) {
+      return fact;
+    }
+
+    let sources: string[] = [];
+    if (input.from && input.from.length > 0) {
+      sources = Array.from(new Set(this.resolveFactIds(input.taskId, input.from))).filter(
+        (id) => id !== fact.id,
+      );
+    } else {
+      const existing = this.repos.facts.listByTask(input.taskId);
+      const challengeAnchor = existing.find(
+        (item) =>
+          item.id !== fact.id && item.origin === "external" && item.path.startsWith("challenge/"),
+      );
+      const originAnchor = existing.find(
+        (item) => item.id !== fact.id && item.path === RESERVED_PATHS.origin,
+      );
+      const anchor = challengeAnchor ?? originAnchor;
+      if (anchor) {
+        sources = [anchor.id];
+      }
+    }
+
+    if (sources.length > 0) {
+      const edge = this.declarePossibility({
+        taskId: input.taskId,
+        description: input.edgeDescription ?? `记录 ${fact.path}`,
+        from: sources,
+        path: input.edgePath ?? fact.path,
+        creator: input.edgeCreator ?? "system",
+      });
+      this.concludePossibility({ possibilityId: edge.id, factId: fact.id });
+    }
+
     return fact;
   }
 
@@ -631,20 +687,46 @@ export class GraphService {
   }
 
   /**
-   * Conclude a Possibility with the Fact it produced.
+   * Conclude a Possibility with the Fact(s) it produced.
    *
-   * The Fact must already exist — conclusion records the causal edge, it
-   * does not create the conclusion.
+   * All target Facts must already exist — conclusion records causal edges, it
+   * does not create Facts. `toFactId` stores the primary target while
+   * `possibility_targets` preserves every Fact discovered in that exploration.
    */
-  concludePossibility(input: { possibilityId: string; factId: string }): Possibility {
-    const fact = this.repos.facts.get(input.factId);
-    if (!fact) {
-      throw new Error(`cannot conclude with fact ${input.factId}: it does not exist yet`);
+  concludePossibility(input: {
+    possibilityId: string;
+    factId?: string;
+    factIds?: string[];
+  }): Possibility {
+    const targetIds = Array.from(
+      new Set([...(input.factId ? [input.factId] : []), ...(input.factIds ?? [])]),
+    ).filter(Boolean);
+    if (targetIds.length === 0) {
+      throw new Error("cannot conclude without at least one target fact");
     }
-    this.repos.possibilities.conclude(input.possibilityId, { factId: input.factId }, now());
+
+    const facts: Fact[] = [];
+    for (const factId of targetIds) {
+      const fact = this.repos.facts.get(factId);
+      if (!fact) {
+        throw new Error(`cannot conclude with fact ${factId}: it does not exist yet`);
+      }
+      facts.push(fact);
+    }
+
+    this.repos.possibilities.conclude(
+      input.possibilityId,
+      { factId: targetIds[0]!, factIds: targetIds },
+      now(),
+    );
     const possibility = this.repos.possibilities.get(input.possibilityId) as Possibility;
     const sources = this.repos.possibilities.listSources(input.possibilityId);
-    this.emit?.({ type: "possibility_concluded", possibility: { ...possibility, sources }, fact });
+    this.emit?.({
+      type: "possibility_concluded",
+      possibility: { ...possibility, sources, targets: targetIds },
+      fact: facts[0]!,
+      facts,
+    });
     return possibility;
   }
 
@@ -755,7 +837,12 @@ export class GraphService {
 export type GraphEventLike =
   | { type: "fact_added"; fact: Fact }
   | { type: "possibility_added"; possibility: Possibility & { sources?: string[] } }
-  | { type: "possibility_concluded"; possibility: Possibility & { sources?: string[] }; fact: Fact }
+  | {
+      type: "possibility_concluded";
+      possibility: Possibility & { sources?: string[]; targets?: string[] };
+      fact: Fact;
+      facts?: Fact[];
+    }
   | { type: "ref_moved"; ref: Ref; reason: string }
   | { type: "goal_added"; goal: Goal }
   | { type: "goal_satisfied"; goal: Goal; fact: Fact }

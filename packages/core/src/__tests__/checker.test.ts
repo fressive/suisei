@@ -270,7 +270,7 @@ describe("checker service", () => {
     expect(graph.getTask(task.id)?.status).toBe("active");
   });
 
-  it("keeps status completed (not finished) for operator manual verdict", async () => {
+  it("marks status finished for operator manual verdict", async () => {
     const task = setupTask("manual");
     const goal = graph.listGoals(task.id)[0]!;
 
@@ -282,7 +282,55 @@ describe("checker service", () => {
       checkedBy: "operator",
     });
     expect(graph.getGoal(goal.id)?.satisfied).toBe(true);
-    expect(graph.getTask(task.id)?.status).toBe("completed");
+    expect(graph.getTask(task.id)?.status).toBe("finished");
+  });
+
+  it("links passing and failing judgment Facts to supporting evidence Facts", async () => {
+    const task = setupTask("programmatic");
+    const goal = graph.listGoals(task.id)[0]!;
+    const evidence = graph.addFact({
+      taskId: task.id,
+      content: "leaked config contains candidate flag",
+      path: "exploit/sqli",
+    })!;
+
+    let verdictToReturn = { passed: false, reason: "wrong flag" };
+    registry.register({
+      name: "ctf-submit",
+      async verify() {
+        return verdictToReturn;
+      },
+    });
+
+    const failed = await checker.check({
+      taskId: task.id,
+      goalId: goal.id,
+      result: "flag{wrong}",
+      evidenceFactIds: [evidence.id],
+    });
+    expect(failed.passed).toBe(false);
+    const failEdges = graph
+      .getGraph(task.id)
+      .possibilities.filter(
+        (p) => p.toFactId === failed.fact.id || p.targets?.includes(failed.fact.id),
+      );
+    expect(failEdges).toHaveLength(1);
+    expect(failEdges[0]?.sources).toEqual([evidence.id]);
+
+    verdictToReturn = { passed: true, reason: "correct flag" };
+    const passed = await checker.check({
+      taskId: task.id,
+      goalId: goal.id,
+      result: "flag{real}",
+      evidenceFactIds: [evidence.id],
+    });
+    expect(passed.passed).toBe(true);
+    const passEdges = graph
+      .getGraph(task.id)
+      .possibilities.filter(
+        (p) => p.toFactId === passed.fact.id || p.targets?.includes(passed.fact.id),
+      );
+    expect(passEdges.some((p) => p.sources?.includes(evidence.id))).toBe(true);
   });
 });
 

@@ -162,6 +162,7 @@ export class LlmJudgeChecker implements GoalChecker {
         repos.agentRuns.update(agentId, {
           status: "completed",
           finishedAt: now(),
+          error: null,
           messages: serializeAgentMessages(handle.session.messages),
         });
         emitUpdate();

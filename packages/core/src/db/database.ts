@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { dirname } from "node:path";
-import { mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync } from "node:fs";
 import { MIGRATIONS, SCHEMA_VERSION } from "./schema.ts";
 
 /**
@@ -10,14 +10,30 @@ import { MIGRATIONS, SCHEMA_VERSION } from "./schema.ts";
  * runtime dependency, which keeps the "one executable + one database file"
  * deployment story from `intent.md` intact.
  */
+
+/**
+ * The database holds the whole Fact graph: targets, credentials, and the
+ * agent transcripts. It must not be world-readable.
+ *
+ * The file is created with the process umask, which on a typical host is
+ * `022` — that produced a `0644` database that any local process could read,
+ * and that an agent could `sqlite3` and copy a provider API key out of. So
+ * the mode is set explicitly, every time, rather than left to the umask.
+ */
+const DB_FILE_MODE = 0o600;
+const DB_DIR_MODE = 0o700;
+
 export class Database {
   readonly handle: DatabaseSync;
 
   constructor(path: string) {
     if (path !== ":memory:") {
-      mkdirSync(dirname(path), { recursive: true });
+      mkdirSync(dirname(path), { recursive: true, mode: DB_DIR_MODE });
     }
     this.handle = new DatabaseSync(path);
+    if (path !== ":memory:") {
+      this.lockDown(path);
+    }
     // WAL keeps readers from blocking the single writer. Fall back silently:
     // an in-memory DB (and some filesystems) cannot switch journal modes.
     try {
@@ -37,6 +53,23 @@ export class Database {
     // memory footprint predictable on a shared host.
     this.handle.exec("PRAGMA cache_size = -8000"); // ~8 MB
     this.migrate();
+  }
+
+  /**
+   * Restrict the database and its WAL sidecars to the owner.
+   *
+   * The WAL and shm files are created by SQLite with the database's
+   * permissions, but an existing pair may predate this. `chmod` on a
+   * filesystem that does not support it is not worth failing over.
+   */
+  private lockDown(path: string): void {
+    for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+      try {
+        chmodSync(`${path}${suffix}`, DB_FILE_MODE);
+      } catch {
+        // The sidecar may not exist yet.
+      }
+    }
   }
 
   /** Apply any migrations this database has not seen yet. */

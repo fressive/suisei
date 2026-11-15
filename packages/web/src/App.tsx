@@ -33,8 +33,11 @@ import {
 import { Button, ConfirmModal, SectionTitle, StatusBadge } from "./components/ui.tsx";
 import {
   applyEvent,
+  applyTaskEventToList,
   loadUiPreferences,
+  mergeProjectTasks,
   saveUiPreferences,
+  sortSidebarTasks,
   type SelectedNode,
   type UiPreferences,
 } from "./state.ts";
@@ -94,9 +97,14 @@ export function App(): React.ReactElement {
   const [agentDetailRevision, setAgentDetailRevision] = useState(0);
   const selectedAgentIdRef = useRef<string | null>(null);
   selectedAgentIdRef.current = selectedAgentId;
+  const tasksRef = useRef<Task[]>(tasks);
+  tasksRef.current = tasks;
+  const selectedTaskIdRef = useRef<string | null>(selectedTaskId);
+  selectedTaskIdRef.current = selectedTaskId;
   const [selectedNode, setSelectedNode] = useState<SelectedNode>(null);
   const [pathFilter, setPathFilter] = useState("");
   const [sseStatus, setSseStatus] = useState<SseStatus>("connecting");
+  const [globalSseStatus, setGlobalSseStatus] = useState<SseStatus>("connecting");
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [settingsMeta, setSettingsMeta] = useState<SettingsResponse | null>(null);
   const [modelCatalog, setModelCatalog] = useState<ModelCatalogResponse | null>(null);
@@ -193,6 +201,37 @@ export function App(): React.ReactElement {
     }
   }, []);
 
+  const handleProjectTasksSynced = useCallback((projectId: string, projectTasks: Task[]) => {
+    setTasks((prev) => mergeProjectTasks(prev, projectId, projectTasks));
+  }, []);
+
+  useEffect(() => {
+    let hadError = false;
+    const unsubscribe = api.subscribeGlobalEvents(
+      (event) => {
+        setTasks((prev) => applyTaskEventToList(prev, event).tasks);
+        const { unknownTaskId } = applyTaskEventToList(tasksRef.current, event);
+        if (unknownTaskId) {
+          void refreshTasksOnly();
+        }
+      },
+      (status) => {
+        setGlobalSseStatus(status);
+        if (status === "error") {
+          hadError = true;
+        } else if (status === "open" && hadError) {
+          hadError = false;
+          void refreshTasksOnly();
+          if (selectedTaskIdRef.current) {
+            void refreshTaskDetail(selectedTaskIdRef.current);
+          }
+        }
+      },
+      { types: ["task_status", "task_run"] },
+    );
+    return unsubscribe;
+  }, [refreshTaskDetail, refreshTasksOnly]);
+
   const refreshTaskAgents = useCallback(async (taskId: string) => {
     setAgentsLoading(true);
     try {
@@ -252,12 +291,10 @@ export function App(): React.ReactElement {
       selectedTaskId,
       (event) => {
         setGraph((prev) => applyEvent(prev, event));
-        if (event.type === "task_status") {
-          const targetTaskId = event.taskId ?? selectedTaskId;
-          setTasks((prev) =>
-            prev.map((t) => (t.id === targetTaskId ? { ...t, status: event.status } : t)),
-          );
-        } else if (event.type === "task_run" && event.taskId === selectedTaskId) {
+        if (event.type === "task_status" || event.type === "task_run") {
+          setTasks((prev) => applyTaskEventToList(prev, event).tasks);
+        }
+        if (event.type === "task_run" && event.taskId === selectedTaskId) {
           setTaskRunning(event.running);
           setTaskRunInfo(event.running ? (event.runInfo ?? null) : null);
         } else if (event.type === "agent_updated" && event.agent.taskId === selectedTaskId) {
@@ -288,8 +325,10 @@ export function App(): React.ReactElement {
   }, [selectedTaskId]);
 
   const visibleTasks = useMemo(() => {
-    if (!selectedProjectId) return tasks;
-    return tasks.filter((t) => t.projectId === selectedProjectId);
+    const filtered = selectedProjectId
+      ? tasks.filter((t) => t.projectId === selectedProjectId)
+      : tasks;
+    return sortSidebarTasks(filtered);
   }, [selectedProjectId, tasks]);
 
   const taskCountsByProject = useMemo(() => {
@@ -492,19 +531,20 @@ export function App(): React.ReactElement {
     await loadOverview();
   }, [loadOverview, refreshTaskDetail, selectedTaskId]);
 
-  const sseIndicatorColor = !selectedTaskId
-    ? "var(--color-muted)"
-    : sseStatus === "open"
+  const isProjectView = mainView === "project" && Boolean(focusedProject);
+  const effectiveSseStatus = selectedTaskId && !isProjectView ? sseStatus : globalSseStatus;
+
+  const sseIndicatorColor =
+    effectiveSseStatus === "open"
       ? "var(--color-ok)"
-      : sseStatus === "error"
+      : effectiveSseStatus === "error"
         ? "var(--color-danger)"
         : "var(--color-warn)";
 
-  const sseLabel = !selectedTaskId
-    ? "待命"
-    : sseStatus === "open"
+  const sseLabel =
+    effectiveSseStatus === "open"
       ? "实时连接"
-      : sseStatus === "error"
+      : effectiveSseStatus === "error"
         ? "连接异常"
         : "连接中";
 
@@ -517,7 +557,6 @@ export function App(): React.ReactElement {
     }
     return taskTokenSnapshot ?? EMPTY_TOKEN_SUMMARY;
   }, [taskAgents, taskTokenSnapshot]);
-  const isProjectView = mainView === "project" && Boolean(focusedProject);
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
@@ -883,6 +922,7 @@ export function App(): React.ReactElement {
               onSyncProject={(project) => handleQuickSyncProject(project)}
               syncingProject={syncingProjectId === focusedProject.id}
               onTaskStateChanged={refreshTasksOnly}
+              onTasksSynced={handleProjectTasksSynced}
               onLog={appendLog}
               onError={setError}
             />

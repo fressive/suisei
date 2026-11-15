@@ -1,0 +1,149 @@
+import { describe, expect, it } from "vitest";
+import type { Fact, Possibility, TaskGraph } from "../api.ts";
+import { buildPossibilityElements } from "../components/GraphView.tsx";
+import { applyEvent } from "../state.ts";
+
+function makeFact(id: string, path = "recon"): Fact {
+  return {
+    id,
+    taskId: "t1",
+    content: `fact ${id}`,
+    path,
+    assetId: null,
+    origin: "agent",
+    discoveredBy: "agent-1",
+    createdAt: "2026-01-01T00:00:00Z",
+    seq: 1,
+  };
+}
+
+function makePossibility(partial: Partial<Possibility> & { id: string }): Possibility {
+  return {
+    taskId: "t1",
+    description: "explore endpoint",
+    creator: "planner",
+    owner: null,
+    claimedAt: null,
+    lastSeenAt: null,
+    toFactId: null,
+    toGoalId: null,
+    path: "recon",
+    createdAt: "2026-01-01T00:00:00Z",
+    concludedAt: null,
+    seq: 1,
+    ...partial,
+  };
+}
+
+describe("buildPossibilityElements", () => {
+  it("renders single-target concluded possibilities as direct labeled edges without a hub node", () => {
+    const nodeIds = new Set(["fact:f0", "fact:f1"]);
+    const p = makePossibility({
+      id: "p1",
+      description: "inspect single result",
+      toFactId: "f1",
+      targets: ["f1"],
+      sources: ["f0"],
+      concludedAt: "2026-01-01T00:01:00Z",
+    });
+
+    const result = buildPossibilityElements({
+      possibilities: [p],
+      nodeIds,
+      showUnclaimed: true,
+    });
+
+    expect(result.nodes).toHaveLength(0);
+    expect(result.edges).toHaveLength(1);
+    expect(result.edges[0]?.data).toMatchObject({
+      source: "fact:f0",
+      target: "fact:f1",
+      label: "inspect single result",
+    });
+  });
+
+  it("renders multi-target concluded possibilities with a compact concluded diamond hub and solid connector edges", () => {
+    const nodeIds = new Set(["fact:f0", "fact:f1", "fact:f2", "fact:f3"]);
+    const p = makePossibility({
+      id: "p-multi",
+      description: "enumerate web routes",
+      toFactId: "f1",
+      targets: ["f1", "f2", "f3"],
+      sources: ["f0"],
+      concludedAt: "2026-01-01T00:01:00Z",
+    });
+
+    const result = buildPossibilityElements({
+      possibilities: [p],
+      nodeIds,
+      showUnclaimed: true,
+    });
+
+    expect(result.nodes).toHaveLength(1);
+    expect(result.nodes[0]?.data).toMatchObject({
+      id: "pos:p-multi",
+      kind: "possibility",
+      concluded: true,
+      detail: "已收敛 · 3 条结果",
+    });
+    expect(result.edges).toHaveLength(4);
+    expect(result.edges.every((e) => e.data.concluded === true && e.data.label === "")).toBe(true);
+    expect(result.edges.map((e) => `${e.data.source}->${e.data.target}`)).toEqual([
+      "fact:f0->pos:p-multi",
+      "pos:p-multi->fact:f1",
+      "pos:p-multi->fact:f2",
+      "pos:p-multi->fact:f3",
+    ]);
+  });
+
+  it("keeps multi-target sibling Facts grouped under the concluded hub even if hidden source facts are filtered out", () => {
+    // fact:__origin__ omitted when showReserved is false, yet f1 & f2 remain grouped.
+    const nodeIds = new Set(["fact:f1", "fact:f2"]);
+    const p = makePossibility({
+      id: "p-hidden-src",
+      toFactId: "f1",
+      targets: ["f1", "f2"],
+      sources: ["__origin__"],
+      concludedAt: "2026-01-01T00:01:00Z",
+    });
+
+    const result = buildPossibilityElements({
+      possibilities: [p],
+      nodeIds,
+      showUnclaimed: true,
+    });
+
+    expect(result.nodes.map((n) => n.data.id)).toEqual(["pos:p-hidden-src"]);
+    expect(result.edges.map((e) => `${e.data.source}->${e.data.target}`)).toEqual([
+      "pos:p-hidden-src->fact:f1",
+      "pos:p-hidden-src->fact:f2",
+    ]);
+  });
+
+  it("preserves targets in state applyEvent when possibility_concluded arrives", () => {
+    const empty: TaskGraph = {
+      facts: [makeFact("f0"), makeFact("f1"), makeFact("f2")],
+      possibilities: [makePossibility({ id: "p1", sources: ["f0"] })],
+      goals: [],
+      assets: [],
+      branches: [],
+      refs: [],
+    };
+
+    const next = applyEvent(empty, {
+      type: "possibility_concluded",
+      possibility: makePossibility({
+        id: "p1",
+        toFactId: "f1",
+        targets: ["f1", "f2"],
+        concludedAt: "2026-01-01T00:01:00Z",
+      }),
+      fact: makeFact("f1"),
+      targets: ["f1", "f2"],
+    });
+
+    const updated = next?.possibilities.find((item) => item.id === "p1");
+    expect(updated?.sources).toEqual(["f0"]);
+    expect(updated?.targets).toEqual(["f1", "f2"]);
+  });
+});

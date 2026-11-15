@@ -449,4 +449,42 @@ describe("tsec benchmark plugin", () => {
     );
     expect(await plugin.hint("web_sql_injection_01")).toContain("单引号");
   });
+
+  it("emits stable challenge metadata and asset-linked container facts during discoverAssets", async () => {
+    const plugin = makePlugin(async () =>
+      Promise.resolve(
+        jsonResponse([
+          {
+            unique_code: "web_sql_injection_01",
+            title: "SQLi 01",
+            category: "web",
+            difficulty: "easy",
+            level: 1,
+            total_score: 100,
+            flag_count: 1,
+            correct_flag_count: 1,
+            container_status: "available",
+            container_addr: ["10.0.0.5:8080"],
+            description: "test sql injection",
+          },
+        ]),
+      ),
+    );
+
+    const tasks = await plugin.fetchTasks();
+    const discovered = await plugin.discoverAssets(tasks[0]!);
+    const metaFact = discovered.facts.find(
+      (f) => f.path === "challenge/web_sql_injection_01" && f.content.includes("难度"),
+    );
+    expect(metaFact?.content).toContain("共 1 个 flag");
+    expect(metaFact?.content).not.toContain("已正确提交");
+
+    const containerFact = discovered.facts.find((f) => f.path === "recon/web_sql_injection_01");
+    expect(containerFact).toEqual({
+      content: "靶场容器已就绪，入口地址 10.0.0.5:8080",
+      path: "recon/web_sql_injection_01",
+      asset: "10.0.0.5:8080",
+      origin: "external",
+    });
+  });
 });

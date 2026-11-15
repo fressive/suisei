@@ -154,17 +154,20 @@ export class TsecBenchmarkPlugin implements InputPlugin, OutputPlugin, PlatformC
       content:
         `题目 ${challenge.unique_code}：难度 ${challenge.difficulty}，` +
         `关卡 ${challenge.level}，满分 ${challenge.total_score}，` +
-        `共 ${challenge.flag_count} 个 flag，已正确提交 ${challenge.correct_flag_count} 个`,
+        `共 ${challenge.flag_count} 个 flag`,
       path: `challenge/${challenge.unique_code}`,
       origin: "external",
     });
 
     if (challenge.container_status === "available" && challenge.container_addr.length > 0) {
-      facts.push({
-        content: `靶场容器已就绪，入口地址: ${challenge.container_addr.join(", ")}`,
-        path: `recon/${challenge.unique_code}`,
-        origin: "external",
-      });
+      for (const addr of challenge.container_addr) {
+        facts.push({
+          content: `靶场容器已就绪，入口地址 ${addr}`,
+          path: `recon/${challenge.unique_code}`,
+          asset: addr,
+          origin: "external",
+        });
+      }
     }
 
     return { assets: this.toAssets(challenge), facts };

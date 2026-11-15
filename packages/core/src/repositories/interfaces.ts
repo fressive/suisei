@@ -118,12 +118,18 @@ export interface PossibilityRepository {
   /** Keep-alive for stall detection. */
   touch(id: string, at: string): void;
   /**
-   * Conclude a Possibility. `toFactId` and `toGoalId` are mutually exclusive.
+   * Conclude a Possibility. `factId`/`factIds` and `goalId` are mutually exclusive.
    * Fails if already concluded — conclusion is terminal (spec §3.3).
    */
-  conclude(id: string, to: { factId: string } | { goalId: string }, at: string): void;
+  conclude(
+    id: string,
+    to: { factId: string; factIds?: string[] } | { factIds: string[] } | { goalId: string },
+    at: string,
+  ): void;
   addSources(possibilityId: string, factIds: string[], taskId: string): void;
   listSources(possibilityId: string): string[];
+  /** Target Fact ids produced by concluding this Possibility. */
+  listTargets(possibilityId: string): string[];
   /** Facts that support any Possibility — used for causal backtracking. */
   listFactsSupporting(possibilityId: string): string[];
   /** Possibilities produced by a given Fact (reverse causal edges). */

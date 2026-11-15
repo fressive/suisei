@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { decide, detectOverlaps, structuralOverlap } from "../supervisor/supervisor.ts";
-import type { PossibilityWithSources } from "../types.ts";
+import {
+  decide,
+  detectOverlaps,
+  originFactIds,
+  structuralOverlap,
+} from "../supervisor/supervisor.ts";
+import { parseSupervisorOutput } from "../supervisor/llm-supervisor.ts";
+import type { Goal, PossibilityWithSources } from "../types.ts";
 
 /**
  * Supervisor overlap detection.
@@ -121,5 +127,79 @@ describe("supervisor decision", () => {
       active: [possibility("a", { path: "recon/x" })],
     });
     expect(decision.replan).toBe(false);
+  });
+
+  it("ignores root __origin__ shared source unless paths are identical", () => {
+    const facts = [{ id: "f_origin", content: "target", path: "__origin__", assetId: null }];
+    const web = possibility("web", { path: "recon/web", sources: ["f_origin"] });
+    const ssh = possibility("ssh", { path: "recon/ssh", sources: ["f_origin"] });
+    const dupWeb = possibility("dup", { path: "recon/web", sources: ["f_origin"] });
+
+    // Distinct sub-paths from __origin__ score 0.4 (< 0.5) and land in gray-zone instead of auto-killing.
+    const distinct = decide({ taskId: "task-1", active: [web, ssh], facts });
+    expect(distinct.terminate).toEqual([]);
+    expect(distinct.ambiguousPairs).toHaveLength(1);
+    expect(distinct.ambiguousPairs?.[0]?.score).toBeCloseTo(0.4);
+
+    // Exact same full path scores 0.5 and is terminated even from __origin__.
+    const ignored = originFactIds(facts);
+    expect(
+      structuralOverlap(web, dupWeb, { ignoredSourceIds: ignored }).score,
+    ).toBeGreaterThanOrEqual(0.5);
+    const samePath = decide({ taskId: "task-1", active: [web, dupWeb], facts });
+    expect(samePath.terminate).toHaveLength(1);
+  });
+
+  it("identifies unaddressed open goals when other goals are satisfied or no lines remain", () => {
+    const goals: Goal[] = [
+      {
+        id: "g-a",
+        taskId: "task-1",
+        description: "拿下 host-A",
+        checkerKind: "manual",
+        checkerName: null,
+        criteria: "",
+        satisfied: true,
+        satisfiedAt: "2026-01-01T00:00:00Z",
+        satisfiedByFactId: "f1",
+        createdAt: "2026-01-01T00:00:00Z",
+      },
+      {
+        id: "g-b",
+        taskId: "task-1",
+        description: "拿下 host-B",
+        checkerKind: "manual",
+        checkerName: null,
+        criteria: "",
+        satisfied: false,
+        satisfiedAt: null,
+        satisfiedByFactId: null,
+        createdAt: "2026-01-01T00:00:00Z",
+      },
+    ];
+
+    const onlyHostA = possibility("p-a", {
+      path: "lateral/host-a",
+      description: "继续深挖 host-A 的权限",
+    });
+    const d1 = decide({ taskId: "task-1", active: [onlyHostA], goals });
+    expect(d1.unaddressedGoals).toContain("g-b");
+
+    const d2 = decide({ taskId: "task-1", active: [], openPossibilities: [], goals });
+    expect(d2.unaddressedGoals).toContain("g-b");
+    expect(d2.replan).toBe(true);
+  });
+
+  it("parses LLM supervisor output safely and prevents terminating every active line", () => {
+    const a = possibility("pos-alpha-111", { description: "line A" });
+    const b = possibility("pos-beta-222", { description: "line B" });
+    const parsed = parseSupervisorOutput(
+      '```json\n{"terminate":["pos-alpha","pos-beta","unknown"],"stalled":[],"unaddressedGoals":[],"replan":false,"reasoning":"duplicate"}\n```',
+      { active: [a, b], goals: [] },
+    );
+    // Guardrail ensures at least one active line survives when all were marked terminate.
+    expect(parsed.terminate).toHaveLength(1);
+    expect(parsed.terminate).not.toContain("unknown");
+    expect(parsed.reasoning).toBe("duplicate");
   });
 });

@@ -8,7 +8,7 @@
  * Never edit an applied migration in place.
  */
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 8;
 
 export const MIGRATIONS: string[] = [
   // --- v1: initial schema -------------------------------------------------
@@ -200,5 +200,30 @@ CREATE INDEX idx_scheduler_queue_project ON scheduler_queue(project_id);
   // --- v6: cached per-run token usage breakdown -------------------------
   `
 ALTER TABLE agent_runs ADD COLUMN token_usage TEXT;
+`,
+  // --- v7: multi-target possibility conclusions ---------------------------
+  // A single Possibility exploration commonly discovers multiple Facts in one
+  // turn. Recording every produced Fact in `possibility_targets` (mirroring
+  // `possibility_sources`) preserves causal edges for all findings rather
+  // than orphaning indices [1..N-1] behind a single `to_fact_id`.
+  `
+CREATE TABLE possibility_targets (
+    possibility_id TEXT NOT NULL REFERENCES possibilities(id) ON DELETE CASCADE,
+    task_id        TEXT NOT NULL,
+    fact_id        TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
+    PRIMARY KEY (possibility_id, fact_id)
+);
+CREATE INDEX idx_pt_fact ON possibility_targets(fact_id);
+
+INSERT OR IGNORE INTO possibility_targets (possibility_id, task_id, fact_id)
+SELECT id, task_id, to_fact_id
+FROM possibilities
+WHERE to_fact_id IS NOT NULL;
+`,
+  // --- v8: normalize legacy completed task statuses to finished -----------
+  `
+UPDATE tasks
+SET status = 'finished'
+WHERE status = 'completed';
 `,
 ];

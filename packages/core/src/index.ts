@@ -90,6 +90,8 @@ export {
 
 export {
   Orchestrator,
+  type OrchestratorOptions,
+  type TaskStopReason,
   type DispatchResult,
   type DispatchOptions,
 } from "./orchestrator/orchestrator.ts";
@@ -105,6 +107,7 @@ export { WorkspaceManager } from "./orchestrator/workspace.ts";
 export {
   TaskScheduler,
   classifyRemoteTask,
+  isContainerCapacityError,
   sortQueuedEntries,
   type TaskSchedulerOptions,
   type EnqueueTasksResult,
@@ -116,11 +119,26 @@ export {
   detectOverlaps,
   structuralOverlap,
   extractAssetHint,
+  originFactIds,
+  type AmbiguousOverlapPair,
+  type OverlapDetectionOptions,
+  type OverlapOptions,
   type SupervisorDecision,
   type SupervisorInput,
 } from "./supervisor/supervisor.ts";
 export {
+  LlmSupervisor,
+  buildSupervisorPrompt,
+  parseSupervisorOutput,
+  type LlmSupervisorInput,
+  type LlmSupervisorOptions,
+  type LlmSupervisorVerdict,
+} from "./supervisor/llm-supervisor.ts";
+export {
   SupervisorRuntime,
+  type DroppedCandidate,
+  type SupervisorInspectOptions,
+  type SupervisorInspectResult,
   type SupervisorRuntimeOptions,
 } from "./orchestrator/supervisor-runtime.ts";
 
@@ -170,6 +188,10 @@ export {
   ModelService,
   SUPPORTED_MODEL_APIS,
   MODEL_PROVIDERS_SETTING_KEY,
+  /**
+   * Legacy location of the provider API keys. They now live in the credential
+   * file; this key is only read by `ModelService.migrateDatabaseCredentials()`.
+   */
   MODEL_AUTH_SETTING_KEY,
   maskApiKey,
   type ModelServiceOptions,
@@ -182,3 +204,12 @@ export {
   type ModelCatalogResponse,
   type ModelTestResult,
 } from "./models/model-service.ts";
+
+export {
+  FileCredentialStore,
+  defaultCredentialPath,
+  migrateDatabaseCredentials,
+  type StoredCredential,
+  type CredentialInfo,
+  type CredentialStore,
+} from "./models/credential-store.ts";

@@ -119,12 +119,14 @@ export async function syncPlatformTasks(
 
     for (const factSpec of discovered.facts) {
       const linkedAssetId = factSpec.asset ? (assetIdByName.get(factSpec.asset) ?? null) : null;
-      const added = graph.addFact({
+      const added = graph.addAnchoredFact({
         taskId: task.id,
         content: factSpec.content,
         path: factSpec.path,
         ...(linkedAssetId ? { assetId: linkedAssetId } : {}),
         origin: factSpec.origin ?? "external",
+        edgeDescription: "同步平台题目信息",
+        edgeCreator: "sync",
       });
       if (added) factsAdded += 1;
     }
@@ -179,12 +181,14 @@ export function recordContainerAddresses(
           });
         })();
 
-    const added = graph.addFact({
+    const added = graph.addAnchoredFact({
       taskId: task.id,
       content: `靶场容器已就绪，入口地址 ${clean}`,
       path,
       assetId: asset.id,
       origin: "external",
+      edgeDescription: "靶场容器就绪",
+      edgeCreator: "sync",
     });
     if (added) factsAdded += 1;
   }

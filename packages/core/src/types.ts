@@ -22,7 +22,7 @@
  */
 export type TaskStatus = "pending" | "active" | "running" | "stopped" | "completed" | "finished";
 
-export type AgentKind = "planner" | "subagent" | "judge";
+export type AgentKind = "planner" | "subagent" | "judge" | "supervisor";
 export type AgentRunStatus = "running" | "completed" | "failed" | "timeout";
 
 export type AgentMessageBlock =
@@ -134,7 +134,7 @@ export interface AgentRunRecord {
   messages: AgentTranscriptMessage[];
 }
 
-export type TaskRunPhase = "initializing" | "planning" | "dispatching" | "checking";
+export type TaskRunPhase = "initializing" | "planning" | "supervising" | "dispatching" | "checking";
 
 export interface TaskRunInfo {
   taskId: string;
@@ -243,6 +243,7 @@ export interface ProjectSettings {
   agentModel?: string;
   plannerModel?: string;
   judgeModel?: string;
+  supervisorModel?: string;
   defaultCheckerKind?: CheckerKind;
   defaultCheckerName?: string;
   defaultCriteria?: string;
@@ -255,6 +256,7 @@ export interface RuntimeSettings {
   agentModel: string;
   plannerModel: string;
   judgeModel: string;
+  supervisorModel: string;
   provider: string;
   thinkingLevel: ThinkingLevel | "";
   maxConcurrentSubagents: number;
@@ -391,9 +393,11 @@ export interface Possibility {
   seq: number;
 }
 
-/** A Possibility plus its supporting Facts (the hyperedge). */
+/** A Possibility plus its supporting and produced Facts (the hyperedge). */
 export interface PossibilityWithSources extends Possibility {
   sources: string[];
+  /** All Fact ids produced when concluded (includes `toFactId` plus siblings). */
+  targets?: string[];
 }
 
 export interface Branch {
@@ -444,7 +448,12 @@ export interface TaskGraph {
 export type GraphEvent =
   | { type: "fact_added"; fact: Fact }
   | { type: "possibility_added"; possibility: Possibility & { sources?: string[] } }
-  | { type: "possibility_concluded"; possibility: Possibility & { sources?: string[] }; fact: Fact }
+  | {
+      type: "possibility_concluded";
+      possibility: Possibility & { sources?: string[]; targets?: string[] };
+      fact: Fact;
+      facts?: Fact[];
+    }
   | { type: "ref_moved"; ref: Ref; reason: string }
   | { type: "goal_added"; goal: Goal }
   | { type: "goal_satisfied"; goal: Goal; fact: Fact }

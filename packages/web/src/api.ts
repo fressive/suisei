@@ -71,6 +71,7 @@ export interface ProjectPlatformConfig {
 export interface ProjectSettings {
   agentModel?: string;
   plannerModel?: string;
+  supervisorModel?: string;
   judgeModel?: string;
   defaultCheckerKind?: CheckerKind;
   defaultCheckerName?: string;
@@ -89,7 +90,7 @@ export interface Project {
 
 export type TaskStatus = "pending" | "active" | "running" | "stopped" | "completed" | "finished";
 
-export type AgentKind = "planner" | "subagent" | "judge";
+export type AgentKind = "planner" | "subagent" | "judge" | "supervisor";
 export type AgentRunStatus = "running" | "completed" | "failed" | "timeout";
 
 export type AgentMessageBlock =
@@ -200,7 +201,7 @@ export interface AgentRunDetail {
   spawnedPossibilities: Possibility[];
 }
 
-export type TaskRunPhase = "initializing" | "planning" | "dispatching" | "checking";
+export type TaskRunPhase = "initializing" | "planning" | "supervising" | "dispatching" | "checking";
 
 export interface TaskRunInfo {
   taskId: string;
@@ -365,6 +366,7 @@ export interface Possibility {
   concludedAt: string | null;
   seq: number;
   sources?: string[];
+  targets?: string[];
 }
 
 export interface Branch {
@@ -406,6 +408,7 @@ export interface TaskGraph {
 export interface RuntimeSettings {
   agentModel: string;
   plannerModel: string;
+  supervisorModel: string;
   judgeModel: string;
   provider: string;
   thinkingLevel: ThinkingLevel | "";
@@ -594,7 +597,13 @@ export interface CheckOutcome {
 export type GraphEvent =
   | { type: "fact_added"; fact: Fact }
   | { type: "possibility_added"; possibility: Possibility }
-  | { type: "possibility_concluded"; possibility: Possibility; fact: Fact }
+  | {
+      type: "possibility_concluded";
+      possibility: Possibility;
+      fact: Fact;
+      targets?: string[];
+      facts?: Fact[];
+    }
   | { type: "ref_moved"; ref: Ref; reason: string }
   | { type: "goal_added"; goal: Goal }
   | { type: "goal_satisfied"; goal: Goal; fact: Fact }
@@ -888,7 +897,10 @@ export const api = {
     }),
 
   // Facts & Possibilities
-  addFact: (taskId: string, input: { content: string; path: string; assetId?: string | null }) =>
+  addFact: (
+    taskId: string,
+    input: { content: string; path: string; assetId?: string | null; from?: string[] },
+  ) =>
     request<Fact>(`/api/tasks/${taskId}/facts`, {
       method: "POST",
       body: JSON.stringify(input),
@@ -1029,5 +1041,18 @@ export const api = {
     onStatus?: (status: SseStatus) => void,
   ): () => void {
     return subscribeEventSource(`/api/projects/${projectId}/events`, onEvent, onStatus);
+  },
+
+  /** Subscribe to global events across all projects and tasks (optionally filtered by event type). */
+  subscribeGlobalEvents(
+    onEvent: (event: GraphEvent) => void,
+    onStatus?: (status: SseStatus) => void,
+    options?: { types?: readonly GraphEvent["type"][] },
+  ): () => void {
+    const query =
+      options?.types && options.types.length > 0
+        ? `?types=${encodeURIComponent(options.types.join(","))}`
+        : "";
+    return subscribeEventSource(`/api/events${query}`, onEvent, onStatus);
   },
 };

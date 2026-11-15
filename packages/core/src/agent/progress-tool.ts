@@ -1,6 +1,6 @@
 import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { ProgressLog } from "./progress-log.ts";
+import { ProgressLog, type ProgressEntry } from "./progress-log.ts";
 
 /**
  * The `record_progress` tool.
@@ -42,6 +42,8 @@ export interface ProgressToolOptions {
   dir: string;
   /** Agent identifier, recorded in the log for auditing. */
   agentKey?: string;
+  /** Called right after appending an entry (e.g. to refresh a heartbeat timestamp). */
+  onRecord?: (entry: ProgressEntry) => void;
 }
 
 /**
@@ -59,13 +61,15 @@ export function createProgressTool(
     promptSnippet: "record_progress(phase, goal, excluded?, evidence?, next?)",
     parameters: progressSchema,
     async execute(_toolCallId, params) {
-      log.append({
+      const entry: ProgressEntry = {
         phase: params.phase,
         goal: params.goal,
         ...(params.excluded ? { excluded: params.excluded } : {}),
         ...(params.evidence ? { evidence: params.evidence } : {}),
         ...(params.next ? { next: params.next } : {}),
-      });
+      };
+      log.append(entry);
+      options.onRecord?.(entry);
       return {
         content: [
           {

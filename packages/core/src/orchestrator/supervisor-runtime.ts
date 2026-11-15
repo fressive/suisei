@@ -1,42 +1,105 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { GraphService } from "../graph/graph-service.ts";
-import { Orchestrator } from "./orchestrator.ts";
-import { decide, type SupervisorDecision, type SupervisorInput } from "../supervisor/supervisor.ts";
-import type { PossibilityWithSources } from "../types.ts";
+import { newId, now } from "../ids.ts";
+import type { Repositories } from "../repositories/interfaces.ts";
+import { LlmSupervisor } from "../supervisor/llm-supervisor.ts";
+import {
+  decide,
+  originFactIds,
+  structuralOverlap,
+  type SupervisorDecision,
+  type SupervisorInput,
+} from "../supervisor/supervisor.ts";
+import type {
+  AgentRunRecord,
+  AgentTranscriptMessage,
+  Fact,
+  PossibilityWithSources,
+} from "../types.ts";
+import { Orchestrator, type TaskStopReason } from "./orchestrator.ts";
+import type { WorkspaceManager } from "./workspace.ts";
 
 /**
- * SupervisorRuntime — applies the supervisor's decisions to the graph.
+ * SupervisorRuntime — applies the supervisor's decisions to the graph and
+ * active Subagents, persists supervision traces to `agent_runs`, and escalates
+ * ambiguous cases to the Pi `supervisor-agent` on demand.
  *
  * The pure decision logic lives in `supervisor/supervisor.ts`; this class
- * is the part that acts on it. Keeping them apart means the decision can be
- * unit tested without a database, and the graph mutations stay in one place.
- *
- * The supervisor answers a different question from the planner: the planner
- * asks "which way should the graph go", the supervisor asks "should these
- * agents be running at the same time".
+ * handles orchestration side-effects, transcript visibility, and live aborts.
  */
 
 export interface SupervisorRuntimeOptions {
   graph: GraphService;
   orchestrator: Orchestrator;
+  repos?: Repositories;
+  workspaces?: WorkspaceManager;
+  llmSupervisor?: LlmSupervisor;
   /** How long an agent may go without a heartbeat before it is stalled. */
   stallThresholdMs?: number;
+  /**
+   * How long an agent may go without updating `lastSeenAt` before the
+   * watchdog invokes the Pi LLM supervisor to read `progress.log` (if configured).
+   */
+  progressReviewAfterMs?: number;
   /** Minimum overlap score before two lines are considered duplicates. */
   overlapThreshold?: number;
+  /** Lower overlap bound for gray-zone semantic review. */
+  grayZoneThreshold?: number;
+  onAgentUpdate?: (run: AgentRunRecord) => void;
   log?: (level: "info" | "warn" | "error", message: string) => void;
+}
+
+export interface SupervisorInspectOptions {
+  trigger?: "round" | "watchdog";
+  round?: number;
+  parentAgentId?: string | null;
+  preferredDispatch?: string[];
+  maxDispatch?: number;
+  enableLlm?: boolean;
+  nowMs?: number;
+}
+
+export interface DroppedCandidate {
+  id: string;
+  description: string;
+  reason: string;
+}
+
+export interface SupervisorInspectResult {
+  decision: SupervisorDecision;
+  candidates: PossibilityWithSources[];
+  droppedDuplicates: DroppedCandidate[];
+  escalatedToLlm: boolean;
+  agentId?: string;
 }
 
 export class SupervisorRuntime {
   private readonly graph: GraphService;
   private readonly orchestrator: Orchestrator;
+  private readonly repos: Repositories | undefined;
+  private readonly workspaces: WorkspaceManager | undefined;
+  private readonly llmSupervisor: LlmSupervisor | undefined;
   private readonly stallThresholdMs: number | undefined;
+  private readonly progressReviewAfterMs: number;
   private readonly overlapThreshold: number;
+  private readonly grayZoneThreshold: number;
+  private readonly onAgentUpdate: ((run: AgentRunRecord) => void) | undefined;
   private readonly log: (level: "info" | "warn" | "error", message: string) => void;
+  private readonly lastLlmSignatureByTask = new Map<string, string>();
+  private readonly suppressedDuplicatesByTask = new Map<string, Set<string>>();
 
   constructor(options: SupervisorRuntimeOptions) {
     this.graph = options.graph;
     this.orchestrator = options.orchestrator;
+    this.repos = options.repos;
+    this.workspaces = options.workspaces;
+    this.llmSupervisor = options.llmSupervisor;
     this.stallThresholdMs = options.stallThresholdMs;
+    this.progressReviewAfterMs = options.progressReviewAfterMs ?? 2 * 60 * 1000;
     this.overlapThreshold = options.overlapThreshold ?? 0.5;
+    this.grayZoneThreshold = options.grayZoneThreshold ?? 0.3;
+    this.onAgentUpdate = options.onAgentUpdate;
     this.log =
       options.log ??
       ((level, message) => {
@@ -46,34 +109,380 @@ export class SupervisorRuntime {
   }
 
   /**
-   * Inspect the running lines of a Task and act.
-   *
-   * Returns the decision so a caller (or a test) can see what was done.
+   * Synchronous rule-only inspection for callers that do not need LLM fallback
+   * or pre-dispatch deduplication.
    */
   supervise(taskId: string): SupervisorDecision {
-    const active = this.graph
-      .listPossibilities(taskId)
-      .filter((p) => p.owner && !p.toFactId && !p.toGoalId);
+    const allPossibilities = this.graph.listPossibilities(taskId);
+    const active = allPossibilities.filter((p) => p.owner && !p.toFactId && !p.toGoalId);
+    const open = allPossibilities.filter((p) => !p.owner && !p.toFactId && !p.toGoalId);
+    const facts = this.graph.listFacts(taskId);
+    const goals = this.graph.listGoals(taskId);
 
     const input: SupervisorInput = {
       taskId,
       active,
-      facts: this.graph.listFacts(taskId),
+      openPossibilities: open,
+      goals,
+      facts,
+      grayZoneThreshold: this.grayZoneThreshold,
       ...(this.stallThresholdMs !== undefined ? { stallThresholdMs: this.stallThresholdMs } : {}),
     };
 
     const decision = decide(input, this.overlapThreshold);
+    this.applyDecision(taskId, active, decision);
+    return decision;
+  }
+
+  /**
+   * Full supervision pass: runs structural rules, optionally deduplicates
+   * candidates before dispatch, escalates gray-zone/stall cases to the Pi
+   * `supervisor-agent` when configured, aborts/releases lines, and persists
+   * an `agent_runs` trace so Supervisor activity is visible in the UI & logs.
+   */
+  async inspect(
+    taskId: string,
+    options: SupervisorInspectOptions = {},
+  ): Promise<SupervisorInspectResult> {
+    const trigger = options.trigger ?? "round";
+    if (trigger === "round" && options.round === 1) {
+      this.lastLlmSignatureByTask.delete(taskId);
+      this.suppressedDuplicatesByTask.delete(taskId);
+    }
+    const nowMs = options.nowMs ?? Date.now();
+    const task = this.graph.getTask(taskId);
+    const allPossibilities = this.graph.listPossibilities(taskId);
+    const facts = this.graph.listFacts(taskId);
+    const goals = this.graph.listGoals(taskId);
+    const progressLog = this.readProgressLog(taskId);
+
+    const active = allPossibilities.filter((p) => p.owner && !p.toFactId && !p.toGoalId);
+    const open = allPossibilities.filter((p) => !p.owner && !p.toFactId && !p.toGoalId);
+
+    const ruleDecision = decide(
+      {
+        taskId,
+        active,
+        openPossibilities: open,
+        goals,
+        facts,
+        progressLog,
+        grayZoneThreshold: this.grayZoneThreshold,
+        nowMs,
+        ...(this.stallThresholdMs !== undefined ? { stallThresholdMs: this.stallThresholdMs } : {}),
+      },
+      this.overlapThreshold,
+    );
+
+    const liveAfterRule = active.filter(
+      (p) => !ruleDecision.terminate.includes(p.id) && !ruleDecision.stalled.includes(p.id),
+    );
+
+    const dispatchSelection =
+      options.maxDispatch !== undefined
+        ? this.selectDistinctForDispatch(
+            taskId,
+            allPossibilities,
+            options.preferredDispatch ?? [],
+            options.maxDispatch,
+            facts,
+            liveAfterRule,
+          )
+        : { selected: [] as PossibilityWithSources[], droppedDuplicates: [] as DroppedCandidate[] };
+
+    const needsProgressReview =
+      Boolean(progressLog.trim()) &&
+      liveAfterRule.some((p) => {
+        const seen = p.lastSeenAt ? Date.parse(p.lastSeenAt) : Date.parse(p.createdAt);
+        return !Number.isNaN(seen) && nowMs - seen > this.progressReviewAfterMs;
+      });
+
+    const llmSignature = [
+      options.round ?? 0,
+      active.map((p) => p.id).join(","),
+      ruleDecision.ambiguousPairs?.map((p) => `${p.aId}:${p.bId}`).join(",") ?? "",
+      ruleDecision.unaddressedGoals.join(","),
+      needsProgressReview ? "prog" : "",
+    ].join("|");
+
+    const wantsLlm =
+      options.enableLlm !== false &&
+      Boolean(this.llmSupervisor) &&
+      Boolean(task) &&
+      ((ruleDecision.ambiguousPairs?.length ?? 0) > 0 ||
+        needsProgressReview ||
+        (ruleDecision.unaddressedGoals.length > 0 && active.length > 0)) &&
+      this.lastLlmSignatureByTask.get(taskId) !== llmSignature;
+
+    const hasIntervention =
+      ruleDecision.terminate.length > 0 ||
+      ruleDecision.stalled.length > 0 ||
+      ruleDecision.replan ||
+      ruleDecision.unaddressedGoals.length > 0 ||
+      dispatchSelection.droppedDuplicates.length > 0;
+
+    const repos = this.repos;
+    const shouldPersist = Boolean(
+      repos?.tasks.get(taskId) && (trigger === "round" || hasIntervention || wantsLlm),
+    );
+    const agentId = shouldPersist ? newId("sup") : undefined;
+
+    const emitUpdate = (): void => {
+      if (!repos || !agentId) return;
+      const latest = repos.agentRuns.get(agentId);
+      if (latest) this.onAgentUpdate?.(latest);
+    };
+
+    const inspectionSummary = formatInspectionPromptSummary({
+      trigger,
+      round: options.round,
+      active,
+      open,
+      candidates: dispatchSelection.selected,
+      droppedDuplicates: dispatchSelection.droppedDuplicates,
+      ruleDecision,
+      wantsLlm,
+    });
+
+    const initialMessages: AgentTranscriptMessage[] = [
+      {
+        role: "user",
+        timestamp: nowMs,
+        blocks: [{ type: "text", text: inspectionSummary }],
+      },
+    ];
+
+    if (repos && agentId) {
+      repos.agentRuns.create({
+        id: agentId,
+        taskId,
+        kind: "supervisor",
+        parentAgentId: options.parentAgentId ?? null,
+        possibilityId: null,
+        possibilityDescription:
+          trigger === "round" ? `第 ${options.round ?? "?"} 轮监督巡检` : "后台 Watchdog 巡检",
+        possibilityPath: null,
+        derivedFromCreator: null,
+        round: options.round ?? null,
+        model: wantsLlm ? null : "rule-engine",
+        status: "running",
+        startedAt: now(),
+        finishedAt: null,
+        error: null,
+        factIds: [],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [],
+        messages: initialMessages,
+      });
+      emitUpdate();
+    }
+
+    let finalDecision: SupervisorDecision = ruleDecision;
+    let escalatedToLlm = false;
+    let llmMessages: AgentTranscriptMessage[] = [];
+    let resolvedModel: string | null = "rule-engine";
+
+    if (wantsLlm && this.llmSupervisor && task) {
+      this.lastLlmSignatureByTask.set(taskId, llmSignature);
+      try {
+        const verdict = await this.llmSupervisor.review({
+          taskId,
+          taskTitle: task.title,
+          goals,
+          active,
+          openPossibilities: open,
+          facts,
+          ruleDecision,
+          progressLog,
+          ...(options.round !== undefined ? { round: options.round } : {}),
+          ...(agentId ? { agentId } : {}),
+          ...(options.parentAgentId !== undefined ? { parentAgentId: options.parentAgentId } : {}),
+        });
+        escalatedToLlm = true;
+        llmMessages = verdict.messages;
+        if (verdict.model) {
+          resolvedModel = verdict.model;
+        }
+        finalDecision = mergeDecisions(ruleDecision, verdict, active.length);
+      } catch (error) {
+        this.log(
+          "warn",
+          `Supervisor LLM 语义复核未运行，沿用规则结论: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
+
+    // Apply terminations & stalls (both graph release and live Subagent abort).
+    this.applyDecision(taskId, active, finalDecision);
+
+    if (
+      trigger === "round" ||
+      escalatedToLlm ||
+      hasIntervention ||
+      finalDecision !== ruleDecision
+    ) {
+      const prefix =
+        trigger === "round"
+          ? `Supervisor 第 ${options.round ?? "?"} 轮巡检`
+          : "Supervisor Watchdog";
+      const dispatchNote =
+        options.maxDispatch !== undefined
+          ? `，待派发 ${dispatchSelection.selected.length} 条${
+              dispatchSelection.droppedDuplicates.length > 0
+                ? `（去重跳过 ${dispatchSelection.droppedDuplicates.length} 条）`
+                : ""
+            }`
+          : "";
+      this.log(
+        finalDecision.terminate.length > 0 || finalDecision.stalled.length > 0 ? "warn" : "info",
+        `${prefix}: 活跃 ${active.length} 条${dispatchNote} — ${finalDecision.reasoning}`,
+      );
+    }
+
+    if (repos && agentId) {
+      const outcomeSummary = formatDecisionSummary(
+        finalDecision,
+        dispatchSelection.selected,
+        dispatchSelection.droppedDuplicates,
+        escalatedToLlm,
+      );
+      const finalMessages: AgentTranscriptMessage[] =
+        llmMessages.length > 0
+          ? [
+              ...initialMessages,
+              ...llmMessages,
+              {
+                role: "assistant",
+                timestamp: Date.now(),
+                blocks: [{ type: "text", text: outcomeSummary }],
+              },
+            ]
+          : [
+              ...initialMessages,
+              {
+                role: "assistant",
+                timestamp: Date.now(),
+                blocks: [{ type: "text", text: outcomeSummary }],
+              },
+            ];
+
+      repos.agentRuns.update(agentId, {
+        model: resolvedModel,
+        status: "completed",
+        finishedAt: now(),
+        error: null,
+        claimedGoalIds: finalDecision.unaddressedGoals,
+        messages: finalMessages,
+      });
+      emitUpdate();
+    }
+
+    return {
+      decision: finalDecision,
+      candidates: dispatchSelection.selected,
+      droppedDuplicates: dispatchSelection.droppedDuplicates,
+      escalatedToLlm,
+      ...(agentId ? { agentId } : {}),
+    };
+  }
+
+  /**
+   * Possibilities that should be dispatched next, after filtering out
+   * candidates that structurally duplicate active lines or higher-priority picks.
+   */
+  selectForDispatch(
+    possibilities: PossibilityWithSources[],
+    preferred: string[],
+    limit: number,
+    facts?: Fact[],
+  ): PossibilityWithSources[] {
+    const active = possibilities.filter((p) => p.owner && !p.toFactId && !p.toGoalId);
+    const taskId = possibilities[0]?.taskId ?? "";
+    return this.selectDistinctForDispatch(taskId, possibilities, preferred, limit, facts, active)
+      .selected;
+  }
+
+  private selectDistinctForDispatch(
+    taskId: string,
+    possibilities: PossibilityWithSources[],
+    preferred: string[],
+    limit: number,
+    facts: Fact[] | undefined,
+    activeLines: PossibilityWithSources[],
+  ): { selected: PossibilityWithSources[]; droppedDuplicates: DroppedCandidate[] } {
+    const open = possibilities.filter((p) => !p.toFactId && !p.toGoalId && !p.owner);
+    const suppressed = this.suppressedDuplicatesByTask.get(taskId);
+    const ignoredSourceIds = originFactIds(facts);
+    const selected: PossibilityWithSources[] = [];
+    const droppedDuplicates: DroppedCandidate[] = [];
+    const used = new Set<string>();
+
+    const trySelect = (candidate: PossibilityWithSources): void => {
+      if (used.has(candidate.id) || selected.length >= limit) return;
+      used.add(candidate.id);
+
+      if (suppressed?.has(candidate.id)) {
+        droppedDuplicates.push({
+          id: candidate.id,
+          description: candidate.description,
+          reason: "已被 Supervisor 判定为重复方向并终止，跳过再次派发",
+        });
+        return;
+      }
+
+      const conflict = [...activeLines, ...selected].find((existing) => {
+        const { score } = structuralOverlap(candidate, existing, { ignoredSourceIds });
+        return score >= this.overlapThreshold;
+      });
+      if (conflict) {
+        const { score, signals } = structuralOverlap(candidate, conflict, { ignoredSourceIds });
+        droppedDuplicates.push({
+          id: candidate.id,
+          description: candidate.description,
+          reason: `与 ${conflict.id.slice(0, 8)} 重复 (score=${score.toFixed(2)}: ${signals.join(", ")})`,
+        });
+        return;
+      }
+      selected.push(candidate);
+    };
+
+    for (const id of preferred) {
+      const match = open.find((p) => p.id === id || p.id.startsWith(id) || id.startsWith(p.id));
+      if (match) {
+        trySelect(match);
+        if (selected.length >= limit) break;
+      }
+    }
+    for (const possibility of open) {
+      if (selected.length >= limit) break;
+      trySelect(possibility);
+    }
+    return { selected, droppedDuplicates };
+  }
+
+  private applyDecision(
+    taskId: string,
+    active: PossibilityWithSources[],
+    decision: SupervisorDecision,
+  ): void {
+    const activeById = new Map(active.map((p) => [p.id, p]));
 
     if (decision.terminate.length > 0) {
+      let suppressed = this.suppressedDuplicatesByTask.get(taskId);
+      if (!suppressed) {
+        suppressed = new Set();
+        this.suppressedDuplicatesByTask.set(taskId, suppressed);
+      }
+      for (const id of decision.terminate) {
+        suppressed.add(id);
+      }
       this.log(
         "warn",
         `终止 ${decision.terminate.length} 条重复的探索线: ${decision.terminate.join(", ")}`,
       );
-      for (const id of decision.terminate) {
-        // Release the claim so the line can be re-explored, and so it
-        // does not block the planner forever.
-        this.graph.releasePossibility(id);
-      }
+      this.stopAndRelease(taskId, activeById, decision.terminate, "supervisor_terminated");
     }
 
     if (decision.stalled.length > 0) {
@@ -81,45 +490,140 @@ export class SupervisorRuntime {
         "warn",
         `回收 ${decision.stalled.length} 条停滞的探索线: ${decision.stalled.join(", ")}`,
       );
-      for (const id of decision.stalled) {
-        this.graph.releasePossibility(id);
-      }
+      this.stopAndRelease(taskId, activeById, decision.stalled, "supervisor_stalled");
     }
 
     if (decision.replan) {
-      this.log("info", "所有探索线已走死，需要重新规划");
+      this.log("info", "Supervisor 建议重新规划探索方向");
     }
-
-    return decision;
   }
 
-  /**
-   * Possibilities that should be dispatched next, after the supervisor has
-   * pruned duplicates and stalled lines.
-   */
-  selectForDispatch(
-    possibilities: PossibilityWithSources[],
-    preferred: string[],
-    limit: number,
-  ): PossibilityWithSources[] {
-    const open = possibilities.filter((p) => !p.toFactId && !p.toGoalId && !p.owner);
-    const selected: PossibilityWithSources[] = [];
-    const used = new Set<string>();
-
-    for (const id of preferred) {
-      const match = open.find((p) => p.id === id || p.id.startsWith(id) || id.startsWith(p.id));
-      if (match && !used.has(match.id)) {
-        selected.push(match);
-        used.add(match.id);
-        if (selected.length >= limit) return selected;
+  private stopAndRelease(
+    taskId: string,
+    activeById: Map<string, PossibilityWithSources>,
+    possibilityIds: string[],
+    reason: TaskStopReason,
+  ): void {
+    for (const id of possibilityIds) {
+      const possibility = activeById.get(id);
+      if (possibility?.owner) {
+        this.orchestrator.stopSubagent(taskId, possibility.owner, reason);
       }
+      // Release the claim so the line can be re-explored and does not stay
+      // orphaned if the agent wasn't tracked in-memory (e.g. after recovery).
+      this.graph.releasePossibility(id);
     }
-    for (const possibility of open) {
-      if (selected.length >= limit) break;
-      if (used.has(possibility.id)) continue;
-      selected.push(possibility);
-      used.add(possibility.id);
-    }
-    return selected;
   }
+
+  private readProgressLog(taskId: string): string {
+    if (!this.workspaces) return "";
+    const filePath = join(this.workspaces.taskRoot(taskId), "progress.log");
+    if (!existsSync(filePath)) return "";
+    try {
+      return readFileSync(filePath, "utf8");
+    } catch {
+      return "";
+    }
+  }
+}
+
+function mergeDecisions(
+  rule: SupervisorDecision,
+  llm: {
+    terminate: string[];
+    stalled: string[];
+    replan: boolean;
+    unaddressedGoals: string[];
+    reasoning: string;
+  },
+  activeCount: number,
+): SupervisorDecision {
+  const terminate = Array.from(new Set([...rule.terminate, ...llm.terminate]));
+  if (activeCount > 0 && terminate.length >= activeCount && rule.terminate.length < activeCount) {
+    terminate.splice(activeCount - 1);
+  }
+  const stalled = Array.from(new Set([...rule.stalled, ...llm.stalled])).filter(
+    (id) => !terminate.includes(id),
+  );
+  const unaddressedGoals = Array.from(new Set([...rule.unaddressedGoals, ...llm.unaddressedGoals]));
+  const replan = rule.replan || llm.replan;
+  const reasoning = llm.reasoning
+    ? `${rule.reasoning}；语义复核: ${llm.reasoning}`
+    : rule.reasoning;
+
+  return {
+    ...rule,
+    terminate,
+    stalled,
+    unaddressedGoals,
+    replan,
+    reasoning,
+  };
+}
+
+function formatInspectionPromptSummary(input: {
+  trigger: "round" | "watchdog";
+  round: number | undefined;
+  active: PossibilityWithSources[];
+  open: PossibilityWithSources[];
+  candidates: PossibilityWithSources[];
+  droppedDuplicates: DroppedCandidate[];
+  ruleDecision: SupervisorDecision;
+  wantsLlm: boolean;
+}): string {
+  const lines = [
+    `[Supervisor ${input.trigger === "round" ? `第 ${input.round ?? "?"} 轮派发前巡检` : "后台 Watchdog 巡检"}]`,
+    `- 活跃中探索线: ${input.active.length}`,
+    `- 未认领探索线: ${input.open.length}`,
+    ...(input.active.length > 0
+      ? [
+          "活跃线详情:",
+          ...input.active.map(
+            (p) =>
+              `  • ${p.id.slice(0, 8)} [${p.path || "-"}] ${p.description} (owner=${p.owner}, lastSeen=${p.lastSeenAt ?? p.createdAt})`,
+          ),
+        ]
+      : []),
+    ...(input.candidates.length > 0
+      ? [
+          `筛选后拟派发 (${input.candidates.length}):`,
+          ...input.candidates.map(
+            (p) => `  • ${p.id.slice(0, 8)} [${p.path || "-"}] ${p.description}`,
+          ),
+        ]
+      : []),
+    ...(input.droppedDuplicates.length > 0
+      ? [
+          `派发前去重跳过 (${input.droppedDuplicates.length}):`,
+          ...input.droppedDuplicates.map(
+            (d) => `  • ${d.id.slice(0, 8)} ${d.description} — ${d.reason}`,
+          ),
+        ]
+      : []),
+    `- 结构规则初判: ${input.ruleDecision.reasoning}`,
+    `- 触发 Pi 语义复核: ${input.wantsLlm ? "是" : "否（仅确定性结构规则）"}`,
+  ];
+  return lines.join("\n");
+}
+
+function formatDecisionSummary(
+  decision: SupervisorDecision,
+  candidates: PossibilityWithSources[],
+  droppedDuplicates: DroppedCandidate[],
+  escalatedToLlm: boolean,
+): string {
+  return JSON.stringify(
+    {
+      mode: escalatedToLlm ? "rule+llm" : "rule-engine",
+      terminate: decision.terminate,
+      stalled: decision.stalled,
+      unaddressedGoals: decision.unaddressedGoals,
+      replan: decision.replan,
+      dispatchedCount: candidates.length,
+      droppedDuplicateCount: droppedDuplicates.length,
+      reasoning: decision.reasoning,
+    },
+    null,
+    2,
+  );
 }

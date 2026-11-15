@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { TaskGraph } from "../api.ts";
-import { applyEvent } from "../state.ts";
+import type { Task, TaskGraph } from "../api.ts";
+import { applyEvent, applyTaskEventToList, mergeProjectTasks, sortSidebarTasks } from "../state.ts";
 
 function emptyGraph(): TaskGraph {
   return {
@@ -196,5 +196,152 @@ describe("applyEvent", () => {
     });
     expect(graph?.refs).toHaveLength(1);
     expect(graph?.refs[0]?.branchId).toBe("b2");
+  });
+});
+
+function makeTask(id: string, projectId: string, status: Task["status"], title = id): Task {
+  return {
+    id,
+    projectId,
+    title,
+    status,
+    createdAt: "2026-01-01T00:00:00Z",
+    externalId: null,
+  };
+}
+
+describe("applyTaskEventToList", () => {
+  it("updates any task status in the list and preserves identity when unchanged", () => {
+    const initial = [
+      makeTask("t1", "p1", "active"),
+      makeTask("t2", "p1", "pending"),
+      makeTask("t3", "p2", "running"),
+    ];
+
+    const res1 = applyTaskEventToList(initial, {
+      type: "task_status",
+      taskId: "t2",
+      status: "running",
+    });
+    expect(res1.unknownTaskId).toBeNull();
+    expect(res1.tasks.map((t) => t.status)).toEqual(["active", "running", "running"]);
+
+    // Duplicate status event preserves the exact array reference.
+    const resDup = applyTaskEventToList(res1.tasks, {
+      type: "task_status",
+      taskId: "t2",
+      status: "running",
+    });
+    expect(resDup.tasks).toBe(res1.tasks);
+    expect(resDup.unknownTaskId).toBeNull();
+
+    const resFinished = applyTaskEventToList(res1.tasks, {
+      type: "task_status",
+      taskId: "t3",
+      status: "finished",
+    });
+    expect(resFinished.tasks[2]?.status).toBe("finished");
+  });
+
+  it("handles task_run start/finish events and signals refresh for missing tasks", () => {
+    const initial = [makeTask("t1", "p1", "active")];
+
+    const started = applyTaskEventToList(initial, {
+      type: "task_run",
+      taskId: "t1",
+      running: true,
+    });
+    expect(started.tasks[0]?.status).toBe("running");
+    expect(started.unknownTaskId).toBeNull();
+
+    // If task_run: false arrives without a prior terminal task_status, ask caller to refresh.
+    const missedStatus = applyTaskEventToList(started.tasks, {
+      type: "task_run",
+      taskId: "t1",
+      running: false,
+    });
+    expect(missedStatus.unknownTaskId).toBe("t1");
+
+    // Normal flow where task_status already updated to finished returns no refresh needed.
+    const terminal = applyTaskEventToList(started.tasks, {
+      type: "task_status",
+      taskId: "t1",
+      status: "finished",
+    });
+    const cleanEnd = applyTaskEventToList(terminal.tasks, {
+      type: "task_run",
+      taskId: "t1",
+      running: false,
+    });
+    expect(cleanEnd.unknownTaskId).toBeNull();
+    expect(cleanEnd.tasks).toBe(terminal.tasks);
+
+    // Unknown task triggers background task list refresh.
+    const unknown = applyTaskEventToList(initial, {
+      type: "task_status",
+      taskId: "t_new",
+      status: "running",
+    });
+    expect(unknown.unknownTaskId).toBe("t_new");
+  });
+});
+
+describe("mergeProjectTasks", () => {
+  it("reconciles project tasks while keeping other projects untouched", () => {
+    const initial = [
+      makeTask("p1-a", "p1", "running", "A"),
+      makeTask("p2-a", "p2", "pending", "Other"),
+      makeTask("p1-b", "p1", "active", "B"),
+    ];
+
+    // Identical snapshot preserves reference.
+    expect(
+      mergeProjectTasks(initial, "p1", [
+        makeTask("p1-a", "p1", "running", "A"),
+        makeTask("p1-b", "p1", "active", "B"),
+      ]),
+    ).toBe(initial);
+
+    // Status update + deletion + addition scoped strictly to p1.
+    const merged = mergeProjectTasks(initial, "p1", [
+      makeTask("p1-a", "p1", "finished", "A"),
+      makeTask("p1-c", "p1", "active", "C"),
+    ]);
+    expect(merged.map((t) => `${t.id}:${t.status}`)).toEqual([
+      "p1-c:active",
+      "p1-a:finished",
+      "p2-a:pending",
+    ]);
+  });
+});
+
+describe("sortSidebarTasks", () => {
+  it("orders tasks by running -> pending -> active -> stopped -> finished and preserves ties", () => {
+    const input = [
+      makeTask("t-fin-1", "p1", "finished"),
+      makeTask("t-pend-1", "p1", "pending"),
+      makeTask("t-comp-1", "p1", "completed"),
+      makeTask("t-run-1", "p1", "running"),
+      makeTask("t-act-1", "p1", "active"),
+      makeTask("t-pend-2", "p1", "pending"),
+      makeTask("t-stop-1", "p1", "stopped"),
+      makeTask("t-run-2", "p1", "running"),
+      makeTask("t-fin-2", "p1", "finished"),
+    ];
+
+    const sorted = sortSidebarTasks(input);
+    expect(sorted.map((t) => t.id)).toEqual([
+      "t-run-1",
+      "t-run-2",
+      "t-pend-1",
+      "t-pend-2",
+      "t-act-1",
+      "t-stop-1",
+      "t-fin-1",
+      "t-comp-1",
+      "t-fin-2",
+    ]);
+    // Input array must not be mutated.
+    expect(input[0]?.id).toBe("t-fin-1");
   });
 });

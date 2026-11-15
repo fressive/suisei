@@ -91,4 +91,27 @@ describe("concurrency limiter", () => {
     expect(stats.perTask["t1"]).toBe(1);
     expect(stats.perProvider["p1"]).toBe(1);
   });
+
+  it("aborts a queued acquire waiter cleanly without claiming a slot later", async () => {
+    const limiter = new ConcurrencyLimiter({
+      maxConcurrentSubagents: 1,
+      maxConcurrentPerTask: 1,
+      maxConcurrentPerProvider: 1,
+    });
+    limiter.tryAcquire("t1", "p1");
+
+    const controller = new AbortController();
+    const wait = limiter.acquire("t1", "p1", controller.signal);
+    controller.abort("goal_satisfied");
+
+    await expect(wait).rejects.toThrow();
+
+    limiter.release("t1", "p1");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(limiter.stats().global).toBe(0);
+
+    // Pre-aborted signal also rejects before taking any free slot.
+    await expect(limiter.acquire("t1", "p1", controller.signal)).rejects.toThrow();
+    expect(limiter.stats().global).toBe(0);
+  });
 });

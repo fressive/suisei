@@ -1,0 +1,295 @@
+import { Type } from "typebox";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { GraphService } from "../graph/graph-service.ts";
+import type {
+  PlatformConfigInput,
+  PlatformContainerPlugin,
+  PlatformProvider,
+} from "../plugins/types.ts";
+
+/**
+ * The `container` tool.
+ *
+ * A platform's target address often only exists once its container is
+ * running: the API reports `container_addr` only while `container_status` is
+ * `available`. So an agent that has not started the container has nothing to
+ * attack.
+ *
+ * Telling the agent to run a shell command for this does not work — the CLI
+ * is not on the agent's PATH, so the command fails, and the agent goes
+ * looking for the binary. That happened in the live data: an agent hunting
+ * for the `suisei` command read the framework's own source, including its
+ * configuration, and then queried the framework's database.
+ *
+ * **Everything the platform can do is a tool, never a shell command.** The
+ * agent asks; the plugin answers. No PATH lookups, no reverse engineering a
+ * CLI, no reading the framework's own files.
+ *
+ * The tool writes the addresses into the Task's Fact graph as Assets and
+ * Facts, so the next turn's context contains them.
+ */
+
+const containerSchema = Type.Object({
+  action: Type.Union([Type.Literal("start"), Type.Literal("close"), Type.Literal("hint")], {
+    description:
+      "start = 启动靶场容器拿入口地址；close = 关闭容器释放资源；hint = 获取提示（会扣分）",
+  }),
+  detail: Type.Optional(
+    Type.String({
+      description: "补充说明，会记录进 Fact（可选）",
+    }),
+  ),
+});
+
+export interface ContainerToolOptions {
+  /** The graph, used to record the addresses. */
+  graph: GraphService;
+  /** The registered platform providers, keyed by kind. */
+  providers: Map<string, PlatformProvider>;
+  /** The Task this tool belongs to. */
+  taskId: string;
+  /**
+   * The platform configuration for the Task's project, if any.
+   *
+   * Returns the provider kind alongside the config — the kind selects the
+   * provider, the config is what the provider is built with.
+   */
+  resolveConfig: (taskId: string) => { kind: string; config: PlatformConfigInput } | undefined;
+  /** The Task's platform identifier (e.g. a CTF's `unique_code`). */
+  resolveExternalId: (taskId: string) => string | undefined;
+  /** Record an address as an Asset + Fact on the Task. */
+  recordAddresses?: (taskId: string, addresses: string[]) => void;
+}
+
+/**
+ * Create the container tool for one Task.
+ */
+export function createContainerTool(
+  options: ContainerToolOptions,
+): ToolDefinition<typeof containerSchema> {
+  const { providers, taskId } = options;
+
+  const fail = (text: string, reason: string) => ({
+    content: [{ type: "text" as const, text }],
+    details: { ok: false, reason },
+    isError: true,
+  });
+
+  /** Resolve the platform plugin for this Task, or explain why not. */
+  const resolvePlugin = ():
+    | { plugin: PlatformContainerPlugin; provider: PlatformProvider }
+    | { error: string; reason: string } => {
+    const resolved = options.resolveConfig(taskId);
+    if (!resolved) {
+      return {
+        error: "当前任务没有绑定平台，无法操作容器。",
+        reason: "no platform configured",
+      };
+    }
+    const provider = providers.get(resolved.kind);
+    if (!provider) {
+      return {
+        error: `未注册的平台类型 "${resolved.kind}"。`,
+        reason: "unknown provider",
+      };
+    }
+    const externalId = options.resolveExternalId(taskId);
+    if (!externalId) {
+      return {
+        error: "当前任务没有平台题目标识，无法操作容器。",
+        reason: "task has no external id",
+      };
+    }
+    return { plugin: provider.createPlugin(resolved.config), provider };
+  };
+
+  return {
+    name: "container",
+    label: "Container",
+    description:
+      "操作靶场容器：start 启动并返回入口地址，close 关闭释放资源，hint 获取提示（扣分）。" +
+      "入口地址只有容器启动后才有 —— 拿到地址才能攻击目标。" +
+      "不要用 shell 去跑平台 CLI，直接用这个工具。",
+    promptSnippet: "container(action, detail?)",
+    parameters: containerSchema,
+    async execute(_toolCallId, params) {
+      const resolved = resolvePlugin();
+      if ("error" in resolved) {
+        return fail(resolved.error, resolved.reason);
+      }
+      const { plugin, provider } = resolved;
+      const externalId = options.resolveExternalId(taskId)!;
+
+      try {
+        if (params.action === "start") {
+          if (!plugin.startContainer) {
+            return fail(`平台 "${provider.label}" 不支持启动容器。`, "containers unsupported");
+          }
+          const result = await plugin.startContainer(externalId);
+          if (result.addresses.length > 0) {
+            options.recordAddresses?.(taskId, result.addresses);
+          }
+          return {
+            content: [
+              {
+                type: "text",
+                text:
+                  result.addresses.length > 0
+                    ? `容器已启动，入口地址: ${result.addresses.join(", ")}` +
+                      (params.detail ? `\n${params.detail}` : "")
+                    : "容器已启动，但平台还没有返回入口地址（可能仍在拉起，稍后重试）",
+              },
+            ],
+            details: { ok: true, ...result },
+          };
+        }
+
+        if (params.action === "close") {
+          if (!plugin.closeContainer) {
+            return fail(`平台 "${provider.label}" 不支持关闭容器。`, "containers unsupported");
+          }
+          const result = await plugin.closeContainer(externalId);
+          return {
+            content: [
+              {
+                type: "text",
+                text: result.closed ? "容器已关闭，资源已释放。" : "平台未确认关闭。",
+              },
+            ],
+            details: { ok: true, ...result },
+          };
+        }
+
+        // hint
+        if (!plugin.getHint) {
+          return fail(`平台 "${provider.label}" 不提供提示。`, "hints unsupported");
+        }
+        const result = await plugin.getHint(externalId);
+        return {
+          content: [
+            {
+              type: "text",
+              text: result
+                ? `提示: ${result}\n\n注意：查看提示后提交会按比例扣分。`
+                : "该题目没有提示。",
+            },
+          ],
+          details: { ok: true, hint: result },
+        };
+      } catch (error) {
+        return fail(
+          `操作失败: ${error instanceof Error ? error.message : String(error)}`,
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    },
+  };
+}
+
+/**
+ * The `submit_flag` tool.
+ *
+ * A CTF platform judges the flag itself, so the agent should hand it over
+ * and let the platform answer — not ask a shell command to do it.
+ */
+const submitFlagSchema = Type.Object({
+  flag: Type.String({ description: "要提交的 flag，例如 flag{abc}" }),
+  goal_id: Type.Optional(Type.String({ description: "对应的 Goal id（可选）" })),
+});
+
+export interface SubmitFlagToolOptions {
+  graph: GraphService;
+  providers: Map<string, PlatformProvider>;
+  taskId: string;
+  resolveConfig: (taskId: string) => { kind: string; config: PlatformConfigInput } | undefined;
+  resolveExternalId: (taskId: string) => string | undefined;
+}
+
+export function createSubmitFlagTool(
+  options: SubmitFlagToolOptions,
+): ToolDefinition<typeof submitFlagSchema> {
+  const { graph, providers, taskId } = options;
+
+  return {
+    name: "submit_flag",
+    label: "Submit Flag",
+    description:
+      "把 flag 提交给平台判定，平台会返回对/错。不要用 shell 跑平台 CLI，直接用这个工具。",
+    promptSnippet: "submit_flag(flag, goal_id?)",
+    parameters: submitFlagSchema,
+    async execute(_toolCallId, params) {
+      const resolved = options.resolveConfig(taskId);
+      if (!resolved) {
+        return {
+          content: [{ type: "text", text: "当前任务没有绑定平台，无法提交。" }],
+          details: { ok: false, reason: "no platform configured" },
+          isError: true,
+        };
+      }
+      const provider = providers.get(resolved.kind);
+      if (!provider) {
+        return {
+          content: [{ type: "text", text: `未注册的平台类型 "${resolved.kind}"。` }],
+          details: { ok: false, reason: "unknown provider" },
+          isError: true,
+        };
+      }
+      const externalId = options.resolveExternalId(taskId);
+      if (!externalId) {
+        return {
+          content: [{ type: "text", text: "当前任务没有平台题目标识，无法提交。" }],
+          details: { ok: false, reason: "task has no external id" },
+          isError: true,
+        };
+      }
+
+      const plugin = provider.createPlugin(resolved.config);
+      const task = graph.getTask(taskId);
+      if (!task) {
+        return {
+          content: [{ type: "text", text: "找不到当前任务。" }],
+          details: { ok: false, reason: "task not found" },
+          isError: true,
+        };
+      }
+      try {
+        const result = await plugin.submit(task, params.flag);
+        // The verdict is a Fact: it rules the direction in or out.
+        graph.addFact({
+          taskId,
+          content: result.correct
+            ? `平台接受提交的 flag: ${params.flag}（${result.message ?? ""}）`.trim()
+            : `平台拒绝提交的 flag: ${params.flag}（${result.message ?? ""}）`.trim(),
+          path: `validation/${options.resolveExternalId(taskId) ?? "flag"}`,
+          origin: "system",
+          discoveredBy: "platform",
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: result.correct
+                ? `平台接受了这个 flag。${result.message ?? ""}`
+                : `平台拒绝了这个 flag。${result.message ?? ""}`,
+            },
+          ],
+          details: { ok: true, ...result },
+        };
+      } catch (error) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `提交失败: ${error instanceof Error ? error.message : String(error)}`,
+            },
+          ],
+          details: {
+            ok: false,
+            reason: error instanceof Error ? error.message : String(error),
+          },
+          isError: true,
+        };
+      }
+    },
+  };
+}

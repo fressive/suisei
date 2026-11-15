@@ -21,6 +21,8 @@ export interface Config {
   agentModel?: string;
   /** Model used by the planner. */
   plannerModel?: string;
+  /** Model used by the supervisor LLM fallback. */
+  supervisorModel?: string;
   /** Model used by LLM judges. Should differ from the exploring model. */
   judgeModel?: string;
   /** Provider name for the provider-level concurrency limit. */
@@ -54,6 +56,7 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     webRoot: process.env["SUISEI_WEB_ROOT"],
     agentModel: process.env["SUISEI_AGENT_MODEL"],
     plannerModel: process.env["SUISEI_PLANNER_MODEL"],
+    supervisorModel: process.env["SUISEI_SUPERVISOR_MODEL"],
     judgeModel: process.env["SUISEI_JUDGE_MODEL"],
     provider: process.env["SUISEI_PROVIDER"],
     port: Number(process.env["SUISEI_PORT"] ?? DEFAULT_CONFIG.port),

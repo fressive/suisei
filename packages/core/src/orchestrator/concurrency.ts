@@ -70,14 +70,38 @@ export class ConcurrencyLimiter {
     return true;
   }
 
-  /** Wait until a slot is free, then take it. */
-  async acquire(taskId: string, provider: string): Promise<void> {
+  /** Wait until a slot is free, then take it (cancelling cleanly if `signal` aborts). */
+  async acquire(taskId: string, provider: string, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) {
+      throw toAbortError(signal);
+    }
     while (!this.canAcquire(taskId, provider)) {
-      await new Promise<void>((resolve) => {
-        this.waiters.push(resolve);
-      });
+      await this.waitForSlot(signal);
+    }
+    if (signal?.aborted) {
+      throw toAbortError(signal);
     }
     this.increment(taskId, provider);
+  }
+
+  private waitForSlot(signal?: AbortSignal): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(toAbortError(signal));
+        return;
+      }
+      const onWake = (): void => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      const onAbort = (): void => {
+        const idx = this.waiters.indexOf(onWake);
+        if (idx >= 0) this.waiters.splice(idx, 1);
+        reject(toAbortError(signal));
+      };
+      this.waiters.push(onWake);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
   }
 
   release(taskId: string, provider: string): void {
@@ -120,4 +144,16 @@ export class ConcurrencyLimiter {
       perProvider: Object.fromEntries(this.perProvider),
     };
   }
+}
+
+/** Normalize an aborted `AbortSignal` into an `AbortError`. */
+function toAbortError(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof Error) return signal.reason;
+  const err = new Error(
+    typeof signal?.reason === "string" && signal.reason.length > 0
+      ? signal.reason
+      : "Concurrency acquire aborted",
+  );
+  err.name = "AbortError";
+  return err;
 }

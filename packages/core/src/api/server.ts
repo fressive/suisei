@@ -83,6 +83,7 @@ export interface ApiRuntimeHooks {
   clearSchedulerQueue?: (projectId?: string) => RemoveTasksResult;
   notifySchedulerConfigChanged?: () => void;
   closeTaskContainer?: (taskId: string, options?: { force?: boolean }) => Promise<boolean>;
+  notifyContainerReleased?: (taskId?: string, released?: boolean) => void;
 }
 
 export interface ApiOptions {
@@ -231,8 +232,18 @@ export class ApiServer {
   async listen(options: { port?: number; host?: string } = {}): Promise<{ port: number }> {
     const port = options.port ?? this.options.port ?? 4317;
     const host = options.host ?? this.options.host ?? "127.0.0.1";
-    await new Promise<void>((resolve) => {
-      this.server.listen(port, host, () => resolve());
+    await new Promise<void>((resolve, reject) => {
+      const onError = (error: Error) => {
+        this.server.off("listening", onListening);
+        reject(error);
+      };
+      const onListening = () => {
+        this.server.off("error", onError);
+        resolve();
+      };
+      this.server.once("error", onError);
+      this.server.once("listening", onListening);
+      this.server.listen(port, host);
     });
     const address = this.server.address();
     const actual = typeof address === "object" && address ? address.port : port;
@@ -270,6 +281,30 @@ export class ApiServer {
   }
 
   private registerRoutes(): void {
+    // -----------------------------------------------------------------------
+    // Global Events
+    // -----------------------------------------------------------------------
+
+    this.route("GET", "/api/events", (ctx) => {
+      const projectId = ctx.query.get("projectId")?.trim() || undefined;
+      const taskId = ctx.query.get("taskId")?.trim() || undefined;
+      const typesRaw = ctx.query.get("types")?.trim();
+      const types = typesRaw
+        ? new Set(
+            typesRaw
+              .split(",")
+              .map((item) => item.trim())
+              .filter(Boolean),
+          )
+        : undefined;
+      this.streamEvents(ctx.res, {
+        ...(projectId ? { projectId } : {}),
+        ...(taskId ? { taskId } : {}),
+        ...(types && types.size > 0 ? { types } : {}),
+      });
+      return undefined;
+    });
+
     // -----------------------------------------------------------------------
     // Projects
     // -----------------------------------------------------------------------
@@ -675,6 +710,8 @@ export class ApiServer {
           const closedResult = await plugin.closeContainer(task.externalId);
           if (closedResult.closed) {
             markContainerAssetsStopped(this.options.graph, task);
+            this.options.runtime?.notifyContainerReleased?.(taskId, true);
+            this.fallbackScheduler?.notifyContainerReleased(taskId, true);
           }
           this.emit({
             type: "log",
@@ -691,6 +728,8 @@ export class ApiServer {
         } catch (closeErr) {
           if (isPlatformRunFinishedError(closeErr)) {
             markContainerAssetsStopped(this.options.graph, task);
+            this.options.runtime?.notifyContainerReleased?.(taskId, true);
+            this.fallbackScheduler?.notifyContainerReleased(taskId, true);
             const msg = closeErr instanceof Error ? closeErr.message : String(closeErr);
             this.emit({
               type: "log",
@@ -726,12 +765,14 @@ export class ApiServer {
       try {
         const hint = await plugin.getHint(task.externalId);
         if (hint) {
-          this.options.graph.addFact({
+          this.options.graph.addAnchoredFact({
             taskId: task.id,
             content: `平台提示 (${task.externalId}): ${hint}`,
             path: `recon/${task.externalId}`,
             origin: "external",
             discoveredBy: "operator",
+            edgeDescription: "获取平台题目提示",
+            edgeCreator: "operator",
           });
           this.emit({
             type: "log",
@@ -841,21 +882,24 @@ export class ApiServer {
         throw new HttpError(404, "task not found");
       }
       const body = ctx.body as { status?: string };
-      const status = body?.status as TaskStatus | undefined;
-      if (!status || !VALID_MUTABLE_TASK_STATUSES.has(status)) {
+      const requestedStatus = body?.status as TaskStatus | undefined;
+      if (!requestedStatus || !VALID_MUTABLE_TASK_STATUSES.has(requestedStatus)) {
         throw new HttpError(
           400,
           "status must be pending | active | stopped | completed | finished",
         );
       }
+      const status: TaskStatus = requestedStatus === "completed" ? "finished" : requestedStatus;
       if (this.options.runtime?.isTaskRunning(taskId) && status !== "stopped") {
         throw new HttpError(409, "cannot change status of a running task except to stopped");
       }
       this.options.graph.setTaskStatus(taskId, status);
-      this.fallbackScheduler?.onTaskStatusChanged(taskId, status);
-      if (status === "finished") {
-        await this.ensureFinishedTaskContainerClosed(taskId);
+      // Any status other than `running` means the container should go back
+      // to the platform.
+      if (status !== "running") {
+        await this.ensureTerminalTaskContainerClosed(taskId);
       }
+      this.fallbackScheduler?.onTaskStatusChanged(taskId, status);
       return this.options.graph.getTask(taskId);
     });
 
@@ -967,7 +1011,7 @@ export class ApiServer {
         result: body?.result ?? body?.candidate ?? "",
         ...(body?.detail ? { detail: body.detail } : {}),
       });
-      await this.ensureFinishedTaskContainerClosed(taskId);
+      await this.ensureTerminalTaskContainerClosed(taskId);
       return outcome;
     });
 
@@ -993,7 +1037,7 @@ export class ApiServer {
         reason,
         checkedBy: "operator",
       });
-      await this.ensureFinishedTaskContainerClosed(taskId);
+      await this.ensureTerminalTaskContainerClosed(taskId);
       return outcome;
     });
 
@@ -1010,11 +1054,18 @@ export class ApiServer {
         content?: string;
         path?: string;
         assetId?: string | null;
+        from?: string[];
       };
       const content = typeof body?.content === "string" ? body.content.trim() : "";
       const path = typeof body?.path === "string" ? body.path.trim() : "";
       if (!content) throw new HttpError(400, "content is required");
       if (!path) throw new HttpError(400, "path is required");
+      if (body?.from !== undefined && !Array.isArray(body.from)) {
+        throw new HttpError(400, "from must be an array of fact ids");
+      }
+      const from = body?.from?.filter(
+        (item): item is string => typeof item === "string" && item.trim().length > 0,
+      );
 
       if (body.assetId) {
         const asset = this.options.graph.getAsset(body.assetId);
@@ -1023,14 +1074,22 @@ export class ApiServer {
         }
       }
 
-      const fact = this.options.graph.addFact({
-        taskId,
-        content,
-        path,
-        assetId: body.assetId ?? null,
-        origin: "external",
-        discoveredBy: "operator",
-      });
+      let fact;
+      try {
+        fact = this.options.graph.addAnchoredFact({
+          taskId,
+          content,
+          path,
+          assetId: body.assetId ?? null,
+          origin: "external",
+          discoveredBy: "operator",
+          ...(from && from.length > 0 ? { from } : {}),
+          edgeDescription: "人工补充情报",
+          edgeCreator: "operator",
+        });
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
       if (fact) return fact;
       const existing = this.options.graph.listFacts(taskId).find((f) => f.content === content);
       return existing ?? { ok: true };
@@ -1509,7 +1568,10 @@ export class ApiServer {
    * Pushes incremental events. The client applies them locally — the full
    * graph is fetched separately via `/api/tasks/:tid/graph`.
    */
-  private streamEvents(res: ServerResponse, filter: { taskId?: string; projectId?: string }): void {
+  private streamEvents(
+    res: ServerResponse,
+    filter: { taskId?: string; projectId?: string; types?: ReadonlySet<string> },
+  ): void {
     res.writeHead(200, {
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-cache",
@@ -1518,6 +1580,7 @@ export class ApiServer {
     res.write(": connected\n\n");
 
     const unsubscribe = this.onEvent((event) => {
+      if (filter.types && !filter.types.has(event.type)) return;
       if (filter.taskId) {
         const targetTaskId = eventTaskId(event);
         if (targetTaskId && targetTaskId !== filter.taskId) return;
@@ -1622,12 +1685,21 @@ export class ApiServer {
     return { task, provider: resolved.provider, plugin: resolved.plugin };
   }
 
-  private async ensureFinishedTaskContainerClosed(taskId: string): Promise<void> {
+  /**
+   * Release the container of a task that is no longer running.
+   *
+   * "No longer running" covers every terminal state — stopped, completed,
+   * finished — plus `pending` and `active`, which mean the task is not
+   * executing anything. The platform allows only a few containers at once,
+   * so a container left behind blocks every other task.
+   */
+  private async ensureTerminalTaskContainerClosed(taskId: string): Promise<void> {
     const task = this.options.graph.getTask(taskId);
-    if (!task || task.status !== "finished") return;
+    if (!task || task.status === "running") return;
 
+    const force = task.status === "finished";
     if (this.options.runtime?.closeTaskContainer) {
-      await this.options.runtime.closeTaskContainer(taskId, { force: true });
+      await this.options.runtime.closeTaskContainer(taskId, { force });
       return;
     }
 
@@ -1636,7 +1708,7 @@ export class ApiServer {
         this.options.graph,
         task,
         this.options.plugins,
-        { force: true },
+        { force },
       );
       if (closed) {
         this.emit({
@@ -1644,7 +1716,9 @@ export class ApiServer {
           level: "info",
           taskId,
           projectId: task.projectId,
-          message: `任务 "${task.title}" 已标记为 finished，已强制关闭远程环境`,
+          message: force
+            ? `任务 "${task.title}" 已标记为 finished，已强制关闭远程环境`
+            : `任务 "${task.title}" 已达成 Goal，已关闭远程环境`,
         });
       }
     } catch (closeErr) {

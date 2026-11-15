@@ -1,4 +1,4 @@
-import type { PossibilityWithSources } from "../types.ts";
+import { RESERVED_PATHS, type Goal, type PossibilityWithSources } from "../types.ts";
 
 /**
  * Supervisor — decides whether running Subagents should coexist (spec §3,
@@ -11,7 +11,7 @@ import type { PossibilityWithSources } from "../types.ts";
  * **Overlap detection prefers structural signals over semantic guesses.**
  * Two lines overlap when they:
  *
- *   - point at the same path prefix, or
+ *   - point at the same path / path prefix, or
  *   - draw from the same set of source Facts, or
  *   - target the same Asset.
  *
@@ -23,12 +23,29 @@ export interface SupervisorInput {
   taskId: string;
   /** Currently running Possibilities, with their owners. */
   active: PossibilityWithSources[];
+  /** Unclaimed open Possibilities available for dispatch. */
+  openPossibilities?: PossibilityWithSources[];
+  /** Task Goals, used to detect unaddressed open Goals. */
+  goals?: Goal[];
   /** Possibilities that have not produced anything for a while. */
   stalled?: PossibilityWithSources[];
-  /** Facts available, for the semantic fallback. */
+  /** Facts available, used to filter root `__origin__` facts and for semantic fallback. */
   facts?: Array<{ id: string; content: string; path: string; assetId: string | null }>;
+  /** Tail of the Task's `progress.log`, used by stall review / LLM fallback. */
+  progressLog?: string;
   /** How long since an agent last reported, in ms. */
   stallThresholdMs?: number;
+  /** Lower bound of structural overlap score that warrants LLM semantic review. */
+  grayZoneThreshold?: number;
+  /** Optional reference timestamp (ms) for deterministic stall testing. */
+  nowMs?: number;
+}
+
+export interface AmbiguousOverlapPair {
+  aId: string;
+  bId: string;
+  score: number;
+  signals: string[];
 }
 
 export interface SupervisorDecision {
@@ -43,6 +60,35 @@ export interface SupervisorDecision {
   /** Goals that no line is currently pushing. */
   unaddressedGoals: string[];
   reasoning: string;
+  /** Structural signals recorded per Possibility id. */
+  overlapSignals?: Record<string, string[]>;
+  /** Gray-zone pairs whose structural score fell just below `overlapThreshold`. */
+  ambiguousPairs?: AmbiguousOverlapPair[];
+}
+
+export interface OverlapOptions {
+  /** Source Fact ids excluded from shared-source overlap (e.g. root `__origin__` facts). */
+  ignoredSourceIds?: ReadonlySet<string>;
+}
+
+export interface OverlapDetectionOptions extends OverlapOptions {
+  /** Minimum overlap score that marks a pair as ambiguous for LLM fallback. */
+  grayZoneThreshold?: number;
+}
+
+/**
+ * Collect root `__origin__` Fact ids so initial Possibilities sharing only the
+ * task's single origin prompt are not automatically treated as overlapping.
+ */
+export function originFactIds(facts?: ReadonlyArray<{ id: string; path: string }>): Set<string> {
+  const ids = new Set<string>();
+  if (!facts) return ids;
+  for (const fact of facts) {
+    if (fact.path === RESERVED_PATHS.origin) {
+      ids.add(fact.id);
+    }
+  }
+  return ids;
 }
 
 /**
@@ -54,24 +100,31 @@ export interface SupervisorDecision {
 export function structuralOverlap(
   a: PossibilityWithSources,
   b: PossibilityWithSources,
+  options?: OverlapOptions,
 ): { score: number; signals: string[] } {
   const signals: string[] = [];
   let score = 0;
 
-  // Same path prefix.
+  // Same path or same path prefix.
   const aPath = a.path ?? "";
   const bPath = b.path ?? "";
   if (aPath && bPath) {
-    const aPrefix = firstSegment(aPath);
-    const bPrefix = firstSegment(bPath);
-    if (aPrefix === bPrefix) {
-      signals.push(`same-path-prefix:${aPrefix}`);
-      score += 0.4;
+    if (aPath === bPath) {
+      signals.push(`same-path:${aPath}`);
+      score += 0.5;
+    } else {
+      const aPrefix = firstSegment(aPath);
+      const bPrefix = firstSegment(bPath);
+      if (aPrefix === bPrefix) {
+        signals.push(`same-path-prefix:${aPrefix}`);
+        score += 0.4;
+      }
     }
   }
 
-  // Same source Facts.
-  const aSources = new Set(a.sources);
+  // Same non-origin source Facts.
+  const ignored = options?.ignoredSourceIds;
+  const aSources = new Set(ignored ? a.sources.filter((id) => !ignored.has(id)) : a.sources);
   const shared = b.sources.filter((id) => aSources.has(id));
   if (shared.length > 0) {
     signals.push(`shared-sources:${shared.length}`);
@@ -99,10 +152,17 @@ export function structuralOverlap(
 export function detectOverlaps(
   possibilities: PossibilityWithSources[],
   threshold = 0.5,
-): { groups: PossibilityWithSources[][]; detail: Map<string, string[]> } {
+  options?: OverlapDetectionOptions,
+): {
+  groups: PossibilityWithSources[][];
+  detail: Map<string, string[]>;
+  ambiguousPairs: AmbiguousOverlapPair[];
+} {
   const detail = new Map<string, string[]>();
   const parent = new Map<string, string>();
   const groups = new Map<string, PossibilityWithSources[]>();
+  const ambiguousPairs: AmbiguousOverlapPair[] = [];
+  const grayThreshold = options?.grayZoneThreshold ?? 0.3;
 
   const find = (id: string): string => {
     let root = id;
@@ -129,11 +189,13 @@ export function detectOverlaps(
     for (let j = i + 1; j < possibilities.length; j++) {
       const a = possibilities[i]!;
       const b = possibilities[j]!;
-      const { score, signals } = structuralOverlap(a, b);
+      const { score, signals } = structuralOverlap(a, b, options);
       if (score >= threshold) {
         union(a.id, b.id);
         detail.set(a.id, [...(detail.get(a.id) ?? []), ...signals]);
         detail.set(b.id, [...(detail.get(b.id) ?? []), ...signals]);
+      } else if (score >= grayThreshold) {
+        ambiguousPairs.push({ aId: a.id, bId: b.id, score, signals });
       }
     }
   }
@@ -148,6 +210,7 @@ export function detectOverlaps(
   return {
     groups: [...groups.values()].filter((group) => group.length > 1),
     detail,
+    ambiguousPairs,
   };
 }
 
@@ -156,7 +219,13 @@ export function detectOverlaps(
  * directly — this is the supervisor's real logic.
  */
 export function decide(input: SupervisorInput, overlapThreshold = 0.5): SupervisorDecision {
-  const { groups, detail } = detectOverlaps(input.active, overlapThreshold);
+  const ignoredSourceIds = originFactIds(input.facts);
+  const { groups, detail, ambiguousPairs } = detectOverlaps(input.active, overlapThreshold, {
+    ignoredSourceIds,
+    ...(input.grayZoneThreshold !== undefined
+      ? { grayZoneThreshold: input.grayZoneThreshold }
+      : {}),
+  });
 
   const terminate: string[] = [];
   const keep: string[] = [];
@@ -179,9 +248,10 @@ export function decide(input: SupervisorInput, overlapThreshold = 0.5): Supervis
   // Stalled Possibilities: claimed but no heartbeat.
   const stalled: string[] = [];
   const threshold = input.stallThresholdMs ?? 10 * 60 * 1000;
-  const nowMs = Date.now();
+  const nowMs = input.nowMs ?? Date.now();
   for (const possibility of input.active) {
     if (!possibility.owner) continue;
+    if (terminate.includes(possibility.id)) continue;
     const seen = possibility.lastSeenAt
       ? Date.parse(possibility.lastSeenAt)
       : Date.parse(possibility.createdAt);
@@ -190,29 +260,86 @@ export function decide(input: SupervisorInput, overlapThreshold = 0.5): Supervis
     }
   }
 
-  // Re-plan when every line is dead, or when some Goal has no line at all.
   const liveLines = input.active.filter(
     (p) => !terminate.includes(p.id) && !stalled.includes(p.id),
   );
-  const replan = input.active.length > 0 && liveLines.length === 0;
+  const openUnclaimed = (input.openPossibilities ?? []).filter(
+    (p) => !p.owner && !p.toFactId && !p.toGoalId,
+  );
 
-  const reasoning = [
+  // Identify Goals that have no live or pending line pushing them.
+  const unaddressedGoals = input.goals
+    ? findUnaddressedGoals(input.goals, liveLines, openUnclaimed)
+    : [];
+
+  // Re-plan when every active line is dead, or when open Goals have no active/open lines left.
+  const replan =
+    (input.active.length > 0 && liveLines.length === 0) ||
+    (unaddressedGoals.length > 0 && liveLines.length === 0 && openUnclaimed.length === 0);
+
+  const overlapSignals: Record<string, string[]> = {};
+  for (const [id, signals] of detail.entries()) {
+    overlapSignals[id] = Array.from(new Set(signals));
+  }
+
+  const reasoningParts = [
     groups.length > 0
       ? `检测到 ${groups.length} 组方向重叠${
-          detail.size > 0 ? ` (${[...detail.values()].flat().join(", ")})` : ""
+          detail.size > 0 ? ` (${Array.from(new Set([...detail.values()].flat())).join(", ")})` : ""
         }`
       : "未检测到方向重叠",
     stalled.length > 0 ? `${stalled.length} 条线停滞` : "无停滞线",
-  ].join("；");
+  ];
+  if (unaddressedGoals.length > 0) {
+    reasoningParts.push(`${unaddressedGoals.length} 个 Goal 暂无探索线推进`);
+  }
+  if (ambiguousPairs.length > 0) {
+    reasoningParts.push(`${ambiguousPairs.length} 组灰色重叠待语义复核`);
+  }
 
   return {
     terminate,
     keep,
     stalled,
     replan,
-    unaddressedGoals: [],
-    reasoning,
+    unaddressedGoals,
+    reasoning: reasoningParts.join("；"),
+    ...(Object.keys(overlapSignals).length > 0 ? { overlapSignals } : {}),
+    ...(ambiguousPairs.length > 0 ? { ambiguousPairs } : {}),
   };
+}
+
+function findUnaddressedGoals(
+  goals: Goal[],
+  liveLines: PossibilityWithSources[],
+  openUnclaimed: PossibilityWithSources[],
+): string[] {
+  const openGoals = goals.filter((g) => !g.satisfied);
+  if (openGoals.length === 0) return [];
+
+  const covering = [...liveLines, ...openUnclaimed];
+  if (covering.length === 0) {
+    return openGoals.map((g) => g.id);
+  }
+
+  // Only flag individual unaddressed goals when at least one Goal is already
+  // satisfied (per intent.md) and the open Goal carries a specific asset hint.
+  const hasSatisfied = goals.some((g) => g.satisfied);
+  if (!hasSatisfied) return [];
+
+  const unaddressed: string[] = [];
+  for (const goal of openGoals) {
+    const goalAsset = extractAssetHint(goal.description);
+    if (!goalAsset) continue;
+    const matched = covering.some((line) => {
+      const text = `${line.path} ${line.description}`.toLowerCase();
+      return text.includes(goalAsset) || extractAssetHint(line.description) === goalAsset;
+    });
+    if (!matched) {
+      unaddressed.push(goal.id);
+    }
+  }
+  return unaddressed;
 }
 
 function firstSegment(path: string): string {

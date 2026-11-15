@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { buildDiscoveryPrompt } from "../agent/prompts.ts";
+import {
+  buildDiscoveryPrompt,
+  buildInterruptedSummaryPrompt,
+  hasInterruptedHistory,
+} from "../agent/prompts.ts";
 import type { AssembledContext } from "../context/context.ts";
-import type { Goal, Possibility } from "../types.ts";
+import type { AgentTranscriptMessage, Fact, Goal, Possibility } from "../types.ts";
 
 /**
  * The discovery prompt (spec §5.1).
@@ -102,5 +106,98 @@ describe("discovery prompt", () => {
     expect(prompt).toContain('"facts"');
     expect(prompt).toContain('"possibilities"');
     expect(prompt).toContain("只包含 JSON");
+  });
+});
+
+describe("interrupted summary prompt", () => {
+  const knownFact: Fact = {
+    id: "fact_known_12345678",
+    taskId: "task_1",
+    content: "目标开放 8080 端口",
+    path: "recon",
+    assetId: null,
+    origin: "agent",
+    discoveredBy: "agent-0",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    seq: 1,
+  };
+
+  it("detects whether an interrupted run produced meaningful history", () => {
+    const initialUserOnly: AgentTranscriptMessage[] = [
+      { role: "user", timestamp: 1, blocks: [{ type: "text", text: "directive" }] },
+      { role: "assistant", timestamp: 2, blocks: [{ type: "text", text: "{}" }] },
+    ];
+    expect(
+      hasInterruptedHistory({ messages: initialUserOnly, progressEntries: [], lastText: "{}" }),
+    ).toBe(false);
+
+    expect(
+      hasInterruptedHistory({
+        messages: initialUserOnly,
+        progressEntries: [{ phase: "recon/web", goal: "scan endpoints" }],
+        lastText: "",
+      }),
+    ).toBe(true);
+
+    expect(
+      hasInterruptedHistory({
+        messages: [
+          ...initialUserOnly,
+          {
+            role: "toolResult",
+            timestamp: 3,
+            toolName: "bash",
+            blocks: [{ type: "text", text: "HTTP/1.1 200 OK" }],
+          },
+        ],
+        progressEntries: [],
+      }),
+    ).toBe(true);
+  });
+
+  it("renders stop reason, progress, tool outputs, and strict verification rules", () => {
+    const prompt = buildInterruptedSummaryPrompt({
+      possibility,
+      taskId: "task_1",
+      stopReason: "timeout",
+      knownFacts: [knownFact],
+      assets: [{ id: "asset_1", name: "http://127.0.0.1:8080", kind: "url", state: "up" }],
+      goals: [goal],
+      progressEntries: [
+        {
+          phase: "recon/web",
+          goal: "枚举后台路由",
+          evidence: ["artifacts/routes.txt"],
+          excluded: ["/login 返回 404"],
+          next: "检查 /admin",
+        },
+      ],
+      messages: [
+        { role: "user", timestamp: 1, blocks: [{ type: "text", text: "ORIGINAL_DIRECTIVE_SKIP" }] },
+        {
+          role: "assistant",
+          timestamp: 2,
+          blocks: [
+            { type: "toolCall", id: "tc_1", name: "bash", arguments: { command: "curl -i :8080" } },
+          ],
+        },
+        {
+          role: "toolResult",
+          timestamp: 3,
+          toolName: "bash",
+          blocks: [{ type: "text", text: "Found /admin panel (HTTP 200)" }],
+        },
+      ],
+      lastText: "正在进一步分析 /admin 页面...",
+    });
+
+    expect(prompt).toContain("执行超时 (timeout)");
+    expect(prompt).toContain("目标开放 8080 端口");
+    expect(prompt).toContain("枚举后台路由");
+    expect(prompt).toContain("Found /admin panel (HTTP 200)");
+    expect(prompt).toContain("正在进一步分析 /admin 页面...");
+    expect(prompt).toContain("task_id: `task_1`");
+    expect(prompt).toContain("宁可少一条，不可脏一条");
+    expect(prompt).not.toContain("ORIGINAL_DIRECTIVE_SKIP");
   });
 });

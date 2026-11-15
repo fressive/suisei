@@ -47,6 +47,7 @@ const AGENT_STATUS_META: Record<AgentRunStatus, { label: string; color: string; 
 
 const AGENT_KIND_META: Record<AgentKind, { label: string; color: string }> = {
   planner: { label: "Planner", color: "#a78bfa" },
+  supervisor: { label: "Supervisor", color: "#fbbf24" },
   subagent: { label: "Subagent", color: "var(--color-accent)" },
   judge: { label: "Judge", color: "#34d399" },
 };
@@ -186,16 +187,18 @@ export function AgentsPanel({
 
   const counts = useMemo(() => {
     let planners = 0;
+    let supervisors = 0;
     let subagents = 0;
     let judges = 0;
     let running = 0;
     for (const a of agents) {
       if (a.kind === "planner") planners += 1;
+      else if (a.kind === "supervisor") supervisors += 1;
       else if (a.kind === "subagent") subagents += 1;
       else if (a.kind === "judge") judges += 1;
       if (a.status === "running") running += 1;
     }
-    return { planners, subagents, judges, running };
+    return { planners, supervisors, subagents, judges, running };
   }, [agents]);
 
   const totalAgentTokens = useMemo(
@@ -237,7 +240,9 @@ export function AgentsPanel({
             <div>
               <div className="text-xs font-semibold text-[var(--color-text)]">Agent 派生列表</div>
               <div className="font-mono text-[10px] text-[var(--color-muted)]">
-                Planner {counts.planners} · Subagent {counts.subagents}
+                Planner {counts.planners}
+                {counts.supervisors > 0 ? ` · Supervisor ${counts.supervisors}` : ""} · Subagent{" "}
+                {counts.subagents}
                 {counts.judges > 0 ? ` · Judge ${counts.judges}` : ""}
                 {counts.running > 0 ? ` · 运行中 ${counts.running}` : ""}
               </div>
@@ -345,8 +350,7 @@ export function AgentsPanel({
                       <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-[var(--color-muted)]">
                         {parent ? (
                           <span className="truncate text-[var(--color-accent)]/90">
-                            派生自 {parent.kind === "planner" ? "Planner" : "Agent"}{" "}
-                            {parent.id.slice(0, 10)}
+                            派生自 {AGENT_KIND_META[parent.kind].label} {parent.id.slice(0, 10)}
                           </span>
                         ) : agent.derivedFromCreator ? (
                           <span>来源 {agent.derivedFromCreator}</span>
@@ -451,7 +455,7 @@ export function AgentsPanel({
                 </div>
               </div>
 
-              {activeAgent.error && (
+              {activeAgent.error && activeAgent.status !== "completed" && (
                 <div className="rounded border border-[var(--color-danger)]/50 bg-[var(--color-danger)]/10 px-2.5 py-1.5 font-mono text-[11px] text-[var(--color-danger)]">
                   错误: {activeAgent.error}
                 </div>

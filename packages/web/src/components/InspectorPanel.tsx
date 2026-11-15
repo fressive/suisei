@@ -256,7 +256,10 @@ function SelectedNodeCard({
   } else if (selectedNode.kind === "possibility") {
     const p = graph.possibilities.find((item) => item.id === selectedNode.id);
     if (!p) return null;
-    badge = p.toFactId || p.toGoalId ? "POSSIBILITY · CONCLUDED" : "POSSIBILITY · OPEN";
+    const targetFactIds =
+      p.targets && p.targets.length > 0 ? p.targets : p.toFactId ? [p.toFactId] : [];
+    badge =
+      targetFactIds.length > 0 || p.toGoalId ? "POSSIBILITY · CONCLUDED" : "POSSIBILITY · OPEN";
     badgeColor = "var(--color-warn)";
     body = (
       <>
@@ -279,6 +282,30 @@ function SelectedNodeCard({
                 fact:{srcId.slice(0, 6)}
               </button>
             ))}
+          </div>
+        )}
+        {(targetFactIds.length > 0 || p.toGoalId) && (
+          <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px] text-[var(--color-muted)]">
+            <span>产出:</span>
+            {targetFactIds.map((tgtId) => (
+              <button
+                key={tgtId}
+                type="button"
+                onClick={() => onSelectNode({ kind: "fact", id: tgtId })}
+                className="cursor-pointer rounded bg-[var(--color-panel-2)] px-1 font-mono text-[10px] text-[var(--color-accent)] hover:underline"
+              >
+                fact:{tgtId.slice(0, 6)}
+              </button>
+            ))}
+            {p.toGoalId && (
+              <button
+                type="button"
+                onClick={() => onSelectNode({ kind: "goal", id: p.toGoalId! })}
+                className="cursor-pointer rounded bg-[var(--color-panel-2)] px-1 font-mono text-[10px] text-[var(--color-accent)] hover:underline"
+              >
+                goal:{p.toGoalId.slice(0, 6)}
+              </button>
+            )}
           </div>
         )}
       </>

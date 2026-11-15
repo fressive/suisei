@@ -1,4 +1,4 @@
-import type { GraphEvent, TaskGraph } from "./api.ts";
+import type { GraphEvent, Task, TaskGraph, TaskStatus } from "./api.ts";
 
 export type SelectedNode =
   | { kind: "fact"; id: string }
@@ -109,6 +109,10 @@ export function applyEvent(current: TaskGraph | null, event: GraphEvent): TaskGr
             ? {
                 ...event.possibility,
                 sources: event.possibility.sources ?? p.sources,
+                targets:
+                  event.possibility.targets ??
+                  p.targets ??
+                  (event.possibility.toFactId ? [event.possibility.toFactId] : undefined),
               }
             : p,
         ),
@@ -147,4 +151,128 @@ export function applyEvent(current: TaskGraph | null, event: GraphEvent): TaskGr
     default:
       return current;
   }
+}
+
+export interface TaskListEventResult {
+  tasks: Task[];
+  /** Task ID that was missing or finished running without a matching status update. */
+  unknownTaskId: string | null;
+}
+
+function setTaskStatusInList(tasks: Task[], taskId: string, status: TaskStatus): Task[] {
+  let changed = false;
+  const next = tasks.map((task) => {
+    if (task.id !== taskId || task.status === status) return task;
+    changed = true;
+    return { ...task, status };
+  });
+  return changed ? next : tasks;
+}
+
+/**
+ * Apply task lifecycle SSE events (`task_status` / `task_run`) to the sidebar task list.
+ *
+ * Returns the original array reference when nothing changed so callers can avoid
+ * unnecessary re-renders when duplicate events arrive across scoped streams.
+ */
+export function applyTaskEventToList(tasks: Task[], event: GraphEvent): TaskListEventResult {
+  if (event.type === "task_status") {
+    if (!event.taskId) return { tasks, unknownTaskId: null };
+    const found = tasks.find((task) => task.id === event.taskId);
+    if (!found) return { tasks, unknownTaskId: event.taskId };
+    return {
+      tasks: setTaskStatusInList(tasks, event.taskId, event.status),
+      unknownTaskId: null,
+    };
+  }
+
+  if (event.type === "task_run") {
+    const found = tasks.find((task) => task.id === event.taskId);
+    if (!found) return { tasks, unknownTaskId: event.taskId };
+    if (event.running) {
+      return {
+        tasks: setTaskStatusInList(tasks, event.taskId, "running"),
+        unknownTaskId: null,
+      };
+    }
+    if (found.status === "running") {
+      // `task_run: false` without a preceding terminal `task_status` means we should re-fetch.
+      return { tasks, unknownTaskId: event.taskId };
+    }
+  }
+
+  return { tasks, unknownTaskId: null };
+}
+
+function sameTaskSnapshot(a: Task, b: Task): boolean {
+  return (
+    a.id === b.id &&
+    a.projectId === b.projectId &&
+    a.title === b.title &&
+    a.status === b.status &&
+    a.createdAt === b.createdAt &&
+    (a.externalId ?? null) === (b.externalId ?? null)
+  );
+}
+
+/**
+ * Reconcile tasks returned by a project overview fetch into the global sidebar task list.
+ *
+ * Updates modified tasks, drops tasks deleted from `projectId`, and prepends newly
+ * discovered tasks while preserving tasks from other projects and existing ordering.
+ */
+export function mergeProjectTasks(tasks: Task[], projectId: string, projectTasks: Task[]): Task[] {
+  const scopedIncoming = projectTasks.filter((task) => task.projectId === projectId);
+  const incomingById = new Map(scopedIncoming.map((task) => [task.id, task]));
+  const seen = new Set<string>();
+  let changed = false;
+
+  const updated: Task[] = [];
+  for (const existing of tasks) {
+    if (existing.projectId !== projectId) {
+      updated.push(existing);
+      continue;
+    }
+    const incoming = incomingById.get(existing.id);
+    if (!incoming) {
+      changed = true;
+      continue;
+    }
+    seen.add(existing.id);
+    if (sameTaskSnapshot(existing, incoming)) {
+      updated.push(existing);
+    } else {
+      changed = true;
+      updated.push(incoming);
+    }
+  }
+
+  const added = scopedIncoming.filter((task) => !seen.has(task.id));
+  if (added.length > 0) {
+    changed = true;
+  }
+
+  if (!changed) return tasks;
+  return [...added, ...updated];
+}
+
+const SIDEBAR_TASK_STATUS_ORDER: Record<TaskStatus, number> = {
+  running: 0,
+  pending: 1,
+  active: 2,
+  stopped: 3,
+  finished: 4,
+  completed: 4,
+};
+
+/**
+ * Sort sidebar tasks by lifecycle priority (`running` -> `pending` -> `active` ->
+ * `stopped` -> `finished`), preserving relative order within the same priority tier.
+ */
+export function sortSidebarTasks(tasks: readonly Task[]): Task[] {
+  if (tasks.length <= 1) return [...tasks];
+  return [...tasks].sort(
+    (a, b) =>
+      (SIDEBAR_TASK_STATUS_ORDER[a.status] ?? 99) - (SIDEBAR_TASK_STATUS_ORDER[b.status] ?? 99),
+  );
 }

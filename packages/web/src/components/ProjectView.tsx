@@ -10,6 +10,7 @@ import {
   type ProjectTaskSummary,
   type SchedulePolicy,
   type SchedulerState,
+  type Task,
   type TaskRunPhase,
   type TaskStatus,
 } from "../api.ts";
@@ -32,6 +33,7 @@ interface ProjectViewProps {
   onSyncProject: (project: Project) => Promise<void>;
   syncingProject: boolean;
   onTaskStateChanged: () => Promise<void>;
+  onTasksSynced?: (projectId: string, projectTasks: Task[]) => void;
   onLog: (level: "info" | "warn" | "error", message: string) => void;
   onError: (message: string | null) => void;
 }
@@ -50,6 +52,7 @@ type ActivityFilter = "all" | "logs_progress" | "discovery" | "goals_refs";
 const PHASE_LABELS: Record<TaskRunPhase, string> = {
   initializing: "初始化环境",
   planning: "规划本轮方向",
+  supervising: "Supervisor 巡检",
   dispatching: "Subagent 并发探索",
   checking: "检验 Goal 状态",
 };
@@ -196,6 +199,7 @@ export function ProjectView({
   onSyncProject,
   syncingProject,
   onTaskStateChanged,
+  onTasksSynced,
   onLog,
   onError,
 }: ProjectViewProps): React.ReactElement {
@@ -214,6 +218,8 @@ export function ProjectView({
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const debounceRef = useRef<number | null>(null);
+  const onTasksSyncedRef = useRef(onTasksSynced);
+  onTasksSyncedRef.current = onTasksSynced;
 
   const loadOverview = useCallback(
     async (options?: { includeContainers?: boolean; silent?: boolean }) => {
@@ -229,6 +235,10 @@ export function ProjectView({
           api.getSchedulerState(),
         ]);
         setSchedulerState(nextScheduler);
+        onTasksSyncedRef.current?.(
+          project.id,
+          next.tasks.map((item) => item.task),
+        );
         setOverview((prev) => {
           // If containers were skipped on an incremental SSE refresh, keep previously polled container details.
           if (!includeContainers && prev) {
@@ -301,11 +311,14 @@ export function ProjectView({
     }, 350);
   }, [loadOverview]);
 
+  const taskTitleMapRef = useRef(new Map<string, string>());
   useEffect(() => {
-    const taskTitleMap = new Map(
+    taskTitleMapRef.current = new Map(
       (overview?.tasks ?? []).map((item) => [item.task.id, item.task.title]),
     );
+  }, [overview?.tasks]);
 
+  useEffect(() => {
     const unsubscribe = api.subscribeProject(project.id, (event) => {
       if (event.type === "scheduler_updated") {
         setSchedulerState(event.state);
@@ -348,7 +361,7 @@ export function ProjectView({
               : item,
           );
         }
-        const liveItem = eventToActivity(event, taskTitleMap);
+        const liveItem = eventToActivity(event, taskTitleMapRef.current);
         const nextActivity = liveItem
           ? [liveItem, ...prev.recentActivity.filter((item) => item.id !== liveItem.id)].slice(
               0,
@@ -384,7 +397,7 @@ export function ProjectView({
         debounceRef.current = null;
       }
     };
-  }, [overview?.tasks.length, project.id, scheduleLightRefresh]);
+  }, [project.id, scheduleLightRefresh]);
 
   const runningTasks = useMemo(
     () => (overview?.tasks ?? []).filter((item) => item.running || item.task.status === "running"),
@@ -547,6 +560,11 @@ export function ProjectView({
     if (statusFilter === "all") return tasks;
     if (statusFilter === "running") {
       return tasks.filter((item) => item.running || item.task.status === "running");
+    }
+    if (statusFilter === "finished") {
+      return tasks.filter(
+        (item) => item.task.status === "finished" || item.task.status === "completed",
+      );
     }
     return tasks.filter((item) => item.task.status === statusFilter);
   }, [statusFilter, tasks]);
@@ -780,8 +798,11 @@ export function ProjectView({
     { key: "pending", label: "pending", count: stats?.byStatus.pending ?? 0 },
     { key: "active", label: "active", count: stats?.byStatus.active ?? 0 },
     { key: "stopped", label: "stopped", count: stats?.byStatus.stopped ?? 0 },
-    { key: "completed", label: "完成", count: stats?.byStatus.completed ?? 0 },
-    { key: "finished", label: "通过", count: stats?.byStatus.finished ?? 0 },
+    {
+      key: "finished",
+      label: "已完成",
+      count: (stats?.byStatus.finished ?? 0) + (stats?.byStatus.completed ?? 0),
+    },
   ];
 
   const showContainersTab = Boolean(platform?.supportsContainer || openContainers.length > 0);
@@ -944,7 +965,7 @@ export function ProjectView({
                   {stats?.satisfiedGoals ?? 0}/{stats?.totalGoals ?? 0}
                 </span>
                 <span className="font-mono text-[10px] text-[var(--color-muted)]">
-                  通过 {stats?.byStatus.finished ?? 0}
+                  已完成 {(stats?.byStatus.finished ?? 0) + (stats?.byStatus.completed ?? 0)}
                 </span>
               </div>
             </div>

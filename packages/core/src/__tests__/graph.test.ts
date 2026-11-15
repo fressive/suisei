@@ -273,7 +273,7 @@ describe("graph invariants", () => {
     })!;
     graph.sealGoal({ goalId: goals[1]!.id, factId: fact2.id });
 
-    expect(graph.getTask(task.id)?.status).toBe("completed");
+    expect(graph.getTask(task.id)?.status).toBe("finished");
   });
 
   it("keeps a Goal's sealing Possibility separate from its Fact", () => {
@@ -301,7 +301,7 @@ describe("graph invariants", () => {
     expect(concluded?.concludedAt).toBeTruthy();
   });
 
-  it("supports pending initial status and running -> completed/active transitions", () => {
+  it("supports pending initial status and running -> finished transitions", () => {
     const project = graph.createProject("Lifecycle Project");
     const task = graph.createTask({
       projectId: project.id,
@@ -322,6 +322,77 @@ describe("graph invariants", () => {
       path: `validation/${goal.id}`,
     })!;
     graph.sealGoal({ goalId: goal.id, factId: fact.id });
-    expect(graph.getTask(task.id)?.status).toBe("completed");
+    expect(graph.getTask(task.id)?.status).toBe("finished");
+  });
+
+  it("persists multiple target Facts on concludePossibility and preserves toFactId compatibility", () => {
+    const task = makeTask();
+    const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+    const p = graph.declarePossibility({
+      taskId: task.id,
+      description: "inspect endpoints",
+      from: [origin.id],
+      path: "recon",
+    });
+
+    const f1 = graph.addFact({ taskId: task.id, content: "endpoint /a", path: "recon" })!;
+    const f2 = graph.addFact({ taskId: task.id, content: "endpoint /b", path: "recon" })!;
+    const f3 = graph.addFact({ taskId: task.id, content: "endpoint /c", path: "recon" })!;
+
+    const concluded = graph.concludePossibility({
+      possibilityId: p.id,
+      factIds: [f1.id, f2.id, f3.id, f2.id],
+    });
+    expect(concluded.toFactId).toBe(f1.id);
+
+    const listed = graph.getGraph(task.id).possibilities.find((item) => item.id === p.id);
+    expect(listed?.toFactId).toBe(f1.id);
+    expect(listed?.targets).toEqual([f1.id, f2.id, f3.id]);
+    expect(listed?.sources).toEqual([origin.id]);
+  });
+
+  it("anchors external Facts via addAnchoredFact without duplicating edges", () => {
+    const task = makeTask();
+    const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+
+    const f1 = graph.addAnchoredFact({
+      taskId: task.id,
+      content: "synced challenge meta",
+      path: "challenge/1",
+      origin: "external",
+      edgeDescription: "同步平台题目信息",
+      edgeCreator: "sync",
+    })!;
+    // Re-adding the same Fact should not create a second duplicate possibility.
+    const f1Again = graph.addAnchoredFact({
+      taskId: task.id,
+      content: "synced challenge meta",
+      path: "challenge/1",
+      origin: "external",
+      edgeDescription: "同步平台题目信息",
+      edgeCreator: "sync",
+    });
+    expect(f1Again).toBeUndefined();
+
+    const f2 = graph.addAnchoredFact({
+      taskId: task.id,
+      content: "derived external note",
+      path: "recon/1",
+      origin: "external",
+      from: [f1.id],
+      edgeDescription: "补充关联信息",
+      edgeCreator: "operator",
+    })!;
+
+    const possibilities = graph.getGraph(task.id).possibilities;
+    expect(
+      possibilities.filter((p) => p.targets?.includes(f1.id) || p.toFactId === f1.id),
+    ).toHaveLength(1);
+    expect(
+      possibilities.find((p) => p.targets?.includes(f1.id) || p.toFactId === f1.id)?.sources,
+    ).toEqual([origin.id]);
+    expect(
+      possibilities.find((p) => p.targets?.includes(f2.id) || p.toFactId === f2.id)?.sources,
+    ).toEqual([f1.id]);
   });
 });

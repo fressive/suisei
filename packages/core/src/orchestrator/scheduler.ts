@@ -29,6 +29,8 @@ export interface TaskSchedulerOptions {
     message: string,
     context?: { taskId?: string; projectId?: string },
   ) => void;
+  /** Backoff before retrying remote launch after platform capacity saturation (default 30s). */
+  remoteCapacityRetryMs?: number;
 }
 
 export interface EnqueueTasksResult {
@@ -179,17 +181,83 @@ function isTerminalTaskStatus(status: TaskStatus): boolean {
 }
 
 /**
+ * Detect upstream platform errors indicating temporary container/instance slot
+ * saturation so the scheduler can pause and preserve the queue instead of dropping tasks.
+ */
+export function isContainerCapacityError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return (
+    /max\s+(?:active\s+)?(?:challenge\s+)?(?:instances|containers?)\s+reached/i.test(message) ||
+    /(?:too\s+many|limit\s+exceeded|capacity|quota).{0,40}(?:container|instance)/i.test(message) ||
+    /请先关闭.*(?:容器|实例|题目)|(?:容器|实例).*(?:上限|已满|最多)/.test(message) ||
+    /\b429\b|too many requests|rate\s*limit/i.test(message)
+  );
+}
+
+/**
  * Queue-driven background Task scheduler enforcing global, remote-container,
  * local-task, and per-project container concurrency limits.
  */
 export class TaskScheduler {
   private readonly options: TaskSchedulerOptions;
   private readonly preparing = new Map<string, { projectId: string; requiresRemote: boolean }>();
+  private readonly closingRemote = new Map<string, { projectId: string }>();
+  private remoteCapacityPaused = false;
+  private remoteRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private disposed = false;
   private inPump = false;
   private pumpRequested = false;
 
   constructor(options: TaskSchedulerOptions) {
     this.options = options;
+  }
+
+  /** Stop any pending background backoff timers. */
+  dispose(): void {
+    this.disposed = true;
+    this.clearRemoteRetryTimer();
+  }
+
+  /** Record that a task's remote container is currently closing so pump waits for release. */
+  markContainerClosing(taskId: string, projectId: string): void {
+    this.closingRemote.set(taskId, { projectId });
+  }
+
+  /** Clear in-flight closing mark for `taskId`, optionally clearing capacity pause and pumping. */
+  notifyContainerReleased(taskId?: string, released = true): void {
+    if (taskId) {
+      this.closingRemote.delete(taskId);
+    }
+    if (released) {
+      this.clearRemoteCapacityPause();
+    }
+    this.pump();
+  }
+
+  private clearRemoteRetryTimer(): void {
+    if (this.remoteRetryTimer !== null) {
+      clearTimeout(this.remoteRetryTimer);
+      this.remoteRetryTimer = null;
+    }
+  }
+
+  private clearRemoteCapacityPause(): void {
+    this.remoteCapacityPaused = false;
+    this.clearRemoteRetryTimer();
+  }
+
+  private pauseRemoteForCapacity(): void {
+    this.remoteCapacityPaused = true;
+    if (this.disposed || this.remoteRetryTimer !== null) return;
+    const delayMs = this.options.remoteCapacityRetryMs ?? 30_000;
+    const timer = setTimeout(() => {
+      this.remoteRetryTimer = null;
+      if (this.disposed) return;
+      this.remoteCapacityPaused = false;
+      this.pump();
+    }, delayMs);
+    timer.unref?.();
+    this.remoteRetryTimer = timer;
   }
 
   /**
@@ -285,6 +353,7 @@ export class TaskScheduler {
       .map((row) => this.hydrateEntry(row));
 
     if (added.length > 0) {
+      this.clearRemoteCapacityPause();
       this.pump();
       this.emitState();
     }
@@ -310,6 +379,7 @@ export class TaskScheduler {
 
   reorder(orderedTaskIds: string[], projectId?: string): SchedulerState {
     this.options.repos.schedulerQueue.reorder(orderedTaskIds, projectId);
+    this.clearRemoteCapacityPause();
     this.pump();
     const state = this.getState();
     this.options.onStateChange?.(state);
@@ -318,6 +388,9 @@ export class TaskScheduler {
 
   clear(projectId?: string): RemoveTasksResult {
     const removedCount = this.options.repos.schedulerQueue.clear(projectId);
+    if (!projectId) {
+      this.clearRemoteCapacityPause();
+    }
     if (removedCount > 0) {
       this.emitState();
     }
@@ -345,6 +418,7 @@ export class TaskScheduler {
   }
 
   notifyConfigChanged(): void {
+    this.clearRemoteCapacityPause();
     this.pump();
     this.emitState();
   }
@@ -449,7 +523,7 @@ export class TaskScheduler {
       );
 
       if (requiresRemote) {
-        if (runningRemote >= remoteLimit) {
+        if (this.remoteCapacityPaused || runningRemote >= remoteLimit) {
           continue;
         }
         const project = this.options.graph.getProject(task.projectId);
@@ -509,12 +583,22 @@ export class TaskScheduler {
       }
       this.options.startTask(task.id);
     } catch (err) {
-      this.options.onLog?.(
-        "error",
-        `自动调度准备任务 "${task.title}" 失败，已移出队列: ${err instanceof Error ? err.message : String(err)}`,
-        { taskId: task.id, projectId: task.projectId },
-      );
-      this.options.repos.schedulerQueue.remove([task.id]);
+      const msg = err instanceof Error ? err.message : String(err);
+      if (requiresRemote && isContainerCapacityError(err)) {
+        this.options.repos.schedulerQueue.markQueued(task.id);
+        this.pauseRemoteForCapacity();
+        this.options.onLog?.(
+          "warn",
+          `平台远程容器数已达上限，已暂停继续派发远程任务并将 "${task.title}" 退回队列等待空闲槽位: ${msg}`,
+          { taskId: task.id, projectId: task.projectId },
+        );
+      } else {
+        this.options.onLog?.("error", `自动调度准备任务 "${task.title}" 失败，已移出队列: ${msg}`, {
+          taskId: task.id,
+          projectId: task.projectId,
+        });
+        this.options.repos.schedulerQueue.remove([task.id]);
+      }
     } finally {
       this.preparing.delete(task.id);
       this.emitState();
@@ -529,6 +613,9 @@ export class TaskScheduler {
   } {
     const activeIds = new Set<string>(this.options.listRunningTaskIds());
     for (const id of this.preparing.keys()) {
+      activeIds.add(id);
+    }
+    for (const id of this.closingRemote.keys()) {
       activeIds.add(id);
     }
 
@@ -548,6 +635,15 @@ export class TaskScheduler {
         } else {
           local += 1;
         }
+        continue;
+      }
+      const closing = this.closingRemote.get(taskId);
+      if (closing) {
+        remote += 1;
+        runningRemoteByProject.set(
+          closing.projectId,
+          (runningRemoteByProject.get(closing.projectId) ?? 0) + 1,
+        );
         continue;
       }
       const task = this.options.graph.getTask(taskId);

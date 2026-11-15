@@ -179,6 +179,15 @@ export function serializeAgentMessages(messages: readonly unknown[]): AgentTrans
   return trimToBudget(out);
 }
 
+/** Merge primary and follow-up transcripts while staying within the storage budget. */
+export function mergeAgentTranscripts(
+  base: AgentTranscriptMessage[],
+  extra: AgentTranscriptMessage[],
+): AgentTranscriptMessage[] {
+  if (extra.length === 0) return base;
+  return trimToBudget([...base, ...extra]);
+}
+
 /**
  * Subscribe to Pi session turn/tool boundaries and emit the latest serialized
  * transcript so UI observers can inspect conversation history, thinking blocks,

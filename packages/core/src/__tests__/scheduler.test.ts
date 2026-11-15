@@ -9,6 +9,7 @@ import {
   TaskScheduler,
   classifyRemoteTask,
   createSqliteRepositories,
+  isContainerCapacityError,
   loadRuntimeSettings,
   saveRuntimeSettings,
   sortQueuedEntries,
@@ -500,6 +501,231 @@ describe("TaskScheduler dispatching & constraints", () => {
       expect(recovered.queue.map((q) => ({ id: q.taskId, status: q.status }))).toEqual([
         { id: t4.id, status: "queued" },
       ]);
+    } finally {
+      await app.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves queued remote tasks when platform hits container capacity and resumes after release", async () => {
+    const { db, repos, graph } = setupGraph();
+    try {
+      const proj = graph.createProject("Capacity Test");
+      const r1 = graph.createTask({
+        projectId: proj.id,
+        title: "r1",
+        origin: "r1",
+        meta: { requiresContainer: true },
+        goals: [],
+      });
+      const l1 = graph.createTask({
+        projectId: proj.id,
+        title: "l1",
+        origin: "l1",
+        meta: { requiresContainer: false },
+        goals: [],
+      });
+      const r2 = graph.createTask({
+        projectId: proj.id,
+        title: "r2",
+        origin: "r2",
+        meta: { requiresContainer: true },
+        goals: [],
+      });
+      const r3 = graph.createTask({
+        projectId: proj.id,
+        title: "r3",
+        origin: "r3",
+        meta: { requiresContainer: true },
+        goals: [],
+      });
+
+      const settings = {
+        ...loadRuntimeSettings(repos.settings),
+        autoScheduleEnabled: true,
+        platformMaxContainers: 3,
+        maxConcurrentTasks: 4,
+        maxConcurrentRemoteTasks: 1,
+        maxConcurrentLocalTasks: 2,
+      };
+
+      let platformFull = true;
+      const prepared: string[] = [];
+      const started: string[] = [];
+      const running = new Set<string>();
+      const logs: Array<{ level: string; message: string }> = [];
+
+      const scheduler = new TaskScheduler({
+        graph,
+        repos,
+        getSettings: () => settings,
+        isTaskRunning: (id) => running.has(id),
+        listRunningTaskIds: () => Array.from(running),
+        remoteCapacityRetryMs: 60_000,
+        prepareTask: async (taskId, requiresRemote) => {
+          prepared.push(taskId);
+          if (requiresRemote && platformFull) {
+            throw new Error(
+              "max active challenge instances reached (3), please close an existing challenge before starting a new one",
+            );
+          }
+          if (taskId === r2.id) {
+            throw new Error("challenge missing permanently");
+          }
+        },
+        startTask: (taskId) => {
+          started.push(taskId);
+          running.add(taskId);
+          graph.setTaskStatus(taskId, "running");
+        },
+        onLog: (level, message) => {
+          logs.push({ level, message });
+        },
+      });
+
+      expect(
+        isContainerCapacityError(new Error("max active challenge instances reached (3)")),
+      ).toBe(true);
+      expect(isContainerCapacityError(new Error("challenge missing permanently"))).toBe(false);
+
+      scheduler.enqueue([r1.id, l1.id, r2.id, r3.id]);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      // Local task l1 ran and remains dispatched; r1 reverted cleanly to queued without touching r2/r3.
+      expect(started).toEqual([l1.id]);
+      expect(prepared).toEqual([r1.id, l1.id]);
+      expect(scheduler.getState().queue.map((q) => ({ id: q.taskId, status: q.status }))).toEqual([
+        { id: r1.id, status: "queued" },
+        { id: l1.id, status: "dispatched" },
+        { id: r2.id, status: "queued" },
+        { id: r3.id, status: "queued" },
+      ]);
+      expect(logs.some((entry) => entry.level === "warn")).toBe(true);
+
+      // Releasing an external/orphan container clears the capacity pause and resumes queue.
+      platformFull = false;
+      scheduler.notifyContainerReleased(undefined, true);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(started).toEqual([l1.id, r1.id]);
+
+      // Once r1 finishes (freeing the single remote slot), r2 hits a non-capacity error and is
+      // dropped while r3 proceeds cleanly.
+      running.delete(r1.id);
+      graph.setTaskStatus(r1.id, "finished");
+      scheduler.onTaskRunFinished(r1.id);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      expect(started).toEqual([l1.id, r1.id, r3.id]);
+      expect(scheduler.getState().queue.some((q) => q.taskId === r2.id)).toBe(false);
+      scheduler.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("holds remote slot while an async terminal container close is in flight", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-sched-closing-race-"));
+    const dbPath = join(tempDir, "test.db");
+    const app = new Suisei({
+      databasePath: dbPath,
+      dataRoot: join(tempDir, "data"),
+      log: () => undefined,
+    });
+
+    try {
+      const events: string[] = [];
+      let releaseClose!: () => void;
+      const closeGate = new Promise<void>((resolve) => {
+        releaseClose = resolve;
+      });
+
+      const provider: PlatformProvider = {
+        kind: "race-mock",
+        label: "Race Mock",
+        supportsContainer: true,
+        createPlugin: (): PlatformContainerPlugin => ({
+          kind: "race-mock",
+          fetchTasks: async () => [],
+          startContainer: async (externalId) => {
+            events.push(`start:${externalId}`);
+            return { addresses: [`10.0.0.1:80`], status: "available" };
+          },
+          getChallengeStatus: async (externalId) => ({
+            externalId,
+            containerStatus: externalId === "c1" ? "available" : "stopped",
+            addresses: externalId === "c1" ? ["10.0.0.1:80"] : [],
+          }),
+          closeContainer: async (externalId) => {
+            events.push(`close-begin:${externalId}`);
+            if (externalId === "c1") {
+              await closeGate;
+            }
+            events.push(`close-end:${externalId}`);
+            return { closed: true };
+          },
+        }),
+      };
+      app.registerPlatformProvider(provider);
+      app.updateRuntimeSettings({
+        autoScheduleEnabled: true,
+        platformMaxContainers: 1,
+        maxConcurrentTasks: 1,
+        maxConcurrentRemoteTasks: 1,
+        maxConcurrentLocalTasks: 1,
+      });
+
+      const proj = app.graph.createProject("Race Project", {
+        settings: {
+          platform: { kind: "race-mock", baseUrl: "http://mock.local", token: "tok" },
+        },
+      });
+      const t1 = app.graph.createTask({
+        projectId: proj.id,
+        title: "chal-1",
+        origin: "chal-1",
+        externalId: "c1",
+        meta: { requiresContainer: true },
+        goals: [],
+      });
+      const t2 = app.graph.createTask({
+        projectId: proj.id,
+        title: "chal-2",
+        origin: "chal-2",
+        externalId: "c2",
+        meta: { requiresContainer: true },
+        goals: [],
+      });
+
+      app.graph.createAsset({
+        projectId: proj.id,
+        kind: "host",
+        name: "10.0.0.1:80",
+        state: "alive",
+        meta: { unique_code: "c1", container_status: "available" },
+      });
+
+      app.taskRunner.run = async (taskId) => ({
+        taskId,
+        rounds: 1,
+        completed: false,
+        factsAdded: 0,
+        possibilitiesDeclared: 0,
+        goalsSatisfied: [],
+      });
+
+      // Mark t1 finished (kicks off async closeContainer("c1") without having finished yet),
+      // then enqueue t2 while closeContainer("c1") is still in flight.
+      app.graph.setTaskStatus(t1.id, "finished");
+      app.scheduler.enqueue([t2.id]);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      // c2 must NOT have started while closeContainer("c1") is still in flight.
+      expect(events).toEqual(["close-begin:c1"]);
+
+      releaseClose();
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      expect(events.slice(0, 3)).toEqual(["close-begin:c1", "close-end:c1", "start:c2"]);
     } finally {
       await app.close();
       rmSync(tempDir, { recursive: true, force: true });

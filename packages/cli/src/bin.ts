@@ -84,7 +84,7 @@ function usage(): void {
 环境变量:
   SUISEI_HOME       数据目录 (默认 ~/.suisei)
   SUISEI_DB         数据库文件路径
-  SUISEI_AGENT_MODEL / SUISEI_PLANNER_MODEL / SUISEI_JUDGE_MODEL
+  SUISEI_AGENT_MODEL / SUISEI_PLANNER_MODEL / SUISEI_SUPERVISOR_MODEL / SUISEI_JUDGE_MODEL
   SUISEI_PORT / SUISEI_HOST
   CTF_API_URL / CTF_API_TOKEN / CTF_TEAM_ID   平台插件
   BENCHMARK_BASE_URL / BENCHMARK_TOKEN           TSec Benchmark 插件`);
@@ -96,12 +96,21 @@ async function main(): Promise<number> {
   const app = new Suisei({
     databasePath: config.databasePath,
     dataRoot: config.dataRoot,
+    recoverStale: false,
     ...(config.agentModel ? { agentModel: config.agentModel } : {}),
     ...(config.plannerModel ? { plannerModel: config.plannerModel } : {}),
+    ...(config.supervisorModel ? { supervisorModel: config.supervisorModel } : {}),
     ...(config.judgeModel ? { judgeModel: config.judgeModel } : {}),
     ...(config.provider ? { provider: config.provider } : {}),
     ...(config.webRoot ? { webRoot: config.webRoot } : {}),
   });
+
+  // Provider API keys now live in a `0600` credential file instead of the
+  // database. Move any keys that are still stored in the database over once.
+  const migratedKeys = await app.models.migrateDatabaseCredentials();
+  if (migratedKeys > 0) {
+    console.error(`• 已将 ${migratedKeys} 个 API Key 从数据库迁移到凭据文件`);
+  }
 
   // Install the crash handlers before anything else can throw. A server that
   // dies silently leaves no trace — the stack trace goes to the terminal's
@@ -109,6 +118,7 @@ async function main(): Promise<number> {
   installCrashHandlers({
     dataRoot: config.dataRoot,
     onExit: () => {
+      app.releaseRuntimeLock();
       try {
         app.db.close();
       } catch {
@@ -420,6 +430,7 @@ async function main(): Promise<number> {
             return 1;
           }
           const rounds = Number(flag("rounds") ?? "5");
+          app.recoverStaleState();
           console.log(`开始运行任务 ${taskId} (最多 ${rounds} 轮)`);
           const summary = await app.taskRunner.run(taskId);
           console.log(

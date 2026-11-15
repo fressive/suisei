@@ -1,10 +1,11 @@
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { createSubagentSession, runPrompt } from "../agent/pi-runtime.ts";
+import { createSubagentSession, isAbortError, runAbortablePrompt } from "../agent/pi-runtime.ts";
 import { extractJsonObject } from "../agent/parse-submission.ts";
 import { serializeAgentMessages, trackSessionTranscript } from "../agent/transcript.ts";
 import { newId, now } from "../ids.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import type { AgentRunRecord, Fact, Goal, Possibility, ThinkingLevel } from "../types.ts";
+import type { SupervisorDecision } from "../supervisor/supervisor.ts";
 
 /**
  * Planner — the main agent's decision step (spec §4.1 step 2).
@@ -35,6 +36,10 @@ export interface PlanInput {
   agentId?: string;
   /** Optional parent agent id for lineage tracking. */
   parentAgentId?: string | null;
+  /** Optional supervision feedback from the previous round / watchdog. */
+  supervisorFeedback?: SupervisorDecision;
+  /** Optional signal used to abort an in-flight planning call on pause/stop. */
+  signal?: AbortSignal;
 }
 
 export interface Plan {
@@ -97,6 +102,9 @@ export class LlmPlanner implements Planner {
   }
 
   async plan(input: PlanInput): Promise<Plan> {
+    if (input.signal?.aborted) {
+      return { declare: [], dispatch: [], reasoning: "" };
+    }
     const prompt = buildPlanPrompt(input, this.options.maxFacts ?? 80);
     const model = input.model || this.options.model;
     const thinkingLevel = input.thinkingLevel || this.options.thinkingLevel;
@@ -140,6 +148,11 @@ export class LlmPlanner implements Planner {
       const modelRuntime = this.options.getModelRuntime
         ? await this.options.getModelRuntime()
         : undefined;
+      if (input.signal?.aborted) {
+        const err = new Error("程序停止，任务已暂停");
+        err.name = "AbortError";
+        throw err;
+      }
       handle = await createSubagentSession({
         cwd: this.cwdFor(input.taskId),
         ...(model ? { model } : {}),
@@ -156,27 +169,36 @@ export class LlmPlanner implements Planner {
         });
       }
 
-      const text = await runPrompt(handle, prompt);
+      const text = await runAbortablePrompt(handle, prompt, input.signal);
       const parsed = parsePlan(text) ?? { declare: [], dispatch: [], reasoning: "" };
 
       if (repos && shouldPersist) {
         repos.agentRuns.update(agentId, {
           status: "completed",
           finishedAt: now(),
+          error: null,
           messages: serializeAgentMessages(handle.session.messages),
         });
         emitUpdate();
       }
       return parsed;
     } catch (error) {
+      const aborted = Boolean(input.signal?.aborted || isAbortError(error));
       if (repos && shouldPersist) {
         repos.agentRuns.update(agentId, {
           status: "failed",
           finishedAt: now(),
-          error: error instanceof Error ? error.message : String(error),
+          error: aborted
+            ? "程序停止，任务已暂停"
+            : error instanceof Error
+              ? error.message
+              : String(error),
           ...(handle ? { messages: serializeAgentMessages(handle.session.messages) } : {}),
         });
         emitUpdate();
+      }
+      if (aborted) {
+        return { declare: [], dispatch: [], reasoning: "" };
       }
       throw error;
     } finally {
@@ -229,6 +251,33 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
         : ["（暂无）"]),
     ].join("\n"),
   );
+
+  if (
+    input.supervisorFeedback &&
+    (input.supervisorFeedback.replan ||
+      input.supervisorFeedback.unaddressedGoals.length > 0 ||
+      input.supervisorFeedback.terminate.length > 0 ||
+      input.supervisorFeedback.stalled.length > 0)
+  ) {
+    const fb = input.supervisorFeedback;
+    lines.push(
+      [
+        "## Supervisor 反馈",
+        "",
+        `- 巡检结论: ${fb.reasoning}`,
+        ...(fb.replan ? ["- 需要调整/重新规划探索方向（原活跃线已走死或停滞）。"] : []),
+        ...(fb.unaddressedGoals.length > 0
+          ? [`- 尚无人推进的目标 (Goal): ${fb.unaddressedGoals.join(", ")}`]
+          : []),
+        ...(fb.terminate.length > 0
+          ? [`- 已终止的重复线: ${fb.terminate.map((id) => id.slice(0, 8)).join(", ")}`]
+          : []),
+        ...(fb.stalled.length > 0
+          ? [`- 已回收的停滞线: ${fb.stalled.map((id) => id.slice(0, 8)).join(", ")}`]
+          : []),
+      ].join("\n"),
+    );
+  }
 
   lines.push(
     [

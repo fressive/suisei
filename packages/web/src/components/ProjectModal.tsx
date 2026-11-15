@@ -47,6 +47,7 @@ export function ProjectModal({
   const [defaultCriteria, setDefaultCriteria] = useState("");
   const [agentModel, setAgentModel] = useState("");
   const [plannerModel, setPlannerModel] = useState("");
+  const [supervisorModel, setSupervisorModel] = useState("");
   const [judgeModel, setJudgeModel] = useState("");
 
   // Platform plugin state
@@ -85,6 +86,7 @@ export function ProjectModal({
       setDefaultCriteria(project.settings.defaultCriteria ?? "");
       setAgentModel(project.settings.agentModel ?? "");
       setPlannerModel(project.settings.plannerModel ?? "");
+      setSupervisorModel(project.settings.supervisorModel ?? "");
       setJudgeModel(project.settings.judgeModel ?? "");
       setPlatformKind(project.settings.platform?.kind ?? "none");
       setPlatformBaseUrl(project.settings.platform?.baseUrl ?? "");
@@ -104,6 +106,7 @@ export function ProjectModal({
       setDefaultCriteria("");
       setAgentModel("");
       setPlannerModel("");
+      setSupervisorModel("");
       setJudgeModel("");
       setPlatformKind("none");
       setPlatformBaseUrl("");
@@ -134,6 +137,7 @@ export function ProjectModal({
       defaultCriteria: defaultCriteria.trim(),
       agentModel: agentModel.trim(),
       plannerModel: plannerModel.trim(),
+      supervisorModel: supervisorModel.trim(),
       judgeModel: judgeModel.trim(),
     };
 
@@ -652,6 +656,21 @@ export function ProjectModal({
                         settingsMeta?.runtime.plannerModel
                           ? `继承全局: ${settingsMeta.runtime.plannerModel}`
                           : "继承全局配置"
+                      }
+                    />
+                  </Field>
+                  <Field
+                    label="监管 Supervisor 模型 (supervisorModel)"
+                    hint="按需语义复核与停滞评估；留空时继承全局或 Planner 模型"
+                  >
+                    <ModelInput
+                      value={supervisorModel}
+                      onChange={setSupervisorModel}
+                      catalog={modelCatalog}
+                      placeholder={
+                        settingsMeta?.runtime.supervisorModel
+                          ? `继承全局: ${settingsMeta.runtime.supervisorModel}`
+                          : "继承全局 / Planner"
                       }
                     />
                   </Field>

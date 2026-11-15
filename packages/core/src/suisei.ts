@@ -1,4 +1,5 @@
 import { Database } from "./db/database.ts";
+import { acquireRuntimeLock, type RuntimeLockHandle } from "./db/runtime-lock.ts";
 import { createSqliteRepositories } from "./repositories/sqlite/index.ts";
 import { summarizeAgentRun } from "./repositories/sqlite/mappers.ts";
 import type { Repositories } from "./repositories/interfaces.ts";
@@ -7,10 +8,12 @@ import { CheckerService } from "./checker/checker-service.ts";
 import { CheckerRegistry } from "./checker/types.ts";
 import { LlmJudgeChecker, type LlmJudgeOptions } from "./checker/llm-judge.ts";
 import { Orchestrator } from "./orchestrator/orchestrator.ts";
-import { TaskScheduler } from "./orchestrator/scheduler.ts";
+import { classifyRemoteTask, TaskScheduler } from "./orchestrator/scheduler.ts";
 import { TaskRunner, type RunSummary } from "./orchestrator/task-runner.ts";
 import { LlmPlanner } from "./orchestrator/planner.ts";
+import { SupervisorRuntime } from "./orchestrator/supervisor-runtime.ts";
 import { WorkspaceManager } from "./orchestrator/workspace.ts";
+import { LlmSupervisor } from "./supervisor/llm-supervisor.ts";
 import { ApiServer } from "./api/server.ts";
 import { ModelService } from "./models/model-service.ts";
 import { closeTaskContainerIfActive, prepareTaskContainer } from "./plugins/sync.ts";
@@ -55,10 +58,18 @@ export interface SuiseiOptions {
   provider?: string;
   /** Model used by the planner. */
   plannerModel?: string;
+  /** Model used by the supervisor LLM fallback. Defaults to plannerModel when unset. */
+  supervisorModel?: string;
   /** Model used by LLM judges. Should differ from the exploring model. */
   judgeModel?: string;
   /** Serve the built web app from this directory. */
   webRoot?: string;
+  /**
+   * Recover stale `running` tasks, agent runs, and scheduler queue entries on
+   * startup. Defaults to `true` when the DB runtime lock can be acquired; CLI
+   * `serve` sets `false` so recovery only runs after binding its HTTP port.
+   */
+  recoverStale?: boolean;
   log?: (level: "info" | "warn" | "error", message: string) => void;
 }
 
@@ -69,20 +80,27 @@ export class Suisei {
   readonly checkerRegistry = new CheckerRegistry();
   readonly checker: CheckerService;
   readonly orchestrator: Orchestrator;
+  readonly supervisor: SupervisorRuntime;
   readonly taskRunner: TaskRunner;
   readonly workspaces: WorkspaceManager;
   readonly plugins: PluginRegistry = createPluginRegistry();
   readonly models: ModelService;
   readonly scheduler: TaskScheduler;
   private readonly planner: LlmPlanner;
+  private readonly llmSupervisor: LlmSupervisor;
   private readonly api: ApiServer | undefined;
   private readonly runningTasks = new Map<string, Promise<RunSummary>>();
   private readonly activeRuns = new Map<string, TaskRunInfo>();
-  private readonly finishedClosePromises = new Map<string, Promise<boolean>>();
+  private readonly terminalCloseStates = new Map<
+    string,
+    { promise: Promise<boolean>; force: boolean }
+  >();
 
   private readonly options: SuiseiOptions;
   private readonly initialSettings: Partial<RuntimeSettings>;
   private runtimeSettings: RuntimeSettings;
+  private runtimeLock: RuntimeLockHandle | null = null;
+  private staleRecovered = false;
 
   constructor(options: SuiseiOptions) {
     this.options = options;
@@ -93,11 +111,17 @@ export class Suisei {
     this.initialSettings = {
       ...(options.agentModel ? { agentModel: options.agentModel } : {}),
       ...(options.plannerModel ? { plannerModel: options.plannerModel } : {}),
+      ...(options.supervisorModel ? { supervisorModel: options.supervisorModel } : {}),
       ...(options.judgeModel ? { judgeModel: options.judgeModel } : {}),
       ...(options.provider ? { provider: options.provider } : {}),
     };
     this.runtimeSettings = loadRuntimeSettings(this.repos.settings, this.initialSettings);
-    this.models = new ModelService({ settings: this.repos.settings });
+    // The credential file lives under the data root, so `SUISEI_HOME`
+    // relocates the provider API keys together with everything else.
+    this.models = new ModelService({
+      settings: this.repos.settings,
+      dataRoot: options.dataRoot,
+    });
 
     const emitLog = (level: "info" | "warn" | "error", message: string): void => {
       if (options.log) {
@@ -112,21 +136,6 @@ export class Suisei {
     // The API server subscribes to the graph's events itself, so the SSE
     // stream works no matter how the GraphService was constructed.
     this.graph = new GraphService(this.repos);
-    // Recover tasks and agent runs that remained in `running` state after an unclean shutdown.
-    for (const staleTask of this.graph.listTasks()) {
-      if (staleTask.status === "running") {
-        this.graph.setTaskStatus(staleTask.id, "active");
-      }
-    }
-    for (const staleRun of this.repos.agentRuns.listAll()) {
-      if (staleRun.status === "running") {
-        this.repos.agentRuns.update(staleRun.id, {
-          status: "failed",
-          finishedAt: now(),
-          error: "进程异常中断",
-        });
-      }
-    }
     const emitAgentUpdate = (run: AgentRunRecord): void => {
       this.api?.emit({ type: "agent_updated", agent: summarizeAgentRun(run) });
     };
@@ -150,6 +159,8 @@ export class Suisei {
       repos: this.repos,
       checker: this.checker,
       workspaces: this.workspaces,
+      // Platform capabilities reach agents as tools, never as shell commands.
+      plugins: this.plugins,
       concurrency: {
         maxConcurrentSubagents: this.runtimeSettings.maxConcurrentSubagents,
         maxConcurrentPerTask: this.runtimeSettings.maxConcurrentPerTask,
@@ -163,6 +174,14 @@ export class Suisei {
       ...(this.runtimeSettings.provider ? { provider: this.runtimeSettings.provider } : {}),
       getModelRuntime: () => this.models.getRuntime(),
       onAgentUpdate: emitAgentUpdate,
+      onAllGoalsPassed: (taskId) => {
+        const runInfo = this.activeRuns.get(taskId);
+        if (runInfo) {
+          runInfo.lastMessage = "全部 Goal 已达成，正在停止剩余 Subagent 并回收容器资源";
+          this.api?.emit({ type: "task_run", taskId, running: true, runInfo: { ...runInfo } });
+        }
+        void this.closeTaskContainer(taskId, { force: false });
+      },
       log: emitLog,
     });
 
@@ -179,12 +198,42 @@ export class Suisei {
       resolveCwd: (taskId) => this.workspaces.workspace(taskId),
     });
 
+    this.llmSupervisor = new LlmSupervisor({
+      resolveModel: (task) => {
+        const project = this.graph.getProject(task.projectId);
+        return (
+          project?.settings.supervisorModel ||
+          this.runtimeSettings.supervisorModel ||
+          project?.settings.plannerModel ||
+          this.runtimeSettings.plannerModel ||
+          undefined
+        );
+      },
+      resolveThinkingLevel: () =>
+        (this.runtimeSettings.thinkingLevel || undefined) as ThinkingLevel | undefined,
+      getModelRuntime: () => this.models.getRuntime(),
+      repos: this.repos,
+      onAgentUpdate: emitAgentUpdate,
+      resolveCwd: (taskId) => this.workspaces.workspace(taskId),
+    });
+
+    this.supervisor = new SupervisorRuntime({
+      graph: this.graph,
+      orchestrator: this.orchestrator,
+      repos: this.repos,
+      workspaces: this.workspaces,
+      llmSupervisor: this.llmSupervisor,
+      onAgentUpdate: emitAgentUpdate,
+      log: emitLog,
+    });
+
     this.taskRunner = new TaskRunner({
       graph: this.graph,
       repos: this.repos,
       checker: this.checker,
       orchestrator: this.orchestrator,
       planner: this.planner,
+      supervisor: this.supervisor,
       maxRounds: this.runtimeSettings.maxRounds,
       maxDispatchPerRound: this.runtimeSettings.maxDispatchPerRound,
       onAgentUpdate: emitAgentUpdate,
@@ -230,15 +279,24 @@ export class Suisei {
         });
       },
     });
-    this.scheduler.recoverStaleEntries();
     this.graph.onEvent((event) => {
       if (event.type === "task_status" && event.taskId && event.status) {
-        this.scheduler.onTaskStatusChanged(event.taskId, event.status);
-        if (event.status === "finished") {
-          void this.closeTaskContainer(event.taskId, { force: true });
+        if (event.status === "stopped") {
+          this.orchestrator.stopTaskAgents(event.taskId, "task_stopped");
+          this.terminalCloseStates.delete(event.taskId);
+          // A stopped task is not running, so its container must go back to
+          // the platform. The platform allows only a few containers at once,
+          // so a leaked one blocks every other task.
+          void this.closeTaskContainer(event.taskId, { force: false });
+        } else if (event.status === "completed" || event.status === "finished") {
+          this.orchestrator.stopTaskAgents(event.taskId, "goal_satisfied");
+          void this.closeTaskContainer(event.taskId, {
+            force: event.status === "finished",
+          });
         } else {
-          this.finishedClosePromises.delete(event.taskId);
+          this.terminalCloseStates.delete(event.taskId);
         }
+        this.scheduler.onTaskStatusChanged(event.taskId, event.status);
       }
     });
 
@@ -271,10 +329,16 @@ export class Suisei {
         clearSchedulerQueue: (projectId) => this.scheduler.clear(projectId),
         notifySchedulerConfigChanged: () => this.scheduler.notifyConfigChanged(),
         closeTaskContainer: (taskId, opts) => this.closeTaskContainer(taskId, opts),
+        notifyContainerReleased: (taskId, released) =>
+          this.scheduler.notifyContainerReleased(taskId, released),
       },
       ...(options.webRoot ? { webRoot: options.webRoot } : {}),
       ...(options.log ? { log: options.log } : {}),
     });
+
+    if (options.recoverStale !== false) {
+      this.recoverStaleState();
+    }
   }
 
   /** Return the effective runtime settings. */
@@ -300,6 +364,10 @@ export class Suisei {
     });
     this.planner.updateOptions({
       model: updated.plannerModel || undefined,
+      thinkingLevel: (updated.thinkingLevel || undefined) as ThinkingLevel | undefined,
+    });
+    this.llmSupervisor.updateOptions({
+      model: updated.supervisorModel || undefined,
       thinkingLevel: (updated.thinkingLevel || undefined) as ThinkingLevel | undefined,
     });
     this.taskRunner.updateOptions({
@@ -352,7 +420,7 @@ export class Suisei {
       phase: "initializing",
       lastMessage: "正在初始化运行环境",
     };
-    this.finishedClosePromises.delete(taskId);
+    this.terminalCloseStates.delete(taskId);
     this.activeRuns.set(taskId, initialRunInfo);
     const queuedEntry = this.repos.schedulerQueue.get(taskId);
     if (queuedEntry?.status === "queued") {
@@ -426,10 +494,20 @@ export class Suisei {
       .finally(() => {
         this.runningTasks.delete(taskId);
         this.activeRuns.delete(taskId);
-        this.finishedClosePromises.delete(taskId);
         const current = this.graph.getTask(taskId);
         if (current && current.status === "running") {
           this.graph.setTaskStatus(taskId, "active");
+        }
+        const finalStatus = this.graph.getTask(taskId)?.status;
+        if (finalStatus !== "completed" && finalStatus !== "finished") {
+          this.terminalCloseStates.delete(taskId);
+        }
+        // The run is over, so the task is no longer running — release the
+        // container. A run that ends without satisfying its goals used to
+        // leave the container alive, and the platform allows only a few at
+        // once, so three such runs would block every other task.
+        if (finalStatus !== "completed" && finalStatus !== "finished") {
+          void this.closeTaskContainer(taskId, { force: false });
         }
         this.api?.emit({ type: "task_run", taskId, running: false });
         this.scheduler.onTaskRunFinished(taskId);
@@ -498,80 +576,173 @@ export class Suisei {
     });
   }
 
+  /**
+   * Acquire the DB runtime lock (if not already held by another live Suisei
+   * instance) and recover stale `running` tasks, agent runs, and scheduler queue
+   * entries left over from a prior crash.
+   */
+  recoverStaleState(): boolean {
+    if (this.staleRecovered) return false;
+    this.runtimeLock ??= acquireRuntimeLock(this.options.databasePath);
+    if (!this.runtimeLock) {
+      this.options.log?.(
+        "warn",
+        "检测到另一个正在运行的 Suisei 实例，已跳过残留 running 状态清理以避免误伤在线任务",
+      );
+      return false;
+    }
+    this.staleRecovered = true;
+
+    for (const staleTask of this.graph.listTasks()) {
+      if (staleTask.status === "running") {
+        this.graph.setTaskStatus(staleTask.id, "active");
+      }
+    }
+    for (const staleRun of this.repos.agentRuns.listAll()) {
+      if (staleRun.status === "running") {
+        this.repos.agentRuns.update(staleRun.id, {
+          status: "failed",
+          finishedAt: now(),
+          error: "进程异常中断",
+        });
+      }
+    }
+    this.scheduler.recoverStaleEntries();
+    return true;
+  }
+
+  /** Synchronously release the file runtime lock if owned by this instance. */
+  releaseRuntimeLock(): void {
+    this.runtimeLock?.release();
+    this.runtimeLock = null;
+  }
+
   /** Start the HTTP API. */
   async serve(port?: number, host?: string): Promise<{ port: number }> {
-    return this.api!.listen({
+    const bound = await this.api!.listen({
       ...(port !== undefined ? { port } : {}),
       ...(host !== undefined ? { host } : {}),
     });
+    // Defer stale cleanup until the HTTP socket is bound so a colliding startup
+    // that fails with EADDRINUSE never resets live runs in the shared DB.
+    this.recoverStaleState();
+    return bound;
   }
 
   /**
-   * Close a task's remote container (coalescing concurrent calls per finished run).
+   * Close a task's remote container (coalescing concurrent/duplicate calls per
+   * completion or finished transition).
    *
    * When `options.force` is true (task marked `finished`), unconditionally
-   * invokes the platform plugin's `closeContainer` even without pre-checking status.
+   * invokes the platform plugin's `closeContainer` unless a soft close for this
+   * completion already succeeded in closing it.
    */
   async closeTaskContainer(taskId: string, options?: { force?: boolean }): Promise<boolean> {
-    if (options?.force) {
-      const existing = this.finishedClosePromises.get(taskId);
-      if (existing) return existing;
+    const requestedForce = Boolean(options?.force);
+    const existing = this.terminalCloseStates.get(taskId);
+    if (existing) {
+      if (!requestedForce || existing.force) {
+        return existing.promise;
+      }
+      let tracked!: Promise<boolean>;
+      tracked = existing.promise
+        .then((closed) => (closed ? true : this.executeCloseTaskContainer(taskId, { force: true })))
+        .then((closed) => {
+          this.pruneTerminalCloseState(taskId, tracked, closed);
+          return closed;
+        });
+      this.terminalCloseStates.set(taskId, { promise: tracked, force: true });
+      return tracked;
     }
 
-    const promise = (async (): Promise<boolean> => {
-      const latest = this.graph.getTask(taskId);
-      if (!latest) return false;
-      try {
-        const closed = await closeTaskContainerIfActive(this.graph, latest, this.plugins, options);
-        if (closed) {
-          this.api?.emit({
-            type: "log",
-            level: "info",
-            taskId,
-            projectId: latest.projectId,
-            message:
-              latest.status === "finished"
-                ? `任务 "${latest.title}" 已标记为 finished，已强制关闭远程环境并释放并发槽位`
-                : `任务 "${latest.title}" 已完成，已关闭远程容器并释放并发槽位`,
-          });
-        }
-        return closed;
-      } catch (closeErr) {
+    let tracked!: Promise<boolean>;
+    tracked = this.executeCloseTaskContainer(taskId, options).then((closed) => {
+      this.pruneTerminalCloseState(taskId, tracked, closed);
+      return closed;
+    });
+    this.terminalCloseStates.set(taskId, { promise: tracked, force: requestedForce });
+    return tracked;
+  }
+
+  private pruneTerminalCloseState(
+    taskId: string,
+    tracked: Promise<boolean>,
+    closed: boolean,
+  ): void {
+    if (this.terminalCloseStates.get(taskId)?.promise !== tracked) return;
+    const current = this.graph.getTask(taskId);
+    const keepCached =
+      this.isTaskRunning(taskId) ||
+      this.activeRuns.has(taskId) ||
+      (closed && (current?.status === "completed" || current?.status === "finished"));
+    if (!keepCached) {
+      this.terminalCloseStates.delete(taskId);
+    }
+  }
+
+  private async executeCloseTaskContainer(
+    taskId: string,
+    options?: { force?: boolean },
+  ): Promise<boolean> {
+    const latest = this.graph.getTask(taskId);
+    if (!latest) return false;
+    const isRemote = classifyRemoteTask(latest, this.graph, (kind) =>
+      this.plugins.providers.get(kind),
+    );
+    if (isRemote) {
+      this.scheduler.markContainerClosing(taskId, latest.projectId);
+    }
+    let releaseFailed = false;
+    try {
+      const closed = await closeTaskContainerIfActive(this.graph, latest, this.plugins, options);
+      if (closed) {
         this.api?.emit({
           type: "log",
-          level: "warn",
+          level: "info",
           taskId,
           projectId: latest.projectId,
-          message: `关闭任务 "${latest.title}" 远程容器时出错: ${
-            closeErr instanceof Error ? closeErr.message : String(closeErr)
-          }`,
+          message:
+            latest.status === "finished"
+              ? `任务 "${latest.title}" 已标记为 finished，已强制关闭远程环境并释放并发槽位`
+              : `任务 "${latest.title}" 已达成 Goal，已关闭远程容器并释放并发槽位`,
         });
-        return false;
       }
-    })().finally(() => {
-      const stillRunning = this.isTaskRunning(taskId) || this.activeRuns.has(taskId);
-      if (!stillRunning && this.finishedClosePromises.get(taskId) === promise) {
-        this.finishedClosePromises.delete(taskId);
+      return closed;
+    } catch (closeErr) {
+      releaseFailed = true;
+      this.api?.emit({
+        type: "log",
+        level: "warn",
+        taskId,
+        projectId: latest.projectId,
+        message: `关闭任务 "${latest.title}" 远程容器时出错: ${
+          closeErr instanceof Error ? closeErr.message : String(closeErr)
+        }`,
+      });
+      return false;
+    } finally {
+      if (isRemote) {
+        this.scheduler.notifyContainerReleased(taskId, !releaseFailed);
       }
-    });
-
-    if (options?.force) {
-      this.finishedClosePromises.set(taskId, promise);
     }
-    return promise;
   }
 
   /** Stop the HTTP API and close the database. */
   async close(): Promise<void> {
-    if (this.finishedClosePromises.size > 0) {
-      await Promise.allSettled(this.finishedClosePromises.values());
-    }
+    this.scheduler.dispose();
     try {
-      await this.api?.close();
-    } catch {
-      // The server may never have been started; closing a stopped
-      // server is not an error worth surfacing.
+      if (this.terminalCloseStates.size > 0) {
+        await Promise.allSettled(Array.from(this.terminalCloseStates.values(), (s) => s.promise));
+      }
+      try {
+        await this.api?.close();
+      } catch {
+        // The server may never have been started; closing a stopped
+        // server is not an error worth surfacing.
+      }
+      this.db.close();
+    } finally {
+      this.releaseRuntimeLock();
     }
-    this.db.close();
   }
 }

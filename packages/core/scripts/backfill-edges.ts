@@ -77,6 +77,7 @@ async function main(): Promise<void> {
       for (const possibility of graph.possibilities) {
         for (const source of possibility.sources ?? []) connected.add(source);
         if (possibility.toFactId) connected.add(possibility.toFactId);
+        for (const target of possibility.targets ?? []) connected.add(target);
       }
       return connected.size < graph.facts.length / 2;
     });
@@ -94,6 +95,7 @@ async function main(): Promise<void> {
       for (const possibility of graph.possibilities) {
         for (const source of possibility.sources ?? []) connected.add(source);
         if (possibility.toFactId) connected.add(possibility.toFactId);
+        for (const target of possibility.targets ?? []) connected.add(target);
       }
 
       const derivations = await derive(facts, connected);
@@ -115,12 +117,16 @@ async function main(): Promise<void> {
 
       for (const derivation of derivations) {
         try {
-          app.graph.declarePossibility({
+          const declared = app.graph.declarePossibility({
             taskId: task.id,
             description: derivation.description,
             from: derivation.from,
             path: derivation.path,
             creator: "backfill",
+          });
+          app.graph.concludePossibility({
+            possibilityId: declared.id,
+            factId: derivation.to,
           });
           totalEdges += 1;
         } catch (error) {

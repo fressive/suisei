@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Database } from "../db/database.ts";
 import { createSqliteRepositories } from "../repositories/sqlite/index.ts";
 import { GraphService } from "../graph/graph-service.ts";
@@ -1782,6 +1782,196 @@ describe("api server", () => {
           "container_status"
         ],
       ).toBe("stopped");
+    } finally {
+      await app.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("anchors manual POST /facts to __origin__ or explicit from Facts and validates bad from", async () => {
+    const { api, db, graph, task, base } = await setup();
+    try {
+      const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+
+      const res1 = await fetch(`${base}/api/tasks/${task.id}/facts`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "admin panel at /admin", path: "recon/http" }),
+      });
+      expect(res1.status).toBe(200);
+      const f1 = (await res1.json()) as { id: string };
+
+      const res2 = await fetch(`${base}/api/tasks/${task.id}/facts`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: "default creds admin:admin",
+          path: "recon/auth",
+          from: [f1.id],
+        }),
+      });
+      expect(res2.status).toBe(200);
+      const f2 = (await res2.json()) as { id: string };
+
+      const badRes = await fetch(`${base}/api/tasks/${task.id}/facts`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: "dangling",
+          path: "recon/bad",
+          from: ["nonexistent_fact"],
+        }),
+      });
+      expect(badRes.status).toBe(400);
+
+      const g = graph.getGraph(task.id);
+      const edgeToF1 = g.possibilities.find(
+        (p) => p.toFactId === f1.id || p.targets?.includes(f1.id),
+      );
+      const edgeToF2 = g.possibilities.find(
+        (p) => p.toFactId === f2.id || p.targets?.includes(f2.id),
+      );
+      expect(edgeToF1?.sources).toEqual([origin.id]);
+      expect(edgeToF2?.sources).toEqual([f1.id]);
+    } finally {
+      await api.close();
+      db.close();
+    }
+  });
+
+  it("stops active task agents and reclaims remote containers when goals complete via verdict", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-goal-reclaim-"));
+    const app = new Suisei({
+      databasePath: join(tempDir, "test.db"),
+      dataRoot: join(tempDir, "data"),
+      log: () => undefined,
+    });
+
+    const closedExternalIds: string[] = [];
+    const provider: PlatformProvider = {
+      kind: "reclaim-mock",
+      label: "Reclaim Mock",
+      supportsContainer: true,
+      createPlugin: () => ({
+        kind: "reclaim-mock",
+        fetchTasks: async () => [],
+        getChallengeStatus: async (externalId) => ({
+          externalId,
+          containerStatus: closedExternalIds.includes(externalId) ? "stopped" : "available",
+          addresses: [],
+        }),
+        closeContainer: async (externalId) => {
+          closedExternalIds.push(externalId);
+          return { closed: true };
+        },
+      }),
+    };
+    app.registerPlatformProvider(provider);
+
+    try {
+      const { port } = await app.serve(0, "127.0.0.1");
+      const base = `http://127.0.0.1:${port}`;
+      const stopSpy = vi.spyOn(app.orchestrator, "stopTaskAgents");
+
+      const proj = app.graph.createProject("Goal Reclaim Project", {
+        settings: {
+          platform: { kind: "reclaim-mock", baseUrl: "https://mock.local", token: "tok" },
+        },
+      });
+      const t1 = app.graph.createTask({
+        projectId: proj.id,
+        title: "chal-complete",
+        origin: "chal-1",
+        externalId: "ext_comp",
+        goals: [{ description: "manual verify", checkerKind: "manual" }],
+      });
+      const g1 = app.graph.listGoals(t1.id)[0]!;
+      const asset = app.graph.createAsset({
+        projectId: proj.id,
+        kind: "host",
+        name: "10.0.0.2:8080",
+        state: "alive",
+        meta: { unique_code: "ext_comp", container_status: "available" },
+      });
+
+      const verdictRes = await fetch(`${base}/api/tasks/${t1.id}/goals/${g1.id}/verdict`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ passed: true, reason: "operator approved" }),
+      });
+      expect(verdictRes.status).toBe(200);
+      expect(app.graph.getTask(t1.id)?.status).toBe("finished");
+      expect(stopSpy).toHaveBeenCalledWith(t1.id, "goal_satisfied");
+      expect(closedExternalIds).toEqual(["ext_comp"]);
+      expect(app.graph.getAsset(asset.id)?.meta["container_status"]).toBe("stopped");
+
+      // Stopping a task stops its subagents with `task_stopped` AND releases
+      // its container: a stopped task is not running, and the platform allows
+      // only a few containers at once, so a leaked one blocks every other task.
+      const t2 = app.graph.createTask({
+        projectId: proj.id,
+        title: "chal-stop",
+        origin: "chal-2",
+        externalId: "ext_stop",
+        goals: [{ description: "manual verify", checkerKind: "manual" }],
+      });
+      const stopRes = await fetch(`${base}/api/tasks/${t2.id}/status`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "stopped" }),
+      });
+      expect(stopRes.status).toBe(200);
+      expect(stopSpy).toHaveBeenCalledWith(t2.id, "task_stopped");
+      expect(closedExternalIds).toEqual(["ext_comp", "ext_stop"]);
+    } finally {
+      await app.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("streams filtered global SSE events across projects via /api/events", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-api-global-sse-"));
+    const app = new Suisei({
+      databasePath: join(tempDir, "test.db"),
+      dataRoot: join(tempDir, "data"),
+      log: () => undefined,
+    });
+
+    try {
+      const { port } = await app.serve(0, "127.0.0.1");
+      const base = `http://127.0.0.1:${port}`;
+      const p1 = app.graph.createProject("P1");
+      const p2 = app.graph.createProject("P2");
+      const t1 = app.graph.createTask({ projectId: p1.id, title: "t1", origin: "a" });
+      const t2 = app.graph.createTask({ projectId: p2.id, title: "t2", origin: "b" });
+
+      const controller = new AbortController();
+      const res = await fetch(`${base}/api/events?types=task_status,task_run`, {
+        signal: controller.signal,
+      });
+      expect(res.status).toBe(200);
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      const preamble = await reader.read();
+      expect(decoder.decode(preamble.value)).toContain(": connected");
+
+      // fact_added must be filtered out; subsequent task_status across both projects must arrive.
+      app.graph.addFact({
+        taskId: t1.id,
+        content: "Noise fact",
+        path: "recon",
+        origin: "agent",
+      });
+      app.graph.setTaskStatus(t2.id, "running");
+
+      const chunk = await reader.read();
+      const frame = decoder.decode(chunk.value);
+      expect(frame).toContain('"type":"task_status"');
+      expect(frame).toContain(`"taskId":"${t2.id}"`);
+      expect(frame).not.toContain('"type":"fact_added"');
+
+      controller.abort();
+      await reader.cancel().catch(() => undefined);
     } finally {
       await app.close();
       rmSync(tempDir, { recursive: true, force: true });

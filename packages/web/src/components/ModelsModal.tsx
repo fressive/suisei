@@ -213,7 +213,7 @@ export function ModelsModal({
   };
 
   const handleAssignRole = async (
-    role: "agentModel" | "plannerModel" | "judgeModel",
+    role: "agentModel" | "plannerModel" | "supervisorModel" | "judgeModel",
     modelRef: string,
   ): Promise<void> => {
     setAssigningRole(`${role}:${modelRef}`);
@@ -226,7 +226,13 @@ export function ModelsModal({
         onSettingsSaved({ ...settingsMeta, runtime: updatedRuntime });
       }
       const roleLabel =
-        role === "agentModel" ? "Agent" : role === "plannerModel" ? "Planner" : "Judge";
+        role === "agentModel"
+          ? "Agent"
+          : role === "plannerModel"
+            ? "Planner"
+            : role === "supervisorModel"
+              ? "Supervisor"
+              : "Judge";
       setNotice(`已将全局默认 ${roleLabel} 模型设为 ${modelRef}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -551,11 +557,16 @@ export function ModelsModal({
           {tab === "catalog" && (
             <div className="space-y-3">
               {/* Role binding summary bar */}
-              <div className="grid grid-cols-3 gap-2 rounded border border-[var(--color-border)] bg-[var(--color-bg)]/50 p-2.5 text-xs">
+              <div className="grid grid-cols-2 gap-2 rounded border border-[var(--color-border)] bg-[var(--color-bg)]/50 p-2.5 text-xs sm:grid-cols-4">
                 {(
                   [
                     { key: "agentModel", label: "探索 Agent", val: runtime?.agentModel },
                     { key: "plannerModel", label: "主控 Planner", val: runtime?.plannerModel },
+                    {
+                      key: "supervisorModel",
+                      label: "监管 Supervisor",
+                      val: runtime?.supervisorModel,
+                    },
                     { key: "judgeModel", label: "独立 Judge", val: runtime?.judgeModel },
                   ] as const
                 ).map((role) => (
@@ -1027,11 +1038,12 @@ function ModelRow({
   runtime: RuntimeSettings | undefined;
   assigningRole: string | null;
   testingRef: string | null;
-  onAssign: (role: "agentModel" | "plannerModel" | "judgeModel") => void;
+  onAssign: (role: "agentModel" | "plannerModel" | "supervisorModel" | "judgeModel") => void;
   onTest: () => void;
 }): React.ReactElement {
   const isAgent = runtime?.agentModel === model.ref;
   const isPlanner = runtime?.plannerModel === model.ref;
+  const isSupervisor = runtime?.supervisorModel === model.ref;
   const isJudge = runtime?.judgeModel === model.ref;
 
   return (
@@ -1080,6 +1092,14 @@ function ModelRow({
           onClick={() => onAssign("plannerModel")}
         >
           {isPlanner ? "✓ Planner" : "设为 Planner"}
+        </Button>
+        <Button
+          size="xs"
+          variant={isSupervisor ? "primary" : "ghost"}
+          disabled={assigningRole !== null}
+          onClick={() => onAssign("supervisorModel")}
+        >
+          {isSupervisor ? "✓ Supervisor" : "设为 Supervisor"}
         </Button>
         <Button
           size="xs"

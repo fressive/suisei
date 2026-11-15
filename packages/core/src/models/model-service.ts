@@ -1,21 +1,27 @@
-import {
-  ModelRuntime,
-  resolveCliModel,
-  type CreateModelRuntimeOptions,
-} from "@earendil-works/pi-coding-agent";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { ModelRuntime, resolveCliModel } from "@earendil-works/pi-coding-agent";
 import { now } from "../ids.ts";
 import type { SettingsRepository } from "../repositories/interfaces.ts";
 import type { ThinkingLevel } from "../types.ts";
+import {
+  FileCredentialStore,
+  defaultCredentialPath,
+  migrateDatabaseCredentials,
+} from "./credential-store.ts";
 
 /**
- * Model & provider management backed by Pi's `ModelRuntime` and persisted in
- * SQLite (`app_settings`).
+ * Model & provider management backed by Pi's `ModelRuntime`.
+ *
+ * Custom providers are persisted in SQLite (`app_settings`); provider API keys
+ * are kept in a separate `0600` credential file (`FileCredentialStore`), never
+ * in the database.
  *
  * Responsibilities:
  * - Expose the combined catalog of built-in + custom providers and models
  * - Persist custom providers (OpenAI-compatible, Anthropic-compatible, Ollama,
- *   local vLLM, proxies) and provider API keys in SQLite without exposing raw
- *   secrets back over HTTP
+ *   local vLLM, proxies) in SQLite, and provider API keys in the credential
+ *   file, without exposing raw secrets back over HTTP
  * - Hydrate Pi's `ModelRuntime` dynamically so Planner, Orchestrator subagents,
  *   LLM Judge, and live connectivity tests all share the same provider/model setup
  */
@@ -24,11 +30,17 @@ export type PiModel = ReturnType<ModelRuntime["getModels"]>[number];
 export type PiProviderConfigInput = Parameters<ModelRuntime["registerProvider"]>[1];
 type PiProviderModelConfig = NonNullable<PiProviderConfigInput["models"]>[number];
 type PiProviderChatModelConfig = Extract<PiProviderModelConfig, { type?: "chat" }>;
-type PiCredentialStore = CreateModelRuntimeOptions["credentials"];
 type PiCompleteOptions = NonNullable<Parameters<ModelRuntime["completeSimple"]>[2]>;
 type PiReasoningLevel = NonNullable<PiCompleteOptions["reasoning"]>;
 
 export const MODEL_PROVIDERS_SETTING_KEY = "models.providers.v1";
+/**
+ * Legacy location of the provider API keys.
+ *
+ * Keys used to be stored here as plaintext JSON. They now live in the
+ * credential file (`FileCredentialStore`); this key is only read by
+ * `ModelService.migrateDatabaseCredentials()` and is removed afterwards.
+ */
 export const MODEL_AUTH_SETTING_KEY = "models.auth.v1";
 
 export const SUPPORTED_MODEL_APIS = [
@@ -79,7 +91,7 @@ export interface CustomProviderInput {
   authHeader?: boolean;
   headers?: Record<string, string>;
   models?: CustomModelConfig[];
-  /** Optional API key stored separately in SQLite credentials. */
+  /** Optional API key stored separately in the credential file. */
   apiKey?: string;
 }
 
@@ -139,19 +151,24 @@ export interface ModelTestResult {
   error?: string;
 }
 
-interface StoredAuthRecord {
-  apiKey: string;
-  updatedAt: string;
-}
-
 export interface ModelServiceOptions {
   settings: SettingsRepository;
-  /** Override Pi `authPath` (mainly for isolated tests). */
+  /**
+   * Path of the credential file that holds the provider API keys.
+   *
+   * Legacy name: this used to point at Pi's own `auth.json`. Suisei now owns
+   * the credential file, so this is the path of the `0600` JSON file that
+   * `FileCredentialStore` reads and writes. Mainly used for isolated tests.
+   */
   authPath?: string;
+  /** Explicit credential file path; takes precedence over `authPath`. */
+  credentialsPath?: string;
+  /** Root directory for Suisei data. The credential file lives beside it. */
+  dataRoot?: string;
   /** Override Pi `modelsPath`; pass `null` to skip reading ~/.pi/agent/models.json. */
   modelsPath?: string | null;
-  /** Custom credential store (e.g. `AuthStorage.inMemory()` for hermetic tests). */
-  credentials?: PiCredentialStore;
+  /** Custom credential store (e.g. a `FileCredentialStore` at a specific path). */
+  credentials?: FileCredentialStore;
   /** Skip initial Pi catalog refresh (defaults to true so env/auth.json are detected locally). */
   refreshOnCreate?: boolean;
 }
@@ -308,9 +325,23 @@ export class ModelService {
   private runtimePromise: Promise<ModelRuntime> | null = null;
   private builtinProviderIds = new Set<string>();
   private builtinModelsByProvider = new Map<string, readonly PiModel[]>();
+  private credentialStore: FileCredentialStore | undefined;
 
   constructor(options: ModelServiceOptions) {
     this.options = options;
+  }
+
+  /** The credential store, created lazily. */
+  private getCredentials(): FileCredentialStore {
+    if (!this.credentialStore) {
+      const path =
+        this.options.credentialsPath ??
+        this.options.authPath ??
+        this.options.credentials?.filePath ??
+        defaultCredentialPath(this.options.dataRoot ?? join(homedir(), ".suisei"));
+      this.credentialStore = this.options.credentials ?? new FileCredentialStore(path);
+    }
+    return this.credentialStore;
   }
 
   /** Lazily create and hydrate the shared Pi `ModelRuntime`. */
@@ -326,9 +357,9 @@ export class ModelService {
 
   private async initRuntime(): Promise<ModelRuntime> {
     const runtime = await ModelRuntime.create({
-      ...(this.options.authPath !== undefined ? { authPath: this.options.authPath } : {}),
+      // Suisei owns the credential store, so Pi's own `auth.json` is not consulted.
+      credentials: this.getCredentials(),
       ...(this.options.modelsPath !== undefined ? { modelsPath: this.options.modelsPath } : {}),
-      ...(this.options.credentials !== undefined ? { credentials: this.options.credentials } : {}),
       ...(this.options.refreshOnCreate !== undefined
         ? { refreshOnCreate: this.options.refreshOnCreate }
         : {}),
@@ -345,10 +376,13 @@ export class ModelService {
       this.applyProviderToRuntime(runtime, provider);
     }
 
-    const storedAuth = this.readStoredAuthMap();
-    for (const [providerId, record] of Object.entries(storedAuth)) {
-      if (record.apiKey) {
-        await runtime.setRuntimeApiKey(providerId, record.apiKey);
+    // Replay the stored keys into the runtime. The credential store is the
+    // source of truth; the runtime overlay is what the SDK actually uses.
+    const store = this.getCredentials();
+    for (const info of await store.list()) {
+      const key = await store.apiKey(info.providerId);
+      if (key) {
+        await runtime.setRuntimeApiKey(info.providerId, key);
       }
     }
 
@@ -372,23 +406,6 @@ export class ModelService {
 
   private writeStoredProviders(providers: CustomProviderConfig[]): void {
     this.options.settings.set(MODEL_PROVIDERS_SETTING_KEY, JSON.stringify(providers), now());
-  }
-
-  private readStoredAuthMap(): Record<string, StoredAuthRecord> {
-    const raw = this.options.settings.get(MODEL_AUTH_SETTING_KEY);
-    if (!raw) return {};
-    try {
-      const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? (parsed as Record<string, StoredAuthRecord>)
-        : {};
-    } catch {
-      return {};
-    }
-  }
-
-  private writeStoredAuthMap(map: Record<string, StoredAuthRecord>): void {
-    this.options.settings.set(MODEL_AUTH_SETTING_KEY, JSON.stringify(map), now());
   }
 
   private applyProviderToRuntime(runtime: ModelRuntime, provider: CustomProviderConfig): void {
@@ -441,7 +458,6 @@ export class ModelService {
     const runtime = await this.getRuntime();
     const customProviders = this.readStoredProviders();
     const customById = new Map(customProviders.map((p) => [p.id, p]));
-    const storedAuth = this.readStoredAuthMap();
 
     const runtimeProviders = runtime.getProviders();
     const providerNameMap = new Map(runtimeProviders.map((p) => [p.id, p.name || p.id]));
@@ -461,10 +477,17 @@ export class ModelService {
       modelsByProvider.set(model.provider, list);
     }
 
+    const store = this.getCredentials();
+    const savedKeys = new Map<string, string>();
+    for (const info of await store.list()) {
+      const key = await store.apiKey(info.providerId);
+      if (key) savedKeys.set(info.providerId, key);
+    }
+
     const providers: ProviderCatalogEntry[] = runtimeProviders.map((provider) => {
       const authStatus = runtime.getProviderAuthStatus(provider.id);
-      const savedKey = storedAuth[provider.id];
-      const hasSavedKey = Boolean(savedKey?.apiKey);
+      const savedKey = savedKeys.get(provider.id);
+      const hasSavedKey = Boolean(savedKey);
       const hasAuth = runtime.hasConfiguredAuth(provider.id) || authStatus.configured;
       const customConfig = customById.get(provider.id);
       const providerModels = modelsByProvider.get(provider.id) ?? [];
@@ -483,7 +506,7 @@ export class ModelService {
               }
             : {}),
         hasSavedKey,
-        ...(hasSavedKey && savedKey ? { maskedKey: maskApiKey(savedKey.apiKey) } : {}),
+        ...(hasSavedKey && savedKey ? { maskedKey: maskApiKey(savedKey) } : {}),
         isCustom: Boolean(customConfig),
         isBuiltIn: this.builtinProviderIds.has(provider.id),
         ...(customConfig ? { customConfig } : {}),
@@ -618,10 +641,11 @@ export class ModelService {
 
     let clearedKey = false;
     if (!this.builtinProviderIds.has(id)) {
-      const authMap = this.readStoredAuthMap();
-      if (authMap[id]) {
-        delete authMap[id];
-        this.writeStoredAuthMap(authMap);
+      // A built-in provider's key survives provider deletion by design; a
+      // custom provider's key goes away with the provider.
+      const store = this.getCredentials();
+      if (await store.apiKey(id)) {
+        await store.delete(id);
         await runtime.removeRuntimeApiKey(id);
         clearedKey = true;
       }
@@ -642,9 +666,11 @@ export class ModelService {
     }
 
     await runtime.setRuntimeApiKey(id, trimmedKey);
-    const authMap = this.readStoredAuthMap();
-    authMap[id] = { apiKey: trimmedKey, updatedAt: now() };
-    this.writeStoredAuthMap(authMap);
+    // Persist to the credential file, not the database.
+    await this.getCredentials().modify(id, async () => ({
+      type: "api_key",
+      key: trimmedKey,
+    }));
 
     const catalog = await this.listCatalog();
     const entry = catalog.providers.find((p) => p.id === id);
@@ -661,11 +687,10 @@ export class ModelService {
     if (!id) throw new Error("provider id is required");
 
     const runtime = await this.getRuntime();
-    const authMap = this.readStoredAuthMap();
-    const existed = Boolean(authMap[id]);
+    const store = this.getCredentials();
+    const existed = Boolean(await store.apiKey(id));
     if (existed) {
-      delete authMap[id];
-      this.writeStoredAuthMap(authMap);
+      await store.delete(id);
     }
 
     await runtime.removeRuntimeApiKey(id);
@@ -676,6 +701,34 @@ export class ModelService {
       deleted: existed,
       ...(provider ? { provider } : {}),
     };
+  }
+
+  /**
+   * Move API keys that were stored in the database into the credential file.
+   *
+   * The database entries are removed afterwards, so the plaintext does not
+   * linger in a world-readable file.
+   */
+  async migrateDatabaseCredentials(): Promise<number> {
+    const raw = this.options.settings.get(MODEL_AUTH_SETTING_KEY);
+    if (!raw) return 0;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return 0;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return 0;
+    const map = parsed as Record<string, { apiKey?: string }>;
+    const entries = Object.entries(map)
+      .filter(([, v]) => typeof v?.apiKey === "string" && v.apiKey.trim())
+      .map(([providerId, v]) => ({ providerId, apiKey: v.apiKey as string }));
+    if (entries.length === 0) return 0;
+    // The imported helper is the module-level function from ./credential-store.ts.
+    return migrateDatabaseCredentials(this.getCredentials(), entries, (providerId) => {
+      delete map[providerId];
+      this.options.settings.set(MODEL_AUTH_SETTING_KEY, JSON.stringify(map), now());
+    });
   }
 
   async resolveModel(

@@ -20,8 +20,8 @@ const STATUS_META: Record<TaskStatus, { color: string; label: string; title: str
   pending: { color: "var(--color-warn)", label: "pending", title: "待启动运行" },
   active: { color: "var(--color-accent)", label: "active", title: "就绪 / 可继续运行" },
   stopped: { color: "var(--color-danger)", label: "stopped", title: "已停止" },
-  completed: { color: "var(--color-ok)", label: "completed", title: "全部目标已完成" },
-  finished: { color: "#10b981", label: "finished ✓", title: "全部目标已通过 checker 校验" },
+  completed: { color: "#10b981", label: "finished ✓", title: "全部目标已达成" },
+  finished: { color: "#10b981", label: "finished ✓", title: "全部目标已达成" },
 };
 
 export function StatusBadge({ status }: { status: TaskStatus }): React.ReactElement {

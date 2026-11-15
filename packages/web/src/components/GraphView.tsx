@@ -35,6 +35,7 @@ interface NodeData {
   detail: string;
   satisfied?: boolean;
   claimed?: boolean;
+  concluded?: boolean;
 }
 
 interface GraphNode {
@@ -51,7 +52,152 @@ interface GraphEdge {
     target: string;
     label: string;
     path: string;
+    concluded?: boolean;
   };
+}
+
+export interface PossibilityLike {
+  id: string;
+  description: string;
+  owner: string | null;
+  toFactId: string | null;
+  toGoalId: string | null;
+  path: string;
+  sources?: string[];
+  targets?: string[];
+}
+
+export function buildPossibilityElements(params: {
+  possibilities: PossibilityLike[];
+  nodeIds: Set<string>;
+  pathFilter?: string | null;
+  showUnclaimed: boolean;
+}): { nodes: GraphNode[]; edges: GraphEdge[] } {
+  const { possibilities, nodeIds, pathFilter, showUnclaimed } = params;
+  const nodes: GraphNode[] = [];
+  const edges: GraphEdge[] = [];
+
+  for (const possibility of possibilities) {
+    if (pathFilter && possibility.path !== pathFilter) {
+      continue;
+    }
+
+    const rawTargets: string[] = [];
+    const factTargets =
+      possibility.targets && possibility.targets.length > 0
+        ? possibility.targets
+        : possibility.toFactId
+          ? [possibility.toFactId]
+          : [];
+    for (const factId of factTargets) {
+      const cyId = `fact:${factId}`;
+      if (!rawTargets.includes(cyId)) rawTargets.push(cyId);
+    }
+    if (possibility.toGoalId) {
+      const goalCyId = `goal:${possibility.toGoalId}`;
+      if (!rawTargets.includes(goalCyId)) rawTargets.push(goalCyId);
+    }
+
+    const isConcluded = rawTargets.length > 0;
+    const visibleSources = (possibility.sources ?? [])
+      .map((source) => `fact:${source}`)
+      .filter((sourceCy) => nodeIds.has(sourceCy));
+
+    if (isConcluded) {
+      const visibleTargets = rawTargets.filter((targetId) => nodeIds.has(targetId));
+      if (visibleTargets.length === 0) continue;
+
+      if (visibleTargets.length === 1) {
+        const target = visibleTargets[0];
+        if (!target) continue;
+        for (const sourceCy of visibleSources) {
+          edges.push({
+            group: "edges",
+            data: {
+              id: `edge:${possibility.id}:${sourceCy.slice(5)}`,
+              source: sourceCy,
+              target,
+              label: truncateLabel(possibility.description, 32),
+              path: possibility.path,
+            },
+          });
+        }
+        continue;
+      }
+
+      const hubId = `pos:${possibility.id}`;
+      nodeIds.add(hubId);
+      nodes.push({
+        group: "nodes",
+        data: {
+          id: hubId,
+          label: truncateLabel(possibility.description),
+          kind: "possibility",
+          path: possibility.path,
+          detail: `已收敛 · ${visibleTargets.length} 条结果`,
+          concluded: true,
+        },
+      });
+      for (const sourceCy of visibleSources) {
+        edges.push({
+          group: "edges",
+          data: {
+            id: `edge:${possibility.id}:in:${sourceCy.slice(5)}`,
+            source: sourceCy,
+            target: hubId,
+            label: "",
+            path: possibility.path,
+            concluded: true,
+          },
+        });
+      }
+      for (const targetCy of visibleTargets) {
+        edges.push({
+          group: "edges",
+          data: {
+            id: `edge:${possibility.id}:out:${targetCy}`,
+            source: hubId,
+            target: targetCy,
+            label: "",
+            path: possibility.path,
+            concluded: true,
+          },
+        });
+      }
+      continue;
+    }
+
+    if (!showUnclaimed && !possibility.owner) {
+      continue;
+    }
+    const posId = `pos:${possibility.id}`;
+    nodeIds.add(posId);
+    nodes.push({
+      group: "nodes",
+      data: {
+        id: posId,
+        label: truncateLabel(possibility.description),
+        kind: "possibility",
+        path: possibility.path,
+        detail: possibility.owner ? `进行中: ${possibility.owner}` : "未认领",
+        claimed: Boolean(possibility.owner),
+      },
+    });
+    for (const sourceCy of visibleSources) {
+      edges.push({
+        group: "edges",
+        data: {
+          id: `edge:${possibility.id}:${sourceCy.slice(5)}`,
+          source: sourceCy,
+          target: posId,
+          label: "",
+          path: possibility.path,
+        },
+      });
+    }
+  }
+
+  return { nodes, edges };
 }
 
 type GraphElement = GraphNode | GraphEdge;
@@ -142,6 +288,19 @@ const STYLESHEET: cytoscape.StylesheetStyle[] = [
     },
   },
   {
+    selector: "node[kind = 'possibility'][concluded]",
+    style: {
+      "background-color": COLORS.possibility,
+      "background-opacity": 0.9,
+      "border-style": "solid",
+      "border-width": 1.5,
+      "border-color": COLORS.possibility,
+      shape: "diamond",
+      width: 18,
+      height: 18,
+    },
+  },
+  {
     selector: "node.reserved",
     style: {
       "background-color": COLORS.factReserved,
@@ -172,6 +331,14 @@ const STYLESHEET: cytoscape.StylesheetStyle[] = [
     style: {
       "line-style": "dashed",
       "line-color": "#2b313b",
+    },
+  },
+  {
+    selector: "edge[label = ''][concluded]",
+    style: {
+      "line-style": "solid",
+      "line-color": "#3d4654",
+      "target-arrow-color": "#3d4654",
     },
   },
   {
@@ -564,63 +731,14 @@ export function GraphView({
       });
     }
 
-    for (const possibility of graph.possibilities) {
-      if (pathFilter && possibility.path !== pathFilter) {
-        continue;
-      }
-      const concluded = Boolean(possibility.toFactId || possibility.toGoalId);
-      if (concluded) {
-        const target = possibility.toFactId
-          ? `fact:${possibility.toFactId}`
-          : `goal:${possibility.toGoalId}`;
-        if (!nodeIds.has(target)) continue;
-        for (const source of possibility.sources ?? []) {
-          const sourceCy = `fact:${source}`;
-          if (!nodeIds.has(sourceCy)) continue;
-          edges.push({
-            group: "edges",
-            data: {
-              id: `edge:${possibility.id}:${source}`,
-              source: sourceCy,
-              target,
-              label: truncateLabel(possibility.description, 32),
-              path: possibility.path,
-            },
-          });
-        }
-      } else {
-        if (!uiPrefs.showUnclaimed && !possibility.owner) {
-          continue;
-        }
-        const posId = `pos:${possibility.id}`;
-        nodeIds.add(posId);
-        nodes.push({
-          group: "nodes",
-          data: {
-            id: posId,
-            label: truncateLabel(possibility.description),
-            kind: "possibility",
-            path: possibility.path,
-            detail: possibility.owner ? `进行中: ${possibility.owner}` : "未认领",
-            claimed: Boolean(possibility.owner),
-          },
-        });
-        for (const source of possibility.sources ?? []) {
-          const sourceCy = `fact:${source}`;
-          if (!nodeIds.has(sourceCy)) continue;
-          edges.push({
-            group: "edges",
-            data: {
-              id: `edge:${possibility.id}:${source}`,
-              source: sourceCy,
-              target: posId,
-              label: "",
-              path: possibility.path,
-            },
-          });
-        }
-      }
-    }
+    const possibilityElements = buildPossibilityElements({
+      possibilities: graph.possibilities,
+      nodeIds,
+      pathFilter,
+      showUnclaimed: uiPrefs.showUnclaimed,
+    });
+    nodes.push(...possibilityElements.nodes);
+    edges.push(...possibilityElements.edges);
 
     if (uiPrefs.showAssets) {
       for (const fact of graph.facts) {
@@ -929,6 +1047,7 @@ export function GraphView({
         <LegendItem color={COLORS.fact} label="Fact" />
         {uiPrefs.showReserved && <LegendItem color={COLORS.factReserved} label="系统 Fact" />}
         <LegendItem color={COLORS.possibility} label="开放方向" dashed />
+        <LegendItem color={COLORS.possibility} label="已收敛推导" />
         <LegendItem color={COLORS.goal} label="Goal" />
         {uiPrefs.showAssets && <LegendItem color={COLORS.asset} label="资产" />}
         {selectedNode && (

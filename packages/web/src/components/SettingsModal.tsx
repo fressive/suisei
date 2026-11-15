@@ -259,6 +259,18 @@ export function SettingsModal({
                 </Field>
 
                 <Field
+                  label="监管 Supervisor 模型 (supervisorModel)"
+                  hint="仅在结构规则出现灰色重叠或需要读 progress.log 判定停滞时按需调用，留空则沿用 Planner 模型"
+                >
+                  <ModelInput
+                    value={form.supervisorModel}
+                    onChange={(next) => setForm({ ...form, supervisorModel: next })}
+                    catalog={modelCatalog}
+                    placeholder="留空继承 plannerModel"
+                  />
+                </Field>
+
+                <Field
                   label="独立评判 Judge 模型 (judgeModel)"
                   hint="spec §6.2 约束：建议与探索模型使用不同 provider，避免自证"
                 >

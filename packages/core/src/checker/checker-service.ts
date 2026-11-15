@@ -118,6 +118,8 @@ export class CheckerService {
     reason: string;
     /** The Possibility to seal when the check passed. */
     possibilityId?: string;
+    /** Supporting Fact ids that produced or justify this verdict. */
+    evidenceFactIds?: string[];
     /** Who is recording the judgment. */
     checkedBy?: string;
   }): Promise<CheckOutcome> {
@@ -140,32 +142,12 @@ export class CheckerService {
       passed: input.passed,
       reason: input.reason,
     };
-    const judgmentContent = result.passed
-      ? `checker 判定 goal ${goal.id} 已满足，理由：${result.reason}`
-      : `checker 判定 goal ${goal.id} 未满足，理由：${result.reason}`;
+    const fact = this.recordJudgmentFact(goal, result, input.checkedBy);
 
-    const fact = this.graph.addFact({
-      taskId: goal.taskId,
-      content: judgmentContent,
-      path: validationPath(goal.id),
-      origin: "system",
-      discoveredBy: input.checkedBy ?? "checker",
+    return this.finish(goal, result, fact, {
+      ...(input.possibilityId ? { possibilityId: input.possibilityId } : {}),
+      ...(input.evidenceFactIds ? { evidenceFactIds: input.evidenceFactIds } : {}),
     });
-
-    const verifiedByChecker = goal.checkerKind !== "manual" && input.checkedBy !== "operator";
-
-    if (!fact) {
-      // The identical judgment was already recorded — reuse it.
-      const existing = this.repos.facts
-        .listByTask(goal.taskId)
-        .find((f) => f.content === judgmentContent);
-      if (!existing) {
-        throw new Error(`judgment fact for goal ${goal.id} could not be recorded`);
-      }
-      return this.finish(goal, result, existing, input.possibilityId, verifiedByChecker);
-    }
-
-    return this.finish(goal, result, fact, input.possibilityId, verifiedByChecker);
   }
 
   /**
@@ -195,6 +177,8 @@ export class CheckerService {
      * Possibility is declared to carry the Goal.
      */
     possibilityId?: string;
+    /** Supporting Fact ids that produced or justify this check. */
+    evidenceFactIds?: string[];
     /** Who is running the check. Recorded on the judgment Fact. */
     checkedBy?: string;
   }): Promise<CheckOutcome> {
@@ -244,7 +228,15 @@ export class CheckerService {
       result = await checker.verify(context);
     }
 
-    // The judgment is a Fact — passed or failed.
+    const fact = this.recordJudgmentFact(goal, result, input.checkedBy);
+
+    return this.finish(goal, result, fact, {
+      ...(input.possibilityId ? { possibilityId: input.possibilityId } : {}),
+      ...(input.evidenceFactIds ? { evidenceFactIds: input.evidenceFactIds } : {}),
+    });
+  }
+
+  private recordJudgmentFact(goal: Goal, result: CheckResult, checkedBy?: string): Fact {
     const judgmentContent = result.passed
       ? `checker 判定 goal ${goal.id} 已满足，理由：${result.reason}`
       : `checker 判定 goal ${goal.id} 未满足，理由：${result.reason}`;
@@ -254,24 +246,68 @@ export class CheckerService {
       content: judgmentContent,
       path: validationPath(goal.id),
       origin: "system",
-      discoveredBy: input.checkedBy ?? "checker",
+      discoveredBy: checkedBy ?? "checker",
     });
+    if (fact) return fact;
 
-    const verifiedByChecker = goal.checkerKind !== "manual";
+    // The identical judgment was already recorded — reuse it rather than failing.
+    const existing = this.repos.facts
+      .listByTask(goal.taskId)
+      .find((f) => f.content === judgmentContent);
+    if (!existing) {
+      throw new Error(`judgment fact for goal ${goal.id} could not be recorded`);
+    }
+    return existing;
+  }
 
-    if (!fact) {
-      // The identical judgment was already recorded — reuse it
-      // rather than failing the whole check.
-      const existing = this.repos.facts
-        .listByTask(goal.taskId)
-        .find((f) => f.content === judgmentContent);
-      if (!existing) {
-        throw new Error(`judgment fact for goal ${goal.id} could not be recorded`);
+  private linkJudgmentEvidence(
+    goal: Goal,
+    judgmentFact: Fact,
+    passed: boolean,
+    evidenceFactIds?: string[],
+    possibilityId?: string,
+  ): void {
+    const taskFactIds = new Set(this.repos.facts.listByTask(goal.taskId).map((f) => f.id));
+    let candidates: string[] = [];
+
+    if (evidenceFactIds && evidenceFactIds.length > 0) {
+      candidates = evidenceFactIds;
+    } else if (possibilityId) {
+      const possibility = this.repos.possibilities.get(possibilityId);
+      if (possibility) {
+        const targets = this.repos.possibilities.listTargets(possibilityId);
+        candidates =
+          targets.length > 0
+            ? targets
+            : !possibility.toFactId && !possibility.toGoalId
+              ? this.repos.possibilities.listSources(possibilityId)
+              : [];
       }
-      return this.finish(goal, result, existing, input.possibilityId, verifiedByChecker);
     }
 
-    return this.finish(goal, result, fact, input.possibilityId, verifiedByChecker);
+    const supportingIds = Array.from(new Set(candidates)).filter(
+      (id) => id !== judgmentFact.id && taskFactIds.has(id),
+    );
+    if (supportingIds.length === 0) return;
+
+    const alreadyLinked = this.repos.possibilities
+      .listConcluding(judgmentFact.id)
+      .some((edge) => edge.creator === "checker");
+    if (alreadyLinked) return;
+
+    const evidenceEdge = this.graph.declarePossibility({
+      taskId: goal.taskId,
+      description: passed
+        ? `提交 checker 复核 goal ${goal.id}`
+        : `checker 复核未通过 goal ${goal.id}`,
+      from: supportingIds,
+      path: validationPath(goal.id),
+      creator: "checker",
+    });
+    this.graph.concludePossibility({
+      possibilityId: evidenceEdge.id,
+      factId: judgmentFact.id,
+    });
   }
 
   private buildContext(task: Task, goal: Goal, request: CheckRequest): CheckContext {
@@ -290,12 +326,17 @@ export class CheckerService {
     goal: Goal,
     result: CheckResult,
     fact: Fact,
-    possibilityId?: string,
-    verifiedByChecker = false,
+    options: {
+      possibilityId?: string;
+      evidenceFactIds?: string[];
+    } = {},
   ): CheckOutcome {
+    const { possibilityId, evidenceFactIds } = options;
+
+    this.linkJudgmentEvidence(goal, fact, result.passed, evidenceFactIds, possibilityId);
+
     if (!result.passed) {
-      // Failed judgment: do NOT seal. The Fact alone rules out the
-      // direction. Exploration continues.
+      // Failed judgment: do NOT seal. The linked Fact rules out the attempt.
       return { passed: false, goal, reason: result.reason, fact };
     }
 
@@ -329,15 +370,6 @@ export class CheckerService {
       factId: fact.id,
       possibilityId: sealingId,
     });
-    if (verifiedByChecker) {
-      const allGoals = this.repos.goals.listByTask(goal.taskId);
-      if (
-        allGoals.length > 0 &&
-        allGoals.every((item) => item.satisfied && item.checkerKind !== "manual")
-      ) {
-        this.graph.setTaskStatus(goal.taskId, "finished");
-      }
-    }
     const updated = this.repos.goals.get(goal.id) as Goal;
     return {
       passed: true,

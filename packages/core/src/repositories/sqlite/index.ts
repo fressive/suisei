@@ -70,6 +70,7 @@ function deleteTaskRows(db: Database, taskId: string): number {
   );
   db.run("DELETE FROM refs WHERE task_id = ?", taskId);
   db.run("DELETE FROM branches WHERE task_id = ?", taskId);
+  db.run("DELETE FROM possibility_targets WHERE task_id = ?", taskId);
   db.run("DELETE FROM possibility_sources WHERE task_id = ?", taskId);
   db.run("DELETE FROM possibilities WHERE task_id = ?", taskId);
   db.run("DELETE FROM goals WHERE task_id = ?", taskId);
@@ -445,6 +446,7 @@ class SqlitePossibilityRepository implements PossibilityRepository {
     return possibilities.map((p) => ({
       ...p,
       sources: this.listSources(p.id),
+      targets: this.listTargets(p.id),
     }));
   }
 
@@ -484,19 +486,46 @@ class SqlitePossibilityRepository implements PossibilityRepository {
    * Conclude a Possibility. Terminal: once `to_fact_id`/`to_goal_id` is set,
    * it can never change (spec §3.3).
    */
-  conclude(id: string, to: { factId: string } | { goalId: string }, at: string): void {
-    const isFact = "factId" in to;
+  conclude(
+    id: string,
+    to: { factId: string; factIds?: string[] } | { factIds: string[] } | { goalId: string },
+    at: string,
+  ): void {
+    const isGoal = "goalId" in to;
+    const targetFactIds = isGoal
+      ? []
+      : Array.from(
+          new Set([
+            ...("factId" in to && to.factId ? [to.factId] : []),
+            ...("factIds" in to && to.factIds ? to.factIds : []),
+          ]),
+        ).filter(Boolean);
+
+    if (!isGoal && targetFactIds.length === 0) {
+      throw new Error(`cannot conclude possibility ${id} without at least one target fact`);
+    }
+
+    const existing = this.get(id);
     const result = this.db.run(
       `UPDATE possibilities
 			 SET to_fact_id = ?, to_goal_id = ?, concluded_at = ?
 			 WHERE id = ? AND to_fact_id IS NULL AND to_goal_id IS NULL`,
-      isFact ? to.factId : null,
-      isFact ? null : to.goalId,
+      isGoal ? null : (targetFactIds[0] ?? null),
+      isGoal ? to.goalId : null,
       at,
       id,
     );
-    if (result === 0) {
+    if (result === 0 || !existing) {
       throw new Error(`possibility ${id} is already concluded or does not exist`);
+    }
+
+    for (const factId of targetFactIds) {
+      this.db.run(
+        "INSERT INTO possibility_targets (possibility_id, task_id, fact_id) VALUES (?, ?, ?) ON CONFLICT(possibility_id, fact_id) DO NOTHING",
+        id,
+        existing.taskId,
+        factId,
+      );
     }
   }
 
@@ -520,13 +549,34 @@ class SqlitePossibilityRepository implements PossibilityRepository {
       .map((row) => String(row["fact_id"]));
   }
 
+  listTargets(possibilityId: string): string[] {
+    const rows = this.db
+      .all(
+        "SELECT fact_id FROM possibility_targets WHERE possibility_id = ? ORDER BY rowid ASC",
+        possibilityId,
+      )
+      .map((row) => String(row["fact_id"]));
+    if (rows.length > 0) return rows;
+    const row = this.db.get("SELECT to_fact_id FROM possibilities WHERE id = ?", possibilityId);
+    const toFactId = row?.["to_fact_id"];
+    return typeof toFactId === "string" && toFactId ? [toFactId] : [];
+  }
+
   listFactsSupporting(possibilityId: string): string[] {
     return this.listSources(possibilityId);
   }
 
   listConcluding(factId: string): Possibility[] {
     return this.db
-      .all("SELECT * FROM possibilities WHERE to_fact_id = ?", factId)
+      .all(
+        `SELECT DISTINCT p.*
+         FROM possibilities p
+         LEFT JOIN possibility_targets pt ON pt.possibility_id = p.id
+         WHERE p.to_fact_id = ? OR pt.fact_id = ?
+         ORDER BY p.seq ASC`,
+        factId,
+        factId,
+      )
       .map(toPossibility);
   }
 
@@ -798,6 +848,8 @@ class SqliteAgentRunRepository implements AgentRunRepository {
     if (patch.error !== undefined) {
       sets.push("error = ?");
       params.push(patch.error);
+    } else if (patch.status === "completed" || patch.status === "running") {
+      sets.push("error = NULL");
     }
     if (patch.factIds !== undefined) {
       sets.push("fact_ids = ?");

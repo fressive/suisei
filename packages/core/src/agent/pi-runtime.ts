@@ -103,6 +103,57 @@ export async function createSubagentSession(
   };
 }
 
+/** Check whether an error came from aborting an operation via `AbortSignal`. */
+export function isAbortError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  return (error as { name?: unknown }).name === "AbortError";
+}
+
+function createAbortError(reason?: unknown): Error {
+  if (reason instanceof Error) {
+    if (reason.name !== "AbortError") {
+      reason.name = "AbortError";
+    }
+    return reason;
+  }
+  const error = new Error(typeof reason === "string" && reason ? reason : "aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+/**
+ * Run a prompt on `handle` while honoring an external `AbortSignal`.
+ *
+ * When `signal` fires, the underlying Pi session is aborted and an
+ * `AbortError` is thrown so callers can cleanly record the interruption.
+ */
+export async function runAbortablePrompt(
+  handle: AgentSessionHandle,
+  prompt: string,
+  signal?: AbortSignal,
+  onText?: (delta: string) => void,
+): Promise<string> {
+  if (signal?.aborted) {
+    throw createAbortError(signal.reason);
+  }
+  if (!signal) {
+    return runPrompt(handle, prompt, onText);
+  }
+  const onAbort = (): void => {
+    void handle.abort().catch(() => undefined);
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    const text = await runPrompt(handle, prompt, onText);
+    if (signal.aborted) {
+      throw createAbortError(signal.reason);
+    }
+    return text;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 /**
  * Run a prompt to completion and return the final assistant text.
  *

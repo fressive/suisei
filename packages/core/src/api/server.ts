@@ -179,11 +179,12 @@ export class ApiServer {
     this.route("POST", "/api/tasks/:tid/goals/:gid/check", async (ctx) => {
       const taskId = ctx.params["tid"] as string;
       const goalId = ctx.params["gid"] as string;
-      const body = ctx.body as { candidate?: string };
+      const body = ctx.body as { candidate?: string; result?: string; detail?: string };
       const outcome = await this.options.checker.check({
         taskId,
         goalId,
-        candidate: body?.candidate ?? null,
+        result: body?.result ?? body?.candidate ?? "",
+        ...(body?.detail ? { detail: body.detail } : {}),
       });
       return outcome;
     });

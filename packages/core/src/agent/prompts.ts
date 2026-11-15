@@ -100,6 +100,30 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
     ].join("\n"),
   );
 
+  // Result submission — the Subagent-facing checker tool.
+  if (input.goals.length > 0) {
+    parts.push(
+      [
+        "## 提交结果判定",
+        "",
+        "当你拿到一个**具体结果**时，调用 `submit_result` 工具交给 checker 判定。",
+        "",
+        "checker 评判的是结果本身，它会独立复测这个结果：",
+        "- CTF：提交 flag，例如 `flag{abc}`",
+        "- 渗透：提交漏洞结论，例如 `RCE on host-A via stored XSS`",
+        "- 代码审计：提交漏洞定位，例如 `SQLi in User.lookup (param id)`",
+        "",
+        "`submit_result` 的参数:",
+        "- `goal_id`: 对应的 Goal id",
+        "- `result`: 要评判的具体结果",
+        "- `detail`: 复现步骤、目标地址、证据位置（可选，但 checker 复测时需要）",
+        "",
+        "工具只返回判定结果，**不写入图**。判定结论由主 Agent 记录并封口。",
+        "判定不通过时，那个方向就排除了 —— 换一个方向，不要重复提交同一个结果。",
+      ].join("\n"),
+    );
+  }
+
   parts.push(
     [
       "## 规则",

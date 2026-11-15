@@ -8,14 +8,44 @@ import type { Asset, Fact, Goal, Task } from "../types.ts";
  * reason is recorded as a Fact and makes the judgment auditable.
  */
 
+/**
+ * What a Subagent submits for judgment.
+ *
+ * The checker judges a **result**, not a reasoning chain:
+ *
+ *   | domain     | result                                    |
+ *   |------------|-------------------------------------------|
+ *   | CTF        | `flag{abc}`                              |
+ *   | pentest    | `RCE on host-A via stored XSS`            |
+ *   | code audit | `SQLi in User.lookup, param id`          |
+ *
+ * `detail` carries the supporting material the checker needs to re-test the
+ * claim — reproduction steps, a target, an evidence pointer.
+ */
+export interface CheckRequest {
+  /** The Goal being judged. */
+  goalId: string;
+  /** The concrete result under judgment. */
+  result: string;
+  /** Supporting detail: how to reproduce, where the evidence lives. */
+  detail?: string;
+}
+
 export interface CheckContext {
   task: Task;
   /** The Goal being judged. */
   goal: Goal;
-  /** All Facts in this Task. */
+  /** The result being judged — the thing the checker validates. */
+  result: string;
+  /** Supporting detail supplied with the result. */
+  detail: string | null;
+  /** All Facts in this Task. Context for the judge; not the subject. */
   facts: Fact[];
   assets: Asset[];
-  /** The candidate answer (e.g. a flag string). */
+  /**
+   * The candidate answer, kept as an alias of `result` for callers that
+   * think in terms of "submitting an answer".
+   */
   candidate: string | null;
 }
 

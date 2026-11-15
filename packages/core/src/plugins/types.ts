@@ -107,7 +107,12 @@ export function registerChecker(registry: PluginRegistry, checker: GoalChecker):
   registry.checkers.set(checker.name, checker);
 }
 
-/** Helper for a plugin that doubles as its own checker (submit returns right/wrong). */
+/**
+ * Helper for a plugin that doubles as its own checker.
+ *
+ * A platform whose submit API answers "correct / wrong" *is* the checker
+ * (spec §7.3) — there is no reason to write the same call twice.
+ */
 export function checkerFromSubmit(
   name: string,
   submit: (candidate: string) => Promise<SubmitResult>,
@@ -115,11 +120,12 @@ export function checkerFromSubmit(
   return {
     name,
     async verify(ctx) {
-      const candidate = ctx.candidate ?? "";
+      // The result under judgment. For a CTF platform this is the flag.
+      const candidate = ctx.result || ctx.candidate || "";
       if (!candidate) {
         return {
           passed: false,
-          reason: "没有候选答案可供验证。",
+          reason: "没有提交结果可供验证。",
         };
       }
       const result = await submit(candidate);

@@ -1,20 +1,30 @@
 import type { Repositories } from "../repositories/interfaces.ts";
 import { GraphService } from "../graph/graph-service.ts";
-import { validationPath, type Fact, type Goal } from "../types.ts";
-import { CheckerRegistry, type CheckContext, type CheckResult } from "./types.ts";
+import { validationPath, type Fact, type Goal, type Task } from "../types.ts";
+import {
+  CheckerRegistry,
+  type CheckContext,
+  type CheckRequest,
+  type CheckResult,
+} from "./types.ts";
 
 /**
  * CheckerService runs the authoritative completion judgment (spec §6).
  *
- * The ordering rule (spec §6.5) is load-bearing:
+ * The checker judges a **result**, not a reasoning chain: a flag, an RCE
+ * claim, a SQLi finding. It re-tests that result against the real target and
+ * answers "yes" or "no" with a reason.
  *
- *   1. checker passes
- *   2. write the judgment as a Fact (path = validation/<goal-id>)
- *   3. let that Fact seal the Possibility
- *   4. mark the Goal satisfied
+ * Two entry points, with different write behaviour:
  *
- * The Fact must be written first because `possibilities.to_fact_id` has a
- * foreign key into `facts`.
+ *   - `judge()` — used by the Subagent-facing tool. Returns the verdict and
+ *     **writes nothing**. The Subagent cannot land a Fact or seal a Goal.
+ *   - `check()` — used by the main agent. Writes the judgment as a Fact and
+ *     seals the Goal.
+ *
+ * The separation exists because of the single-writer rule (spec §2): the
+ * main agent is the only writer to the Fact graph, so a Subagent asking for
+ * a verdict cannot also record it.
  *
  * A *failed* judgment is also recorded as a Fact. That is not bookkeeping —
  * it is high-value information: it rules out a direction, and it must not be
@@ -43,17 +53,139 @@ export class CheckerService {
   }
 
   /**
-   * Judge a Goal.
+   * Judge a result without writing anything.
    *
-   * Dispatches on `goals.checker_kind`:
-   *   - programmatic: look up a registered validator by name
-   *   - llm:         look up a judge config by name
-   *   - manual:      never auto-passes; requires an external marker
+   * This is what the Subagent-facing tool calls. It answers "is this result
+   * valid?" and nothing more — the verdict is returned to the agent, and the
+   * main agent decides what to do with it.
+   */
+  async judge(request: CheckRequest): Promise<CheckResult> {
+    const goal = this.repos.goals.get(request.goalId);
+    if (!goal) {
+      return {
+        passed: false,
+        reason: `goal ${request.goalId} does not exist`,
+      };
+    }
+    if (goal.satisfied) {
+      return {
+        passed: true,
+        reason: `goal 已在 ${goal.satisfiedAt ?? "更早"} 封口`,
+      };
+    }
+    const task = this.repos.tasks.get(goal.taskId);
+    if (!task) {
+      return {
+        passed: false,
+        reason: `task ${goal.taskId} does not exist`,
+      };
+    }
+
+    const context = this.buildContext(task, goal, request);
+    const checker = this.resolveChecker(goal);
+    if (!checker) {
+      return {
+        passed: false,
+        reason:
+          goal.checkerKind === "manual"
+            ? "Goal 需要人工判定，自动 checker 不可用。"
+            : `未找到 checker "${goal.checkerName ?? ""}" (kind=${goal.checkerKind})，降级为人工判定。`,
+      };
+    }
+    try {
+      return await checker.verify(context);
+    } catch (error) {
+      return {
+        passed: false,
+        reason: `checker 执行失败: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
+
+  /**
+   * Record a verdict that was already obtained, and seal the Goal if it
+   * passed.
+   *
+   * This is the write half of the two-step flow: the Subagent-facing tool
+   * calls `judge()` to obtain a verdict, and the main agent calls this to
+   * record it. The checker does **not** run again — a CTF submission or a
+   * re-test is not free, and a platform may rate-limit repeated submits.
+   */
+  async commitVerdict(input: {
+    taskId: string;
+    goalId: string;
+    passed: boolean;
+    reason: string;
+    /** The Possibility to seal when the check passed. */
+    possibilityId?: string;
+    /** Who is recording the judgment. */
+    checkedBy?: string;
+  }): Promise<CheckOutcome> {
+    const goal = this.repos.goals.get(input.goalId);
+    if (!goal) throw new Error(`goal ${input.goalId} does not exist`);
+
+    if (goal.satisfied) {
+      const sealingFact = goal.satisfiedByFactId
+        ? this.repos.facts.get(goal.satisfiedByFactId)
+        : undefined;
+      return {
+        passed: true,
+        goal,
+        reason: `goal 已在 ${goal.satisfiedAt ?? "更早"} 封口`,
+        fact: sealingFact as Fact,
+      };
+    }
+
+    const result: CheckResult = {
+      passed: input.passed,
+      reason: input.reason,
+    };
+    const judgmentContent = result.passed
+      ? `checker 判定 goal ${goal.id} 已满足，理由：${result.reason}`
+      : `checker 判定 goal ${goal.id} 未满足，理由：${result.reason}`;
+
+    const fact = this.graph.addFact({
+      taskId: goal.taskId,
+      content: judgmentContent,
+      path: validationPath(goal.id),
+      origin: "system",
+      discoveredBy: input.checkedBy ?? "checker",
+    });
+
+    if (!fact) {
+      // The identical judgment was already recorded — reuse it.
+      const existing = this.repos.facts
+        .listByTask(goal.taskId)
+        .find((f) => f.content === judgmentContent);
+      if (!existing) {
+        throw new Error(`judgment fact for goal ${goal.id} could not be recorded`);
+      }
+      return this.finish(goal, result, existing, input.possibilityId);
+    }
+
+    return this.finish(goal, result, fact, input.possibilityId);
+  }
+
+  /**
+   * Judge a Goal and record the verdict.
+   *
+   * The ordering rule (spec §6.5) is load-bearing:
+   *
+   *   1. checker passes
+   *   2. write the judgment as a Fact (path = validation/<goal-id>)
+   *   3. let that Fact seal the Possibility
+   *   4. mark the Goal satisfied
+   *
+   * The Fact must be written first because `possibilities.to_fact_id` has a
+   * foreign key into `facts`.
    */
   async check(input: {
     taskId: string;
     goalId: string;
-    candidate?: string | null;
+    /** The result under judgment. */
+    result?: string;
+    /** Supporting detail for re-testing the result. */
+    detail?: string;
     /**
      * The Possibility whose exploration led to this judgment. It is used
      * as the sealing edge *only if it is still open* — a Possibility that
@@ -86,14 +218,12 @@ export class CheckerService {
       };
     }
 
-    const context: CheckContext = {
-      task,
-      goal,
-      facts: this.repos.facts.listByTask(goal.taskId),
-      assets: this.repos.assets.listByProject(task.projectId),
-      candidate: input.candidate ?? null,
+    const request: CheckRequest = {
+      goalId: goal.id,
+      result: input.result ?? "",
+      ...(input.detail ? { detail: input.detail } : {}),
     };
-
+    const context = this.buildContext(task, goal, request);
     const checker = this.resolveChecker(goal);
     let result: CheckResult;
 
@@ -138,6 +268,18 @@ export class CheckerService {
     }
 
     return this.finish(goal, result, fact, input.possibilityId);
+  }
+
+  private buildContext(task: Task, goal: Goal, request: CheckRequest): CheckContext {
+    return {
+      task,
+      goal,
+      result: request.result,
+      detail: request.detail ?? null,
+      facts: this.repos.facts.listByTask(goal.taskId),
+      assets: this.repos.assets.listByProject(task.projectId),
+      candidate: request.result || null,
+    };
   }
 
   private finish(

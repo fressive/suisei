@@ -152,9 +152,9 @@ function buildJudgePrompt(ctx: CheckContext, criteria: string, maxFacts: number)
 
   lines.push(
     [
-      "你是一个独立的评判者 (judge)。你的任务是审查一份候选证据，判断一个 Goal 是否真的被达成。",
+      "你是一个独立的评判者 (judge)。你的任务是审查一份**具体结果**，判断它是否真的成立。",
       "",
-      "**你不是提出证据的人。** 请严格审查，不要附和。如果证据不足，必须判定为不通过。",
+      "**你不是提出这个结果的人。** 请严格审查，不要附和。结果不成立或证据不足，必须判定为不通过。",
       "",
       "## Goal",
       "",
@@ -166,13 +166,19 @@ function buildJudgePrompt(ctx: CheckContext, criteria: string, maxFacts: number)
     ].join("\n"),
   );
 
-  if (ctx.candidate) {
-    lines.push(["## 候选答案", "", ctx.candidate].join("\n"));
+  // The result under judgment — the thing being judged.
+  lines.push(["## 待评判的结果", "", ctx.result || ctx.candidate || "(空)"].join("\n"));
+
+  // How to reproduce it. The judge re-tests the claim, so this matters.
+  if (ctx.detail) {
+    lines.push(["## 复现细节", "", ctx.detail].join("\n"));
   }
 
   lines.push(
     [
-      "## 候选证据 (Fact)",
+      "## 上下文事实 (Fact)",
+      "",
+      "...以下是任务图中的事实，供你理解上下文。**判定依据是上面的结果，不是这些事实。**",
       "",
       ...ctx.facts
         .slice(-maxFacts)
@@ -189,7 +195,7 @@ function buildJudgePrompt(ctx: CheckContext, criteria: string, maxFacts: number)
       "```json",
       "{",
       '  "passed": true,',
-      '  "reason": "<理由：说明哪些证据支持或不足以支持这个判定>"',
+      '  "reason": "<理由：说明为什么这个结果成立，或为什么不成立>"',
       "}",
       "```",
       "",

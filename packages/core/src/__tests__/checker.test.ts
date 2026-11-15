@@ -53,7 +53,7 @@ describe("checker service", () => {
     const outcome = await checker.check({
       taskId: task.id,
       goalId: goal.id,
-      candidate: "flag{abc}",
+      result: "flag{abc}",
     });
 
     expect(outcome.passed).toBe(true);
@@ -80,7 +80,7 @@ describe("checker service", () => {
     const outcome = await checker.check({
       taskId: task.id,
       goalId: goal.id,
-      candidate: "flag{wrong}",
+      result: "flag{wrong}",
     });
 
     expect(outcome.passed).toBe(false);
@@ -94,16 +94,18 @@ describe("checker service", () => {
     expect(judgment?.content).toContain("flag 错误");
   });
 
-  it("passes the candidate and the Fact list to the checker", async () => {
+  it("passes the result and the Fact list to the checker", async () => {
     const task = setupTask();
     const goal = graph.listGoals(task.id)[0]!;
     graph.addFact({ taskId: task.id, content: "证据内容", path: "recon" });
 
+    let seenResult: string | null | undefined;
     let seenCandidate: string | null | undefined;
     let seenFactCount = 0;
     const validator: GoalChecker = {
       name: "ctf-submit",
       async verify(ctx) {
+        seenResult = ctx.result;
         seenCandidate = ctx.candidate;
         seenFactCount = ctx.facts.length;
         return { passed: false, reason: "nope" };
@@ -114,8 +116,11 @@ describe("checker service", () => {
     await checker.check({
       taskId: task.id,
       goalId: goal.id,
-      candidate: "flag{xyz}",
+      result: "flag{xyz}",
     });
+    expect(seenResult).toBe("flag{xyz}");
+    // `candidate` stays as an alias for callers that think in terms of
+    // "submitting an answer".
     expect(seenCandidate).toBe("flag{xyz}");
     expect(seenFactCount).toBeGreaterThan(0);
   });
@@ -165,7 +170,7 @@ describe("checker service", () => {
     await checker.check({
       taskId: task.id,
       goalId: goal.id,
-      candidate: "flag{ok}",
+      result: "flag{ok}",
       possibilityId: possibility.id,
     });
 
@@ -214,7 +219,7 @@ describe("checker service", () => {
     const outcome = await checker.check({
       taskId: task.id,
       goalId: goal.id,
-      candidate: "flag{ok}",
+      result: "flag{ok}",
       possibilityId: possibility.id,
     });
 

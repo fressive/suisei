@@ -63,10 +63,15 @@ export {
   CheckerRegistry,
   type GoalChecker,
   type CheckContext,
+  type CheckRequest,
   type CheckResult,
 } from "./checker/types.ts";
 export { CheckerService, type CheckOutcome } from "./checker/checker-service.ts";
 export { LlmJudgeChecker, parseJudgeOutput, type LlmJudgeOptions } from "./checker/llm-judge.ts";
+export {
+  createSubmitResultTool,
+  type SubmitResultToolOptions,
+} from "./checker/submit-result-tool.ts";
 
 export {
   Orchestrator,

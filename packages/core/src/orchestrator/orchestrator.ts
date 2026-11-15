@@ -7,6 +7,7 @@ import { parseSubmission } from "../agent/parse-submission.ts";
 import { buildDiscoveryPrompt } from "../agent/prompts.ts";
 import { ProgressLog } from "../agent/progress-log.ts";
 import { createProgressTool } from "../agent/progress-tool.ts";
+import { createSubmitResultTool } from "../checker/submit-result-tool.ts";
 import { newId } from "../ids.ts";
 import type {
   Asset,
@@ -127,7 +128,7 @@ export class Orchestrator {
    * touches the graph until it has been validated here.
    */
   async dispatch(options: DispatchOptions): Promise<DispatchResult> {
-    const { graph, repos, workspaces } = this.options;
+    const { graph, repos, workspaces, checker } = this.options;
     const agentKey = options.agentKey ?? newId("agent");
     const possibility = options.possibility;
     const provider = this.options.provider ?? "default";
@@ -177,12 +178,33 @@ export class Orchestrator {
         progressLogPath: progress.path,
       });
 
+      // Verdicts the Subagent collected through `submit_result`. The tool
+      // itself writes nothing; the main agent commits them once the agent
+      // has finished and its Facts are in the graph.
+      const pendingJudgments: Array<{
+        goalId: string;
+        result: string;
+        detail?: string;
+        passed: boolean;
+        reason: string;
+      }> = [];
+
       handle = await createSubagentSession({
         cwd: workspace,
         ...(this.options.agentModel ? { model: this.options.agentModel } : {}),
-        // The progress tool makes the "write progress in real time"
-        // requirement mechanical rather than aspirational.
-        customTools: [createProgressTool({ dir: progressDir, agentKey })],
+        customTools: [
+          // The progress tool makes the "write progress in real time"
+          // requirement mechanical rather than aspirational.
+          createProgressTool({ dir: progressDir, agentKey }),
+          // The result tool lets the Subagent ask for a verdict mid-run.
+          createSubmitResultTool({
+            checker,
+            goals,
+            onVerdict: (verdict) => {
+              pendingJudgments.push(verdict);
+            },
+          }),
+        ],
       });
 
       // Run with a timeout. On timeout the Possibility is released and
@@ -204,13 +226,40 @@ export class Orchestrator {
         return result;
       }
 
-      await this.commitCandidates(result, possibility, text, goals);
+      await this.commitCandidates(result, possibility, text);
+
+      // Commit the verdicts the Subagent collected through `submit_result`.
+      // This happens after the candidate Facts are in the graph, so the
+      // judgment's supporting evidence exists when the checker — and the
+      // audit trail — refers to it.
+      const judged = new Set(pendingJudgments.map((v) => v.goalId));
+      await this.commitPendingJudgments(result, pendingJudgments, possibility);
+
+      // The fallback: a Subagent that produced a result but never called
+      // `submit_result`. Goals already covered by a tool verdict are
+      // skipped, so nothing is judged twice.
+      await this.judgeOpenGoals(result, goals, possibility, judged);
+
+      // Conclude the dispatched Possibility with the Fact it produced.
+      //
+      // When a Goal was sealed, the checker already consumed this
+      // Possibility as the sealing edge — conclusion is terminal, so it
+      // cannot also point at the produced Fact. Otherwise the Fact becomes
+      // this Possibility's result.
+      const stored = graph.getPossibility(possibility.id);
+      const sealed = stored?.toGoalId !== null && stored?.toGoalId !== undefined;
+      if (!sealed && result.committed.length > 0 && !stored?.toFactId) {
+        graph.concludePossibility({
+          possibilityId: possibility.id,
+          factId: result.committed[0]!.id,
+        });
+      }
 
       // A Possibility that produced no Fact is still open — the line was
       // explored but not resolved. Release the claim so another agent
       // can pick it up, and so the next round can retry it.
-      const stored = graph.getPossibility(possibility.id);
-      if (stored && !stored.toFactId && !stored.toGoalId) {
+      const after = graph.getPossibility(possibility.id);
+      if (after && !after.toFactId && !after.toGoalId) {
         graph.releasePossibility(possibility.id);
       }
       return result;
@@ -232,13 +281,62 @@ export class Orchestrator {
    * The whole batch is discarded if any entry is invalid — "宁可少一条，
    * 不可脏一条" (spec §4.3).
    */
+  /**
+   * Commit the verdicts the Subagent collected through `submit_result`.
+   *
+   * The tool itself wrote nothing — this is where the main agent (the single
+   * writer) records the judgment as a Fact and seals the Goal.
+   *
+   * A verdict that already passed is not re-judged: the checker ran once in
+   * the tool, and running it again could re-submit a flag or re-run a
+   * re-test. The recorded reason is the checker's, so the audit trail stays
+   * truthful.
+   */
+  private async commitPendingJudgments(
+    result: DispatchResult,
+    pending: Array<{
+      goalId: string;
+      result: string;
+      detail?: string;
+      passed: boolean;
+      reason: string;
+    }>,
+    possibility: Possibility,
+  ): Promise<void> {
+    const { graph, checker } = this.options;
+    const taskId = possibility.taskId;
+
+    for (const verdict of pending) {
+      const goal = graph.getGoal(verdict.goalId);
+      if (!goal || goal.satisfied) continue;
+
+      // Record the verdict the checker already gave. The checker does not
+      // run again — a CTF submission or a re-test is not free, and a
+      // platform may rate-limit repeated submits.
+      const outcome = await checker.commitVerdict({
+        taskId,
+        goalId: goal.id,
+        passed: verdict.passed,
+        reason: verdict.reason,
+        possibilityId: possibility.id,
+        checkedBy: result.agentKey,
+      });
+
+      if (outcome.passed) {
+        this.log("info", `goal ${goal.id} 已封口: ${outcome.reason}`);
+        result.claimedGoalIds.push(goal.id);
+      } else {
+        this.log("info", `goal ${goal.id} 判定未通过: ${outcome.reason}`);
+      }
+    }
+  }
+
   private async commitCandidates(
     result: DispatchResult,
     possibility: Possibility,
     text: string,
-    goals: Goal[],
   ): Promise<void> {
-    const { graph, repos, checker } = this.options;
+    const { graph, repos } = this.options;
     const submission = parseSubmission(text);
     if (!submission) {
       this.log("warn", `agent ${result.agentKey} returned no parseable submission`);
@@ -375,49 +473,48 @@ export class Orchestrator {
     }
 
     // --- Judge the goals -----------------------------------------------------
-    // The Subagent may report that it believes a Goal is achieved. Its
-    // belief is not authoritative — the checker decides.
-    //
-    // Only judge when the round actually produced something. A round that
-    // found nothing has nothing to judge, and running the checker anyway
-    // would fill the graph with "judge said no" noise that rules out
-    // nothing.
-    if (writtenFacts.length === 0) return;
+    // Handled after the candidate Facts are in the graph, by
+    // `commitPendingJudgments` (tool verdicts) and `judgeOpenGoals`
+    // (the fallback for a Subagent that forgot to submit).
+  }
 
-    const candidateAnswer = this.extractCandidate(writtenFacts);
-    let goalSealed = false;
+  /**
+   * The fallback judgment, for a Subagent that produced a result but never
+   * called `submit_result`.
+   *
+   * Only Goals that no tool verdict already covered are judged here — a
+   * Goal judged twice could re-submit a flag or re-run a re-test.
+   */
+  private async judgeOpenGoals(
+    result: DispatchResult,
+    goals: Goal[],
+    possibility: Possibility,
+    alreadyJudged: Set<string>,
+  ): Promise<void> {
+    const { checker } = this.options;
+    const taskId = possibility.taskId;
+
+    // The candidate the Subagent produced, if any.
+    const candidateAnswer = this.extractCandidate(result.committed);
+    if (!candidateAnswer) return;
+
     for (const goal of goals) {
       if (goal.satisfied) continue;
-      // A manual Goal has no automated referee, so there is nothing to
-      // run — it is sealed by an external marker.
+      if (alreadyJudged.has(goal.id)) continue;
+      // A manual Goal has no automated referee — an external marker seals it.
       if (goal.checkerKind === "manual") continue;
+
       const outcome = await checker.check({
         taskId,
         goalId: goal.id,
-        candidate: candidateAnswer,
-        // The checker seals the Goal with this Possibility when it is
-        // still open; otherwise it declares a dedicated sealing edge.
+        result: candidateAnswer,
         possibilityId: possibility.id,
         checkedBy: result.agentKey,
       });
       if (outcome.passed) {
         this.log("info", `goal ${goal.id} 已封口: ${outcome.reason}`);
         result.claimedGoalIds.push(goal.id);
-        goalSealed = true;
       }
-    }
-
-    // Conclude the dispatched Possibility with the Fact it produced.
-    //
-    // When the Goal was sealed, the checker already consumed this
-    // Possibility as the sealing edge — conclusion is terminal, so it
-    // cannot also point at the produced Fact. Otherwise the Fact becomes
-    // this Possibility's result.
-    if (!goalSealed && !possibility.toFactId && !possibility.toGoalId) {
-      graph.concludePossibility({
-        possibilityId: possibility.id,
-        factId: writtenFacts[0]!.id,
-      });
     }
   }
 

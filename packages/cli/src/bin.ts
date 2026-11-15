@@ -56,7 +56,7 @@ function usage(): void {
   suisei task list [project-id]
   suisei task show <task-id>
   suisei task run <task-id> [--rounds N]
-  suisei goal check <task-id> <goal-id> [--candidate "<答案>"]
+  suisei goal check <task-id> <goal-id> [--result "<结果>"] [--detail "<复现细节>"]
   suisei serve [--port N] [--host H]
 
 环境变量:
@@ -296,7 +296,8 @@ async function main(): Promise<number> {
           const outcome = await app.checker.check({
             taskId,
             goalId,
-            candidate: flag("candidate") ?? null,
+            result: flag("result") ?? flag("candidate") ?? "",
+            ...(flag("detail") ? { detail: flag("detail") as string } : {}),
           });
           console.log(`判定: ${outcome.passed ? "通过" : "未通过"} — ${outcome.reason}`);
           console.log(`已记录判定事实: ${outcome.fact.id}`);

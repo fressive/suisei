@@ -1,6 +1,8 @@
+import { mergeTokenUsageSummaries, summarizeMessagesTokenUsage } from "../../agent/usage.ts";
 import type { Database } from "../../db/database.ts";
 import type {
   AgentRunRecord,
+  AgentTranscriptMessage,
   Asset,
   AssetKind,
   AssetState,
@@ -17,6 +19,7 @@ import type {
   Task,
   TaskMeta,
   TaskStatus,
+  TokenUsageSummary,
 } from "../../types.ts";
 import type {
   AgentRunRepository,
@@ -35,6 +38,7 @@ import type {
   TaskRepository,
 } from "../interfaces.ts";
 import {
+  rowTokenUsageSummary,
   stringifyMeta,
   toAgentRun,
   toAsset,
@@ -718,13 +722,15 @@ class SqliteAgentRunRepository implements AgentRunRepository {
   }
 
   create(run: AgentRunRecord): void {
+    const messages = run.messages ?? [];
+    const tokenUsage = summarizeMessagesTokenUsage(messages, run.model);
     this.db.run(
       `INSERT INTO agent_runs (
         id, task_id, kind, parent_agent_id, possibility_id,
         possibility_description, possibility_path, derived_from_creator,
         round, model, status, started_at, finished_at, error,
-        fact_ids, spawned_possibility_ids, claimed_goal_ids, messages
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        fact_ids, spawned_possibility_ids, claimed_goal_ids, messages, token_usage
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       run.id,
       run.taskId,
       run.kind,
@@ -742,7 +748,8 @@ class SqliteAgentRunRepository implements AgentRunRepository {
       JSON.stringify(run.factIds ?? []),
       JSON.stringify(run.spawnedPossibilityIds ?? []),
       JSON.stringify(run.claimedGoalIds ?? []),
-      JSON.stringify(run.messages ?? []),
+      JSON.stringify(messages),
+      JSON.stringify(tokenUsage),
     );
   }
 
@@ -808,6 +815,32 @@ class SqliteAgentRunRepository implements AgentRunRepository {
       sets.push("messages = ?");
       params.push(JSON.stringify(patch.messages));
     }
+    if (patch.messages !== undefined || patch.model !== undefined) {
+      let messages: AgentTranscriptMessage[] | undefined = patch.messages;
+      let model: string | null | undefined = patch.model;
+      if (messages === undefined || model === undefined) {
+        const existing = this.db.get<Record<string, unknown>>(
+          "SELECT model, messages FROM agent_runs WHERE id = ?",
+          id,
+        );
+        if (existing) {
+          if (model === undefined) {
+            model = typeof existing["model"] === "string" ? existing["model"] : null;
+          }
+          if (messages === undefined) {
+            try {
+              const parsed = JSON.parse(String(existing["messages"] ?? "[]"));
+              messages = Array.isArray(parsed) ? (parsed as AgentTranscriptMessage[]) : [];
+            } catch {
+              messages = [];
+            }
+          }
+        }
+      }
+      const tokenUsage = summarizeMessagesTokenUsage(messages ?? [], model ?? null);
+      sets.push("token_usage = ?");
+      params.push(JSON.stringify(tokenUsage));
+    }
     if (sets.length === 0) return;
     params.push(id);
     this.db.run(`UPDATE agent_runs SET ${sets.join(", ")} WHERE id = ?`, ...params);
@@ -826,6 +859,41 @@ class SqliteAgentRunRepository implements AgentRunRepository {
 
   listAll(): AgentRunRecord[] {
     return this.db.all("SELECT * FROM agent_runs ORDER BY started_at ASC").map(toAgentRun);
+  }
+
+  summarizeTokenUsageByTask(taskId: string): TokenUsageSummary {
+    const rows = this.db.all<Record<string, unknown>>(
+      `SELECT model, token_usage, CASE WHEN token_usage IS NULL THEN messages ELSE NULL END AS messages
+       FROM agent_runs
+       WHERE task_id = ?`,
+      taskId,
+    );
+    return mergeTokenUsageSummaries(rows.map((row) => rowTokenUsageSummary(row)));
+  }
+
+  summarizeTokenUsageByProject(projectId: string): Map<string, TokenUsageSummary> {
+    const rows = this.db.all<Record<string, unknown>>(
+      `SELECT r.task_id, r.model, r.token_usage,
+              CASE WHEN r.token_usage IS NULL THEN r.messages ELSE NULL END AS messages
+       FROM agent_runs r
+       JOIN tasks t ON t.id = r.task_id
+       WHERE t.project_id = ?`,
+      projectId,
+    );
+    const grouped = new Map<string, TokenUsageSummary[]>();
+    for (const row of rows) {
+      const taskId = typeof row["task_id"] === "string" ? row["task_id"] : "";
+      if (!taskId) continue;
+      const list = grouped.get(taskId);
+      const summary = rowTokenUsageSummary(row);
+      if (list) list.push(summary);
+      else grouped.set(taskId, [summary]);
+    }
+    const result = new Map<string, TokenUsageSummary>();
+    for (const [taskId, list] of grouped.entries()) {
+      result.set(taskId, mergeTokenUsageSummaries(list));
+    }
+    return result;
   }
 }
 

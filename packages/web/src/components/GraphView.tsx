@@ -67,18 +67,22 @@ const COLORS = {
   edge: "#3a4150",
 };
 
+const NODE_LABEL_MAX_WIDTH = 120;
+
 const STYLESHEET: cytoscape.StylesheetStyle[] = [
   {
     selector: "node",
     style: {
       label: "data(label)",
       "font-size": 10,
+      "line-height": 1.25,
       "text-wrap": "wrap",
-      "text-max-width": "120px",
+      "text-overflow-wrap": "anywhere",
+      "text-max-width": `${NODE_LABEL_MAX_WIDTH}px`,
       "text-valign": "bottom",
       "text-margin-y": 5,
       "text-background-color": "#0e1218",
-      "text-background-opacity": 0.82,
+      "text-background-opacity": 0.85,
       "text-background-padding": "2px",
       color: "#c8ccd4",
       "background-color": COLORS.fact,
@@ -153,6 +157,9 @@ const STYLESHEET: cytoscape.StylesheetStyle[] = [
       "curve-style": "bezier",
       label: "data(label)",
       "font-size": 8,
+      "text-wrap": "wrap",
+      "text-overflow-wrap": "anywhere",
+      "text-max-width": "100px",
       color: "#6b7280",
       "text-rotation": "autorotate",
       "text-background-color": "#161a21",
@@ -186,7 +193,7 @@ const STYLESHEET: cytoscape.StylesheetStyle[] = [
   },
 ];
 
-function buildLayoutOptions(name: GraphLayoutName): cytoscape.LayoutOptions {
+function buildLayoutOptions(name: GraphLayoutName, nodeCount: number): cytoscape.LayoutOptions {
   if (name === "breadthfirst") {
     return {
       name: "breadthfirst",
@@ -194,9 +201,15 @@ function buildLayoutOptions(name: GraphLayoutName): cytoscape.LayoutOptions {
       animate: false,
       fit: false,
       padding: 48,
-      spacingFactor: 1.65,
+      spacingFactor: 1.85,
       avoidOverlap: true,
       nodeDimensionsIncludeLabels: true,
+      boundingBox: {
+        x1: 0,
+        y1: 0,
+        w: Math.max(960, nodeCount * 190),
+        h: Math.max(520, nodeCount * 75),
+      },
     };
   }
   if (name === "concentric") {
@@ -205,7 +218,7 @@ function buildLayoutOptions(name: GraphLayoutName): cytoscape.LayoutOptions {
       animate: false,
       fit: false,
       padding: 48,
-      minNodeSpacing: 76,
+      minNodeSpacing: 110,
       avoidOverlap: true,
       nodeDimensionsIncludeLabels: true,
     };
@@ -216,89 +229,227 @@ function buildLayoutOptions(name: GraphLayoutName): cytoscape.LayoutOptions {
     fit: false,
     padding: 48,
     nodeDimensionsIncludeLabels: true,
-    nodeRepulsion: () => 450_000,
-    idealEdgeLength: () => 150,
+    nodeRepulsion: () => 750_000,
+    idealEdgeLength: () => 180,
     edgeElasticity: () => 120,
     nestingFactor: 1.2,
-    gravity: 0.25,
-    numIter: 1200,
-    componentSpacing: 96,
-    nodeOverlap: 28,
+    gravity: 0.2,
+    numIter: 1400,
+    componentSpacing: 130,
+    nodeOverlap: 64,
   };
 }
 
 /**
- * Deterministic bounding-box de-overlap pass after Cytoscape layout finishes.
- * Ensures nodes and their wrapped bottom labels never stack on top of one another,
- * even for disconnected components or dense multi-line labels.
+ * Estimate wrapped label pixel bounds deterministically (especially CJK labels
+ * wrapped via `text-overflow-wrap: anywhere` at `NODE_LABEL_MAX_WIDTH`) so
+ * overlap detection remains accurate even before Canvas paints the first frame.
  */
-function resolveNodeOverlaps(cy: Core, padding = 18): void {
-  const nodes = cy.nodes().toArray();
-  if (nodes.length <= 1) return;
+export function estimateLabelBounds(
+  label: string,
+  maxWidth = NODE_LABEL_MAX_WIDTH,
+  fontSize = 10,
+): { width: number; height: number } {
+  const clean = label.trim();
+  if (!clean) return { width: 0, height: 0 };
 
-  const items = nodes.map((node) => {
+  let lines = 1;
+  let lineWidth = 0;
+  let maxSeenWidth = 0;
+  for (const ch of clean) {
+    if (ch === "\n") {
+      maxSeenWidth = Math.max(maxSeenWidth, lineWidth);
+      lines += 1;
+      lineWidth = 0;
+      continue;
+    }
+    const code = ch.codePointAt(0) ?? 0;
+    const chWidth = code >= 0x2e80 ? fontSize : fontSize * 0.62;
+    if (lineWidth + chWidth > maxWidth && lineWidth > 0) {
+      maxSeenWidth = Math.max(maxSeenWidth, lineWidth);
+      lines += 1;
+      lineWidth = chWidth;
+    } else {
+      lineWidth += chWidth;
+    }
+  }
+  maxSeenWidth = Math.max(maxSeenWidth, lineWidth);
+  return {
+    width: Math.min(maxWidth, Math.ceil(maxSeenWidth)) + 8,
+    height: Math.ceil(lines * fontSize * 1.3) + 8,
+  };
+}
+
+interface CollisionBox {
+  node: cytoscape.NodeSingular;
+  x: number;
+  y: number;
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+/**
+ * Deterministic bounding-box de-overlap pass after Cytoscape layout finishes.
+ * Uses directional extents (since bottom-aligned labels extend further downward)
+ * plus a rank-aware horizontal sweep for DAG rows so wrapped CJK labels stay spaced.
+ */
+export function resolveNodeOverlaps(
+  cy: Core,
+  layoutName: GraphLayoutName = "cose",
+  padding = 24,
+): boolean {
+  const nodes = cy.nodes().toArray();
+  if (nodes.length <= 1) return false;
+
+  const items: CollisionBox[] = nodes.map((node) => {
     const pos = node.position();
     const bb = node.boundingBox({ includeLabels: true, includeOverlays: false });
-    const halfW = Math.max(20, bb.w / 2 + padding / 2);
-    const halfH = Math.max(20, bb.h / 2 + padding / 2);
-    const centerX = (bb.x1 + bb.x2) / 2;
-    const centerY = (bb.y1 + bb.y2) / 2;
+    const kind = String(node.data("kind") ?? "fact");
+    const shapeW = kind === "goal" ? 34 : kind === "asset" ? 20 : 26;
+    const shapeH = kind === "goal" ? 20 : kind === "asset" ? 20 : 26;
+    const labelEst = estimateLabelBounds(String(node.data("label") ?? ""));
+    const halfLabelW = Math.max(shapeW / 2, labelEst.width / 2);
+
+    const left = Math.max(pos.x - bb.x1, halfLabelW) + padding / 2;
+    const right = Math.max(bb.x2 - pos.x, halfLabelW) + padding / 2;
+    const top = Math.max(pos.y - bb.y1, shapeH / 2) + padding / 2;
+    const bottom = Math.max(bb.y2 - pos.y, shapeH / 2 + 5 + labelEst.height) + padding / 2;
+
     return {
       node,
       x: pos.x,
       y: pos.y,
-      offsetX: centerX - pos.x,
-      offsetY: centerY - pos.y,
-      halfW,
-      halfH,
+      left,
+      right,
+      top,
+      bottom,
     };
   });
 
-  const maxIterations = 48;
+  const initialPositions = items.map((item) => ({ x: item.x, y: item.y }));
+
+  // Stage 1: For hierarchical DAG layouts, sweep horizontal rows first so siblings on
+  // the same depth stay horizontally aligned while clearing wide wrapped labels, and
+  // enforce vertical clearance between consecutive rows.
+  if (layoutName === "breadthfirst") {
+    const sortedByY = [...items].sort((a, b) => a.y - b.y || a.x - b.x);
+    const rows: CollisionBox[][] = [];
+    for (const item of sortedByY) {
+      const currentRow = rows[rows.length - 1];
+      if (!currentRow || Math.abs(item.y - currentRow[0]!.y) > 36) {
+        rows.push([item]);
+      } else {
+        currentRow.push(item);
+      }
+    }
+
+    const rowGapX = 12;
+    const rowGapY = 30;
+    for (const row of rows) {
+      row.sort((a, b) => a.x - b.x);
+      const originalMeanX = row.reduce((acc, item) => acc + item.x, 0) / row.length;
+      const meanY = row.reduce((acc, item) => acc + item.y, 0) / row.length;
+      for (let i = 0; i < row.length; i++) {
+        row[i]!.y = meanY;
+        if (i === 0) continue;
+        const prev = row[i - 1]!;
+        const curr = row[i]!;
+        const minCenterX = prev.x + prev.right + rowGapX + curr.left;
+        if (curr.x < minCenterX) {
+          curr.x = minCenterX;
+        }
+      }
+      const nextMeanX = row.reduce((acc, item) => acc + item.x, 0) / row.length;
+      const recenterShift = originalMeanX - nextMeanX;
+      for (const item of row) {
+        item.x += recenterShift;
+      }
+    }
+
+    for (let r = 1; r < rows.length; r++) {
+      const prevRow = rows[r - 1]!;
+      const currRow = rows[r]!;
+      const prevBottom = Math.max(...prevRow.map((item) => item.y + item.bottom));
+      const currTop = Math.min(...currRow.map((item) => item.y - item.top));
+      const minAllowedTop = prevBottom + rowGapY;
+      if (currTop < minAllowedTop) {
+        const shiftY = minAllowedTop - currTop;
+        for (let tail = r; tail < rows.length; tail++) {
+          for (const item of rows[tail]!) {
+            item.y += shiftY;
+          }
+        }
+      }
+    }
+  }
+
+  // Stage 2: General 2D asymmetric box de-overlap pass.
+  const maxIterations = 120;
   for (let iter = 0; iter < maxIterations; iter++) {
-    let moved = false;
+    let iterMoved = false;
     for (let i = 0; i < items.length; i++) {
       const a = items[i]!;
       for (let j = i + 1; j < items.length; j++) {
         const b = items[j]!;
-        const ax = a.x + a.offsetX;
-        const ay = a.y + a.offsetY;
-        const bx = b.x + b.offsetX;
-        const by = b.y + b.offsetY;
-        let dx = bx - ax;
-        let dy = by - ay;
-        const overlapX = a.halfW + b.halfW - Math.abs(dx);
-        const overlapY = a.halfH + b.halfH - Math.abs(dy);
-        if (overlapX <= 0 || overlapY <= 0) continue;
+        const aX1 = a.x - a.left;
+        const aX2 = a.x + a.right;
+        const bX1 = b.x - b.left;
+        const bX2 = b.x + b.right;
+        const overlapX = Math.min(aX2, bX2) - Math.max(aX1, bX1);
+        if (overlapX <= 0) continue;
 
-        moved = true;
+        const aY1 = a.y - a.top;
+        const aY2 = a.y + a.bottom;
+        const bY1 = b.y - b.top;
+        const bY2 = b.y + b.bottom;
+        const overlapY = Math.min(aY2, bY2) - Math.max(aY1, bY1);
+        if (overlapY <= 0) continue;
+
+        iterMoved = true;
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
         if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) {
           const angle = i * 2.39996 + j * 0.7;
           dx = Math.cos(angle);
           dy = Math.sin(angle);
         }
 
-        if (overlapX < overlapY) {
+        const totalSpanX = a.left + a.right + b.left + b.right;
+        const totalSpanY = a.top + a.bottom + b.top + b.bottom;
+        const normX = overlapX / Math.max(1, totalSpanX);
+        const normY = overlapY / Math.max(1, totalSpanY);
+        const sameHorizontalBand = Math.abs(dy) < 18 && layoutName === "breadthfirst";
+
+        if (sameHorizontalBand || normX < normY) {
           const dir = dx >= 0 ? 1 : -1;
-          const shift = overlapX / 2 + 1;
+          const shift = overlapX / 2 + 1.5;
           a.x -= dir * shift;
           b.x += dir * shift;
         } else {
           const dir = dy >= 0 ? 1 : -1;
-          const shift = overlapY / 2 + 1;
+          const shift = overlapY / 2 + 1.5;
           a.y -= dir * shift;
           b.y += dir * shift;
         }
       }
     }
-    if (!moved) break;
+    if (!iterMoved) break;
   }
 
+  let changed = false;
   cy.batch(() => {
-    for (const item of items) {
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]!;
+      const prev = initialPositions[i]!;
+      if (Math.abs(item.x - prev.x) > 1.5 || Math.abs(item.y - prev.y) > 1.5) {
+        changed = true;
+      }
       item.node.position({ x: item.x, y: item.y });
     }
   });
+  return changed;
 }
 
 function parseCyId(id: string): SelectedNode {
@@ -314,7 +465,7 @@ function toCyId(node: NonNullable<SelectedNode>): string {
   return `${node.kind}:${node.id}`;
 }
 
-function truncateLabel(text: string, maxLen = 34): string {
+function truncateLabel(text: string, maxLen = 28): string {
   const clean = text.replace(/\s+/g, " ").trim();
   if (clean.length <= maxLen) return clean;
   return `${clean.slice(0, maxLen - 1)}…`;
@@ -596,18 +747,33 @@ export function GraphView({
     });
 
     const fullSignature = `${topologySignature}::layout=${uiPrefs.layout}::relayout=${relayoutTick}`;
+    let rafId: number | null = null;
     if (lastLayoutSignatureRef.current !== fullSignature) {
       lastLayoutSignatureRef.current = fullSignature;
       if (elements.length > 0) {
+        const nodeCount = cy.nodes().length;
         cy.resize();
-        const layout = cy.layout(buildLayoutOptions(uiPrefs.layout));
+        const layout = cy.layout(buildLayoutOptions(uiPrefs.layout, nodeCount));
         layout.run();
-        resolveNodeOverlaps(cy);
+        resolveNodeOverlaps(cy, uiPrefs.layout);
         if (uiPrefs.autoFit) {
-          cy.fit(undefined, 48);
+          cy.fit(undefined, 52);
         }
+        // Re-verify once after browser canvas paints wrapped font metrics.
+        rafId = window.requestAnimationFrame(() => {
+          if (cyRef.current !== cy || cy.destroyed()) return;
+          cy.resize();
+          if (resolveNodeOverlaps(cy, uiPrefs.layout) && uiPrefs.autoFit) {
+            cy.fit(undefined, 52);
+          }
+        });
       }
     }
+    return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
   }, [cyReady, elements, relayoutTick, topologySignature, uiPrefs.autoFit, uiPrefs.layout]);
 
   // Highlight selected node and its direct neighbourhood, dimming non-neighbours.

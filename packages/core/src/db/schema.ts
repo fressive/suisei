@@ -8,7 +8,7 @@
  * Never edit an applied migration in place.
  */
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 export const MIGRATIONS: string[] = [
   // --- v1: initial schema -------------------------------------------------
@@ -196,5 +196,9 @@ CREATE TABLE scheduler_queue (
 );
 CREATE INDEX idx_scheduler_queue_pos ON scheduler_queue(position);
 CREATE INDEX idx_scheduler_queue_project ON scheduler_queue(project_id);
+`,
+  // --- v6: cached per-run token usage breakdown -------------------------
+  `
+ALTER TABLE agent_runs ADD COLUMN token_usage TEXT;
 `,
 ];

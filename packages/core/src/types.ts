@@ -45,11 +45,46 @@ export interface AgentTranscriptMessage {
   usage?: {
     input: number;
     output: number;
+    cacheRead?: number;
+    cacheWrite?: number;
     reasoning?: number;
     totalTokens: number;
     cost?: number;
   };
   blocks: AgentMessageBlock[];
+}
+
+export interface TokenUsageCounters {
+  /** Uncached input tokens. */
+  input: number;
+  /** Output completion tokens (including reasoning when reported). */
+  output: number;
+  /** Cached input tokens read (cache hit). */
+  cacheRead: number;
+  /** Cached input tokens written / created. */
+  cacheWrite: number;
+  /** Combined cached tokens (`cacheRead + cacheWrite`). */
+  cached: number;
+  /** Reasoning / thinking tokens subset of output, when reported. */
+  reasoning: number;
+  /** Total tokens (`input + output + cacheRead + cacheWrite`). */
+  totalTokens: number;
+  /** Total cost in USD when reported/estimated. */
+  cost: number;
+  /** Count of LLM response turns reporting usage. */
+  calls: number;
+}
+
+export interface ModelTokenUsage extends TokenUsageCounters {
+  /** Canonical model reference, e.g. `"openai/gpt-5"` or `"unknown"`. */
+  model: string;
+  provider?: string;
+  modelId?: string;
+}
+
+export interface TokenUsageSummary {
+  total: TokenUsageCounters;
+  byModel: ModelTokenUsage[];
 }
 
 export interface AgentRunSummary {
@@ -74,6 +109,7 @@ export interface AgentRunSummary {
   thinkingCount: number;
   toolCallCount: number;
   totalTokens: number;
+  tokenUsage: TokenUsageSummary;
   durationMs: number | null;
 }
 

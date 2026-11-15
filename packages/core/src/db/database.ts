@@ -27,6 +27,15 @@ export class Database {
     }
     this.handle.exec("PRAGMA foreign_keys = ON");
     this.handle.exec("PRAGMA busy_timeout = 5000");
+    // Sorters and large scans spill to a temp file, which fails with
+    // `disk I/O error` when the temp directory is not writable — and the
+    // failure surfaces as a fatal error at startup, not as a degraded
+    // query. Keeping the sorter in memory avoids the temp file entirely;
+    // the database is small enough for that to be the right trade.
+    this.handle.exec("PRAGMA temp_store = MEMORY");
+    // Cap the page cache. The default is fine, but being explicit keeps the
+    // memory footprint predictable on a shared host.
+    this.handle.exec("PRAGMA cache_size = -8000"); // ~8 MB
     this.migrate();
   }
 

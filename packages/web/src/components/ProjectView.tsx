@@ -13,6 +13,14 @@ import {
   type TaskRunPhase,
   type TaskStatus,
 } from "../api.ts";
+import {
+  buildTokenTooltip,
+  EMPTY_TOKEN_SUMMARY,
+  formatTokensCompact,
+  TokenSummaryInline,
+  TokenUsageCard,
+  type TaskTokenRow,
+} from "./TokenUsagePanel.tsx";
 import { Button, ContainerStatusBadge, SectionTitle, StatusBadge } from "./ui.tsx";
 
 interface ProjectViewProps {
@@ -177,6 +185,8 @@ function eventToActivity(
   }
 }
 
+type ProjectTab = "tasks" | "scheduler" | "containers" | "tokens" | "activity";
+
 export function ProjectView({
   project,
   onSelectTask,
@@ -195,6 +205,7 @@ export function ProjectView({
   const [schedulerBusy, setSchedulerBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [refreshingContainers, setRefreshingContainers] = useState(false);
+  const [activeTab, setActiveTab] = useState<ProjectTab>("tasks");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [activityFilter, setActivityFilter] = useState<ActivityFilter>("all");
   const [busyTaskAction, setBusyTaskAction] = useState<Record<string, string>>({});
@@ -248,6 +259,9 @@ export function ProjectView({
               containers: mergedTasks
                 .map((item) => item.container)
                 .filter((item): item is ProjectContainerInfo => Boolean(item)),
+              ...((next.containerNotice ?? prev.containerNotice)
+                ? { containerNotice: next.containerNotice ?? prev.containerNotice }
+                : {}),
               stats: {
                 ...next.stats,
                 activeContainers: mergedTasks.filter(
@@ -272,6 +286,7 @@ export function ProjectView({
     setLoading(true);
     setOverview(null);
     setSelectedTaskIds(new Set());
+    setActiveTab("tasks");
     setStatusFilter("all");
     void loadOverview({ includeContainers: true });
   }, [loadOverview]);
@@ -355,7 +370,8 @@ export function ProjectView({
         event.type === "goal_satisfied" ||
         event.type === "asset_updated" ||
         event.type === "task_status" ||
-        event.type === "task_run"
+        event.type === "task_run" ||
+        event.type === "agent_updated"
       ) {
         scheduleLightRefresh();
       }
@@ -487,10 +503,6 @@ export function ProjectView({
   const projectQueuedItems = useMemo(
     () => projectQueue.filter((item) => item.status === "queued"),
     [projectQueue],
-  );
-  const otherProjectQueueCount = useMemo(
-    () => (schedulerState?.queue ?? []).filter((item) => item.projectId !== project.id).length,
-    [project.id, schedulerState?.queue],
   );
 
   const pendingUnqueuedIds = useMemo(
@@ -750,57 +762,112 @@ export function ProjectView({
     return items.filter((item) => item.kind === "goal" || item.kind === "ref");
   }, [activityFilter, overview?.recentActivity]);
 
+  const projectTokenUsage = stats?.tokenUsage ?? EMPTY_TOKEN_SUMMARY;
+  const projectTaskTokenRows = useMemo<TaskTokenRow[]>(
+    () =>
+      tasks.map((item) => ({
+        taskId: item.task.id,
+        taskTitle: item.task.title,
+        status: item.task.status,
+        tokenUsage: item.tokenUsage ?? EMPTY_TOKEN_SUMMARY,
+      })),
+    [tasks],
+  );
+
   const statusTabs: Array<{ key: StatusFilter; label: string; count: number }> = [
     { key: "all", label: "全部", count: tasks.length },
-    { key: "running", label: "running", count: stats?.runningCount ?? 0 },
+    { key: "running", label: "运行", count: stats?.runningCount ?? 0 },
     { key: "pending", label: "pending", count: stats?.byStatus.pending ?? 0 },
     { key: "active", label: "active", count: stats?.byStatus.active ?? 0 },
     { key: "stopped", label: "stopped", count: stats?.byStatus.stopped ?? 0 },
-    { key: "completed", label: "completed", count: stats?.byStatus.completed ?? 0 },
-    { key: "finished", label: "finished", count: stats?.byStatus.finished ?? 0 },
+    { key: "completed", label: "完成", count: stats?.byStatus.completed ?? 0 },
+    { key: "finished", label: "通过", count: stats?.byStatus.finished ?? 0 },
+  ];
+
+  const showContainersTab = Boolean(platform?.supportsContainer || openContainers.length > 0);
+  const currentTab: ProjectTab =
+    activeTab === "containers" && !showContainersTab ? "tasks" : activeTab;
+
+  const projectTabs: Array<{
+    key: ProjectTab;
+    label: string;
+    badge?: string | number;
+    tone?: "ok" | "accent" | "warn" | "muted";
+    pulseDot?: boolean;
+  }> = [
+    {
+      key: "tasks",
+      label: "任务",
+      badge:
+        (stats?.runningCount ?? 0) > 0
+          ? `${stats?.runningCount} 运行 / ${tasks.length}`
+          : tasks.length,
+      tone: (stats?.runningCount ?? 0) > 0 ? "ok" : "muted",
+      pulseDot: (stats?.runningCount ?? 0) > 0,
+    },
+    {
+      key: "scheduler",
+      label: "自动调度",
+      badge: projectQueuedItems.length,
+      tone: schedulerState ? (schedulerState.enabled ? "ok" : "warn") : "muted",
+    },
+    ...(showContainersTab
+      ? [
+          {
+            key: "containers" as const,
+            label: "远程容器",
+            badge: openContainers.length,
+            tone: (openContainers.length > 0 ? "ok" : "muted") as "ok" | "muted",
+          },
+        ]
+      : []),
+    {
+      key: "tokens",
+      label: "Token 统计",
+      badge:
+        projectTokenUsage.total.totalTokens > 0
+          ? formatTokensCompact(projectTokenUsage.total.totalTokens)
+          : undefined,
+      tone: projectTokenUsage.total.totalTokens > 0 ? "accent" : "muted",
+    },
+    {
+      key: "activity",
+      label: "项目动态",
+      badge: overview?.recentActivity.length ?? 0,
+      tone: "muted",
+    },
   ];
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto p-4">
-      <div className="mx-auto flex max-w-6xl flex-col gap-4">
+      <div className="mx-auto flex max-w-6xl flex-col gap-3.5">
         {/* Top Project Summary Header */}
-        <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-4">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="min-w-0 space-y-1">
+        <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 space-y-0.5">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="font-mono text-[10px] uppercase tracking-wider text-[var(--color-accent)]">
-                  项目总览
-                </span>
                 <h1 className="truncate text-base font-semibold text-[var(--color-text)]">
                   {project.title}
                 </h1>
-                <span className="font-mono text-[10px] text-[var(--color-muted)]">
-                  {project.id.slice(0, 8)}
-                </span>
                 {platform && (
                   <span className="rounded bg-[var(--color-accent)]/15 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-accent)]">
                     {platform.label}
                   </span>
                 )}
+                {project.settings.scope && (
+                  <span className="truncate font-mono text-[10px] text-[var(--color-muted)]">
+                    {project.settings.scope}
+                  </span>
+                )}
               </div>
               {project.description && (
-                <p className="text-xs text-[var(--color-muted)]">{project.description}</p>
+                <p className="truncate text-xs text-[var(--color-muted)]">{project.description}</p>
               )}
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[10px] text-[var(--color-muted)]">
-                {project.settings.scope && <span>Scope: {project.settings.scope}</span>}
-                {project.settings.agentModel && <span>Agent: {project.settings.agentModel}</span>}
-                {project.settings.plannerModel && (
-                  <span>Planner: {project.settings.plannerModel}</span>
-                )}
-                {platform?.lastSyncedAt && (
-                  <span>最近同步: {formatShortTime(platform.lastSyncedAt)}</span>
-                )}
-              </div>
             </div>
 
-            <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
               <Button size="sm" variant="primary" onClick={onCreateTask}>
-                + 新建任务
+                + 任务
               </Button>
               {project.settings.platform?.kind && (
                 <Button
@@ -813,7 +880,7 @@ export function ProjectView({
                     )
                   }
                 >
-                  {syncingProject ? "同步中…" : "↻ 同步题目"}
+                  {syncingProject ? "同步中…" : "↻ 同步"}
                 </Button>
               )}
               <Button
@@ -822,219 +889,515 @@ export function ProjectView({
                 disabled={refreshingContainers}
                 onClick={() => void loadOverview({ includeContainers: true })}
               >
-                {refreshingContainers ? "刷新中…" : "↻ 刷新视图"}
+                {refreshingContainers ? "刷新中…" : "↻ 刷新"}
               </Button>
               <Button
                 size="sm"
                 variant="ghost"
                 onClick={() => onOpenProjectSettings(overview?.project ?? project)}
               >
-                ⚙ 项目设置
+                ⚙ 设置
               </Button>
             </div>
           </div>
 
           {/* KPI Stat Cards */}
-          <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-            <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/60 p-3">
-              <div className="text-[10px] text-[var(--color-muted)]">正在运行任务</div>
-              <div className="mt-1 flex items-baseline justify-between">
-                <span className="font-mono text-lg font-semibold text-[var(--color-ok)]">
+          <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
+            <button
+              type="button"
+              onClick={() => setActiveTab("tasks")}
+              className="cursor-pointer rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/60 px-3 py-2 text-left transition-colors hover:border-[var(--color-accent)]/40"
+              title="查看任务与运行状态"
+            >
+              <div className="text-[10px] text-[var(--color-muted)]">运行中</div>
+              <div className="mt-0.5 flex items-baseline justify-between">
+                <span className="font-mono text-base font-semibold text-[var(--color-ok)]">
                   {stats?.runningCount ?? 0}
                 </span>
                 <span className="font-mono text-[10px] text-[var(--color-muted)]">
-                  并发槽位 {stats?.concurrency.global ?? 0}
+                  上限 {stats?.concurrency.global ?? 0}
                 </span>
               </div>
-            </div>
+            </button>
 
-            <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/60 p-3">
-              <div className="text-[10px] text-[var(--color-muted)]">任务队列分布</div>
-              <div className="mt-1 flex items-baseline justify-between">
-                <span className="font-mono text-lg font-semibold text-[var(--color-text)]">
+            <button
+              type="button"
+              onClick={() => setActiveTab("tasks")}
+              className="cursor-pointer rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/60 px-3 py-2 text-left transition-colors hover:border-[var(--color-accent)]/40"
+              title="查看全部任务"
+            >
+              <div className="text-[10px] text-[var(--color-muted)]">任务</div>
+              <div className="mt-0.5 flex items-baseline justify-between">
+                <span className="font-mono text-base font-semibold text-[var(--color-text)]">
                   {stats?.totalTasks ?? 0}
                 </span>
                 <span className="font-mono text-[10px] text-[var(--color-muted)]">
-                  待运行 {stats?.byStatus.pending ?? 0} · 就绪 {stats?.byStatus.active ?? 0}
+                  待 {stats?.byStatus.pending ?? 0} · 活 {stats?.byStatus.active ?? 0}
                 </span>
               </div>
-            </div>
+            </button>
 
-            <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/60 p-3">
-              <div className="text-[10px] text-[var(--color-muted)]">Goal 完成度</div>
-              <div className="mt-1 flex items-baseline justify-between">
-                <span className="font-mono text-lg font-semibold text-[var(--color-accent)]">
+            <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/60 px-3 py-2">
+              <div className="text-[10px] text-[var(--color-muted)]">Goal</div>
+              <div className="mt-0.5 flex items-baseline justify-between">
+                <span className="font-mono text-base font-semibold text-[var(--color-accent)]">
                   {stats?.satisfiedGoals ?? 0}/{stats?.totalGoals ?? 0}
                 </span>
                 <span className="font-mono text-[10px] text-[var(--color-muted)]">
-                  已完成 {stats?.byStatus.completed ?? 0} · 校验通过 {stats?.byStatus.finished ?? 0}
+                  通过 {stats?.byStatus.finished ?? 0}
                 </span>
               </div>
             </div>
 
-            <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/60 p-3">
-              <div className="text-[10px] text-[var(--color-muted)]">远程容器与资产</div>
-              <div className="mt-1 flex items-baseline justify-between">
-                <span className="font-mono text-lg font-semibold text-[var(--color-text)]">
+            <button
+              type="button"
+              disabled={!showContainersTab}
+              onClick={() => showContainersTab && setActiveTab("containers")}
+              className={`rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/60 px-3 py-2 text-left transition-colors ${
+                showContainersTab ? "cursor-pointer hover:border-[var(--color-accent)]/40" : ""
+              }`}
+              title={showContainersTab ? "查看已开远程容器" : undefined}
+            >
+              <div className="text-[10px] text-[var(--color-muted)]">已开容器</div>
+              <div className="mt-0.5 flex items-baseline justify-between">
+                <span className="font-mono text-base font-semibold text-[var(--color-text)]">
                   {stats?.activeContainers ?? 0}/{containers.length}
                 </span>
                 <span className="font-mono text-[10px] text-[var(--color-muted)]">
-                  存活资产 {stats?.aliveAssets ?? 0}/{stats?.totalAssets ?? 0}
+                  资产 {stats?.aliveAssets ?? 0}/{stats?.totalAssets ?? 0}
                 </span>
               </div>
-            </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab("tokens")}
+              className={`col-span-2 cursor-pointer rounded-lg border px-3 py-2 text-left transition-colors sm:col-span-1 ${
+                currentTab === "tokens"
+                  ? "border-[var(--color-accent)]/60 bg-[var(--color-accent)]/10"
+                  : "border-[var(--color-border)] bg-[var(--color-bg)]/60 hover:border-[var(--color-accent)]/40"
+              }`}
+              title={`${buildTokenTooltip(projectTokenUsage)}\n点击查看按模型明细`}
+            >
+              <div className="text-[10px] text-[var(--color-muted)]">Token 消耗</div>
+              <div className="mt-0.5 flex items-baseline justify-between gap-2">
+                <span className="font-mono text-base font-semibold text-[var(--color-text)]">
+                  {formatTokensCompact(projectTokenUsage.total.totalTokens)}
+                </span>
+                {projectTokenUsage.total.totalTokens > 0 && (
+                  <span className="truncate font-mono text-[10px] text-[var(--color-muted)]">
+                    I {formatTokensCompact(projectTokenUsage.total.input)} · O{" "}
+                    {formatTokensCompact(projectTokenUsage.total.output)} · C{" "}
+                    {formatTokensCompact(projectTokenUsage.total.cached)}
+                  </span>
+                )}
+              </div>
+            </button>
           </div>
         </section>
 
+        {/* Functional Tabs */}
+        <nav
+          aria-label="项目功能视图"
+          className="flex flex-wrap items-center gap-1.5 rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-1.5"
+        >
+          {projectTabs.map((tab) => {
+            const isActive = currentTab === tab.key;
+            const badgeClass =
+              tab.tone === "ok"
+                ? "bg-[var(--color-ok)]/15 text-[var(--color-ok)]"
+                : tab.tone === "warn"
+                  ? "bg-[var(--color-warn)]/15 text-[var(--color-warn)]"
+                  : tab.tone === "accent"
+                    ? "bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
+                    : "bg-[var(--color-panel-2)] text-[var(--color-muted)]";
+            return (
+              <button
+                key={tab.key}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                onClick={() => setActiveTab(tab.key)}
+                className={`flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                  isActive
+                    ? "bg-[var(--color-accent)]/15 text-[var(--color-accent)] shadow-xs ring-1 ring-[var(--color-accent)]/40"
+                    : "text-[var(--color-muted)] hover:bg-[var(--color-bg)]/60 hover:text-[var(--color-text)]"
+                }`}
+              >
+                {tab.pulseDot && (
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
+                )}
+                <span>{tab.label}</span>
+                {tab.badge !== undefined && (
+                  <span className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${badgeClass}`}>
+                    {tab.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
         {loading && !overview ? (
-          <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-8 text-center text-xs text-[var(--color-muted)]">
-            正在加载项目实时状态与远程容器信息…
+          <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-6 text-center text-xs text-[var(--color-muted)]">
+            加载项目状态中…
           </div>
         ) : (
           <>
-            {/* Running Tasks Panel */}
-            <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-4">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <SectionTitle>正在运行的任务 ({runningTasks.length})</SectionTitle>
-                  {runningTasks.length > 0 && (
-                    <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[var(--color-ok)]">
-                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
-                      实时监控中
-                    </span>
-                  )}
-                </div>
-                <span className="font-mono text-[10px] text-[var(--color-muted)]">
-                  {overview ? `更新时间 ${formatShortTime(overview.fetchedAt)}` : ""}
-                </span>
-              </div>
+            {currentTab === "tasks" && (
+              <div className="flex flex-col gap-3.5">
+                {/* Running Tasks Panel (only rendered when active) */}
+                {runningTasks.length > 0 && (
+                  <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-3.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
+                        <SectionTitle>正在运行 ({runningTasks.length})</SectionTitle>
+                      </div>
+                      <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                        {overview ? formatShortTime(overview.fetchedAt) : ""}
+                      </span>
+                    </div>
 
-              {runningTasks.length === 0 ? (
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-[var(--color-border)] bg-[var(--color-bg)]/40 px-3 py-3 text-xs text-[var(--color-muted)]">
-                  <span>当前没有正在执行后台编排的任务。</span>
-                  {tasks.some(
-                    (item) => item.task.status === "pending" || item.task.status === "active",
-                  ) && (
-                    <Button
-                      size="xs"
-                      variant="primary"
-                      onClick={() => {
-                        const next = tasks.find(
-                          (item) => item.task.status === "pending" || item.task.status === "active",
-                        );
-                        if (next) void handleRunTask(next.task.id);
-                      }}
-                    >
-                      启动首个待运行任务
-                    </Button>
-                  )}
-                </div>
-              ) : (
-                <div className="mt-3 grid grid-cols-1 gap-2.5 lg:grid-cols-2">
-                  {runningTasks.map((summary) => {
-                    const info = summary.runInfo;
-                    const busy = busyTaskAction[summary.task.id];
-                    return (
-                      <div
-                        key={summary.task.id}
-                        className="rounded-lg border border-[var(--color-ok)]/40 bg-[var(--color-bg)]/70 p-3"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() => onSelectTask(summary.task.id)}
-                                className="cursor-pointer truncate text-left text-xs font-semibold text-[var(--color-text)] hover:text-[var(--color-accent)]"
+                    <div className="mt-2.5 grid grid-cols-1 gap-2 lg:grid-cols-2">
+                      {runningTasks.map((summary) => {
+                        const info = summary.runInfo;
+                        const busy = busyTaskAction[summary.task.id];
+                        return (
+                          <div
+                            key={summary.task.id}
+                            className="rounded-lg border border-[var(--color-ok)]/40 bg-[var(--color-bg)]/70 p-2.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex min-w-0 items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectTask(summary.task.id)}
+                                  className="cursor-pointer truncate text-left text-xs font-semibold text-[var(--color-text)] hover:text-[var(--color-accent)]"
+                                >
+                                  {summary.task.title}
+                                </button>
+                                <span className="shrink-0 font-mono text-[10px] text-[var(--color-muted)]">
+                                  {info ? `R${info.round}/${info.maxRounds}` : "运行中"}
+                                  {info ? ` · ${PHASE_LABELS[info.phase]}` : ""}
+                                  {info?.startedAt
+                                    ? ` · ${formatDuration(info.startedAt, nowMs)}`
+                                    : ""}
+                                </span>
+                              </div>
+
+                              <Button
+                                size="xs"
+                                variant="danger"
+                                disabled={Boolean(busy)}
+                                onClick={() => void handleSetTaskStatus(summary.task.id, "stopped")}
                               >
-                                {summary.task.title}
-                              </button>
-                              <StatusBadge status={summary.task.status} />
+                                {busy === "stopped" ? "…" : "停止"}
+                              </Button>
                             </div>
-                            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10px] text-[var(--color-muted)]">
-                              <span>
-                                轮次: {info ? `${info.round}/${info.maxRounds}` : "进行中"}
-                              </span>
-                              <span>阶段: {info ? PHASE_LABELS[info.phase] : "后台执行"}</span>
-                              {info?.startedAt && (
-                                <span className="text-[var(--color-ok)]">
-                                  耗时 {formatDuration(info.startedAt, nowMs)}
+
+                            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-[var(--color-muted)]">
+                              <div className="flex items-center gap-2.5">
+                                <span>
+                                  Goal {summary.goalSatisfied}/{summary.goalTotal}
+                                </span>
+                                <span>Fact {summary.factCount}</span>
+                                {(summary.tokenUsage?.total.totalTokens ?? 0) > 0 && (
+                                  <TokenSummaryInline summary={summary.tokenUsage} />
+                                )}
+                              </div>
+                              {(info?.lastMessage || summary.latestProgress) && (
+                                <span className="max-w-xs truncate text-[var(--color-ok)]">
+                                  {info?.lastMessage || summary.latestProgress?.goal}
                                 </span>
                               )}
                             </div>
                           </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+                )}
 
-                          <div className="flex shrink-0 items-center gap-1.5">
+                {/* Task List & Status Controls */}
+                <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <SectionTitle>任务 ({filteredTasks.length})</SectionTitle>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {statusTabs.map((tab) => (
+                        <button
+                          key={tab.key}
+                          type="button"
+                          onClick={() => setStatusFilter(tab.key)}
+                          className={`cursor-pointer rounded px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
+                            statusFilter === tab.key
+                              ? "border border-[var(--color-accent)]/60 bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
+                              : "border border-[var(--color-border)] text-[var(--color-muted)] hover:text-[var(--color-text)]"
+                          }`}
+                        >
+                          {tab.label}
+                          {tab.count > 0 ? ` ${tab.count}` : ""}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {filteredTasks.length > 0 && (
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/40 px-2 py-1">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => selectFilteredTasks("runnable")}
+                        >
+                          全选可调度
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => selectFilteredTasks("pending")}
+                        >
+                          全选 pending
+                        </Button>
+                        {selectedTaskIds.size > 0 && (
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            onClick={() => selectFilteredTasks("none")}
+                          >
+                            清空 ({selectedTaskIds.size})
+                          </Button>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1">
+                        {selectedRunnableIds.length > 0 && (
+                          <>
+                            <Button
+                              size="xs"
+                              variant="primary"
+                              disabled={schedulerBusy}
+                              onClick={() => void handleEnqueueTasks(selectedRunnableIds)}
+                            >
+                              入队 ({selectedRunnableIds.length})
+                            </Button>
                             <Button
                               size="xs"
                               variant="secondary"
-                              onClick={() => onSelectTask(summary.task.id)}
+                              disabled={schedulerBusy}
+                              onClick={() => void handleEnqueueTasks(selectedRunnableIds, true)}
                             >
-                              图谱
+                              插队
                             </Button>
-                            <Button
-                              size="xs"
-                              variant="danger"
-                              disabled={Boolean(busy)}
-                              onClick={() => void handleSetTaskStatus(summary.task.id, "stopped")}
-                            >
-                              {busy === "stopped" ? "停止中…" : "停止"}
-                            </Button>
-                          </div>
-                        </div>
-
-                        <div className="mt-2 flex flex-wrap items-center gap-3 font-mono text-[10px] text-[var(--color-muted)]">
-                          <span>
-                            Goals: {summary.goalSatisfied}/{summary.goalTotal}
-                          </span>
-                          <span>Facts: {summary.factCount}</span>
-                          <span>开放方向: {summary.openPossibilityCount}</span>
-                        </div>
-
-                        {(info?.lastMessage || summary.latestProgress) && (
-                          <div className="mt-2 rounded bg-[var(--color-panel-2)] px-2 py-1.5 text-[11px] text-[var(--color-text)]">
-                            {info?.lastMessage && (
-                              <div className="truncate font-mono text-[10px] text-[var(--color-ok)]">
-                                {info.lastMessage}
-                              </div>
-                            )}
-                            {summary.latestProgress && (
-                              <div className="mt-0.5 truncate text-[11px] text-[var(--color-muted)]">
-                                [{summary.latestProgress.phase}] {summary.latestProgress.goal}
-                              </div>
-                            )}
-                          </div>
+                          </>
+                        )}
+                        {selectedQueuedIds.length > 0 && (
+                          <Button
+                            size="xs"
+                            variant="danger"
+                            disabled={schedulerBusy}
+                            onClick={() => void handleRemoveQueuedTasks(selectedQueuedIds)}
+                          >
+                            移出 ({selectedQueuedIds.length})
+                          </Button>
+                        )}
+                        {pendingUnqueuedIds.length > 0 && (
+                          <Button
+                            size="xs"
+                            variant="secondary"
+                            disabled={schedulerBusy}
+                            onClick={() => void handleEnqueueTasks(pendingUnqueuedIds)}
+                          >
+                            全部 pending 入队 ({pendingUnqueuedIds.length})
+                          </Button>
                         )}
                       </div>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
+                    </div>
+                  )}
 
-            {/* Remote Containers Panel */}
-            {(platform?.supportsContainer || openContainers.length > 0) && (
-              <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-4">
+                  {filteredTasks.length === 0 ? (
+                    <p className="mt-3 text-xs text-[var(--color-muted)]">暂无任务。</p>
+                  ) : (
+                    <ul className="mt-2.5 space-y-1.5">
+                      {filteredTasks.map((summary) => renderTaskRow(summary))}
+                    </ul>
+                  )}
+                </section>
+              </div>
+            )}
+
+            {currentTab === "scheduler" && (
+              <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-3.5">
+                {!schedulerState ? (
+                  <p className="text-xs text-[var(--color-muted)]">调度器状态加载中…</p>
+                ) : (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 font-mono text-[10px]">
+                        <SectionTitle>调度队列 ({projectQueuedItems.length})</SectionTitle>
+                        <button
+                          type="button"
+                          disabled={schedulerBusy}
+                          onClick={() => void handleToggleAutoSchedule()}
+                          className={`cursor-pointer rounded border px-1.5 py-0.5 transition-colors disabled:opacity-50 ${
+                            schedulerState.enabled
+                              ? "border-[var(--color-ok)]/50 bg-[var(--color-ok)]/15 text-[var(--color-ok)]"
+                              : "border-[var(--color-warn)]/50 bg-[var(--color-warn)]/15 text-[var(--color-warn)]"
+                          }`}
+                        >
+                          {schedulerState.enabled ? "自动调度中 · 点击暂停" : "已暂停 · 点击开启"}
+                        </button>
+                        <span className="text-[var(--color-muted)]">
+                          总 {schedulerState.running.total}/{schedulerState.limits.total} · 远程{" "}
+                          {schedulerState.running.remote}/
+                          {Math.min(
+                            schedulerState.limits.remote,
+                            schedulerState.limits.platformMaxContainers,
+                          )}{" "}
+                          · 本地 {schedulerState.running.local}/{schedulerState.limits.local}
+                        </span>
+                        <span className="text-[var(--color-muted)]">
+                          ({POLICY_LABELS[schedulerState.policy] ?? schedulerState.policy})
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {pendingUnqueuedIds.length > 0 && (
+                          <Button
+                            size="xs"
+                            variant="secondary"
+                            disabled={schedulerBusy}
+                            onClick={() => void handleEnqueueTasks(pendingUnqueuedIds)}
+                          >
+                            全部 pending 入队 ({pendingUnqueuedIds.length})
+                          </Button>
+                        )}
+                        {projectQueuedItems.length > 0 && (
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={schedulerBusy}
+                            onClick={() => void handleClearProjectQueue()}
+                          >
+                            清空
+                          </Button>
+                        )}
+                        {onOpenSchedulerSettings && (
+                          <Button size="xs" variant="ghost" onClick={onOpenSchedulerSettings}>
+                            并发配置
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+
+                    {projectQueue.length === 0 ? (
+                      <p className="mt-3 text-xs text-[var(--color-muted)]">
+                        当前项目暂无排队任务。可在「任务」标签页勾选并入队任务，或一键入队所有
+                        pending 任务。
+                      </p>
+                    ) : (
+                      <ul className="mt-2.5 max-h-[520px] space-y-1 overflow-y-auto pr-1">
+                        {projectQueue.map((entry) => {
+                          const queuedIdx = projectQueuedItems.findIndex(
+                            (item) => item.taskId === entry.taskId,
+                          );
+                          const isDispatched = entry.status === "dispatched";
+                          return (
+                            <li
+                              key={entry.taskId}
+                              className="flex items-center justify-between gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/50 px-2.5 py-1.5 text-xs"
+                            >
+                              <div className="flex min-w-0 flex-1 items-center gap-2">
+                                <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                                  #{entry.position + 1}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectTask(entry.taskId)}
+                                  className="cursor-pointer truncate text-left font-medium text-[var(--color-text)] hover:text-[var(--color-accent)]"
+                                >
+                                  {entry.taskTitle}
+                                </button>
+                                <span
+                                  className={`shrink-0 rounded px-1 py-0.5 font-mono text-[9px] ${
+                                    isDispatched
+                                      ? "bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
+                                      : "bg-[var(--color-panel-2)] text-[var(--color-muted)]"
+                                  }`}
+                                >
+                                  {isDispatched ? "执行中" : "排队"}
+                                </span>
+                                {entry.requiresRemote && (
+                                  <span className="shrink-0 rounded border border-[var(--color-accent)]/40 px-1 py-0.5 font-mono text-[9px] text-[var(--color-accent)]">
+                                    远程
+                                  </span>
+                                )}
+                              </div>
+
+                              {!isDispatched && (
+                                <div className="flex shrink-0 items-center gap-0.5">
+                                  <Button
+                                    size="xs"
+                                    variant="ghost"
+                                    disabled={schedulerBusy || queuedIdx <= 0}
+                                    onClick={() => void handleMoveQueueItem(entry.taskId, "up")}
+                                    title="上移"
+                                  >
+                                    ↑
+                                  </Button>
+                                  <Button
+                                    size="xs"
+                                    variant="ghost"
+                                    disabled={
+                                      schedulerBusy ||
+                                      queuedIdx === -1 ||
+                                      queuedIdx >= projectQueuedItems.length - 1
+                                    }
+                                    onClick={() => void handleMoveQueueItem(entry.taskId, "down")}
+                                    title="下移"
+                                  >
+                                    ↓
+                                  </Button>
+                                  <Button
+                                    size="xs"
+                                    variant="ghost"
+                                    disabled={schedulerBusy}
+                                    onClick={() => void handleRemoveQueuedTasks([entry.taskId])}
+                                    title="移出队列"
+                                  >
+                                    ×
+                                  </Button>
+                                </div>
+                              )}
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </>
+                )}
+              </section>
+            )}
+
+            {currentTab === "containers" && showContainersTab && (
+              <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <SectionTitle>远程容器 ({openContainers.length})</SectionTitle>
-                    <span className="rounded border border-[var(--color-border)] px-1.5 py-0.5 font-mono text-[9px] text-[var(--color-muted)]">
-                      仅显示已开启
-                    </span>
+                    <SectionTitle>已开远程容器 ({openContainers.length})</SectionTitle>
                     {platform && !platform.configured && (
                       <span className="font-mono text-[10px] text-[var(--color-warn)]">
-                        缺少平台凭证，仅展示已缓存地址
+                        未配置平台凭证
                       </span>
                     )}
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5">
                     {platform && !platform.configured && (
                       <Button
                         size="xs"
                         variant="secondary"
                         onClick={() => onOpenProjectSettings(overview?.project ?? project)}
                       >
-                        补充平台凭证
+                        配置凭证
                       </Button>
                     )}
                     <Button
@@ -1043,100 +1406,79 @@ export function ProjectView({
                       disabled={refreshingContainers}
                       onClick={() => void loadOverview({ includeContainers: true })}
                     >
-                      {refreshingContainers ? "查询中…" : "↻ 刷新容器状态"}
+                      {refreshingContainers ? "查询中…" : "↻ 刷新"}
                     </Button>
                   </div>
                 </div>
 
+                {overview?.containerNotice && (
+                  <div className="mt-2.5 rounded-md border border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 px-3 py-2 font-mono text-[11px] text-[var(--color-warn)]">
+                    {overview.containerNotice}
+                  </div>
+                )}
+
                 {openContainers.length === 0 ? (
                   <p className="mt-3 text-xs text-[var(--color-muted)]">
-                    {containers.length === 0
-                      ? "当前暂无已开启的远程容器。"
-                      : `当前暂无已开启的远程容器（已隐藏 ${containers.length} 个未开启或已停止容器）。`}
+                    当前暂无已开启的远程容器。
                   </p>
                 ) : (
-                  <div className="mt-3 divide-y divide-[var(--color-border)] rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/50">
+                  <div className="mt-2.5 divide-y divide-[var(--color-border)] rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/50">
                     {openContainers.map((item) => {
                       const busy = busyContainerAction[item.taskId];
                       return (
                         <div
                           key={item.taskId}
-                          className="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5 text-xs"
+                          className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
                         >
-                          <div className="min-w-0 flex-1 space-y-1">
-                            <div className="flex flex-wrap items-center gap-2">
+                          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => onSelectTask(item.taskId)}
+                              className="cursor-pointer font-medium text-[var(--color-text)] hover:text-[var(--color-accent)]"
+                            >
+                              {item.taskTitle}
+                            </button>
+                            <ContainerStatusBadge status={item.containerStatus} />
+                            {item.addresses.map((addr) => (
                               <button
+                                key={addr}
                                 type="button"
-                                onClick={() => onSelectTask(item.taskId)}
-                                className="cursor-pointer font-medium text-[var(--color-text)] hover:text-[var(--color-accent)]"
+                                title="点击复制入口地址"
+                                onClick={() => void handleCopyAddress(addr)}
+                                className="cursor-pointer rounded border border-[var(--color-ok)]/40 bg-[var(--color-ok)]/10 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-ok)] hover:bg-[var(--color-ok)]/20"
                               >
-                                {item.taskTitle}
+                                {addr} {copiedAddr === addr ? "✓" : "⧉"}
                               </button>
-                              <span className="font-mono text-[10px] text-[var(--color-muted)]">
-                                {item.externalId}
-                              </span>
-                              <ContainerStatusBadge status={item.containerStatus} />
-                              {item.flagCount !== undefined && (
-                                <span className="font-mono text-[10px] text-[var(--color-muted)]">
-                                  Flag {item.correctFlagCount ?? 0}/{item.flagCount}
-                                </span>
-                              )}
-                            </div>
-
-                            {item.addresses.length > 0 && (
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                {item.addresses.map((addr) => (
-                                  <button
-                                    key={addr}
-                                    type="button"
-                                    title="点击复制入口地址"
-                                    onClick={() => void handleCopyAddress(addr)}
-                                    className="cursor-pointer rounded border border-[var(--color-ok)]/40 bg-[var(--color-ok)]/10 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-ok)] hover:bg-[var(--color-ok)]/20"
-                                  >
-                                    {addr} {copiedAddr === addr ? "✓ 已复制" : "⧉"}
-                                  </button>
-                                ))}
-                              </div>
-                            )}
-
+                            ))}
                             {item.error && (
-                              <div className="font-mono text-[10px] text-[var(--color-danger)]">
-                                状态查询失败: {item.error}
-                              </div>
+                              <span className="font-mono text-[10px] text-[var(--color-danger)]">
+                                {item.error}
+                              </span>
                             )}
                           </div>
 
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            {platform?.configured && (
-                              <>
-                                {item.containerStatus !== "available" && (
-                                  <Button
-                                    size="xs"
-                                    variant="primary"
-                                    disabled={Boolean(busy)}
-                                    onClick={() => void handleContainerAction(item.taskId, "start")}
-                                  >
-                                    {busy === "start" ? "启动中…" : "启动容器"}
-                                  </Button>
-                                )}
+                          {platform?.configured && (
+                            <div className="flex shrink-0 items-center gap-1">
+                              {item.containerStatus !== "available" && (
                                 <Button
                                   size="xs"
-                                  variant="danger"
+                                  variant="primary"
                                   disabled={Boolean(busy)}
-                                  onClick={() => void handleContainerAction(item.taskId, "close")}
+                                  onClick={() => void handleContainerAction(item.taskId, "start")}
                                 >
-                                  {busy === "close" ? "关闭中…" : "关闭容器"}
+                                  {busy === "start" ? "…" : "启动"}
                                 </Button>
-                              </>
-                            )}
-                            <Button
-                              size="xs"
-                              variant="ghost"
-                              onClick={() => onSelectTask(item.taskId)}
-                            >
-                              进入图谱 →
-                            </Button>
-                          </div>
+                              )}
+                              <Button
+                                size="xs"
+                                variant="danger"
+                                disabled={Boolean(busy)}
+                                onClick={() => void handleContainerAction(item.taskId, "close")}
+                              >
+                                {busy === "close" ? "…" : "关闭"}
+                              </Button>
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -1145,326 +1487,33 @@ export function ProjectView({
               </section>
             )}
 
-            {/* Scheduler Queue & Concurrency Slots */}
-            {schedulerState && (
-              <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <SectionTitle>自动调度队列 ({projectQueuedItems.length})</SectionTitle>
-                    <span
-                      className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
-                        schedulerState.enabled
-                          ? "border-[var(--color-ok)]/50 bg-[var(--color-ok)]/15 text-[var(--color-ok)]"
-                          : "border-[var(--color-warn)]/50 bg-[var(--color-warn)]/15 text-[var(--color-warn)]"
-                      }`}
-                    >
-                      {schedulerState.enabled ? "自动调度中" : "自动调度已暂停"}
-                    </span>
-                    <span className="rounded border border-[var(--color-border)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-muted)]">
-                      策略: {POLICY_LABELS[schedulerState.policy] ?? schedulerState.policy}
-                    </span>
-                    {project.settings.platform?.maxContainers && (
-                      <span className="rounded border border-[var(--color-accent)]/40 bg-[var(--color-accent)]/10 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-accent)]">
-                        项目容器上限 {project.settings.platform.maxContainers}
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Button
-                      size="xs"
-                      variant={schedulerState.enabled ? "secondary" : "primary"}
-                      disabled={schedulerBusy}
-                      onClick={() => void handleToggleAutoSchedule()}
-                    >
-                      {schedulerState.enabled ? "暂停自动调度" : "开启自动调度"}
-                    </Button>
-                    {projectQueuedItems.length > 0 && (
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        disabled={schedulerBusy}
-                        onClick={() => void handleClearProjectQueue()}
-                      >
-                        清空本项目队列
-                      </Button>
-                    )}
-                    {onOpenSchedulerSettings && (
-                      <Button size="xs" variant="ghost" onClick={onOpenSchedulerSettings}>
-                        并发配置
-                      </Button>
-                    )}
-                  </div>
-                </div>
-
-                <div className="mt-2.5 flex flex-wrap items-center gap-2 font-mono text-[11px]">
-                  <span className="rounded border border-[var(--color-border)] bg-[var(--color-bg)]/70 px-2 py-1 text-[var(--color-text)]">
-                    总并发{" "}
-                    <strong>
-                      {schedulerState.running.total}/{schedulerState.limits.total}
-                    </strong>
-                  </span>
-                  <span className="rounded border border-[var(--color-border)] bg-[var(--color-bg)]/70 px-2 py-1 text-[var(--color-accent)]">
-                    含远程{" "}
-                    <strong>
-                      {schedulerState.running.remote}/
-                      {Math.min(
-                        schedulerState.limits.remote,
-                        schedulerState.limits.platformMaxContainers,
-                      )}
-                    </strong>
-                    <span className="ml-1 text-[var(--color-muted)]">
-                      (平台容器≤{schedulerState.limits.platformMaxContainers})
-                    </span>
-                  </span>
-                  <span className="rounded border border-[var(--color-border)] bg-[var(--color-bg)]/70 px-2 py-1 text-[var(--color-ok)]">
-                    不含远程{" "}
-                    <strong>
-                      {schedulerState.running.local}/{schedulerState.limits.local}
-                    </strong>
-                  </span>
-                  {otherProjectQueueCount > 0 && (
-                    <span className="text-[10px] text-[var(--color-muted)]">
-                      另有 {otherProjectQueueCount} 个其他项目任务在共享队列中
-                    </span>
-                  )}
-                </div>
-
-                {projectQueue.length === 0 ? (
-                  <p className="mt-2.5 text-xs text-[var(--color-muted)]">
-                    本项目暂无排队任务；可在下方“项目任务与状态”中勾选并批量入队，或点击“一键入队全部
-                    pending”。
-                  </p>
-                ) : (
-                  <ul className="mt-2.5 max-h-56 space-y-1.5 overflow-y-auto pr-1">
-                    {projectQueue.map((entry) => {
-                      const queuedIdx = projectQueuedItems.findIndex(
-                        (item) => item.taskId === entry.taskId,
-                      );
-                      const isDispatched = entry.status === "dispatched";
-                      return (
-                        <li
-                          key={entry.taskId}
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/50 px-2.5 py-1.5 text-xs"
-                        >
-                          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                            <span className="font-mono text-[10px] text-[var(--color-muted)]">
-                              #{entry.position + 1}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => onSelectTask(entry.taskId)}
-                              className="cursor-pointer truncate text-left font-medium text-[var(--color-text)] hover:text-[var(--color-accent)]"
-                            >
-                              {entry.taskTitle}
-                            </button>
-                            <span
-                              className={`rounded px-1.5 py-0.5 font-mono text-[9px] ${
-                                isDispatched
-                                  ? "bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
-                                  : "bg-[var(--color-panel-2)] text-[var(--color-muted)]"
-                              }`}
-                            >
-                              {isDispatched ? "调度执行中" : "排队等待"}
-                            </span>
-                            <span
-                              className={`rounded border px-1.5 py-0.5 font-mono text-[9px] ${
-                                entry.requiresRemote
-                                  ? "border-[var(--color-accent)]/40 text-[var(--color-accent)]"
-                                  : "border-[var(--color-border)] text-[var(--color-muted)]"
-                              }`}
-                            >
-                              {entry.requiresRemote ? "远程容器" : "本地"}
-                            </span>
-                            {entry.meta?.difficulty && (
-                              <span className="font-mono text-[9px] text-[var(--color-muted)]">
-                                难度: {entry.meta.difficulty}
-                              </span>
-                            )}
-                            {entry.meta?.solveCount !== undefined && (
-                              <span className="font-mono text-[9px] text-[var(--color-muted)]">
-                                解题: {entry.meta.solveCount}
-                              </span>
-                            )}
-                          </div>
-
-                          <div className="flex shrink-0 items-center gap-1">
-                            {!isDispatched && (
-                              <>
-                                <Button
-                                  size="xs"
-                                  variant="ghost"
-                                  disabled={schedulerBusy || queuedIdx <= 0}
-                                  onClick={() => void handleMoveQueueItem(entry.taskId, "top")}
-                                  title="移到本项目队列最前"
-                                >
-                                  置顶
-                                </Button>
-                                <Button
-                                  size="xs"
-                                  variant="ghost"
-                                  disabled={schedulerBusy || queuedIdx <= 0}
-                                  onClick={() => void handleMoveQueueItem(entry.taskId, "up")}
-                                  title="上移"
-                                >
-                                  ↑
-                                </Button>
-                                <Button
-                                  size="xs"
-                                  variant="ghost"
-                                  disabled={
-                                    schedulerBusy ||
-                                    queuedIdx === -1 ||
-                                    queuedIdx >= projectQueuedItems.length - 1
-                                  }
-                                  onClick={() => void handleMoveQueueItem(entry.taskId, "down")}
-                                  title="下移"
-                                >
-                                  ↓
-                                </Button>
-                                <Button
-                                  size="xs"
-                                  variant="ghost"
-                                  disabled={schedulerBusy}
-                                  onClick={() => void handleRemoveQueuedTasks([entry.taskId])}
-                                >
-                                  移出
-                                </Button>
-                              </>
-                            )}
-                          </div>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                )}
-              </section>
+            {currentTab === "tokens" && (
+              <TokenUsageCard
+                title="Token 明细（按模型 I / O / Cached）"
+                summary={projectTokenUsage}
+                taskRows={projectTaskTokenRows}
+                onSelectTask={onSelectTask}
+              />
             )}
 
-            {/* Two-column lower section: Task Queue & Project Activity */}
-            <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1.15fr_1fr]">
-              {/* Task List & Status Controls */}
-              <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-4">
+            {currentTab === "activity" && (
+              <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <SectionTitle>项目任务与状态 ({filteredTasks.length})</SectionTitle>
-                  <div className="flex flex-wrap items-center gap-1">
-                    {statusTabs.map((tab) => (
-                      <button
-                        key={tab.key}
-                        type="button"
-                        onClick={() => setStatusFilter(tab.key)}
-                        className={`cursor-pointer rounded px-2 py-0.5 font-mono text-[10px] transition-colors ${
-                          statusFilter === tab.key
-                            ? "border border-[var(--color-accent)]/60 bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
-                            : "border border-[var(--color-border)] text-[var(--color-muted)] hover:text-[var(--color-text)]"
-                        }`}
-                      >
-                        {tab.label} ({tab.count})
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {filteredTasks.length > 0 && (
-                  <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/40 px-2.5 py-1.5">
-                    <div className="flex flex-wrap items-center gap-1">
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        onClick={() => selectFilteredTasks("runnable")}
-                      >
-                        全选可调度
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        onClick={() => selectFilteredTasks("pending")}
-                      >
-                        全选 pending
-                      </Button>
-                      {selectedTaskIds.size > 0 && (
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          onClick={() => selectFilteredTasks("none")}
-                        >
-                          清空勾选 ({selectedTaskIds.size})
-                        </Button>
-                      )}
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-1">
-                      {selectedRunnableIds.length > 0 && (
-                        <>
-                          <Button
-                            size="xs"
-                            variant="primary"
-                            disabled={schedulerBusy}
-                            onClick={() => void handleEnqueueTasks(selectedRunnableIds)}
-                          >
-                            批量入队 ({selectedRunnableIds.length})
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="secondary"
-                            disabled={schedulerBusy}
-                            onClick={() => void handleEnqueueTasks(selectedRunnableIds, true)}
-                          >
-                            优先插队
-                          </Button>
-                        </>
-                      )}
-                      {selectedQueuedIds.length > 0 && (
-                        <Button
-                          size="xs"
-                          variant="danger"
-                          disabled={schedulerBusy}
-                          onClick={() => void handleRemoveQueuedTasks(selectedQueuedIds)}
-                        >
-                          批量移出 ({selectedQueuedIds.length})
-                        </Button>
-                      )}
-                      {pendingUnqueuedIds.length > 0 && (
-                        <Button
-                          size="xs"
-                          variant="secondary"
-                          disabled={schedulerBusy}
-                          onClick={() => void handleEnqueueTasks(pendingUnqueuedIds)}
-                        >
-                          一键入队 pending ({pendingUnqueuedIds.length})
-                        </Button>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {filteredTasks.length === 0 ? (
-                  <p className="mt-3 text-xs text-[var(--color-muted)]">当前筛选条件下暂无任务。</p>
-                ) : (
-                  <ul className="mt-3 space-y-2">
-                    {filteredTasks.map((summary) => renderTaskRow(summary))}
-                  </ul>
-                )}
-              </section>
-
-              {/* Project Activity Stream */}
-              <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <SectionTitle>任务 Activity ({filteredActivity.length})</SectionTitle>
+                  <SectionTitle>动态 ({filteredActivity.length})</SectionTitle>
                   <div className="flex flex-wrap items-center gap-1">
                     {(
                       [
                         { key: "all", label: "全部" },
-                        { key: "logs_progress", label: "进度/日志" },
-                        { key: "discovery", label: "Fact/方向" },
-                        { key: "goals_refs", label: "Goal/指针" },
+                        { key: "logs_progress", label: "进度" },
+                        { key: "discovery", label: "发现" },
+                        { key: "goals_refs", label: "目标" },
                       ] as const
                     ).map((tab) => (
                       <button
                         key={tab.key}
                         type="button"
                         onClick={() => setActivityFilter(tab.key)}
-                        className={`cursor-pointer rounded px-2 py-0.5 font-mono text-[10px] transition-colors ${
+                        className={`cursor-pointer rounded px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
                           activityFilter === tab.key
                             ? "border border-[var(--color-accent)]/60 bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
                             : "border border-[var(--color-border)] text-[var(--color-muted)] hover:text-[var(--color-text)]"
@@ -1477,11 +1526,9 @@ export function ProjectView({
                 </div>
 
                 {filteredActivity.length === 0 ? (
-                  <p className="mt-3 text-xs text-[var(--color-muted)]">
-                    暂无项目活动记录；启动任务或同步平台题目后会实时出现。
-                  </p>
+                  <p className="mt-3 text-xs text-[var(--color-muted)]">暂无活动记录。</p>
                 ) : (
-                  <ul className="mt-3 max-h-[520px] space-y-2 overflow-y-auto pr-1">
+                  <ul className="mt-2.5 max-h-[600px] space-y-1.5 overflow-y-auto pr-1">
                     {filteredActivity.map((item) => {
                       const meta = ACTIVITY_KIND_META[item.kind];
                       const textColor =
@@ -1493,7 +1540,8 @@ export function ProjectView({
                       return (
                         <li
                           key={item.id}
-                          className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/50 px-2.5 py-2 text-xs"
+                          title={item.detail ?? item.summary}
+                          className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/50 px-2.5 py-1.5 text-xs"
                         >
                           <div className="flex items-center justify-between gap-2">
                             <div className="flex min-w-0 items-center gap-1.5">
@@ -1520,21 +1568,16 @@ export function ProjectView({
                               {formatShortTime(item.at)}
                             </span>
                           </div>
-                          <p className="mt-1 break-words text-[11px] leading-snug text-[var(--color-text)]">
+                          <p className="mt-0.5 truncate text-[11px] text-[var(--color-text)]">
                             {item.summary}
                           </p>
-                          {item.detail && (
-                            <p className="mt-0.5 truncate font-mono text-[10px] text-[var(--color-muted)]">
-                              {item.detail}
-                            </p>
-                          )}
                         </li>
                       );
                     })}
                   </ul>
                 )}
               </section>
-            </div>
+            )}
           </>
         )}
       </div>
@@ -1551,28 +1594,35 @@ export function ProjectView({
       summary.queueStatus !== "dispatched" &&
       (canRun || summary.queueStatus === "queued");
     const isChecked = selectedTaskIds.has(task.id);
+    const hasMetaLine =
+      summary.goalTotal > 0 ||
+      summary.factCount > 0 ||
+      summary.openPossibilityCount > 0 ||
+      (summary.tokenUsage?.total.totalTokens ?? 0) > 0 ||
+      Boolean(summary.latestProgress);
 
     return (
       <li
         key={task.id}
-        className={`rounded-lg border p-3 text-xs transition-colors ${
+        title={`最近活动 ${formatShortTime(summary.lastActivityAt)}${task.meta?.difficulty ? ` · 难度 ${task.meta.difficulty}` : ""}`}
+        className={`rounded-lg border px-2.5 py-2 text-xs transition-colors ${
           isChecked
             ? "border-[var(--color-accent)]/60 bg-[var(--color-accent)]/5"
             : "border-[var(--color-border)] bg-[var(--color-bg)]/50"
         }`}
       >
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div className="flex min-w-0 flex-1 items-start gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
             <input
               type="checkbox"
               aria-label={`选择任务 ${task.title}`}
               checked={isChecked}
               disabled={!canSelectForQueue}
               onChange={() => toggleTaskSelection(task.id)}
-              className="mt-0.5 h-3.5 w-3.5 shrink-0 cursor-pointer accent-[var(--color-accent)] disabled:cursor-not-allowed disabled:opacity-40"
+              className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-[var(--color-accent)] disabled:cursor-not-allowed disabled:opacity-40"
             />
             <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => onSelectTask(task.id)}
@@ -1583,55 +1633,58 @@ export function ProjectView({
                 <StatusBadge status={task.status} />
                 {summary.queueStatus && (
                   <span
-                    className={`rounded border px-1.5 py-0.5 font-mono text-[9px] ${
+                    className={`rounded border px-1 py-0.5 font-mono text-[9px] ${
                       summary.queueStatus === "dispatched"
                         ? "border-[var(--color-accent)]/50 bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
                         : "border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 text-[var(--color-warn)]"
                     }`}
                   >
                     {summary.queueStatus === "dispatched"
-                      ? "调度执行中"
-                      : `队列 #${(summary.queuePosition ?? 0) + 1}`}
+                      ? "调度中"
+                      : `#${(summary.queuePosition ?? 0) + 1}`}
                   </span>
                 )}
                 <button
                   type="button"
                   disabled={isRunning || Boolean(busy)}
                   onClick={() => void handleToggleTaskRemote(summary)}
-                  title={isRunning ? "运行中不可切换环境类型" : "点击切换 远程容器 / 本地 任务分类"}
-                  className={`cursor-pointer rounded border px-1.5 py-0.5 font-mono text-[9px] disabled:cursor-not-allowed disabled:opacity-60 ${
+                  title={isRunning ? "运行中不可切换" : "点击切换 远程容器 / 本地"}
+                  className={`cursor-pointer rounded border px-1 py-0.5 font-mono text-[9px] disabled:cursor-not-allowed disabled:opacity-60 ${
                     summary.requiresRemote
                       ? "border-[var(--color-accent)]/40 text-[var(--color-accent)] hover:bg-[var(--color-accent)]/10"
                       : "border-[var(--color-border)] text-[var(--color-muted)] hover:text-[var(--color-text)]"
                   }`}
                 >
-                  {summary.requiresRemote ? "远程容器" : "本地"}
+                  {summary.requiresRemote ? "远程" : "本地"}
                 </button>
                 {summary.container && isContainerOpened(summary.container.containerStatus) && (
                   <ContainerStatusBadge status={summary.container.containerStatus} />
                 )}
               </div>
 
-              <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10px] text-[var(--color-muted)]">
-                <span>
-                  Goals {summary.goalSatisfied}/{summary.goalTotal}
-                </span>
-                <span>Facts {summary.factCount}</span>
-                <span>开放方向 {summary.openPossibilityCount}</span>
-                <span>最近活动 {formatShortTime(summary.lastActivityAt)}</span>
-                {task.meta?.difficulty && <span>难度 {task.meta.difficulty}</span>}
-                {task.meta?.score !== undefined && <span>分值 {task.meta.score}</span>}
-              </div>
-
-              {summary.latestProgress && (
-                <div className="mt-1.5 truncate font-mono text-[10px] text-[var(--color-muted)]">
-                  进度 [{summary.latestProgress.phase}]: {summary.latestProgress.goal}
+              {hasMetaLine && (
+                <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[10px] text-[var(--color-muted)]">
+                  <span>
+                    Goal {summary.goalSatisfied}/{summary.goalTotal}
+                  </span>
+                  {summary.factCount > 0 && <span>Fact {summary.factCount}</span>}
+                  {summary.openPossibilityCount > 0 && (
+                    <span>待探 {summary.openPossibilityCount}</span>
+                  )}
+                  {(summary.tokenUsage?.total.totalTokens ?? 0) > 0 && (
+                    <TokenSummaryInline summary={summary.tokenUsage} />
+                  )}
+                  {summary.latestProgress && (
+                    <span className="truncate opacity-80">
+                      [{summary.latestProgress.phase}] {summary.latestProgress.goal}
+                    </span>
+                  )}
                 </div>
               )}
             </div>
           </div>
 
-          <div className="flex shrink-0 flex-wrap items-center gap-1">
+          <div className="flex shrink-0 items-center gap-1">
             {canRun && !summary.queueStatus && (
               <Button
                 size="xs"
@@ -1649,7 +1702,7 @@ export function ProjectView({
                 disabled={schedulerBusy || Boolean(busy)}
                 onClick={() => void handleRemoveQueuedTasks([task.id])}
               >
-                移出队列
+                移出
               </Button>
             )}
             {canRun && (
@@ -1659,7 +1712,7 @@ export function ProjectView({
                 disabled={Boolean(busy)}
                 onClick={() => void handleRunTask(task.id)}
               >
-                {busy === "run" ? "启动中…" : "启动"}
+                {busy === "run" ? "…" : "启动"}
               </Button>
             )}
             {isRunning && (
@@ -1669,7 +1722,7 @@ export function ProjectView({
                 disabled={Boolean(busy)}
                 onClick={() => void handleSetTaskStatus(task.id, "stopped")}
               >
-                {busy === "stopped" ? "停止中…" : "停止"}
+                {busy === "stopped" ? "…" : "停止"}
               </Button>
             )}
             {!isRunning && task.status === "stopped" && (
@@ -1679,32 +1732,9 @@ export function ProjectView({
                 disabled={Boolean(busy)}
                 onClick={() => void handleSetTaskStatus(task.id, "active")}
               >
-                恢复 active
+                恢复
               </Button>
             )}
-            {!isRunning && (task.status === "pending" || task.status === "active") && (
-              <Button
-                size="xs"
-                variant="ghost"
-                disabled={Boolean(busy)}
-                onClick={() => void handleSetTaskStatus(task.id, "stopped")}
-              >
-                停止
-              </Button>
-            )}
-            {!isRunning && task.status === "active" && (
-              <Button
-                size="xs"
-                variant="ghost"
-                disabled={Boolean(busy)}
-                onClick={() => void handleSetTaskStatus(task.id, "pending")}
-              >
-                设为 pending
-              </Button>
-            )}
-            <Button size="xs" variant="secondary" onClick={() => onSelectTask(task.id)}>
-              图谱
-            </Button>
           </div>
         </div>
       </li>

@@ -13,6 +13,7 @@ import {
   type TaskPlatformInfo,
   type TaskRunInfo,
   type TaskStatus,
+  type TokenUsageSummary,
 } from "./api.ts";
 import { AgentsPanel } from "./components/AgentsPanel.tsx";
 import { GraphView } from "./components/GraphView.tsx";
@@ -23,6 +24,12 @@ import { ProjectView } from "./components/ProjectView.tsx";
 import { SettingsModal } from "./components/SettingsModal.tsx";
 import { TaskModal } from "./components/TaskModal.tsx";
 import { TaskPlatformBar } from "./components/TaskPlatformBar.tsx";
+import {
+  EMPTY_TOKEN_SUMMARY,
+  mergeTokenUsageSummaries,
+  TokenSummaryInline,
+  TokenUsageCard,
+} from "./components/TokenUsagePanel.tsx";
 import { Button, ConfirmModal, SectionTitle, StatusBadge } from "./components/ui.tsx";
 import {
   applyEvent,
@@ -77,6 +84,9 @@ export function App(): React.ReactElement {
   const [taskRunning, setTaskRunning] = useState(false);
   const [taskRunInfo, setTaskRunInfo] = useState<TaskRunInfo | null>(null);
   const [taskPlatform, setTaskPlatform] = useState<TaskPlatformInfo | null>(null);
+  const [taskTokenSnapshot, setTaskTokenSnapshot] = useState<TokenUsageSummary | null>(null);
+  const [showTaskTokens, setShowTaskTokens] = useState(false);
+  const [logsOpen, setLogsOpen] = useState(false);
   const [graph, setGraph] = useState<TaskGraph | null>(null);
   const [taskAgents, setTaskAgents] = useState<AgentRunSummary[]>([]);
   const [agentsLoading, setAgentsLoading] = useState(false);
@@ -166,6 +176,7 @@ export function App(): React.ReactElement {
       setTasks((prev) => prev.map((t) => (t.id === detail.task.id ? detail.task : t)));
       setTaskRunning(Boolean(detail.running));
       setTaskRunInfo(detail.runInfo ?? null);
+      setTaskTokenSnapshot(detail.tokenUsage ?? null);
       setTaskPlatform(detail.platform ?? null);
       setGraph(snapshot);
     } catch (err) {
@@ -201,6 +212,7 @@ export function App(): React.ReactElement {
       setSelectedAgentId(null);
       setTaskRunning(false);
       setTaskRunInfo(null);
+      setTaskTokenSnapshot(null);
       setTaskPlatform(null);
       return;
     }
@@ -208,9 +220,11 @@ export function App(): React.ReactElement {
     let cancelled = false;
     setSelectedNode(null);
     setSelectedAgentId(null);
+    setTaskAgents([]);
     setAgentDetailRevision(0);
     setPathFilter("");
     setLogs([]);
+    setTaskTokenSnapshot(null);
 
     void (async () => {
       try {
@@ -223,6 +237,7 @@ export function App(): React.ReactElement {
         setTasks((prev) => prev.map((t) => (t.id === detail.task.id ? detail.task : t)));
         setTaskRunning(Boolean(detail.running));
         setTaskRunInfo(detail.runInfo ?? null);
+        setTaskTokenSnapshot(detail.tokenUsage ?? null);
         setTaskPlatform(detail.platform ?? null);
         setGraph(snapshot);
         setTaskAgents(agentsRes.agents);
@@ -496,23 +511,25 @@ export function App(): React.ReactElement {
   const satisfiedGoals = graph?.goals.filter((g) => g.satisfied).length ?? 0;
   const openPossibilities =
     graph?.possibilities.filter((p) => !p.toFactId && !p.toGoalId).length ?? 0;
+  const taskTokenUsage = useMemo(() => {
+    if (taskAgents.length > 0) {
+      return mergeTokenUsageSummaries(taskAgents.map((agent) => agent.tokenUsage));
+    }
+    return taskTokenSnapshot ?? EMPTY_TOKEN_SUMMARY;
+  }, [taskAgents, taskTokenSnapshot]);
+  const isProjectView = mainView === "project" && Boolean(focusedProject);
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
       {/* Header */}
-      <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--color-border)] bg-[var(--color-panel)] px-4">
-        <div className="flex min-w-0 items-center gap-3">
-          <div className="flex items-baseline gap-2">
-            <span className="font-mono text-sm font-semibold tracking-wide text-[var(--color-text)]">
-              SUISEI
-            </span>
-            <span className="hidden text-[11px] text-[var(--color-muted)] sm:inline">
-              探索图谱控制台
-            </span>
-          </div>
+      <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-[var(--color-border)] bg-[var(--color-panel)] px-4">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <span className="font-mono text-sm font-semibold tracking-wide text-[var(--color-text)]">
+            SUISEI
+          </span>
 
           {focusedProject && (
-            <div className="hidden items-center gap-1 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)] p-0.5 text-[11px] md:flex">
+            <div className="hidden items-center gap-0.5 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)] p-0.5 text-[11px] md:flex">
               <button
                 type="button"
                 onClick={() => {
@@ -525,7 +542,7 @@ export function App(): React.ReactElement {
                     : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
                 }`}
               >
-                项目视图
+                项目
               </button>
               <button
                 type="button"
@@ -536,33 +553,34 @@ export function App(): React.ReactElement {
                     : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
                 }`}
               >
-                任务图谱
+                任务
               </button>
             </div>
           )}
 
-          {focusedProject && (
+          {!isProjectView && focusedProject && (
             <button
               type="button"
               onClick={() => setProjectModal({ open: true, project: focusedProject })}
               title="打开当前项目设置"
-              className="hidden cursor-pointer items-center gap-1.5 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)] px-2 py-0.5 text-[11px] text-[var(--color-text)] hover:border-[var(--color-accent)]/60 lg:inline-flex"
+              className="hidden cursor-pointer items-center gap-1 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)] px-2 py-0.5 text-[11px] text-[var(--color-muted)] hover:border-[var(--color-accent)]/60 hover:text-[var(--color-text)] lg:inline-flex"
             >
-              <span className="text-[var(--color-muted)]">项目:</span>
-              <span className="max-w-36 truncate font-medium">{focusedProject.title}</span>
-              <span className="text-[10px] text-[var(--color-muted)]">⚙</span>
+              <span className="max-w-36 truncate font-medium text-[var(--color-text)]">
+                {focusedProject.title}
+              </span>
+              <span className="text-[10px]">⚙</span>
             </button>
           )}
         </div>
 
-        <div className="flex items-center gap-2">
-          {activeTask && (
-            <div className="flex items-center gap-1.5 rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-2 py-1">
+        <div className="flex items-center gap-1.5">
+          {!isProjectView && activeTask && (
+            <div className="flex items-center gap-1.5 rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-2 py-0.5">
               <StatusBadge status={activeTask.status} />
               {(taskRunning || activeTask.status === "running") && (
                 <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[var(--color-ok)]">
                   <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
-                  {taskRunInfo ? `第 ${taskRunInfo.round}/${taskRunInfo.maxRounds} 轮` : "运行中"}
+                  {taskRunInfo ? `R${taskRunInfo.round}/${taskRunInfo.maxRounds}` : "运行中"}
                 </span>
               )}
               {(activeTask.status === "active" || activeTask.status === "pending") && (
@@ -572,7 +590,7 @@ export function App(): React.ReactElement {
                   disabled={taskActionBusy || taskRunning}
                   onClick={() => void handleRunTask()}
                 >
-                  {taskRunning ? "编排中…" : "启动探索"}
+                  {taskRunning ? "运行中…" : "启动"}
                 </Button>
               )}
               <Button
@@ -586,7 +604,7 @@ export function App(): React.ReactElement {
                 activeTask.status === "active" ||
                 activeTask.status === "pending"
                   ? "停止"
-                  : "恢复为 active"}
+                  : "恢复"}
               </Button>
               <Button
                 size="xs"
@@ -600,14 +618,14 @@ export function App(): React.ReactElement {
           )}
 
           <div
-            className="hidden items-center gap-1.5 rounded border border-[var(--color-border)] px-2 py-1 font-mono text-[10px] text-[var(--color-muted)] sm:flex"
-            title="SSE 事件流状态"
+            className="hidden items-center gap-1.5 px-1.5 font-mono text-[10px] text-[var(--color-muted)] sm:flex"
+            title={`SSE 事件流: ${sseLabel}`}
           >
             <span
               className="h-1.5 w-1.5 rounded-full"
               style={{ backgroundColor: sseIndicatorColor }}
             />
-            <span>{sseLabel}</span>
+            <span className="hidden lg:inline">{sseLabel}</span>
           </div>
 
           <Button
@@ -615,10 +633,10 @@ export function App(): React.ReactElement {
             variant="secondary"
             onClick={() => setProjectModal({ open: true, project: null })}
           >
-            + 新建项目
+            + 项目
           </Button>
           <Button size="sm" variant="primary" onClick={() => setTaskModalOpen(true)}>
-            + 新建任务
+            + 任务
           </Button>
           <Button
             size="sm"
@@ -626,7 +644,7 @@ export function App(): React.ReactElement {
             onClick={() => setModelsModalOpen(true)}
             title="模型、Provider 与 API Key 管理"
           >
-            ✦ 模型
+            模型
           </Button>
           <Button
             size="sm"
@@ -652,8 +670,12 @@ export function App(): React.ReactElement {
         </div>
       )}
 
-      {/* Main 3-column layout */}
-      <div className="grid min-h-0 flex-1 grid-cols-[270px_1fr_360px]">
+      {/* Main layout (2 columns in project view, 3 columns with task inspector in task view) */}
+      <div
+        className={`grid min-h-0 flex-1 ${
+          isProjectView ? "grid-cols-[270px_1fr]" : "grid-cols-[270px_1fr_360px]"
+        }`}
+      >
         {/* Left sidebar: Projects + Tasks + Live logs */}
         <aside className="min-h-0 overflow-y-auto border-r border-[var(--color-border)] bg-[var(--color-panel)]">
           {/* Projects */}
@@ -689,10 +711,15 @@ export function App(): React.ReactElement {
                 const selected = selectedProjectId === project.id;
                 const count = taskCountsByProject.get(project.id) ?? 0;
                 const runningCount = runningCountsByProject.get(project.id) ?? 0;
+                const projectTip =
+                  [project.settings.platform?.kind, project.settings.scope, project.description]
+                    .filter(Boolean)
+                    .join(" · ") || undefined;
                 return (
-                  <li key={project.id} className="group flex items-stretch gap-1">
+                  <li key={project.id} className="group flex items-stretch gap-0.5">
                     <button
                       type="button"
+                      title={projectTip}
                       onClick={() => handleSelectProject(project.id)}
                       className={`min-w-0 flex-1 cursor-pointer rounded px-2 py-1.5 text-left text-xs transition-colors ${
                         selected
@@ -709,25 +736,16 @@ export function App(): React.ReactElement {
                             />
                           )}
                           <span className="truncate font-medium">{project.title}</span>
+                          {project.settings.platform?.kind && (
+                            <span className="shrink-0 rounded bg-[var(--color-accent)]/15 px-1 font-mono text-[9px] text-[var(--color-accent)]">
+                              {project.settings.platform.kind}
+                            </span>
+                          )}
                         </span>
                         <span className="shrink-0 font-mono text-[10px] text-[var(--color-muted)]">
                           {count}
                         </span>
                       </div>
-                      {(project.settings.platform?.kind ||
-                        project.settings.scope ||
-                        project.description) && (
-                        <div className="mt-0.5 flex items-center gap-1.5 truncate font-mono text-[10px] text-[var(--color-muted)]">
-                          {project.settings.platform?.kind && (
-                            <span className="shrink-0 rounded bg-[var(--color-accent)]/15 px-1 text-[9px] text-[var(--color-accent)]">
-                              {project.settings.platform.kind}
-                            </span>
-                          )}
-                          <span className="truncate">
-                            {project.settings.scope || project.description}
-                          </span>
-                        </div>
-                      )}
                     </button>
                     {project.settings.platform?.kind && (
                       <button
@@ -735,7 +753,7 @@ export function App(): React.ReactElement {
                         title="同步平台题目"
                         disabled={syncingProjectId === project.id}
                         onClick={() => void handleQuickSyncProject(project)}
-                        className="cursor-pointer rounded px-1.5 text-[11px] text-[var(--color-accent)] hover:bg-[var(--color-panel-2)] disabled:opacity-40"
+                        className="cursor-pointer rounded px-1 text-[11px] text-[var(--color-accent)] opacity-60 hover:bg-[var(--color-panel-2)] hover:opacity-100 disabled:opacity-30"
                       >
                         {syncingProjectId === project.id ? "…" : "↻"}
                       </button>
@@ -744,7 +762,7 @@ export function App(): React.ReactElement {
                       type="button"
                       title="项目设置"
                       onClick={() => setProjectModal({ open: true, project })}
-                      className="cursor-pointer rounded px-1.5 text-[11px] text-[var(--color-muted)] hover:bg-[var(--color-panel-2)] hover:text-[var(--color-text)]"
+                      className="cursor-pointer rounded px-1 text-[11px] text-[var(--color-muted)] opacity-60 hover:bg-[var(--color-panel-2)] hover:text-[var(--color-text)] hover:opacity-100"
                     >
                       ⚙
                     </button>
@@ -791,8 +809,9 @@ export function App(): React.ReactElement {
                     <li key={task.id}>
                       <button
                         type="button"
+                        title={task.id}
                         onClick={() => handleSelectTask(task.id)}
-                        className={`w-full cursor-pointer rounded px-2.5 py-2 text-left text-xs transition-colors ${
+                        className={`w-full cursor-pointer rounded px-2 py-1.5 text-left text-xs transition-colors ${
                           selected
                             ? "border border-[var(--color-accent)]/50 bg-[var(--color-panel-2)] text-[var(--color-text)]"
                             : "border border-transparent hover:bg-[var(--color-panel-2)]/60"
@@ -802,12 +821,11 @@ export function App(): React.ReactElement {
                           <span className="truncate font-medium">{task.title}</span>
                           <StatusBadge status={task.status} />
                         </div>
-                        <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[10px] text-[var(--color-muted)]">
-                          <span className="truncate">
-                            {proj?.title ?? task.projectId.slice(0, 6)}
-                          </span>
-                          <span>{task.id.slice(0, 6)}</span>
-                        </div>
+                        {selectedProjectId === null && proj && (
+                          <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--color-muted)]">
+                            {proj.title}
+                          </div>
+                        )}
                       </button>
                     </li>
                   );
@@ -816,36 +834,46 @@ export function App(): React.ReactElement {
             )}
           </div>
 
-          {/* Compact Live Logs */}
+          {/* Collapsible Compact Live Logs */}
           <div className="p-3">
-            <SectionTitle>最近日志</SectionTitle>
-            {logs.length === 0 ? (
-              <p className="mt-2 text-[11px] text-[var(--color-muted)]">尚无事件。</p>
-            ) : (
-              <ul className="mt-2 space-y-1 font-mono text-[10px]">
-                {logs.slice(0, 10).map((entry, idx) => (
-                  <li
-                    key={idx}
-                    className={
-                      entry.level === "error"
-                        ? "text-[var(--color-danger)]"
-                        : entry.level === "warn"
-                          ? "text-[var(--color-warn)]"
-                          : "text-[var(--color-muted)]"
-                    }
-                  >
-                    <span className="mr-1 opacity-60">{entry.at}</span>
-                    {entry.message}
-                  </li>
-                ))}
-              </ul>
-            )}
+            <button
+              type="button"
+              onClick={() => setLogsOpen((open) => !open)}
+              className="flex w-full cursor-pointer items-center justify-between text-left"
+            >
+              <SectionTitle>最近日志 ({logs.length})</SectionTitle>
+              <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                {logsOpen ? "▾" : "▸"}
+              </span>
+            </button>
+            {logsOpen &&
+              (logs.length === 0 ? (
+                <p className="mt-2 text-[11px] text-[var(--color-muted)]">尚无事件。</p>
+              ) : (
+                <ul className="mt-2 space-y-1 font-mono text-[10px]">
+                  {logs.slice(0, 10).map((entry, idx) => (
+                    <li
+                      key={idx}
+                      className={
+                        entry.level === "error"
+                          ? "text-[var(--color-danger)]"
+                          : entry.level === "warn"
+                            ? "text-[var(--color-warn)]"
+                            : "text-[var(--color-muted)]"
+                      }
+                    >
+                      <span className="mr-1 opacity-60">{entry.at}</span>
+                      {entry.message}
+                    </li>
+                  ))}
+                </ul>
+              ))}
           </div>
         </aside>
 
         {/* Center canvas: Project Overview or Task Graph */}
         <main className="flex min-h-0 min-w-0 flex-col bg-[var(--color-bg)]">
-          {mainView === "project" && focusedProject ? (
+          {isProjectView && focusedProject ? (
             <ProjectView
               project={focusedProject}
               onSelectTask={(taskId) => handleSelectTask(taskId)}
@@ -862,41 +890,38 @@ export function App(): React.ReactElement {
             <div className="flex min-h-0 flex-1 flex-col gap-2.5 p-3">
               {/* Task summary strip */}
               <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-panel)] px-3 py-2 text-xs">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="truncate font-semibold text-[var(--color-text)]">
-                      {activeTask.title}
-                    </span>
-                    <span className="font-mono text-[10px] text-[var(--color-muted)]">
-                      {activeTask.id.slice(0, 8)}
-                    </span>
-                  </div>
-                  {activeProject?.settings.scope && (
-                    <div className="truncate font-mono text-[10px] text-[var(--color-muted)]">
-                      Scope: {activeProject.settings.scope}
-                    </div>
-                  )}
+                <div
+                  className="min-w-0 truncate font-semibold text-[var(--color-text)]"
+                  title={
+                    activeProject?.settings.scope
+                      ? `${activeTask.title} · Scope: ${activeProject.settings.scope}`
+                      : activeTask.title
+                  }
+                >
+                  {activeTask.title}
                 </div>
 
-                <div className="flex shrink-0 items-center gap-3 font-mono text-[11px] text-[var(--color-muted)]">
+                <div className="flex shrink-0 items-center gap-2.5 font-mono text-[11px] text-[var(--color-muted)]">
                   <span>
-                    Goals:{" "}
+                    Goal{" "}
                     <strong className="text-[var(--color-text)]">
                       {satisfiedGoals}/{graph.goals.length}
                     </strong>
                   </span>
                   <span>
-                    Facts:{" "}
-                    <strong className="text-[var(--color-text)]">{graph.facts.length}</strong>
+                    Fact <strong className="text-[var(--color-text)]">{graph.facts.length}</strong>
                   </span>
-                  <span>
-                    开放方向:{" "}
-                    <strong className="text-[var(--color-warn)]">{openPossibilities}</strong>
-                  </span>
-                  <span>
-                    Assets:{" "}
-                    <strong className="text-[var(--color-text)]">{graph.assets.length}</strong>
-                  </span>
+                  {openPossibilities > 0 && (
+                    <span>
+                      待探 <strong className="text-[var(--color-warn)]">{openPossibilities}</strong>
+                    </span>
+                  )}
+                  <TokenSummaryInline
+                    summary={taskTokenUsage}
+                    label="Tokens"
+                    active={showTaskTokens}
+                    onClick={() => setShowTaskTokens((open) => !open)}
+                  />
                 </div>
 
                 {/* Sibling switcher: Graph vs Agents panel */}
@@ -931,6 +956,15 @@ export function App(): React.ReactElement {
                   </button>
                 </div>
               </div>
+
+              {showTaskTokens && (
+                <TokenUsageCard
+                  title="任务 Token 统计（按模型 I / O / Cached）"
+                  summary={taskTokenUsage}
+                  compact
+                  onClose={() => setShowTaskTokens(false)}
+                />
+              )}
 
               {taskPlatform && (
                 <TaskPlatformBar
@@ -1018,22 +1052,24 @@ export function App(): React.ReactElement {
           )}
         </main>
 
-        {/* Right sidebar: Inspector */}
-        <aside className="flex min-h-0 flex-col border-l border-[var(--color-border)] bg-[var(--color-panel)]">
-          <InspectorPanel
-            projectId={activeTask?.projectId ?? selectedProjectId}
-            task={activeTask}
-            graph={graph}
-            selectedNode={selectedNode}
-            onSelectNode={setSelectedNode}
-            pathFilter={pathFilter}
-            onChangePathFilter={setPathFilter}
-            settingsMeta={settingsMeta}
-            logs={logs}
-            onGraphMutated={setGraph}
-            onRefreshAll={handleRefreshAll}
-          />
-        </aside>
+        {/* Right sidebar: Inspector (task view only) */}
+        {!isProjectView && (
+          <aside className="flex min-h-0 flex-col border-l border-[var(--color-border)] bg-[var(--color-panel)]">
+            <InspectorPanel
+              projectId={activeTask?.projectId ?? selectedProjectId}
+              task={activeTask}
+              graph={graph}
+              selectedNode={selectedNode}
+              onSelectNode={setSelectedNode}
+              pathFilter={pathFilter}
+              onChangePathFilter={setPathFilter}
+              settingsMeta={settingsMeta}
+              logs={logs}
+              onGraphMutated={setGraph}
+              onRefreshAll={handleRefreshAll}
+            />
+          </aside>
+        )}
       </div>
 
       {/* Modals */}

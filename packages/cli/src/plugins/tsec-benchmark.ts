@@ -330,14 +330,12 @@ export class TsecBenchmarkPlugin implements InputPlugin, OutputPlugin, PlatformC
 
   async getChallengeStatus(externalId: string): Promise<PlatformContainerStatus> {
     const challenge = await this.getChallenge(externalId);
-    return {
-      externalId: challenge.unique_code,
-      containerStatus: challenge.container_status,
-      addresses: challenge.container_addr,
-      flagCount: challenge.flag_count,
-      correctFlagCount: challenge.correct_flag_count,
-      isCompleted: challenge.is_completed,
-    };
+    return toContainerStatus(challenge);
+  }
+
+  async listChallengeStatuses(): Promise<PlatformContainerStatus[]> {
+    const challenges = await this.listChallenges();
+    return challenges.map(toContainerStatus);
   }
 
   // -------------------------------------------------------------------------
@@ -500,6 +498,17 @@ export class TsecBenchmarkPlugin implements InputPlugin, OutputPlugin, PlatformC
 
     return new TsecApiError(status, "internal_error", `平台返回 ${status}`);
   }
+}
+
+function toContainerStatus(challenge: TsecChallenge): PlatformContainerStatus {
+  return {
+    externalId: challenge.unique_code,
+    containerStatus: challenge.container_status,
+    addresses: challenge.container_addr,
+    flagCount: challenge.flag_count,
+    correctFlagCount: challenge.correct_flag_count,
+    isCompleted: challenge.is_completed,
+  };
 }
 
 /**

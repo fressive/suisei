@@ -4,6 +4,48 @@ import type { AgentMessageBlock, AgentTranscriptMessage } from "../types.ts";
 const MAX_BLOCK_CHARS = 65_536;
 const MAX_IMAGE_DATA_CHARS = 65_536;
 
+/**
+ * The budget for one stored transcript.
+ *
+ * A per-block cap is not enough: an agent run can hold hundreds of messages,
+ * and a long run's transcript reached 577 KB — which made `agent_runs` 92%
+ * of the database and, because SQLite sorts those rows through a temp file,
+ * turned a slow query into a fatal `disk I/O error`.
+ *
+ * The budget applies to the whole transcript. When it is exceeded, the
+ * **oldest** messages are dropped: the beginning of a run carries the setup
+ * and the plan, but the recent turns are what an operator reads.
+ */
+const MAX_TRANSCRIPT_CHARS = 128_000;
+
+/** Drop the oldest messages until the transcript fits the budget. */
+function trimToBudget(messages: AgentTranscriptMessage[]): AgentTranscriptMessage[] {
+  let total = 0;
+  for (const message of messages) {
+    total += JSON.stringify(message).length;
+  }
+  if (total <= MAX_TRANSCRIPT_CHARS) return messages;
+
+  // Walk from the end, keeping the newest messages.
+  const kept: AgentTranscriptMessage[] = [];
+  let keptTotal = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]!;
+    const size = JSON.stringify(message).length;
+    if (keptTotal + size > MAX_TRANSCRIPT_CHARS) break;
+    kept.push(message);
+    keptTotal += size;
+  }
+  kept.reverse();
+
+  // Keep the system prompt: it explains the run's setup and is small.
+  const system = messages.find((message) => message.role === "system");
+  if (system && !kept.includes(system)) {
+    kept.unshift(system);
+  }
+  return kept;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -58,9 +100,13 @@ function extractUsage(raw: unknown): AgentTranscriptMessage["usage"] | undefined
   if (!isRecord(raw)) return undefined;
   const input = typeof raw.input === "number" ? raw.input : 0;
   const output = typeof raw.output === "number" ? raw.output : 0;
+  const cacheRead = typeof raw.cacheRead === "number" ? raw.cacheRead : undefined;
+  const cacheWrite = typeof raw.cacheWrite === "number" ? raw.cacheWrite : undefined;
   const reasoning = typeof raw.reasoning === "number" ? raw.reasoning : undefined;
   const totalTokens =
-    typeof raw.totalTokens === "number" ? raw.totalTokens : input + output + (reasoning ?? 0);
+    typeof raw.totalTokens === "number"
+      ? raw.totalTokens
+      : input + output + (cacheRead ?? 0) + (cacheWrite ?? 0);
 
   let cost: number | undefined;
   if (typeof raw.cost === "number") {
@@ -72,6 +118,8 @@ function extractUsage(raw: unknown): AgentTranscriptMessage["usage"] | undefined
   return {
     input,
     output,
+    ...(cacheRead !== undefined ? { cacheRead } : {}),
+    ...(cacheWrite !== undefined ? { cacheWrite } : {}),
     ...(reasoning !== undefined ? { reasoning } : {}),
     totalTokens,
     ...(cost !== undefined ? { cost } : {}),
@@ -128,7 +176,7 @@ export function serializeAgentMessages(messages: readonly unknown[]): AgentTrans
     out.push(entry);
   }
 
-  return out;
+  return trimToBudget(out);
 }
 
 /**

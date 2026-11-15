@@ -17,6 +17,7 @@ import type {
   Task,
   TaskMeta,
   TaskStatus,
+  TokenUsageSummary,
 } from "../types.ts";
 
 /**
@@ -185,6 +186,8 @@ export interface AgentRunRepository {
   get(id: string): AgentRunRecord | undefined;
   listByTask(taskId: string): AgentRunRecord[];
   listAll(): AgentRunRecord[];
+  summarizeTokenUsageByTask(taskId: string): TokenUsageSummary;
+  summarizeTokenUsageByProject(projectId: string): Map<string, TokenUsageSummary>;
 }
 
 export interface StoredQueueEntry {

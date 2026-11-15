@@ -50,6 +50,7 @@ export function TaskPlatformBar({
           const code = asset.meta["unique_code"];
           return (
             asset.state === "alive" &&
+            asset.meta["container_status"] !== "stopped" &&
             (typeof code === "string" ? code === platform.externalId : false)
           );
         })
@@ -67,11 +68,16 @@ export function TaskPlatformBar({
       setStatusInfo(next);
       onLog(
         "info",
-        `平台状态 [${next.externalId}]: ${next.containerStatus ?? "unknown"}${
-          next.addresses?.length ? ` (${next.addresses.join(", ")})` : ""
-        }`,
+        next.note
+          ? `平台状态 [${next.externalId}]: ${next.note}`
+          : `平台状态 [${next.externalId}]: ${next.containerStatus ?? "unknown"}${
+              next.addresses?.length ? ` (${next.addresses.join(", ")})` : ""
+            }`,
       );
-      if (next.containerStatus === "available" && next.addresses?.length) {
+      if (
+        (next.containerStatus === "available" && next.addresses?.length) ||
+        next.containerStatus === "stopped"
+      ) {
         await onRefreshTask();
       }
     } catch (cause) {
@@ -98,9 +104,11 @@ export function TaskPlatformBar({
           ? result.addresses?.length
             ? `已启动靶场容器: ${result.addresses.join(", ")}`
             : "已发送容器启动请求，若尚未返回地址可稍后点击“查询状态”"
-          : result.closed
-            ? "靶场容器已关闭，槽位已释放"
-            : "已发送关闭容器请求",
+          : result.note
+            ? result.note
+            : result.closed
+              ? "靶场容器已关闭，槽位已释放"
+              : "已发送关闭容器请求",
       );
       await onRefreshTask();
     } catch (cause) {

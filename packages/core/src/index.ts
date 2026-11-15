@@ -63,6 +63,14 @@ export {
 
 export { buildDiscoveryPrompt, type PromptInput } from "./agent/prompts.ts";
 export { serializeAgentMessages, trackSessionTranscript } from "./agent/transcript.ts";
+export {
+  createEmptyTokenUsageCounters,
+  createEmptyTokenUsageSummary,
+  resolveMessageModelIdentity,
+  summarizeMessagesTokenUsage,
+  summarizeRunsTokenUsage,
+  mergeTokenUsageSummaries,
+} from "./agent/usage.ts";
 export { ProgressLog, type ProgressEntry } from "./agent/progress-log.ts";
 export { createProgressTool, type ProgressToolOptions } from "./agent/progress-tool.ts";
 

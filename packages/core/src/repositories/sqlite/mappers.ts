@@ -1,3 +1,4 @@
+import { summarizeMessagesTokenUsage } from "../../agent/usage.ts";
 import type {
   AgentKind,
   AgentRunRecord,
@@ -21,6 +22,7 @@ import type {
   Task,
   TaskMeta,
   TaskStatus,
+  TokenUsageSummary,
 } from "../../types.ts";
 import type { StoredQueueEntry } from "../interfaces.ts";
 
@@ -224,19 +226,32 @@ export function toAgentRun(row: Row): AgentRunRecord {
   };
 }
 
+export function rowTokenUsageSummary(row: Row): TokenUsageSummary {
+  const raw = row["token_usage"];
+  if (typeof raw === "string" && raw.length > 0) {
+    try {
+      const parsed = JSON.parse(raw) as Partial<TokenUsageSummary>;
+      if (parsed && typeof parsed === "object" && parsed.total && Array.isArray(parsed.byModel)) {
+        return parsed as TokenUsageSummary;
+      }
+    } catch {
+      // Fall back to recomputing from serialized messages.
+    }
+  }
+  const messages = parseJsonArray<AgentTranscriptMessage>(row["messages"]);
+  return summarizeMessagesTokenUsage(messages, strOrNull(row, "model"));
+}
+
 export function summarizeAgentRun(run: AgentRunRecord): AgentRunSummary {
   let thinkingCount = 0;
   let toolCallCount = 0;
-  let totalTokens = 0;
   for (const msg of run.messages) {
-    if (msg.usage?.totalTokens) {
-      totalTokens += msg.usage.totalTokens;
-    }
     for (const block of msg.blocks) {
       if (block.type === "thinking") thinkingCount += 1;
       else if (block.type === "toolCall") toolCallCount += 1;
     }
   }
+  const tokenUsage = summarizeMessagesTokenUsage(run.messages, run.model);
   const startMs = Date.parse(run.startedAt);
   const endMs = run.finishedAt ? Date.parse(run.finishedAt) : Number.NaN;
   const durationMs =
@@ -265,7 +280,8 @@ export function summarizeAgentRun(run: AgentRunRecord): AgentRunSummary {
     messageCount: run.messages.length,
     thinkingCount,
     toolCallCount,
-    totalTokens,
+    totalTokens: tokenUsage.total.totalTokens,
+    tokenUsage,
     durationMs,
   };
 }

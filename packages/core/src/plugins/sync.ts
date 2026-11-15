@@ -302,6 +302,17 @@ export async function prepareTaskContainer(
 }
 
 /**
+ * Detect upstream platform errors indicating that the benchmark run/task has already ended
+ * (so previously opened containers no longer exist on the remote platform).
+ */
+export function isPlatformRunFinishedError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /\b(already\s+finished|already\s+ended|task_finished|run\s+finished)\b|任务已结束|运行任务已结束/i.test(
+    message,
+  );
+}
+
+/**
  * Mark host assets linked to `task.externalId` as `container_status = "stopped"`
  * so cached overviews no longer report closed containers as available.
  */
@@ -324,37 +335,73 @@ export function markContainerAssetsStopped(graph: GraphService, task: Task): num
   return updated;
 }
 
+const inFlightContainerCloses = new WeakMap<GraphService, Map<string, Promise<boolean>>>();
+
 /**
  * Attempt to close the remote container associated with a finished/completed Task
  * so platform container quota is released for subsequent queued tasks.
+ *
+ * When `options.force` is true (e.g. Task marked `finished`), skip status
+ * pre-checks and unconditionally invoke `plugin.closeContainer`.
  */
 export async function closeTaskContainerIfActive(
   graph: GraphService,
   task: Task,
   plugins?: PluginRegistry,
+  options?: { force?: boolean },
 ): Promise<boolean> {
   if (!task.externalId) return false;
-  const resolved = resolveTaskPlatform(task, graph, plugins);
-  const plugin = resolved?.plugin;
-  if (!resolved?.provider.supportsContainer || !plugin?.closeContainer) {
-    return false;
+  let byTask = inFlightContainerCloses.get(graph);
+  if (!byTask) {
+    byTask = new Map();
+    inFlightContainerCloses.set(graph, byTask);
+  }
+  const existing = byTask.get(task.id);
+  if (existing) {
+    return existing;
   }
 
-  if (plugin.getChallengeStatus) {
-    try {
-      const status = await plugin.getChallengeStatus(task.externalId);
-      if (status.containerStatus === "stopped" || status.containerStatus === "none") {
+  const run = (async (): Promise<boolean> => {
+    const resolved = resolveTaskPlatform(task, graph, plugins);
+    const plugin = resolved?.plugin;
+    if (!resolved?.provider.supportsContainer || !plugin?.closeContainer) {
+      if (options?.force) {
         markContainerAssetsStopped(graph, task);
-        return false;
       }
-    } catch {
-      // Proceed to close attempt.
+      return false;
     }
-  }
 
-  const closed = await plugin.closeContainer(task.externalId);
-  if (closed.closed) {
-    markContainerAssetsStopped(graph, task);
-  }
-  return closed.closed;
+    if (!options?.force && plugin.getChallengeStatus) {
+      try {
+        const status = await plugin.getChallengeStatus(task.externalId!);
+        if (status.containerStatus === "stopped" || status.containerStatus === "none") {
+          markContainerAssetsStopped(graph, task);
+          return false;
+        }
+      } catch {
+        // Proceed to close attempt.
+      }
+    }
+
+    try {
+      const closed = await plugin.closeContainer(task.externalId!);
+      if (closed.closed || options?.force) {
+        markContainerAssetsStopped(graph, task);
+      }
+      return closed.closed;
+    } catch (error) {
+      if (isPlatformRunFinishedError(error)) {
+        markContainerAssetsStopped(graph, task);
+        return true;
+      }
+      throw error;
+    }
+  })().finally(() => {
+    if (byTask.get(task.id) === run) {
+      byTask.delete(task.id);
+    }
+  });
+
+  byTask.set(task.id, run);
+  return run;
 }

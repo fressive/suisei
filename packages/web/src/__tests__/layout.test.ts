@@ -40,4 +40,11 @@ describe("layout classes", () => {
   it("clips the app root so nothing can scroll the document", () => {
     expect(app).toContain("flex h-full flex-col overflow-hidden");
   });
+
+  it("hides the rightmost task inspector panel and expands center column in project view", () => {
+    expect(app).toContain(
+      'isProjectView ? "grid-cols-[270px_1fr]" : "grid-cols-[270px_1fr_360px]"',
+    );
+    expect(app).toMatch(/\{!isProjectView && \(\s*<aside/);
+  });
 });

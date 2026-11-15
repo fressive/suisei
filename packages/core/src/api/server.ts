@@ -6,6 +6,8 @@ import { CheckerService } from "../checker/checker-service.ts";
 import { CheckerRegistry } from "../checker/types.ts";
 import { now } from "../ids.ts";
 import {
+  closeTaskContainerIfActive,
+  isPlatformRunFinishedError,
   markContainerAssetsStopped,
   recordContainerAddresses,
   resolveProjectPlatform,
@@ -24,6 +26,7 @@ import {
   type RemoveTasksResult,
 } from "../orchestrator/scheduler.ts";
 import { ProgressLog } from "../agent/progress-log.ts";
+import { createEmptyTokenUsageSummary, mergeTokenUsageSummaries } from "../agent/usage.ts";
 import { ModelService, type CustomProviderInput } from "../models/model-service.ts";
 import { loadRuntimeSettings, saveRuntimeSettings } from "../settings.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
@@ -79,6 +82,7 @@ export interface ApiRuntimeHooks {
   reorderSchedulerQueue?: (orderedTaskIds: string[], projectId?: string) => SchedulerState;
   clearSchedulerQueue?: (projectId?: string) => RemoveTasksResult;
   notifySchedulerConfigChanged?: () => void;
+  closeTaskContainer?: (taskId: string, options?: { force?: boolean }) => Promise<boolean>;
 }
 
 export interface ApiOptions {
@@ -339,6 +343,28 @@ export class ApiServer {
       };
     });
 
+    this.route("GET", "/api/projects/:pid/tokens", (ctx) => {
+      const projectId = ctx.params["pid"] as string;
+      if (!this.options.graph.getProject(projectId)) {
+        throw new HttpError(404, "project not found");
+      }
+      const tasks = this.options.graph.listTasks(projectId);
+      const byTask = this.options.repos.agentRuns.summarizeTokenUsageByProject(projectId);
+      const taskItems = tasks
+        .map((task) => ({
+          taskId: task.id,
+          taskTitle: task.title,
+          status: task.status,
+          tokenUsage: byTask.get(task.id) ?? createEmptyTokenUsageSummary(),
+        }))
+        .sort((a, b) => b.tokenUsage.total.totalTokens - a.tokenUsage.total.totalTokens);
+      return {
+        projectId,
+        tokenUsage: mergeTokenUsageSummaries(taskItems.map((item) => item.tokenUsage)),
+        tasks: taskItems,
+      };
+    });
+
     this.route("GET", "/api/projects/:pid/events", (ctx) => {
       const projectId = ctx.params["pid"] as string;
       if (!this.options.graph.getProject(projectId)) {
@@ -548,6 +574,7 @@ export class ApiServer {
         assets: this.options.graph.listAssets(task.projectId),
         running: this.options.runtime?.isTaskRunning(taskId) ?? false,
         runInfo: this.options.runtime?.getTaskRunInfo?.(taskId) ?? null,
+        tokenUsage: this.options.repos.agentRuns.summarizeTokenUsageByTask(taskId),
         platform: resolved
           ? {
               kind: resolved.provider.kind,
@@ -579,7 +606,17 @@ export class ApiServer {
         }
         return status;
       } catch (error) {
-        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+        const message = error instanceof Error ? error.message : String(error);
+        if (isPlatformRunFinishedError(error)) {
+          markContainerAssetsStopped(this.options.graph, task);
+          return {
+            externalId: task.externalId,
+            containerStatus: "stopped",
+            addresses: [],
+            note: `平台运行任务已结束，远端容器已回收（${message}）`,
+          };
+        }
+        throw new HttpError(400, message);
       }
     });
 
@@ -634,22 +671,43 @@ export class ApiServer {
         if (!plugin.closeContainer) {
           throw new HttpError(501, `${provider.label} 不支持容器关闭控制`);
         }
-        const closedResult = await plugin.closeContainer(task.externalId);
-        if (closedResult.closed) {
-          markContainerAssetsStopped(this.options.graph, task);
+        try {
+          const closedResult = await plugin.closeContainer(task.externalId);
+          if (closedResult.closed) {
+            markContainerAssetsStopped(this.options.graph, task);
+          }
+          this.emit({
+            type: "log",
+            level: "info",
+            taskId,
+            projectId: task.projectId,
+            message: closedResult.closed ? "靶场容器已关闭，释放槽位" : "平台未确认关闭容器",
+          });
+          return {
+            action: "close",
+            closed: closedResult.closed,
+            containerStatus: closedResult.closed ? "stopped" : "unknown",
+          };
+        } catch (closeErr) {
+          if (isPlatformRunFinishedError(closeErr)) {
+            markContainerAssetsStopped(this.options.graph, task);
+            const msg = closeErr instanceof Error ? closeErr.message : String(closeErr);
+            this.emit({
+              type: "log",
+              level: "info",
+              taskId,
+              projectId: task.projectId,
+              message: `平台运行任务已结束，已将本地容器记录标记为已关闭 (${msg})`,
+            });
+            return {
+              action: "close",
+              closed: true,
+              containerStatus: "stopped",
+              note: `平台运行任务已结束，本地容器记录已标记关闭（${msg}）`,
+            };
+          }
+          throw closeErr;
         }
-        this.emit({
-          type: "log",
-          level: "info",
-          taskId,
-          projectId: task.projectId,
-          message: closedResult.closed ? "靶场容器已关闭，释放槽位" : "平台未确认关闭容器",
-        });
-        return {
-          action: "close",
-          closed: closedResult.closed,
-          containerStatus: closedResult.closed ? "stopped" : "unknown",
-        };
       } catch (error) {
         if (error instanceof HttpError) throw error;
         throw new HttpError(400, error instanceof Error ? error.message : String(error));
@@ -777,7 +835,7 @@ export class ApiServer {
       return updated;
     });
 
-    this.route("PATCH", "/api/tasks/:tid/status", (ctx) => {
+    this.route("PATCH", "/api/tasks/:tid/status", async (ctx) => {
       const taskId = ctx.params["tid"] as string;
       if (!this.options.graph.getTask(taskId)) {
         throw new HttpError(404, "task not found");
@@ -795,6 +853,9 @@ export class ApiServer {
       }
       this.options.graph.setTaskStatus(taskId, status);
       this.fallbackScheduler?.onTaskStatusChanged(taskId, status);
+      if (status === "finished") {
+        await this.ensureFinishedTaskContainerClosed(taskId);
+      }
       return this.options.graph.getTask(taskId);
     });
 
@@ -906,6 +967,7 @@ export class ApiServer {
         result: body?.result ?? body?.candidate ?? "",
         ...(body?.detail ? { detail: body.detail } : {}),
       });
+      await this.ensureFinishedTaskContainerClosed(taskId);
       return outcome;
     });
 
@@ -924,13 +986,15 @@ export class ApiServer {
       if (!reason) {
         throw new HttpError(400, "reason is required");
       }
-      return this.options.checker.commitVerdict({
+      const outcome = await this.options.checker.commitVerdict({
         taskId,
         goalId,
         passed: body.passed,
         reason,
         checkedBy: "operator",
       });
+      await this.ensureFinishedTaskContainerClosed(taskId);
+      return outcome;
     });
 
     // -----------------------------------------------------------------------
@@ -1033,9 +1097,30 @@ export class ApiServer {
       if (!this.options.graph.getTask(taskId)) {
         throw new HttpError(404, "task not found");
       }
-      const runs = this.options.repos.agentRuns.listByTask(taskId);
+      const agents = this.options.repos.agentRuns.listByTask(taskId).map(summarizeAgentRun);
       return {
-        agents: runs.map(summarizeAgentRun),
+        agents,
+        tokenUsage: mergeTokenUsageSummaries(agents.map((item) => item.tokenUsage)),
+      };
+    });
+
+    this.route("GET", "/api/tasks/:tid/tokens", (ctx) => {
+      const taskId = ctx.params["tid"] as string;
+      if (!this.options.graph.getTask(taskId)) {
+        throw new HttpError(404, "task not found");
+      }
+      const agents = this.options.repos.agentRuns.listByTask(taskId).map(summarizeAgentRun);
+      return {
+        taskId,
+        tokenUsage: mergeTokenUsageSummaries(agents.map((item) => item.tokenUsage)),
+        agents: agents.map((agent) => ({
+          agentId: agent.id,
+          kind: agent.kind,
+          model: agent.model,
+          status: agent.status,
+          round: agent.round,
+          tokenUsage: agent.tokenUsage,
+        })),
       };
     });
 
@@ -1535,6 +1620,44 @@ export class ApiServer {
       );
     }
     return { task, provider: resolved.provider, plugin: resolved.plugin };
+  }
+
+  private async ensureFinishedTaskContainerClosed(taskId: string): Promise<void> {
+    const task = this.options.graph.getTask(taskId);
+    if (!task || task.status !== "finished") return;
+
+    if (this.options.runtime?.closeTaskContainer) {
+      await this.options.runtime.closeTaskContainer(taskId, { force: true });
+      return;
+    }
+
+    try {
+      const closed = await closeTaskContainerIfActive(
+        this.options.graph,
+        task,
+        this.options.plugins,
+        { force: true },
+      );
+      if (closed) {
+        this.emit({
+          type: "log",
+          level: "info",
+          taskId,
+          projectId: task.projectId,
+          message: `任务 "${task.title}" 已标记为 finished，已强制关闭远程环境`,
+        });
+      }
+    } catch (closeErr) {
+      this.emit({
+        type: "log",
+        level: "warn",
+        taskId,
+        projectId: task.projectId,
+        message: `关闭已完成任务 "${task.title}" 远程容器时出错: ${
+          closeErr instanceof Error ? closeErr.message : String(closeErr)
+        }`,
+      });
+    }
   }
 }
 

@@ -9,6 +9,7 @@ import { CheckerService } from "../checker/checker-service.ts";
 import { CheckerRegistry } from "../checker/types.ts";
 import { ApiServer } from "../api/server.ts";
 import { ProgressLog } from "../agent/progress-log.ts";
+import { LlmJudgeChecker } from "../checker/llm-judge.ts";
 import { Suisei } from "../suisei.ts";
 import type { PlatformProvider } from "../plugins/types.ts";
 
@@ -530,8 +531,22 @@ describe("api server", () => {
         task: { status: string };
       };
       expect(finishedTask.task.status).toBe("finished");
+      // Marking finished via checker pass automatically force-closes the remote container.
+      expect(closedCount).toBe(1);
 
-      // Close container
+      // Lightweight overview (`containers=0`) reflects stopped container immediately after finished.
+      const afterFinishOverview = (await fetch(
+        `${base}/api/projects/${proj.id}/overview?containers=0`,
+      ).then((r) => r.json())) as {
+        stats: { activeContainers: number };
+        containers: Array<{ taskId: string; containerStatus: string; addresses: string[] }>;
+      };
+      expect(afterFinishOverview.stats.activeContainers).toBe(0);
+      expect(afterFinishOverview.containers.find((c) => c.taskId === taskId)?.containerStatus).toBe(
+        "stopped",
+      );
+
+      // Manual container close endpoint remains idempotent afterwards.
       const closeRes = (await fetch(`${base}/api/tasks/${taskId}/platform/container`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -539,18 +554,87 @@ describe("api server", () => {
       }).then((r) => r.json())) as { closed: boolean; containerStatus: string };
       expect(closeRes.closed).toBe(true);
       expect(closeRes.containerStatus).toBe("stopped");
+    } finally {
+      await app.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 
-      // Lightweight overview (`containers=0`) reflects stopped container without stale "available" status.
-      const afterCloseOverview = (await fetch(
-        `${base}/api/projects/${proj.id}/overview?containers=0`,
-      ).then((r) => r.json())) as {
-        stats: { activeContainers: number };
-        containers: Array<{ taskId: string; containerStatus: string; addresses: string[] }>;
-      };
-      expect(afterCloseOverview.stats.activeContainers).toBe(0);
-      expect(afterCloseOverview.containers.find((c) => c.taskId === taskId)?.containerStatus).toBe(
-        "stopped",
-      );
+  it("force-closes remote environment on finished status even when pre-check reports stopped/none", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-force-close-"));
+    const app = new Suisei({
+      databasePath: join(tempDir, "test.db"),
+      dataRoot: join(tempDir, "data"),
+      log: () => undefined,
+    });
+
+    const closedExternalIds: string[] = [];
+    const provider: PlatformProvider = {
+      kind: "force-mock",
+      label: "Force Mock",
+      supportsContainer: true,
+      createPlugin: () => ({
+        kind: "force-mock",
+        fetchTasks: async () => [],
+        getChallengeStatus: async (externalId) => ({
+          externalId,
+          // Even if cached/remote status claims "none", marking finished must still force-close.
+          containerStatus: "none",
+          addresses: [],
+        }),
+        closeContainer: async (externalId) => {
+          closedExternalIds.push(externalId);
+          return { closed: true };
+        },
+      }),
+    };
+    app.registerPlatformProvider(provider);
+
+    try {
+      const { port } = await app.serve(0, "127.0.0.1");
+      const base = `http://127.0.0.1:${port}`;
+
+      const proj = app.graph.createProject("Force Close Project", {
+        settings: {
+          platform: { kind: "force-mock", baseUrl: "https://mock.local", token: "tok" },
+        },
+      });
+      const t1 = app.graph.createTask({
+        projectId: proj.id,
+        title: "chal-api-finish",
+        origin: "chal-1",
+        externalId: "ext_1",
+        goals: [{ description: "flag", checkerKind: "manual" }],
+      });
+      const t2 = app.graph.createTask({
+        projectId: proj.id,
+        title: "chal-direct-finish",
+        origin: "chal-2",
+        externalId: "ext_2",
+        goals: [{ description: "flag", checkerKind: "manual" }],
+      });
+
+      const a1 = app.graph.createAsset({
+        projectId: proj.id,
+        kind: "host",
+        name: "10.0.0.1:8080",
+        state: "alive",
+        meta: { unique_code: "ext_1", container_status: "available" },
+      });
+
+      const patchRes = await fetch(`${base}/api/tasks/${t1.id}/status`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "finished" }),
+      });
+      expect(patchRes.status).toBe(200);
+      expect(closedExternalIds).toEqual(["ext_1"]);
+      expect(app.graph.getAsset(a1.id)?.meta["container_status"]).toBe("stopped");
+
+      // Direct graph status change to finished also triggers forced container closure.
+      app.graph.setTaskStatus(t2.id, "finished");
+      await app.closeTaskContainer(t2.id, { force: true });
+      expect(closedExternalIds).toEqual(["ext_1", "ext_2"]);
     } finally {
       await app.close();
       rmSync(tempDir, { recursive: true, force: true });
@@ -1261,6 +1345,443 @@ describe("api server", () => {
       }).then((r) => r.json())) as { removedCount: number; state: { queuedCount: number } };
       expect(clrRes.removedCount).toBe(1);
       expect(clrRes.state.queuedCount).toBe(0);
+    } finally {
+      await app.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("exposes project and task token usage endpoints broken down by model (I/O/Cached) including judge runs", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-api-tokens-"));
+    const app = new Suisei({
+      databasePath: join(tempDir, "test.db"),
+      dataRoot: tempDir,
+      log: () => undefined,
+    });
+
+    try {
+      const { port } = await app.serve(0, "127.0.0.1");
+      const base = `http://127.0.0.1:${port}`;
+
+      const project = app.graph.createProject("Token Audit");
+      const task1 = app.graph.createTask({
+        projectId: project.id,
+        title: "Task One",
+        origin: "ctf",
+        goals: [{ description: "Find flag 1", checkerKind: "llm", criteria: "Verify flag" }],
+      });
+      const task2 = app.graph.createTask({
+        projectId: project.id,
+        title: "Task Two",
+        origin: "ctf",
+        goals: [{ description: "Find flag 2", checkerKind: "manual" }],
+      });
+
+      app.repos.agentRuns.create({
+        id: "tok_planner_1",
+        taskId: task1.id,
+        kind: "planner",
+        parentAgentId: null,
+        possibilityId: null,
+        round: 1,
+        model: "anthropic/claude-sonnet-4",
+        status: "finished",
+        startedAt: "2026-11-15T01:00:00.000Z",
+        finishedAt: "2026-11-15T01:00:10.000Z",
+        factIds: [],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [],
+        messages: [
+          {
+            role: "assistant",
+            timestamp: 100,
+            provider: "anthropic",
+            model: "claude-sonnet-4",
+            blocks: [{ type: "text", text: "Plan round 1" }],
+            usage: {
+              input: 500,
+              output: 120,
+              cacheRead: 1500,
+              cacheWrite: 300,
+              totalTokens: 2420,
+              cost: 0.015,
+            },
+          },
+        ],
+      });
+
+      app.repos.agentRuns.create({
+        id: "tok_sub_1",
+        taskId: task1.id,
+        kind: "subagent",
+        parentAgentId: "tok_planner_1",
+        possibilityId: null,
+        round: 1,
+        model: "openai/gpt-4o",
+        status: "finished",
+        startedAt: "2026-11-15T01:00:12.000Z",
+        finishedAt: "2026-11-15T01:00:25.000Z",
+        factIds: [],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [],
+        messages: [
+          {
+            role: "assistant",
+            timestamp: 200,
+            provider: "openai",
+            model: "gpt-4o",
+            blocks: [{ type: "text", text: "Subagent work" }],
+            usage: {
+              input: 300,
+              output: 80,
+              cacheRead: 200,
+              cacheWrite: 0,
+              totalTokens: 580,
+              cost: 0.005,
+            },
+          },
+        ],
+      });
+
+      app.repos.agentRuns.create({
+        id: "tok_judge_1",
+        taskId: task2.id,
+        kind: "judge",
+        parentAgentId: null,
+        possibilityId: null,
+        round: null,
+        model: "anthropic/claude-sonnet-4",
+        status: "completed",
+        startedAt: "2026-11-15T01:01:00.000Z",
+        finishedAt: "2026-11-15T01:01:04.000Z",
+        factIds: [],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [],
+        messages: [
+          {
+            role: "assistant",
+            timestamp: 300,
+            provider: "anthropic",
+            model: "claude-sonnet-4",
+            blocks: [{ type: "text", text: '{"passed":true,"reason":"Verified"}' }],
+            usage: {
+              input: 200,
+              output: 40,
+              cacheRead: 600,
+              cacheWrite: 0,
+              totalTokens: 840,
+              cost: 0.004,
+            },
+          },
+        ],
+      });
+
+      // Verify project overview includes tokenUsage at project stats & task summary levels.
+      const overview = (await fetch(
+        `${base}/api/projects/${project.id}/overview?containers=0`,
+      ).then((r) => r.json())) as {
+        stats: {
+          tokenUsage: {
+            total: {
+              input: number;
+              output: number;
+              cached: number;
+              totalTokens: number;
+              calls: number;
+            };
+            byModel: Array<{
+              model: string;
+              input: number;
+              output: number;
+              cached: number;
+              totalTokens: number;
+            }>;
+          };
+        };
+        tasks: Array<{
+          task: { id: string };
+          tokenUsage: {
+            total: { input: number; output: number; cached: number; totalTokens: number };
+          };
+        }>;
+      };
+
+      expect(overview.stats.tokenUsage.total).toMatchObject({
+        input: 1000,
+        output: 240,
+        cached: 2600,
+        totalTokens: 3840,
+        calls: 3,
+      });
+      expect(overview.stats.tokenUsage.byModel.map((m) => m.model)).toEqual([
+        "anthropic/claude-sonnet-4",
+        "openai/gpt-4o",
+      ]);
+      expect(overview.stats.tokenUsage.byModel[0]).toMatchObject({
+        input: 700,
+        output: 160,
+        cached: 2400,
+        totalTokens: 3260,
+      });
+      expect(overview.tasks.find((t) => t.task.id === task1.id)?.tokenUsage.total.totalTokens).toBe(
+        3000,
+      );
+      expect(overview.tasks.find((t) => t.task.id === task2.id)?.tokenUsage.total.totalTokens).toBe(
+        840,
+      );
+
+      // Verify dedicated project tokens endpoint.
+      const projTokens = (await fetch(`${base}/api/projects/${project.id}/tokens`).then((r) =>
+        r.json(),
+      )) as {
+        projectId: string;
+        tokenUsage: { total: { totalTokens: number } };
+        tasks: Array<{ taskId: string; tokenUsage: { total: { totalTokens: number } } }>;
+      };
+      expect(projTokens.projectId).toBe(project.id);
+      expect(projTokens.tokenUsage.total.totalTokens).toBe(3840);
+      expect(projTokens.tasks).toHaveLength(2);
+
+      // Verify task detail, task agents, and dedicated task tokens endpoints.
+      const taskDetail = (await fetch(`${base}/api/tasks/${task1.id}`).then((r) => r.json())) as {
+        tokenUsage: {
+          total: { input: number; output: number; cached: number; totalTokens: number };
+        };
+      };
+      expect(taskDetail.tokenUsage.total).toMatchObject({
+        input: 800,
+        output: 200,
+        cached: 2000,
+        totalTokens: 3000,
+      });
+
+      const taskAgents = (await fetch(`${base}/api/tasks/${task1.id}/agents`).then((r) =>
+        r.json(),
+      )) as {
+        tokenUsage: { total: { totalTokens: number }; byModel: Array<{ model: string }> };
+        agents: Array<{ id: string; tokenUsage: { total: { totalTokens: number } } }>;
+      };
+      expect(taskAgents.tokenUsage.total.totalTokens).toBe(3000);
+      expect(taskAgents.tokenUsage.byModel).toHaveLength(2);
+      expect(
+        taskAgents.agents.find((a) => a.id === "tok_planner_1")?.tokenUsage.total.totalTokens,
+      ).toBe(2420);
+
+      const taskTokens = (await fetch(`${base}/api/tasks/${task1.id}/tokens`).then((r) =>
+        r.json(),
+      )) as {
+        taskId: string;
+        tokenUsage: { total: { totalTokens: number } };
+        agents: Array<{
+          agentId: string;
+          kind: string;
+          tokenUsage: { total: { totalTokens: number } };
+        }>;
+      };
+      expect(taskTokens.taskId).toBe(task1.id);
+      expect(taskTokens.tokenUsage.total.totalTokens).toBe(3000);
+      expect(taskTokens.agents.find((a) => a.agentId === "tok_sub_1")).toMatchObject({
+        kind: "subagent",
+        tokenUsage: { total: { totalTokens: 580 } },
+      });
+
+      // Verify LlmJudgeChecker persists a kind="judge" agent_runs record and emits onAgentUpdate.
+      const emittedStatuses: string[] = [];
+      const judge = new LlmJudgeChecker({
+        name: "llm",
+        model: "nonexistent-provider/nonexistent-model",
+        repos: app.repos,
+        onAgentUpdate: (run) => emittedStatuses.push(`${run.kind}:${run.status}`),
+      });
+      const goal1 = app.repos.goals.listByTask(task1.id)[0];
+      expect(goal1).toBeTruthy();
+      const judgeRes = await judge.verify({
+        task: app.graph.getTask(task1.id)!,
+        goal: goal1!,
+        result: "FLAG{test}",
+        facts: [],
+      });
+      expect(judgeRes.passed).toBe(false);
+      expect(emittedStatuses).toEqual(["judge:running", "judge:failed"]);
+      const judgeRuns = app.repos.agentRuns.listByTask(task1.id).filter((r) => r.kind === "judge");
+      expect(judgeRuns).toHaveLength(1);
+      expect(judgeRuns[0]?.model).toBe("nonexistent-provider/nonexistent-model");
+    } finally {
+      await app.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("batches container status polling and reconciles stale containers when remote run already finished", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-api-finished-run-"));
+    let remoteRunFinished = false;
+    let batchCalls = 0;
+    let singleCalls = 0;
+
+    const fakeProvider: PlatformProvider = {
+      kind: "tsec-mock",
+      label: "TSec Mock",
+      supportsContainer: true,
+      supportsHint: false,
+      supportsTeamId: false,
+      createPlugin: () => ({
+        name: "tsec-mock",
+        fetchTasks: async () => [],
+        publishResult: async () => ({ accepted: true, status: "accepted" }),
+        listChallengeStatuses: async () => {
+          batchCalls += 1;
+          if (remoteRunFinished) {
+            throw new Error("状态查询失败: task task_2026118teu63plrv already finished");
+          }
+          return [
+            {
+              externalId: "e1-04",
+              containerStatus: "available",
+              addresses: ["10.0.179.201:80"],
+            },
+            {
+              externalId: "e1-05",
+              containerStatus: "stopped",
+              addresses: [],
+            },
+          ];
+        },
+        getChallengeStatus: async (externalId) => {
+          singleCalls += 1;
+          if (remoteRunFinished) {
+            throw new Error("task task_2026118teu63plrv already finished");
+          }
+          return {
+            externalId,
+            containerStatus: externalId === "e1-04" ? "available" : "stopped",
+            addresses: externalId === "e1-04" ? ["10.0.179.201:80"] : [],
+          };
+        },
+        closeContainer: async () => {
+          if (remoteRunFinished) {
+            throw new Error("task task_2026118teu63plrv already finished");
+          }
+          return { closed: true };
+        },
+        asChecker: () => ({
+          name: "tsec-mock",
+          verify: async () => ({ passed: false, reason: "n/a" }),
+        }),
+      }),
+    };
+
+    const app = new Suisei({
+      databasePath: join(tempDir, "test.db"),
+      dataRoot: tempDir,
+      log: () => undefined,
+    });
+    app.registerPlatformProvider(fakeProvider);
+
+    try {
+      const { port } = await app.serve(0, "127.0.0.1");
+      const base = `http://127.0.0.1:${port}`;
+
+      const project = app.graph.createProject("TSec Run", {
+        settings: {
+          platform: {
+            kind: "tsec-mock",
+            baseUrl: "https://bench.example.com",
+            token: "tok_secret",
+          },
+        },
+      });
+      const task1 = app.graph.createTask({
+        projectId: project.id,
+        title: "e1-04",
+        origin: "e1-04",
+        externalId: "e1-04",
+        meta: { requiresContainer: true },
+        goals: [{ description: "flag", checkerKind: "manual" }],
+      });
+      const task2 = app.graph.createTask({
+        projectId: project.id,
+        title: "e1-05",
+        origin: "e1-05",
+        externalId: "e1-05",
+        meta: { requiresContainer: true },
+        goals: [{ description: "flag2", checkerKind: "manual" }],
+      });
+
+      // First overview poll uses ONE batch call rather than N individual calls.
+      const ov1 = (await fetch(`${base}/api/projects/${project.id}/overview`).then((r) =>
+        r.json(),
+      )) as {
+        stats: { activeContainers: number };
+        containers: Array<{ taskId: string; containerStatus: string; addresses: string[] }>;
+        containerNotice?: string;
+      };
+      expect(batchCalls).toBe(1);
+      expect(singleCalls).toBe(0);
+      expect(ov1.stats.activeContainers).toBe(1);
+      expect(ov1.containers.find((c) => c.taskId === task1.id)?.addresses).toEqual([
+        "10.0.179.201:80",
+      ]);
+
+      // Simulate benchmark run ending remotely while local asset still has container_status="available".
+      remoteRunFinished = true;
+
+      const ov2 = (await fetch(`${base}/api/projects/${project.id}/overview`).then((r) =>
+        r.json(),
+      )) as {
+        stats: { activeContainers: number };
+        containers: Array<{
+          taskId: string;
+          containerStatus: string;
+          addresses: string[];
+          error?: string;
+        }>;
+        containerNotice?: string;
+      };
+      expect(batchCalls).toBe(2);
+      expect(ov2.stats.activeContainers).toBe(0);
+      expect(ov2.containers.find((c) => c.taskId === task1.id)).toMatchObject({
+        containerStatus: "stopped",
+        addresses: [],
+      });
+      expect(ov2.containers.find((c) => c.taskId === task2.id)?.containerStatus).toBe("stopped");
+      expect(ov2.containerNotice).toContain("平台运行任务已结束");
+
+      // Re-mark the existing host asset active and verify per-task status & close endpoints reconcile cleanly too.
+      const hostAsset = app.graph.listAssets(project.id).find((a) => a.name === "10.0.179.201:80")!;
+      app.graph.updateAsset(hostAsset.id, {
+        state: "alive",
+        meta: { unique_code: "e1-04", container_status: "available" },
+      });
+
+      const taskStatus = (await fetch(`${base}/api/tasks/${task1.id}/platform/status`).then((r) =>
+        r.json(),
+      )) as { containerStatus: string; addresses: string[]; note?: string };
+      expect(taskStatus.containerStatus).toBe("stopped");
+      expect(taskStatus.addresses).toEqual([]);
+      expect(taskStatus.note).toContain("平台运行任务已结束");
+
+      app.graph.updateAsset(hostAsset.id, {
+        state: "alive",
+        meta: { unique_code: "e1-04", container_status: "available" },
+      });
+      const closeRes = await fetch(`${base}/api/tasks/${task1.id}/platform/container`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "close" }),
+      });
+      expect(closeRes.status).toBe(200);
+      const closeBody = (await closeRes.json()) as {
+        closed: boolean;
+        containerStatus: string;
+        note?: string;
+      };
+      expect(closeBody.closed).toBe(true);
+      expect(closeBody.containerStatus).toBe("stopped");
+      expect(
+        app.graph.listAssets(project.id).find((a) => a.name === "10.0.179.201:80")?.meta[
+          "container_status"
+        ],
+      ).toBe("stopped");
     } finally {
       await app.close();
       rmSync(tempDir, { recursive: true, force: true });

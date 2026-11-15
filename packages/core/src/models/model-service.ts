@@ -132,6 +132,8 @@ export interface ModelTestResult {
   usage?: {
     input: number;
     output: number;
+    cacheRead?: number;
+    cacheWrite?: number;
     totalTokens: number;
   };
   error?: string;
@@ -832,6 +834,12 @@ export class ModelService {
         usage: {
           input: response.usage.input,
           output: response.usage.output,
+          ...(typeof response.usage.cacheRead === "number"
+            ? { cacheRead: response.usage.cacheRead }
+            : {}),
+          ...(typeof response.usage.cacheWrite === "number"
+            ? { cacheWrite: response.usage.cacheWrite }
+            : {}),
           totalTokens: response.usage.totalTokens,
         },
       };

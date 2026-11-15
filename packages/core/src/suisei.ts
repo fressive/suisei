@@ -78,6 +78,7 @@ export class Suisei {
   private readonly api: ApiServer | undefined;
   private readonly runningTasks = new Map<string, Promise<RunSummary>>();
   private readonly activeRuns = new Map<string, TaskRunInfo>();
+  private readonly finishedClosePromises = new Map<string, Promise<boolean>>();
 
   private readonly options: SuiseiOptions;
   private readonly initialSettings: Partial<RuntimeSettings>;
@@ -233,6 +234,11 @@ export class Suisei {
     this.graph.onEvent((event) => {
       if (event.type === "task_status" && event.taskId && event.status) {
         this.scheduler.onTaskStatusChanged(event.taskId, event.status);
+        if (event.status === "finished") {
+          void this.closeTaskContainer(event.taskId, { force: true });
+        } else {
+          this.finishedClosePromises.delete(event.taskId);
+        }
       }
     });
 
@@ -264,6 +270,7 @@ export class Suisei {
           this.scheduler.reorder(orderedTaskIds, projectId),
         clearSchedulerQueue: (projectId) => this.scheduler.clear(projectId),
         notifySchedulerConfigChanged: () => this.scheduler.notifyConfigChanged(),
+        closeTaskContainer: (taskId, opts) => this.closeTaskContainer(taskId, opts),
       },
       ...(options.webRoot ? { webRoot: options.webRoot } : {}),
       ...(options.log ? { log: options.log } : {}),
@@ -345,6 +352,7 @@ export class Suisei {
       phase: "initializing",
       lastMessage: "正在初始化运行环境",
     };
+    this.finishedClosePromises.delete(taskId);
     this.activeRuns.set(taskId, initialRunInfo);
     const queuedEntry = this.repos.schedulerQueue.get(taskId);
     if (queuedEntry?.status === "queued") {
@@ -392,28 +400,9 @@ export class Suisei {
         const latest = this.graph.getTask(taskId);
         if (latest && (latest.status === "completed" || latest.status === "finished")) {
           updateRunInfo({ lastMessage: "正在释放远程容器资源" });
-          try {
-            const closed = await closeTaskContainerIfActive(this.graph, latest, this.plugins);
-            if (closed) {
-              this.api?.emit({
-                type: "log",
-                level: "info",
-                taskId,
-                projectId: task.projectId,
-                message: `任务 "${latest.title}" 已完成，已关闭远程容器并释放并发槽位`,
-              });
-            }
-          } catch (closeErr) {
-            this.api?.emit({
-              type: "log",
-              level: "warn",
-              taskId,
-              projectId: task.projectId,
-              message: `关闭任务 "${latest.title}" 远程容器时出错: ${
-                closeErr instanceof Error ? closeErr.message : String(closeErr)
-              }`,
-            });
-          }
+          await this.closeTaskContainer(taskId, {
+            force: latest.status === "finished",
+          });
         }
         return summary;
       })
@@ -437,6 +426,7 @@ export class Suisei {
       .finally(() => {
         this.runningTasks.delete(taskId);
         this.activeRuns.delete(taskId);
+        this.finishedClosePromises.delete(taskId);
         const current = this.graph.getTask(taskId);
         if (current && current.status === "running") {
           this.graph.setTaskStatus(taskId, "active");
@@ -498,6 +488,10 @@ export class Suisei {
   ): LlmJudgeChecker {
     return new LlmJudgeChecker({
       getModelRuntime: () => this.models.getRuntime(),
+      repos: this.repos,
+      onAgentUpdate: (run) => {
+        this.api?.emit({ type: "agent_updated", agent: summarizeAgentRun(run) });
+      },
       ...options,
       name,
       resolveCwd: (taskId) => this.workspaces.workspace(taskId),
@@ -512,8 +506,66 @@ export class Suisei {
     });
   }
 
+  /**
+   * Close a task's remote container (coalescing concurrent calls per finished run).
+   *
+   * When `options.force` is true (task marked `finished`), unconditionally
+   * invokes the platform plugin's `closeContainer` even without pre-checking status.
+   */
+  async closeTaskContainer(taskId: string, options?: { force?: boolean }): Promise<boolean> {
+    if (options?.force) {
+      const existing = this.finishedClosePromises.get(taskId);
+      if (existing) return existing;
+    }
+
+    const promise = (async (): Promise<boolean> => {
+      const latest = this.graph.getTask(taskId);
+      if (!latest) return false;
+      try {
+        const closed = await closeTaskContainerIfActive(this.graph, latest, this.plugins, options);
+        if (closed) {
+          this.api?.emit({
+            type: "log",
+            level: "info",
+            taskId,
+            projectId: latest.projectId,
+            message:
+              latest.status === "finished"
+                ? `任务 "${latest.title}" 已标记为 finished，已强制关闭远程环境并释放并发槽位`
+                : `任务 "${latest.title}" 已完成，已关闭远程容器并释放并发槽位`,
+          });
+        }
+        return closed;
+      } catch (closeErr) {
+        this.api?.emit({
+          type: "log",
+          level: "warn",
+          taskId,
+          projectId: latest.projectId,
+          message: `关闭任务 "${latest.title}" 远程容器时出错: ${
+            closeErr instanceof Error ? closeErr.message : String(closeErr)
+          }`,
+        });
+        return false;
+      }
+    })().finally(() => {
+      const stillRunning = this.isTaskRunning(taskId) || this.activeRuns.has(taskId);
+      if (!stillRunning && this.finishedClosePromises.get(taskId) === promise) {
+        this.finishedClosePromises.delete(taskId);
+      }
+    });
+
+    if (options?.force) {
+      this.finishedClosePromises.set(taskId, promise);
+    }
+    return promise;
+  }
+
   /** Stop the HTTP API and close the database. */
   async close(): Promise<void> {
+    if (this.finishedClosePromises.size > 0) {
+      await Promise.allSettled(this.finishedClosePromises.values());
+    }
     try {
       await this.api?.close();
     } catch {

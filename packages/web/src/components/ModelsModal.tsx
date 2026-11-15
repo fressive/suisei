@@ -535,7 +535,11 @@ export function ModelsModal({
                 <div className="mt-1 font-mono text-[11px] text-[var(--color-muted)]">
                   响应: {testResult.reply}
                   {testResult.usage
-                    ? ` · tokens: ${testResult.usage.input} in / ${testResult.usage.output} out`
+                    ? ` · tokens: ${testResult.usage.input} in / ${testResult.usage.output} out${
+                        (testResult.usage.cacheRead ?? 0) + (testResult.usage.cacheWrite ?? 0) > 0
+                          ? ` / ${(testResult.usage.cacheRead ?? 0) + (testResult.usage.cacheWrite ?? 0)} cached`
+                          : ""
+                      }`
                     : ""}
                 </div>
               )}

@@ -9,6 +9,12 @@ import {
   type AgentTranscriptMessage,
 } from "../api.ts";
 import type { SelectedNode } from "../state.ts";
+import {
+  EMPTY_TOKEN_SUMMARY,
+  formatTokensCompact,
+  mergeTokenUsageSummaries,
+  TokenSummaryInline,
+} from "./TokenUsagePanel.tsx";
 import { Button } from "./ui.tsx";
 
 interface AgentsPanelProps {
@@ -181,14 +187,22 @@ export function AgentsPanel({
   const counts = useMemo(() => {
     let planners = 0;
     let subagents = 0;
+    let judges = 0;
     let running = 0;
     for (const a of agents) {
       if (a.kind === "planner") planners += 1;
       else if (a.kind === "subagent") subagents += 1;
+      else if (a.kind === "judge") judges += 1;
       if (a.status === "running") running += 1;
     }
-    return { planners, subagents, running };
+    return { planners, subagents, judges, running };
   }, [agents]);
+
+  const totalAgentTokens = useMemo(
+    () => mergeTokenUsageSummaries(agents.map((a) => a.tokenUsage)),
+    [agents],
+  );
+  const agentSummaryById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
 
   const toolResultsByCallId = useMemo(() => {
     const map = new Map<string, AgentTranscriptMessage>();
@@ -224,8 +238,14 @@ export function AgentsPanel({
               <div className="text-xs font-semibold text-[var(--color-text)]">Agent 派生列表</div>
               <div className="font-mono text-[10px] text-[var(--color-muted)]">
                 Planner {counts.planners} · Subagent {counts.subagents}
+                {counts.judges > 0 ? ` · Judge ${counts.judges}` : ""}
                 {counts.running > 0 ? ` · 运行中 ${counts.running}` : ""}
               </div>
+              {totalAgentTokens.total.totalTokens > 0 && (
+                <div className="mt-0.5 font-mono text-[10px]">
+                  <TokenSummaryInline summary={totalAgentTokens} label="累计" />
+                </div>
+              )}
             </div>
             <Button size="xs" variant="secondary" disabled={loading} onClick={onRefresh}>
               {loading ? "加载…" : "↻ 刷新"}
@@ -347,6 +367,16 @@ export function AgentsPanel({
                             方向 +{agent.spawnedPossibilityIds.length}
                           </span>
                         )}
+                        {(agent.tokenUsage?.total.totalTokens ?? agent.totalTokens) > 0 && (
+                          <span
+                            title={`I ${agent.tokenUsage?.total.input ?? 0} / O ${agent.tokenUsage?.total.output ?? 0} / C ${agent.tokenUsage?.total.cached ?? 0}`}
+                          >
+                            ⚡{" "}
+                            {formatTokensCompact(
+                              agent.tokenUsage?.total.totalTokens ?? agent.totalTokens,
+                            )}
+                          </span>
+                        )}
                         <span className="ml-auto">{formatDuration(agent.durationMs)}</span>
                       </div>
                     </button>
@@ -412,6 +442,12 @@ export function AgentsPanel({
                     <span>结束 {formatClock(activeAgent.finishedAt)}</span>
                   )}
                   <span>消息 {activeAgent.messages.length}</span>
+                  <TokenSummaryInline
+                    summary={
+                      agentSummaryById.get(activeAgent.id)?.tokenUsage ?? EMPTY_TOKEN_SUMMARY
+                    }
+                    label="Tokens"
+                  />
                 </div>
               </div>
 
@@ -645,8 +681,11 @@ function MessageCard({
         <div className="flex items-center gap-2 text-[var(--color-muted)]">
           {message.usage && (
             <span>
-              tokens {message.usage.totalTokens} (in {message.usage.input} / out{" "}
-              {message.usage.output})
+              tokens {message.usage.totalTokens} (I {message.usage.input} / O {message.usage.output}
+              {(message.usage.cacheRead ?? 0) + (message.usage.cacheWrite ?? 0) > 0
+                ? ` / C ${(message.usage.cacheRead ?? 0) + (message.usage.cacheWrite ?? 0)}`
+                : ""}
+              )
             </span>
           )}
           {message.durationMs !== undefined && <span>{formatDuration(message.durationMs)}</span>}

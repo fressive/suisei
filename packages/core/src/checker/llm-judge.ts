@@ -1,7 +1,10 @@
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createSubagentSession, runPrompt } from "../agent/pi-runtime.ts";
 import { extractJsonObject } from "../agent/parse-submission.ts";
-import type { Task, ThinkingLevel } from "../types.ts";
+import { serializeAgentMessages, trackSessionTranscript } from "../agent/transcript.ts";
+import { newId, now } from "../ids.ts";
+import type { Repositories } from "../repositories/interfaces.ts";
+import type { AgentRunRecord, Task, ThinkingLevel } from "../types.ts";
 import type { GoalChecker, CheckContext, CheckResult } from "./types.ts";
 
 /**
@@ -45,6 +48,9 @@ export interface LlmJudgeOptions {
    * not the repository the CLI happens to be started from.
    */
   resolveCwd?: (taskId: string) => string;
+  /** Optional repositories for persisting judge token usage & transcripts. */
+  repos?: Repositories;
+  onAgentUpdate?: (run: AgentRunRecord) => void;
 }
 
 export class LlmJudgeChecker implements GoalChecker {
@@ -58,6 +64,8 @@ export class LlmJudgeChecker implements GoalChecker {
   private readonly maxFacts: number;
   private readonly cwd: string | undefined;
   private readonly resolveCwd: ((taskId: string) => string) | undefined;
+  private readonly repos: Repositories | undefined;
+  private readonly onAgentUpdate: ((run: AgentRunRecord) => void) | undefined;
 
   constructor(options: LlmJudgeOptions) {
     this.name = options.name;
@@ -70,6 +78,8 @@ export class LlmJudgeChecker implements GoalChecker {
     this.maxFacts = options.maxFacts ?? 60;
     this.cwd = options.cwd;
     this.resolveCwd = options.resolveCwd;
+    this.repos = options.repos;
+    this.onAgentUpdate = options.onAgentUpdate;
   }
 
   /** The working directory for a Task's judging session. */
@@ -94,18 +104,68 @@ export class LlmJudgeChecker implements GoalChecker {
     const thinkingLevel = this.thinkingLevel || this.resolveThinkingLevel?.();
     const modelRuntime = this.getModelRuntime ? await this.getModelRuntime() : undefined;
 
-    const handle = await createSubagentSession({
-      cwd: this.cwdFor(ctx.goal.taskId),
-      ...(model ? { model } : {}),
-      ...(modelRuntime ? { modelRuntime } : {}),
-      ...(thinkingLevel ? { thinkingLevel } : {}),
-      // The judge reads; it does not run commands.
-      tools: ["read"],
-    });
+    const repos = this.repos;
+    const agentId = newId("judge");
+    const shouldPersist = Boolean(repos?.tasks.get(ctx.goal.taskId));
+    const emitUpdate = (): void => {
+      if (!repos || !shouldPersist) return;
+      const latest = repos.agentRuns.get(agentId);
+      if (latest) this.onAgentUpdate?.(latest);
+    };
 
+    if (repos && shouldPersist) {
+      repos.agentRuns.create({
+        id: agentId,
+        taskId: ctx.goal.taskId,
+        kind: "judge",
+        parentAgentId: null,
+        possibilityId: null,
+        possibilityDescription: `Goal 判定: ${ctx.goal.description}`,
+        possibilityPath: null,
+        derivedFromCreator: null,
+        round: null,
+        model: model ?? null,
+        status: "running",
+        startedAt: now(),
+        finishedAt: null,
+        error: null,
+        factIds: [],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [ctx.goal.id],
+        messages: [],
+      });
+      emitUpdate();
+    }
+
+    let handle: Awaited<ReturnType<typeof createSubagentSession>> | undefined;
+    let untrack: (() => void) | undefined;
     try {
+      handle = await createSubagentSession({
+        cwd: this.cwdFor(ctx.goal.taskId),
+        ...(model ? { model } : {}),
+        ...(modelRuntime ? { modelRuntime } : {}),
+        ...(thinkingLevel ? { thinkingLevel } : {}),
+        // The judge reads; it does not run commands.
+        tools: ["read"],
+      });
+
+      if (repos && shouldPersist) {
+        untrack = trackSessionTranscript(handle, (messages) => {
+          repos.agentRuns.update(agentId, { messages });
+          emitUpdate();
+        });
+      }
+
       const text = await runPrompt(handle, prompt);
       const parsed = parseJudgeOutput(text);
+      if (repos && shouldPersist) {
+        repos.agentRuns.update(agentId, {
+          status: "completed",
+          finishedAt: now(),
+          messages: serializeAgentMessages(handle.session.messages),
+        });
+        emitUpdate();
+      }
       if (!parsed) {
         return {
           passed: false,
@@ -118,12 +178,22 @@ export class LlmJudgeChecker implements GoalChecker {
         ...(parsed.factContent ? { factContent: parsed.factContent } : {}),
       };
     } catch (error) {
+      if (repos && shouldPersist) {
+        repos.agentRuns.update(agentId, {
+          status: "failed",
+          finishedAt: now(),
+          error: error instanceof Error ? error.message : String(error),
+          ...(handle ? { messages: serializeAgentMessages(handle.session.messages) } : {}),
+        });
+        emitUpdate();
+      }
       return {
         passed: false,
         reason: `评判者执行失败: ${error instanceof Error ? error.message : String(error)}`,
       };
     } finally {
-      handle.dispose();
+      untrack?.();
+      handle?.dispose();
     }
   }
 }

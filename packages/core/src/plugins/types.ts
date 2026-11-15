@@ -103,6 +103,8 @@ export interface PlatformContainerPlugin extends InputPlugin, OutputPlugin {
   closeContainer?(externalId: string): Promise<{ closed: boolean }>;
   getHint?(externalId: string): Promise<string | null>;
   getChallengeStatus?(externalId: string): Promise<PlatformContainerStatus>;
+  /** Optional batch challenge status query to avoid N repeated remote list calls. */
+  listChallengeStatuses?(): Promise<PlatformContainerStatus[]>;
   asChecker(): GoalChecker;
 }
 

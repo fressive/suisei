@@ -8,6 +8,7 @@ import {
 } from "@suisei/core";
 import { loadConfig } from "./config.ts";
 import { createMentionsChecker } from "./checkers.ts";
+import { installCrashHandlers } from "./crash-handlers.ts";
 import { ctfPlatformProvider, registerCtfPlatform } from "./plugins/ctf-platform.ts";
 import { registerTsecBenchmark, tsecBenchmarkProvider } from "./plugins/tsec-benchmark.ts";
 
@@ -91,6 +92,7 @@ function usage(): void {
 
 async function main(): Promise<number> {
   const config = loadConfig();
+
   const app = new Suisei({
     databasePath: config.databasePath,
     dataRoot: config.dataRoot,
@@ -99,6 +101,20 @@ async function main(): Promise<number> {
     ...(config.judgeModel ? { judgeModel: config.judgeModel } : {}),
     ...(config.provider ? { provider: config.provider } : {}),
     ...(config.webRoot ? { webRoot: config.webRoot } : {}),
+  });
+
+  // Install the crash handlers before anything else can throw. A server that
+  // dies silently leaves no trace — the stack trace goes to the terminal's
+  // scrollback and is lost with the window.
+  installCrashHandlers({
+    dataRoot: config.dataRoot,
+    onExit: () => {
+      try {
+        app.db.close();
+      } catch {
+        // Closing a database that is already gone is not worth reporting.
+      }
+    },
   });
 
   // Register the built-in checkers, so a programmatic Goal works out of the

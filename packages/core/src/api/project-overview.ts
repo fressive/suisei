@@ -1,15 +1,28 @@
 import { ProgressLog } from "../agent/progress-log.ts";
+import { createEmptyTokenUsageSummary, mergeTokenUsageSummaries } from "../agent/usage.ts";
 import { GraphService } from "../graph/graph-service.ts";
 import { classifyRemoteTask } from "../orchestrator/scheduler.ts";
 import type { WorkspaceManager } from "../orchestrator/workspace.ts";
-import { markContainerAssetsStopped, recordContainerAddresses } from "../plugins/sync.ts";
+import {
+  isPlatformRunFinishedError,
+  markContainerAssetsStopped,
+  recordContainerAddresses,
+} from "../plugins/sync.ts";
 import type {
   PlatformContainerPlugin,
   PlatformContainerStatus,
   PlatformProvider,
 } from "../plugins/types.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
-import type { Asset, Project, QueueEntryStatus, Task, TaskRunInfo, TaskStatus } from "../types.ts";
+import type {
+  Asset,
+  Project,
+  QueueEntryStatus,
+  Task,
+  TaskRunInfo,
+  TaskStatus,
+  TokenUsageSummary,
+} from "../types.ts";
 
 export interface RuntimeLogEntry {
   id: string;
@@ -68,6 +81,7 @@ export interface ProjectTaskSummary {
   queuePosition: number | null;
   queueStatus: QueueEntryStatus | null;
   requiresRemote: boolean;
+  tokenUsage: TokenUsageSummary;
 }
 
 export type ProjectActivityKind = "fact" | "possibility" | "goal" | "ref" | "progress" | "log";
@@ -97,6 +111,7 @@ export interface ProjectOverviewStats {
     perTask: Record<string, number>;
     perProvider: Record<string, number>;
   };
+  tokenUsage: TokenUsageSummary;
 }
 
 export interface ProjectOverview {
@@ -105,6 +120,7 @@ export interface ProjectOverview {
   stats: ProjectOverviewStats;
   tasks: ProjectTaskSummary[];
   containers: ProjectContainerInfo[];
+  containerNotice?: string;
   recentActivity: ProjectActivityItem[];
   fetchedAt: string;
 }
@@ -240,6 +256,53 @@ function truncateText(value: string, max = 120): string {
   return normalized.length > max ? `${normalized.slice(0, max - 1)}…` : normalized;
 }
 
+function applyContainerStatusUpdate(
+  graph: GraphService,
+  repos: Repositories,
+  task: Task & { externalId: string },
+  known: string[],
+  status: PlatformContainerStatus,
+): ProjectContainerInfo {
+  if (status.containerStatus === "stopped") {
+    markContainerAssetsStopped(graph, task);
+  }
+  const addresses =
+    status.containerStatus === "stopped"
+      ? (status.addresses ?? [])
+      : status.addresses?.length
+        ? status.addresses
+        : known;
+  if (status.containerStatus === "available" && addresses.length > 0) {
+    recordContainerAddresses(graph, repos, task, addresses);
+  }
+  return {
+    taskId: task.id,
+    taskTitle: task.title,
+    externalId: task.externalId,
+    containerStatus: status.containerStatus ?? (addresses.length > 0 ? "available" : "unknown"),
+    addresses,
+    ...(status.flagCount !== undefined ? { flagCount: status.flagCount } : {}),
+    ...(status.correctFlagCount !== undefined ? { correctFlagCount: status.correctFlagCount } : {}),
+    ...(status.isCompleted !== undefined ? { isCompleted: status.isCompleted } : {}),
+  };
+}
+
+function fallbackContainerFromKnown(
+  task: Task & { externalId: string },
+  assets: Asset[],
+  known: string[],
+  errorMessage?: string,
+): ProjectContainerInfo {
+  return {
+    taskId: task.id,
+    taskTitle: task.title,
+    externalId: task.externalId,
+    containerStatus: known.length > 0 ? "available" : knownContainerStatus(assets, task.externalId),
+    addresses: known,
+    ...(errorMessage ? { error: errorMessage } : {}),
+  };
+}
+
 export async function buildProjectOverview(
   options: BuildProjectOverviewOptions,
 ): Promise<ProjectOverview> {
@@ -265,78 +328,100 @@ export async function buildProjectOverview(
   const activity: ProjectActivityItem[] = [];
   const taskById = new Map(tasks.map((task) => [task.id, task]));
 
-  // Query external container statuses concurrently with isolation & timeout so
-  // one unreachable challenge cannot stall the entire overview page.
+  // Query external container statuses cleanly: prefer single batch listing when available
+  // so multi-task projects do not issue N redundant requests, and reconcile stale
+  // local assets when the remote platform reports the benchmark run has already finished.
   const containerByTaskId = new Map<string, ProjectContainerInfo>();
+  let containerNotice: string | undefined;
   const containerTasks = tasks.filter(
     (task): task is Task & { externalId: string } =>
       Boolean(task.externalId) && Boolean(platformProvider?.supportsContainer),
   );
 
   if (containerTasks.length > 0) {
-    const queried = await mapWithConcurrency(containerTasks, 6, async (task) => {
-      const known = knownAddressesForExternalId(assets, task.externalId);
-      if (!includeContainers || !platformPlugin?.getChallengeStatus) {
-        return {
-          taskId: task.id,
-          taskTitle: task.title,
-          externalId: task.externalId,
-          containerStatus:
-            known.length > 0 ? "available" : knownContainerStatus(assets, task.externalId),
-          addresses: known,
-        } satisfies ProjectContainerInfo;
+    if (
+      !includeContainers ||
+      (!platformPlugin?.listChallengeStatuses && !platformPlugin?.getChallengeStatus)
+    ) {
+      for (const task of containerTasks) {
+        const known = knownAddressesForExternalId(assets, task.externalId);
+        containerByTaskId.set(task.id, fallbackContainerFromKnown(task, assets, known));
       }
-
+    } else if (platformPlugin.listChallengeStatuses) {
       try {
-        const status: PlatformContainerStatus = await withTimeout(
-          platformPlugin.getChallengeStatus(task.externalId),
-          5000,
-        );
-        if (status.containerStatus === "stopped") {
-          markContainerAssetsStopped(graph, task);
+        const allStatuses = await withTimeout(platformPlugin.listChallengeStatuses(), 5000);
+        const byExternalId = new Map(allStatuses.map((s) => [s.externalId, s]));
+        for (const task of containerTasks) {
+          const known = knownAddressesForExternalId(assets, task.externalId);
+          const status = byExternalId.get(task.externalId);
+          containerByTaskId.set(
+            task.id,
+            status
+              ? applyContainerStatusUpdate(graph, repos, task, known, status)
+              : fallbackContainerFromKnown(task, assets, known),
+          );
         }
-        const addresses =
-          status.containerStatus === "stopped"
-            ? (status.addresses ?? [])
-            : status.addresses?.length
-              ? status.addresses
-              : known;
-        if (status.containerStatus === "available" && addresses.length > 0) {
-          recordContainerAddresses(graph, repos, task, addresses);
-        }
-        return {
-          taskId: task.id,
-          taskTitle: task.title,
-          externalId: task.externalId,
-          containerStatus:
-            status.containerStatus ?? (addresses.length > 0 ? "available" : "unknown"),
-          addresses,
-          ...(status.flagCount !== undefined ? { flagCount: status.flagCount } : {}),
-          ...(status.correctFlagCount !== undefined
-            ? { correctFlagCount: status.correctFlagCount }
-            : {}),
-          ...(status.isCompleted !== undefined ? { isCompleted: status.isCompleted } : {}),
-        } satisfies ProjectContainerInfo;
       } catch (error) {
-        return {
-          taskId: task.id,
-          taskTitle: task.title,
-          externalId: task.externalId,
-          containerStatus: known.length > 0 ? "available" : "unknown",
-          addresses: known,
-          error: error instanceof Error ? error.message : String(error),
-        } satisfies ProjectContainerInfo;
+        const message = error instanceof Error ? error.message : String(error);
+        const runFinished = isPlatformRunFinishedError(error);
+        containerNotice = runFinished
+          ? `平台运行任务已结束，远端容器已回收（${message}）`
+          : `容器状态查询失败: ${message}`;
+        for (const task of containerTasks) {
+          if (runFinished) {
+            markContainerAssetsStopped(graph, task);
+            containerByTaskId.set(task.id, {
+              taskId: task.id,
+              taskTitle: task.title,
+              externalId: task.externalId,
+              containerStatus: "stopped",
+              addresses: [],
+            });
+          } else {
+            const known = knownAddressesForExternalId(assets, task.externalId);
+            containerByTaskId.set(
+              task.id,
+              fallbackContainerFromKnown(task, assets, known, message),
+            );
+          }
+        }
       }
-    });
+    } else {
+      const queried = await mapWithConcurrency(containerTasks, 6, async (task) => {
+        const known = knownAddressesForExternalId(assets, task.externalId);
+        try {
+          const status: PlatformContainerStatus = await withTimeout(
+            platformPlugin.getChallengeStatus!(task.externalId),
+            5000,
+          );
+          return applyContainerStatusUpdate(graph, repos, task, known, status);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (isPlatformRunFinishedError(error)) {
+            markContainerAssetsStopped(graph, task);
+            containerNotice = `平台运行任务已结束，远端容器已回收（${message}）`;
+            return {
+              taskId: task.id,
+              taskTitle: task.title,
+              externalId: task.externalId,
+              containerStatus: "stopped",
+              addresses: [],
+            } satisfies ProjectContainerInfo;
+          }
+          return fallbackContainerFromKnown(task, assets, known, message);
+        }
+      });
 
-    for (const info of queried) {
-      containerByTaskId.set(info.taskId, info);
+      for (const info of queried) {
+        containerByTaskId.set(info.taskId, info);
+      }
     }
   }
 
   const latestAssets = graph.listAssets(project.id);
   const queueEntries = repos.schedulerQueue.listByProject(project.id);
   const queueByTaskId = new Map(queueEntries.map((entry) => [entry.taskId, entry]));
+  const tokenUsageByTask = repos.agentRuns.summarizeTokenUsageByProject(project.id);
   const providerLookup =
     options.getPlatformProvider ?? (() => options.platformProvider ?? undefined);
 
@@ -465,6 +550,7 @@ export async function buildProjectOverview(
       queuePosition: queueEntry ? queueEntry.position : null,
       queueStatus: queueEntry ? queueEntry.status : null,
       requiresRemote,
+      tokenUsage: tokenUsageByTask.get(task.id) ?? createEmptyTokenUsageSummary(),
     };
   });
 
@@ -533,9 +619,11 @@ export async function buildProjectOverview(
       aliveAssets: latestAssets.filter((asset) => asset.state === "alive").length,
       activeContainers: containers.filter((item) => item.containerStatus === "available").length,
       concurrency: options.concurrency ?? { global: 0, perTask: {}, perProvider: {} },
+      tokenUsage: mergeTokenUsageSummaries(taskSummaries.map((item) => item.tokenUsage)),
     },
     tasks: taskSummaries,
     containers,
+    ...(containerNotice ? { containerNotice } : {}),
     recentActivity: activity.slice(0, 60),
     fetchedAt: nowIso,
   };

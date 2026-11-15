@@ -112,11 +112,36 @@ export interface AgentTranscriptMessage {
   usage?: {
     input: number;
     output: number;
+    cacheRead?: number;
+    cacheWrite?: number;
     reasoning?: number;
     totalTokens: number;
     cost?: number;
   };
   blocks: AgentMessageBlock[];
+}
+
+export interface TokenUsageCounters {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  cached: number;
+  reasoning: number;
+  totalTokens: number;
+  cost: number;
+  calls: number;
+}
+
+export interface ModelTokenUsage extends TokenUsageCounters {
+  model: string;
+  provider?: string;
+  modelId?: string;
+}
+
+export interface TokenUsageSummary {
+  total: TokenUsageCounters;
+  byModel: ModelTokenUsage[];
 }
 
 export interface AgentRunSummary {
@@ -141,6 +166,7 @@ export interface AgentRunSummary {
   thinkingCount: number;
   toolCallCount: number;
   totalTokens: number;
+  tokenUsage?: TokenUsageSummary;
   durationMs: number | null;
 }
 
@@ -243,6 +269,7 @@ export interface ProjectTaskSummary {
   queuePosition?: number | null;
   queueStatus?: QueueEntryStatus | null;
   requiresRemote?: boolean;
+  tokenUsage?: TokenUsageSummary;
 }
 
 export type ProjectActivityKind = "fact" | "possibility" | "goal" | "ref" | "progress" | "log";
@@ -272,6 +299,7 @@ export interface ProjectOverviewStats {
     perTask: Record<string, number>;
     perProvider: Record<string, number>;
   };
+  tokenUsage?: TokenUsageSummary;
 }
 
 export interface ProjectOverview {
@@ -280,6 +308,7 @@ export interface ProjectOverview {
   stats: ProjectOverviewStats;
   tasks: ProjectTaskSummary[];
   containers: ProjectContainerInfo[];
+  containerNotice?: string;
   recentActivity: ProjectActivityItem[];
   fetchedAt: string;
 }
@@ -420,6 +449,7 @@ export interface TaskPlatformStatus {
   flagCount?: number;
   correctFlagCount?: number;
   isCompleted?: boolean;
+  note?: string;
 }
 
 export interface PlatformSyncResult {
@@ -522,6 +552,8 @@ export interface ModelTestResult {
   usage?: {
     input: number;
     output: number;
+    cacheRead?: number;
+    cacheWrite?: number;
     totalTokens: number;
   };
   error?: string;
@@ -712,8 +744,35 @@ export const api = {
       assets: Asset[];
       running?: boolean;
       runInfo?: TaskRunInfo | null;
+      tokenUsage?: TokenUsageSummary;
       platform?: TaskPlatformInfo | null;
     }>(`/api/tasks/${taskId}`),
+
+  projectTokens: (projectId: string) =>
+    request<{
+      projectId: string;
+      tokenUsage: TokenUsageSummary;
+      tasks: Array<{
+        taskId: string;
+        taskTitle: string;
+        status: TaskStatus;
+        tokenUsage: TokenUsageSummary;
+      }>;
+    }>(`/api/projects/${projectId}/tokens`),
+
+  taskTokens: (taskId: string) =>
+    request<{
+      taskId: string;
+      tokenUsage: TokenUsageSummary;
+      agents: Array<{
+        agentId: string;
+        kind: AgentKind;
+        model: string | null;
+        status: AgentRunStatus;
+        round: number | null;
+        tokenUsage: TokenUsageSummary;
+      }>;
+    }>(`/api/tasks/${taskId}/tokens`),
 
   taskPlatformStatus: (taskId: string) =>
     request<TaskPlatformStatus>(`/api/tasks/${taskId}/platform/status`),
@@ -726,6 +785,7 @@ export const api = {
       containerStatus: string;
       assetsAdded?: number;
       factsAdded?: number;
+      note?: string;
     }>(`/api/tasks/${taskId}/platform/container`, {
       method: "POST",
       body: JSON.stringify({ action }),
@@ -852,7 +912,9 @@ export const api = {
     request<{ content: string; entries?: ProgressEntrySummary[] }>(`/api/tasks/${taskId}/progress`),
 
   taskAgents: (taskId: string) =>
-    request<{ agents: AgentRunSummary[] }>(`/api/tasks/${taskId}/agents`),
+    request<{ agents: AgentRunSummary[]; tokenUsage?: TokenUsageSummary }>(
+      `/api/tasks/${taskId}/agents`,
+    ),
 
   taskAgent: (taskId: string, agentId: string) =>
     request<AgentRunDetail>(`/api/tasks/${taskId}/agents/${encodeURIComponent(agentId)}`),

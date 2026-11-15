@@ -54,12 +54,30 @@ Web 前端在 <http://127.0.0.1:4317>。
 
 - [`docs/intent.md`](docs/intent.md) —— 设计意图
 - [`docs/spec.md`](docs/spec.md) —— 实现规格
+- [`docs/deployment.md`](docs/deployment.md) —— **部署**（systemd / Docker / CTF 托管环境）
 - [`docs/skills/suisei-platform-plugin/`](docs/skills/suisei-platform-plugin/) ——
   **写平台插件的手册**（平台连接、任务拉取、资产发现、结果提交、checker 实现、平台测试），
   附带可复制的插件与测试模板
 
 这些是给人读的。运行时的 agent 看不到它们 —— 所有 agent 都跑在各自的 Task
 workspace（`<data_root>/tasks/<id>/workspace`，在仓库之外），仓库的文件对它们不存在。
+
+### 部署速览
+
+```bash
+pnpm install --frozen-lockfile
+pnpm -C packages/web build
+
+export SUISEI_HOME=/var/lib/suisei
+export OPENAI_API_KEY=sk-...
+node packages/cli/src/bin.ts serve      # API + Web 同一进程
+```
+
+核心依赖就一个 Node 进程 + 一个 SQLite 文件，没有常驻中间件。
+
+> ⚠️ **API 没有鉴权**（spec §9 的明确非目标）。默认绑 `127.0.0.1` 是唯一防线，
+> 不要直接暴露到公网 —— 反代加 basic auth，且 SSE 需要 `proxy_buffering off`。
+> 详见 [`docs/deployment.md`](docs/deployment.md) §5。
 
 ## 架构
 

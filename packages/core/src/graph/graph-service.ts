@@ -1,5 +1,6 @@
 import type { Repositories } from "../repositories/interfaces.ts";
 import { computeFactId, newId, now } from "../ids.ts";
+import { isReservedFactPath, type FactDeduplicator } from "./fact-dedup.ts";
 import {
   RESERVED_PATHS,
   validationPath,
@@ -40,6 +41,8 @@ import {
 export class GraphService {
   private readonly repos: Repositories;
   private readonly listeners = new Set<(event: GraphEventLike) => void>();
+  private factDeduplicator?: FactDeduplicator;
+  private readonly factWriteLocks = new Map<string, Promise<unknown>>();
 
   /**
    * Next Fact insertion sequence. Seeded from the database so that a
@@ -47,11 +50,23 @@ export class GraphService {
    */
   private seqCounter = 0;
 
-  constructor(repos: Repositories, emit?: (event: GraphEventLike) => void) {
+  constructor(
+    repos: Repositories,
+    emit?: (event: GraphEventLike) => void,
+    options?: { factDeduplicator?: FactDeduplicator },
+  ) {
     this.repos = repos;
     if (emit) this.listeners.add(emit);
+    if (options?.factDeduplicator) {
+      this.factDeduplicator = options.factDeduplicator;
+    }
     const existing = this.repos.facts.listAllSeq();
     this.seqCounter = existing.length > 0 ? Math.max(...existing) : 0;
+  }
+
+  /** Configure or replace the optional semantic Fact deduplicator at runtime. */
+  setFactDeduplicator(deduplicator?: FactDeduplicator): void {
+    this.factDeduplicator = deduplicator;
   }
 
   /** Advance `seqCounter` so subsequent writes stay strictly ordered after external imports. */
@@ -532,21 +547,77 @@ export class GraphService {
   }): Fact | undefined {
     const content = input.content.trim();
     if (!content) throw new Error("fact content must not be empty");
-    const fact: Fact = {
-      id: computeFactId(input.taskId, content),
-      taskId: input.taskId,
-      content,
-      path: input.path,
-      assetId: input.assetId ?? null,
-      origin: input.origin ?? "agent",
-      discoveredBy: input.discoveredBy ?? null,
-      createdAt: input.createdAt ?? now(),
-      seq: this.nextSeq(),
-    };
-    const inserted = this.repos.facts.insert(fact);
-    if (!inserted) return undefined;
-    this.emit?.({ type: "fact_added", fact });
-    return fact;
+    return this.insertFactRecord(input, content);
+  }
+
+  /**
+   * Append a Fact with optional LLM semantic deduplication for non-reserved paths,
+   * serialized per `taskId` so concurrent Subagents cannot race past each other.
+   */
+  async addFactDetailedAsync(input: {
+    taskId: string;
+    content: string;
+    path: string;
+    assetId?: string | null;
+    origin?: Fact["origin"];
+    discoveredBy?: string | null;
+    createdAt?: string;
+  }): Promise<{ fact?: Fact; duplicateOf?: Fact; created: boolean }> {
+    const content = input.content.trim();
+    if (!content) throw new Error("fact content must not be empty");
+
+    return this.withTaskFactLock(input.taskId, async () => {
+      const exactId = computeFactId(input.taskId, content);
+      const exactExisting = this.repos.facts.get(exactId);
+      if (exactExisting) {
+        return { fact: exactExisting, duplicateOf: exactExisting, created: false };
+      }
+
+      const origin = input.origin ?? "agent";
+      if (this.factDeduplicator && !isReservedFactPath(input.path, origin)) {
+        const candidates = this.repos.facts
+          .listByTask(input.taskId)
+          .filter((item) => !isReservedFactPath(item.path, item.origin));
+        if (candidates.length > 0) {
+          const decision = await this.factDeduplicator({
+            taskId: input.taskId,
+            content,
+            path: input.path,
+            assetId: input.assetId ?? null,
+            origin,
+            existingFacts: candidates,
+          });
+          if (decision?.duplicateOfFactId) {
+            const matched = candidates.find((item) => item.id === decision.duplicateOfFactId);
+            if (matched) {
+              return { fact: matched, duplicateOf: matched, created: false };
+            }
+          }
+        }
+      }
+
+      const inserted = this.insertFactRecord(input, content);
+      if (inserted) {
+        return { fact: inserted, created: true };
+      }
+      const fallback = this.repos.facts.get(exactId);
+      return fallback
+        ? { fact: fallback, duplicateOf: fallback, created: false }
+        : { created: false };
+    });
+  }
+
+  async addFactAsync(input: {
+    taskId: string;
+    content: string;
+    path: string;
+    assetId?: string | null;
+    origin?: Fact["origin"];
+    discoveredBy?: string | null;
+    createdAt?: string;
+  }): Promise<Fact | undefined> {
+    const outcome = await this.addFactDetailedAsync(input);
+    return outcome.created ? outcome.fact : undefined;
   }
 
   /**
@@ -571,7 +642,85 @@ export class GraphService {
     if (!fact || fact.path.startsWith("__")) {
       return fact;
     }
+    this.anchorFactRecord(fact, input);
+    return fact;
+  }
 
+  async addAnchoredFactDetailedAsync(input: {
+    taskId: string;
+    content: string;
+    path: string;
+    assetId?: string | null;
+    origin?: Fact["origin"];
+    discoveredBy?: string | null;
+    createdAt?: string;
+    from?: string[];
+    edgeDescription?: string;
+    edgeCreator?: string;
+    edgePath?: string;
+  }): Promise<{ fact?: Fact; duplicateOf?: Fact; created: boolean }> {
+    const outcome = await this.addFactDetailedAsync(input);
+    if (outcome.created && outcome.fact && !outcome.fact.path.startsWith("__")) {
+      this.anchorFactRecord(outcome.fact, input);
+    }
+    return outcome;
+  }
+
+  async addAnchoredFactAsync(input: {
+    taskId: string;
+    content: string;
+    path: string;
+    assetId?: string | null;
+    origin?: Fact["origin"];
+    discoveredBy?: string | null;
+    createdAt?: string;
+    from?: string[];
+    edgeDescription?: string;
+    edgeCreator?: string;
+    edgePath?: string;
+  }): Promise<Fact | undefined> {
+    const outcome = await this.addAnchoredFactDetailedAsync(input);
+    return outcome.created ? outcome.fact : undefined;
+  }
+
+  private insertFactRecord(
+    input: {
+      taskId: string;
+      path: string;
+      assetId?: string | null;
+      origin?: Fact["origin"];
+      discoveredBy?: string | null;
+      createdAt?: string;
+    },
+    content: string,
+  ): Fact | undefined {
+    const fact: Fact = {
+      id: computeFactId(input.taskId, content),
+      taskId: input.taskId,
+      content,
+      path: input.path,
+      assetId: input.assetId ?? null,
+      origin: input.origin ?? "agent",
+      discoveredBy: input.discoveredBy ?? null,
+      createdAt: input.createdAt ?? now(),
+      seq: this.nextSeq(),
+    };
+    const inserted = this.repos.facts.insert(fact);
+    if (!inserted) return undefined;
+    this.emit?.({ type: "fact_added", fact });
+    return fact;
+  }
+
+  private anchorFactRecord(
+    fact: Fact,
+    input: {
+      taskId: string;
+      from?: string[];
+      edgeDescription?: string;
+      edgeCreator?: string;
+      edgePath?: string;
+    },
+  ): void {
     let sources: string[] = [];
     if (input.from && input.from.length > 0) {
       sources = Array.from(new Set(this.resolveFactIds(input.taskId, input.from))).filter(
@@ -602,8 +751,19 @@ export class GraphService {
       });
       this.concludePossibility({ possibilityId: edge.id, factId: fact.id });
     }
+  }
 
-    return fact;
+  private async withTaskFactLock<T>(taskId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.factWriteLocks.get(taskId) ?? Promise.resolve();
+    const current = previous.catch(() => undefined).then(fn);
+    this.factWriteLocks.set(taskId, current);
+    try {
+      return await current;
+    } finally {
+      if (this.factWriteLocks.get(taskId) === current) {
+        this.factWriteLocks.delete(taskId);
+      }
+    }
   }
 
   /**

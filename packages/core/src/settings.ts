@@ -27,6 +27,7 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   maxRounds: 10,
   maxDispatchPerRound: 3,
   autoScheduleEnabled: true,
+  factDedupEnabled: true,
   schedulePolicy: "fifo",
   platformMaxContainers: 5,
   maxConcurrentTasks: 4,
@@ -141,6 +142,7 @@ export function loadRuntimeSettings(
       stored[keyFor("autoScheduleEnabled")],
       base.autoScheduleEnabled,
     ),
+    factDedupEnabled: readBoolean(stored[keyFor("factDedupEnabled")], base.factDedupEnabled),
     schedulePolicy,
     platformMaxContainers: readPositiveInt(
       stored[keyFor("platformMaxContainers")],
@@ -229,13 +231,20 @@ export function saveRuntimeSettings(
     writes.push([keyFor("thinkingLevel"), patch.thinkingLevel]);
   }
 
-  if (patch.autoScheduleEnabled !== undefined) {
-    if (typeof patch.autoScheduleEnabled !== "boolean") {
-      throw new Error("autoScheduleEnabled must be a boolean");
+  const checkBoolean = (
+    field: "autoScheduleEnabled" | "factDedupEnabled",
+    value: unknown,
+  ): void => {
+    if (value === undefined) return;
+    if (typeof value !== "boolean") {
+      throw new Error(`${field} must be a boolean`);
     }
-    candidate.autoScheduleEnabled = patch.autoScheduleEnabled;
-    writes.push([keyFor("autoScheduleEnabled"), String(patch.autoScheduleEnabled)]);
-  }
+    candidate[field] = value;
+    writes.push([keyFor(field), String(value)]);
+  };
+
+  checkBoolean("autoScheduleEnabled", patch.autoScheduleEnabled);
+  checkBoolean("factDedupEnabled", patch.factDedupEnabled);
 
   if (patch.schedulePolicy !== undefined) {
     if (

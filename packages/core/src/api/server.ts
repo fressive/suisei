@@ -1028,7 +1028,7 @@ export class ApiServer {
       try {
         const hint = await plugin.getHint(task.externalId);
         if (hint) {
-          this.options.graph.addAnchoredFact({
+          await this.options.graph.addAnchoredFactAsync({
             taskId: task.id,
             content: `平台提示 (${task.externalId}): ${hint}`,
             path: `recon/${task.externalId}`,
@@ -1311,7 +1311,7 @@ export class ApiServer {
     // Graph / Facts / Possibilities / Trace
     // -----------------------------------------------------------------------
 
-    this.route("POST", "/api/tasks/:tid/facts", (ctx) => {
+    this.route("POST", "/api/tasks/:tid/facts", async (ctx) => {
       const taskId = ctx.params["tid"] as string;
       const task = this.options.graph.getTask(taskId);
       if (!task) throw new HttpError(404, "task not found");
@@ -1340,9 +1340,9 @@ export class ApiServer {
         }
       }
 
-      let fact;
+      let outcome;
       try {
-        fact = this.options.graph.addAnchoredFact({
+        outcome = await this.options.graph.addAnchoredFactDetailedAsync({
           taskId,
           content,
           path,
@@ -1356,8 +1356,11 @@ export class ApiServer {
       } catch (error) {
         throw new HttpError(400, error instanceof Error ? error.message : String(error));
       }
-      if (fact) return fact;
-      const existing = this.options.graph.listFacts(taskId).find((f) => f.content === content);
+      if (outcome.created && outcome.fact) return outcome.fact;
+      const existing =
+        outcome.duplicateOf ??
+        outcome.fact ??
+        this.options.graph.listFacts(taskId).find((f) => f.content === content);
       return existing ?? { ok: true };
     });
 

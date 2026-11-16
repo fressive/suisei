@@ -15,6 +15,16 @@ export { SCHEMA_VERSION } from "./db/schema.ts";
 
 export { GraphService } from "./graph/graph-service.ts";
 export type { GraphEventLike } from "./graph/graph-service.ts";
+export {
+  buildFactDedupPrompt,
+  createLlmFactDeduplicator,
+  isReservedFactPath,
+  parseFactDedupResponse,
+  type FactDedupCandidate,
+  type FactDedupDecision,
+  type FactDeduplicator,
+  type LlmFactDeduplicatorOptions,
+} from "./graph/fact-dedup.ts";
 
 export { createSqliteRepositories } from "./repositories/sqlite/index.ts";
 export { summarizeAgentRun } from "./repositories/sqlite/mappers.ts";

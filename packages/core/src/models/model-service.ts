@@ -280,10 +280,8 @@ function pickMinimalReasoningLevel(model: PiModel): PiReasoningLevel | undefined
   return "low";
 }
 
-function formatTestReply(
-  content: ReadonlyArray<{ type: string; text?: string; thinking?: string }>,
-): string {
-  const text = content
+function extractTextContent(content: ReadonlyArray<{ type: string; text?: string }>): string {
+  return content
     .filter(
       (part): part is { type: "text"; text: string } =>
         part.type === "text" && typeof part.text === "string",
@@ -291,6 +289,12 @@ function formatTestReply(
     .map((part) => part.text)
     .join("")
     .trim();
+}
+
+function formatTestReply(
+  content: ReadonlyArray<{ type: string; text?: string; thinking?: string }>,
+): string {
+  const text = extractTextContent(content);
   if (text) return text;
   const thinking = content
     .filter(
@@ -765,6 +769,124 @@ export class ModelService {
     };
   }
 
+  private async completeWithAdaptiveThinking(
+    runtime: ModelRuntime,
+    model: PiModel,
+    prompt: string,
+    options: { maxTokens?: number; reasoningMaxTokens?: number; timeoutMs: number },
+  ) {
+    const runAttempt = async (targetModel: PiModel, reasoning: PiReasoningLevel | undefined) => {
+      const maxTokens = reasoning
+        ? Math.min(options.reasoningMaxTokens ?? 1024, targetModel.maxTokens || 1024)
+        : (options.maxTokens ?? 256);
+      return runtime.completeSimple(
+        targetModel,
+        {
+          messages: [
+            {
+              role: "user",
+              content: prompt,
+              timestamp: Date.now(),
+            },
+          ],
+        },
+        {
+          maxTokens,
+          ...(reasoning ? { reasoning } : {}),
+          signal: AbortSignal.timeout(options.timeoutMs),
+        },
+      );
+    };
+
+    const initialReasoning = pickMinimalReasoningLevel(model);
+    const response = await runAttempt(model, initialReasoning);
+
+    // Some endpoints (e.g. MiniMax-M3.1-Flash or misconfigured custom models)
+    // reject thinking.type="disabled" unless adaptive thinking is explicitly sent.
+    if (
+      (response.stopReason === "error" || response.stopReason === "aborted") &&
+      response.errorMessage &&
+      ADAPTIVE_THINKING_REQUIRED_RE.test(response.errorMessage) &&
+      (!initialReasoning ||
+        (model.api === "anthropic-messages" &&
+          (model.compat as { forceAdaptiveThinking?: boolean } | undefined)
+            ?.forceAdaptiveThinking !== true))
+    ) {
+      const adaptiveModel =
+        model.api === "anthropic-messages"
+          ? ({
+              ...model,
+              reasoning: true,
+              compat: {
+                ...model.compat,
+                forceAdaptiveThinking: true,
+              },
+            } as PiModel)
+          : ({ ...model, reasoning: true } as PiModel);
+      return runAttempt(adaptiveModel, initialReasoning ?? "low");
+    }
+    return response;
+  }
+
+  /**
+   * Run a lightweight single-turn text prompt using an authenticated model
+   * (no tool-calling agent session overhead).
+   */
+  async completePromptText(input: {
+    model?: string;
+    prompt: string;
+    maxTokens?: number;
+    timeoutMs?: number;
+  }): Promise<{ text: string; modelRef: string }> {
+    const runtime = await this.getRuntime();
+    let targetModel: PiModel | undefined;
+    const requested = input.model?.trim();
+    if (requested) {
+      const resolved = resolveCliModel({ cliModel: requested, modelRuntime: runtime });
+      if (resolved.error || !resolved.model) {
+        throw new Error(resolved.error ?? `无法解析模型 "${requested}"`);
+      }
+      targetModel = resolved.model;
+    } else {
+      for (const candidate of runtime.getModels()) {
+        const status = runtime.getProviderAuthStatus(candidate.provider);
+        if (runtime.hasConfiguredAuth(candidate.provider) || status.configured) {
+          targetModel = candidate;
+          break;
+        }
+      }
+      if (!targetModel) {
+        throw new Error("未配置可用的已鉴权模型");
+      }
+    }
+
+    const authStatus = runtime.getProviderAuthStatus(targetModel.provider);
+    if (!runtime.hasConfiguredAuth(targetModel.provider) && !authStatus.configured) {
+      throw new Error(`Provider "${targetModel.provider}" 尚未配置凭据`);
+    }
+
+    const timeoutMs =
+      typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs)
+        ? Math.max(1000, Math.min(120_000, input.timeoutMs))
+        : 15_000;
+
+    const response = await this.completeWithAdaptiveThinking(runtime, targetModel, input.prompt, {
+      ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+      reasoningMaxTokens: Math.max(input.maxTokens ?? 1024, 1536),
+      timeoutMs,
+    });
+    if (response.stopReason === "error" || response.stopReason === "aborted") {
+      throw new Error(response.errorMessage || `模型返回状态: ${response.stopReason}`);
+    }
+    const text = extractTextContent(
+      response.content as ReadonlyArray<{ type: string; text?: string }>,
+    );
+    return {
+      text,
+      modelRef: `${targetModel.provider}/${targetModel.id}`,
+    };
+  }
+
   async testModel(input: {
     model: string;
     prompt?: string;
@@ -811,55 +933,12 @@ export class ModelService {
         : 20_000;
 
     const testPrompt = input.prompt?.trim() || "Reply with OK only.";
-    const runAttempt = async (targetModel: PiModel, reasoning: PiReasoningLevel | undefined) => {
-      const maxTokens = reasoning ? Math.min(1024, targetModel.maxTokens || 1024) : 64;
-      return runtime.completeSimple(
-        targetModel,
-        {
-          messages: [
-            {
-              role: "user",
-              content: testPrompt,
-              timestamp: Date.now(),
-            },
-          ],
-        },
-        {
-          maxTokens,
-          ...(reasoning ? { reasoning } : {}),
-          signal: AbortSignal.timeout(timeoutMs),
-        },
-      );
-    };
-
     try {
-      const initialReasoning = pickMinimalReasoningLevel(model);
-      let response = await runAttempt(model, initialReasoning);
-
-      // Some endpoints (e.g. MiniMax-M3.1-Flash or misconfigured custom models)
-      // reject thinking.type="disabled" unless adaptive thinking is explicitly sent.
-      if (
-        (response.stopReason === "error" || response.stopReason === "aborted") &&
-        response.errorMessage &&
-        ADAPTIVE_THINKING_REQUIRED_RE.test(response.errorMessage) &&
-        (!initialReasoning ||
-          (model.api === "anthropic-messages" &&
-            (model.compat as { forceAdaptiveThinking?: boolean } | undefined)
-              ?.forceAdaptiveThinking !== true))
-      ) {
-        const adaptiveModel =
-          model.api === "anthropic-messages"
-            ? ({
-                ...model,
-                reasoning: true,
-                compat: {
-                  ...model.compat,
-                  forceAdaptiveThinking: true,
-                },
-              } as PiModel)
-            : ({ ...model, reasoning: true } as PiModel);
-        response = await runAttempt(adaptiveModel, initialReasoning ?? "low");
-      }
+      const response = await this.completeWithAdaptiveThinking(runtime, model, testPrompt, {
+        maxTokens: 64,
+        reasoningMaxTokens: 1024,
+        timeoutMs,
+      });
 
       const latencyMs = Date.now() - started;
       if (response.stopReason === "error" || response.stopReason === "aborted") {

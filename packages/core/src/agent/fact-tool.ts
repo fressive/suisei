@@ -70,7 +70,7 @@ export type RecordFactOutcome =
  * Shared by both the live `record_fact` Subagent tool and the end-of-turn
  * `commitCandidates` fallback so validation and dedup behave identically.
  */
-export function recordAgentFact(input: RecordFactInput): RecordFactOutcome {
+export async function recordAgentFact(input: RecordFactInput): Promise<RecordFactOutcome> {
   const content = input.content.trim();
   if (!content) {
     return { ok: false, reason: "内容为空" };
@@ -97,7 +97,7 @@ export function recordAgentFact(input: RecordFactInput): RecordFactOutcome {
     assetId = input.resolveAsset(assetRef, details).id;
   }
 
-  const createdFact = input.graph.addFact({
+  const outcome = await input.graph.addFactDetailedAsync({
     taskId: input.taskId,
     content,
     path,
@@ -105,12 +105,14 @@ export function recordAgentFact(input: RecordFactInput): RecordFactOutcome {
     origin: "agent",
     discoveredBy: input.agentKey,
   });
-  if (createdFact) {
-    return { ok: true, fact: createdFact, created: true };
+  if (outcome.created && outcome.fact) {
+    return { ok: true, fact: outcome.fact, created: true };
   }
 
-  // `undefined` from `addFact` means an identical Fact already exists in this Task.
-  const existing = input.graph.getFact(input.graph.factId(input.taskId, content));
+  const existing =
+    outcome.duplicateOf ??
+    outcome.fact ??
+    input.graph.getFact(input.graph.factId(input.taskId, content));
   if (existing) {
     return { ok: true, fact: existing, created: false };
   }
@@ -156,7 +158,7 @@ export function createFactTool(options: FactToolOptions): ToolDefinition<typeof 
         };
       }
 
-      const outcome = recordAgentFact({
+      const outcome = await recordAgentFact({
         graph: options.graph,
         taskId: options.taskId,
         agentKey: options.agentKey,

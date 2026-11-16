@@ -3,6 +3,7 @@ import { acquireRuntimeLock, type RuntimeLockHandle } from "./db/runtime-lock.ts
 import { createSqliteRepositories } from "./repositories/sqlite/index.ts";
 import { summarizeAgentRun } from "./repositories/sqlite/mappers.ts";
 import type { Repositories } from "./repositories/interfaces.ts";
+import { createLlmFactDeduplicator } from "./graph/fact-dedup.ts";
 import { GraphService } from "./graph/graph-service.ts";
 import { CheckerService } from "./checker/checker-service.ts";
 import { CheckerRegistry } from "./checker/types.ts";
@@ -144,6 +145,34 @@ export class Suisei {
     // The API server subscribes to the graph's events itself, so the SSE
     // stream works no matter how the GraphService was constructed.
     this.graph = new GraphService(this.repos);
+    this.graph.setFactDeduplicator(
+      createLlmFactDeduplicator({
+        isEnabled: () => this.runtimeSettings.factDedupEnabled,
+        resolveModel: (taskId) => {
+          const task = this.graph.getTask(taskId);
+          const project = task ? this.graph.getProject(task.projectId) : undefined;
+          return (
+            project?.settings.supervisorModel ||
+            this.runtimeSettings.supervisorModel ||
+            project?.settings.plannerModel ||
+            this.runtimeSettings.plannerModel ||
+            project?.settings.agentModel ||
+            this.runtimeSettings.agentModel ||
+            undefined
+          );
+        },
+        runPrompt: async ({ model, prompt }) => {
+          const res = await this.models.completePromptText({
+            ...(model ? { model } : {}),
+            prompt,
+            maxTokens: 256,
+            timeoutMs: 15_000,
+          });
+          return res.text;
+        },
+        log: emitLog,
+      }),
+    );
     const emitAgentUpdate = (run: AgentRunRecord): void => {
       this.api?.emit({ type: "agent_updated", agent: summarizeAgentRun(run) });
     };

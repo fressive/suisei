@@ -54,7 +54,7 @@ export async function commitCandidates(options: CommitOptions): Promise<CommitRe
 
   // --- Validate & write the facts ------------------------------------------
   for (const candidate of submission.facts) {
-    const outcome = recordAgentFact({
+    const outcome = await recordAgentFact({
       graph,
       taskId,
       agentKey,

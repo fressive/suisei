@@ -125,7 +125,7 @@ export async function syncPlatformTasks(
 
     for (const factSpec of discovered.facts) {
       const linkedAssetId = factSpec.asset ? (assetIdByName.get(factSpec.asset) ?? null) : null;
-      const added = graph.addAnchoredFact({
+      const added = await graph.addAnchoredFactAsync({
         taskId: task.id,
         content: factSpec.content,
         path: factSpec.path,

@@ -450,6 +450,7 @@ export interface RuntimeSettings {
   maxRounds: number;
   maxDispatchPerRound: number;
   autoScheduleEnabled: boolean;
+  factDedupEnabled: boolean;
   schedulePolicy: SchedulePolicy;
   platformMaxContainers: number;
   maxConcurrentTasks: number;

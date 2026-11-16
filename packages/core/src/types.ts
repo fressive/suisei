@@ -267,6 +267,8 @@ export interface RuntimeSettings {
   maxDispatchPerRound: number;
   /** Automatically dispatch queued Tasks within concurrency limits. */
   autoScheduleEnabled: boolean;
+  /** Enable pure-LLM semantic deduplication for non-reserved Facts. */
+  factDedupEnabled: boolean;
   /** Task selection policy for queued Tasks ("fifo" initially; extensible for solves/difficulty). */
   schedulePolicy: SchedulePolicy;
   /** Maximum simultaneous containers permitted by the platform environment. */

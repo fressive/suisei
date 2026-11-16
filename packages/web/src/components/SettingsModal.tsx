@@ -408,13 +408,21 @@ export function SettingsModal({
                 任务队列自动调度与并发约束
               </div>
 
-              <div className="mb-3 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)]/40 px-2.5 py-1.5">
+              <div className="mb-3 space-y-2 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)]/40 px-2.5 py-1.5">
                 <ToggleRow
                   label="启用队列自动调度 (TaskScheduler)"
                   description="开启后，有空余槽位时自动按队列顺序启动 pending / active 任务并托管远程容器启停"
                   checked={form.autoScheduleEnabled}
                   onChange={(checked) => setForm({ ...form, autoScheduleEnabled: checked })}
                 />
+                <div className="border-t border-[var(--color-border)]/50 pt-1.5">
+                  <ToggleRow
+                    label="启用 Fact 内容 LLM 语义去重"
+                    description="开启后，写入非保留路径 Fact 时由 LLM 判断是否与同任务已有事实等价（重复则复用既有 Fact ID）；关闭后仅保留精确文本去重"
+                    checked={form.factDedupEnabled}
+                    onChange={(checked) => setForm({ ...form, factDedupEnabled: checked })}
+                  />
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">

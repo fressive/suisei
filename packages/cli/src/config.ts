@@ -31,6 +31,14 @@ export interface Config {
   port: number;
   /** API host. */
   host: string;
+  /**
+   * Seal off hints for the whole process.
+   *
+   * Set by `--no-hints` or `BENCH_NO_HINTS=1`. A hint costs points, so a run
+   * whose point is to measure the agent unaided must not have the gate open on
+   * its behalf. See `plugins/hint-policy.ts`.
+   */
+  hintsDisabled: boolean;
 }
 
 export const DEFAULT_CONFIG: Config = {
@@ -38,6 +46,7 @@ export const DEFAULT_CONFIG: Config = {
   dataRoot: join(homedir(), ".suisei"),
   port: 4317,
   host: "127.0.0.1",
+  hintsDisabled: false,
 };
 
 /**
@@ -61,6 +70,10 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     provider: process.env["SUISEI_PROVIDER"],
     port: Number(process.env["SUISEI_PORT"] ?? DEFAULT_CONFIG.port),
     host: process.env["SUISEI_HOST"] ?? DEFAULT_CONFIG.host,
+    hintsDisabled:
+      process.env["BENCH_NO_HINTS"] === "1" ||
+      process.env["BENCH_NO_HINTS"]?.toLowerCase() === "true" ||
+      process.argv.includes("--no-hints"),
   };
 
   // A built web app in the workspace is served automatically. The CLI lives

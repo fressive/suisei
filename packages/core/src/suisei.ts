@@ -76,6 +76,13 @@ export interface SuiseiOptions {
    * `serve` sets `false` so recovery only runs after binding its HTTP port.
    */
   recoverStale?: boolean;
+  /**
+   * Seal off hints for every Task in this process.
+   *
+   * Used when the point of the run is to measure what the agent can do
+   * unaided. See `OrchestratorOptions.hintsDisabled`.
+   */
+  hintsDisabled?: boolean;
   log?: (level: "info" | "warn" | "error", message: string) => void;
 }
 
@@ -209,6 +216,7 @@ export class Suisei {
         ? { thinkingLevel: this.runtimeSettings.thinkingLevel }
         : {}),
       ...(this.runtimeSettings.provider ? { provider: this.runtimeSettings.provider } : {}),
+      ...(this.options.hintsDisabled ? { hintsDisabled: true } : {}),
       getModelRuntime: () => this.models.getRuntime(),
       onAgentUpdate: emitAgentUpdate,
       onAllGoalsPassed: (taskId) => {

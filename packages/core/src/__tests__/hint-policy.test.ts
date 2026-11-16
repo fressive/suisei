@@ -78,4 +78,44 @@ describe("hint gate", () => {
     });
     expect(decision.allowed).toBe(true);
   });
+
+  it("refuses every hint when the operator has sealed the gate shut", () => {
+    // A no-hint measurement run must not have the effort/score gate open on
+    // its behalf: the run exists precisely to see what the agent does alone.
+    const decision = decideHint({
+      factCount: 50,
+      attempts: 20,
+      score: 1800,
+      alreadyFetched: false,
+      policy: { disabled: true },
+    });
+    expect(decision.allowed).toBe(false);
+    expect(decision.reason).toContain("无提示");
+  });
+
+  it("lets the shutoff outrank a forced hint", () => {
+    // A shutoff a stray `force` can bypass is not a shutoff.
+    const decision = decideHint({
+      factCount: 1,
+      attempts: 0,
+      score: 1800,
+      alreadyFetched: false,
+      policy: { disabled: true, force: true },
+    });
+    expect(decision.allowed).toBe(false);
+  });
+
+  it("reports the shutoff, not re-fetch, when both would deny", () => {
+    // Otherwise the agent reads "已经取过" on a task with no hint and goes
+    // hunting for one that does not exist.
+    const decision = decideHint({
+      factCount: 5,
+      attempts: 9,
+      score: 1800,
+      alreadyFetched: true,
+      policy: { disabled: true },
+    });
+    expect(decision.allowed).toBe(false);
+    expect(decision.reason).toContain("无提示");
+  });
 });

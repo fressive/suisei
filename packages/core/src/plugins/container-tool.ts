@@ -198,6 +198,22 @@ export function createContainerTool(
         if (!plugin.getHint) {
           return fail(`平台 "${provider.label}" 不提供提示。`, "hints unsupported");
         }
+        // The operator's "no assistance" switch short-circuits before the
+        // effort/score gate, so no platform call can happen either way.
+        if (options.hintPolicy?.disabled) {
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text:
+                  "提示暂不可取：本次运行不取提示，这是一次无提示的能力测量，请完全依靠自己的侦察与推理推进。\n\n" +
+                  "取提示会按比例扣分且不可撤销，所以它被设计成最后手段。",
+              },
+            ],
+            details: { ok: false, reason: "hint gate closed", gate: "disabled" },
+            isError: true,
+          };
+        }
         if (options.repos) {
           const gate = evaluateHintGate({
             graph: options.graph,

@@ -45,6 +45,19 @@ export interface HintPolicy {
    * and decided the hint is worth it. Nothing in the agent loop sets this.
    */
   force?: boolean;
+  /**
+   * When true, no hint may be spent at all, under any circumstance.
+   *
+   * This is the operator's "measure the agent, do not assist it" switch: a
+   * run whose whole point is to find out what the agent can do unaided must
+   * not have the effort/score gate silently open halfway through and spend
+   * points on its behalf. It outranks `force` — a hard shutoff that a stray
+   * `force` could bypass would not be a shutoff.
+   *
+   * The CLI's `tsec hint --yes` does not go through this gate, so an operator
+   * can still buy a hint by hand while the agent loop is sealed off.
+   */
+  disabled?: boolean;
 }
 
 export const DEFAULT_HINT_POLICY: HintPolicy = {
@@ -78,6 +91,17 @@ export interface HintGateInput {
  */
 export function decideHint(input: HintGateInput): HintDecision {
   const policy: HintPolicy = { ...DEFAULT_HINT_POLICY, ...(input.policy ?? {}) };
+
+  // The hard shutoff is checked first, before `alreadyFetched`, so its reason
+  // is the one the agent sees. An agent told "已经取过" on a task that has no
+  // hint would go looking for a hint that does not exist.
+  if (policy.disabled) {
+    return {
+      allowed: false,
+      reason:
+        "本次运行不取提示：这是一次无提示的能力测量，请完全依靠自己的侦察与推理推进。",
+    };
+  }
 
   if (input.alreadyFetched) {
     return {

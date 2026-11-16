@@ -314,6 +314,52 @@ describe("container tool", () => {
       expect(result.isError).toBeFalsy();
       expect((result.content[0] as { text: string }).text).toContain("单引号");
     });
+
+    it("refuses even an otherwise-eligible hint when the operator sealed the gate", async () => {
+      const { project, task } = setup();
+      seedScore(task.id, 1800);
+      for (let i = 0; i < 5; i++) {
+        repos.agentRuns.create({
+          id: `run_${i}`,
+          taskId: task.id,
+          kind: "planner",
+          parentAgentId: null,
+          possibilityId: null,
+          round: i,
+          model: null,
+          status: "completed",
+          startedAt: "2026-01-01T00:00:00.000Z",
+          finishedAt: "2026-01-01T00:00:01.000Z",
+          error: null,
+          factIds: [],
+          spawnedPossibilityIds: [],
+          claimedGoalIds: [],
+          messages: [],
+        });
+      }
+      const sealed = createContainerTool({
+        graph,
+        repos,
+        providers: registry.providers,
+        taskId: task.id,
+        resolveConfig: () => ({
+          kind: "tsec-benchmark",
+          config: { baseUrl: "https://x", token: "t" },
+        }),
+        resolveExternalId: () => graph.getTask(task.id)?.externalId ?? undefined,
+        recordAddresses: () => {},
+        hintPolicy: { disabled: true },
+      });
+      const result = await sealed.execute(
+        "c1",
+        { action: "hint" },
+        undefined,
+        undefined,
+        undefined as never,
+      );
+      expect(result.isError).toBe(true);
+      expect((result.content[0] as { text: string }).text).toContain("无提示");
+    });
   });
 });
 

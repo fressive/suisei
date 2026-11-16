@@ -104,7 +104,8 @@ function usage(): void {
   SUISEI_AGENT_MODEL / SUISEI_PLANNER_MODEL / SUISEI_SUPERVISOR_MODEL / SUISEI_JUDGE_MODEL
   SUISEI_PORT / SUISEI_HOST
   CTF_API_URL / CTF_API_TOKEN / CTF_TEAM_ID   平台插件
-  BENCHMARK_BASE_URL / BENCHMARK_TOKEN           TSec Benchmark 插件`);
+  BENCHMARK_BASE_URL / BENCHMARK_TOKEN           TSec Benchmark 插件
+  BENCH_NO_HINTS=1                              全程封禁取提示（无提示能力测量用）`);
 }
 
 async function main(): Promise<number> {
@@ -120,6 +121,11 @@ async function main(): Promise<number> {
     ...(config.judgeModel ? { judgeModel: config.judgeModel } : {}),
     ...(config.provider ? { provider: config.provider } : {}),
     ...(config.webRoot ? { webRoot: config.webRoot } : {}),
+    // Hints cost points, so a run meant to measure the agent unaided must not
+    // have the effort/score gate open on its behalf. `--no-hints` (or
+    // BENCH_NO_HINTS=1) seals the `container` tool's hint action for the whole
+    // process; the operator can still buy a hint by hand with `tsec hint --yes`.
+    ...(config.hintsDisabled ? { hintsDisabled: true } : {}),
   });
 
   // Provider API keys now live in a `0600` credential file instead of the
@@ -411,6 +417,12 @@ async function main(): Promise<number> {
           // Pick the platform. Each one registers its own checker, because
           // the submit API is the checker (spec §7.3).
           let plugin: InputPlugin & OutputPlugin;
+          // Captured so the Project's platform binding can be persisted after
+          // a successful sync — see the comment below.
+          let platformKind: string | undefined;
+          let baseUrlUsed: string | undefined;
+          let tokenUsed: string | undefined;
+          let teamIdUsed: string | undefined;
           if (which === "tsec") {
             const baseUrl = flag("url") ?? process.env["BENCHMARK_BASE_URL"];
             const token = flag("token") ?? process.env["BENCHMARK_TOKEN"];
@@ -427,6 +439,9 @@ async function main(): Promise<number> {
             });
             app.checkerRegistry.register(tsec.asChecker());
             plugin = tsec;
+            platformKind = tsecBenchmarkProvider.kind;
+            baseUrlUsed = baseUrl;
+            tokenUsed = token;
           } else {
             const baseUrl = flag("url") ?? process.env["CTF_API_URL"];
             const token = flag("token") ?? process.env["CTF_API_TOKEN"];
@@ -441,9 +456,35 @@ async function main(): Promise<number> {
             });
             app.checkerRegistry.register(ctf.asChecker());
             plugin = ctf;
+            platformKind = ctfPlatformProvider.kind;
+            baseUrlUsed = baseUrl;
+            tokenUsed = token;
+            teamIdUsed = process.env["CTF_TEAM_ID"];
           }
 
           const summary = await syncPlatformTasks(app.graph, app.repos, project.id, plugin);
+
+          // Persist the platform binding on the Project.
+          //
+          // This is what makes the platform capabilities reach the agent at
+          // all: `orchestrator.platformTools()` returns an empty list unless
+          // `project.settings.platform` is set, so without this the agent has
+          // no `container` tool (it cannot obtain the target address) and no
+          // `submit_flag` tool. The API's `/sync` route has always saved this;
+          // the CLI path silently did not, which is why a CLI-driven run had
+          // nothing but `bash` against a target it was never given.
+          if (platformKind && baseUrlUsed && tokenUsed) {
+            app.graph.updateProject(project.id, {
+              settings: {
+                platform: {
+                  kind: platformKind,
+                  baseUrl: baseUrlUsed,
+                  token: tokenUsed,
+                  ...(teamIdUsed ? { teamId: teamIdUsed } : {}),
+                },
+              },
+            });
+          }
           const filterNote =
             which === "tsec" && (only.length > 0 || skipCompleted || includeHints)
               ? `　[过滤器: ${only.length > 0 ? `only=${only.join(",")}` : "全部"}` +
@@ -555,7 +596,14 @@ async function main(): Promise<number> {
           const rounds = Number(flag("rounds") ?? "5");
           app.recoverStaleState();
           console.log(`开始运行任务 ${taskId} (最多 ${rounds} 轮)`);
-          const summary = await app.taskRunner.run(taskId);
+          // `--rounds` used to be parsed and then dropped on the floor: the
+          // banner promised a budget the runner never received, so a run
+          // could not be shortened for a quick probe or lengthened for a
+          // hard target.
+          const summary = await app.taskRunner.run(
+            taskId,
+            Number.isFinite(rounds) && rounds >= 1 ? { maxRounds: rounds } : undefined,
+          );
           console.log(
             `\n完成: ${summary.rounds} 轮, 新增 ${summary.factsAdded} 条事实, ` +
               `${summary.possibilitiesDeclared} 条新方向, ` +

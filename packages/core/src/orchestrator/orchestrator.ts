@@ -20,6 +20,7 @@ import { createProgressTool } from "../agent/progress-tool.ts";
 import { createSubmitResultTool } from "../checker/submit-result-tool.ts";
 import { createContainerTool, createSubmitFlagTool } from "../plugins/container-tool.ts";
 import { recordContainerAddresses } from "../plugins/sync.ts";
+import type { HintPolicy } from "../plugins/hint-policy.ts";
 import { createNucleiTool } from "../plugins/nuclei-tool.ts";
 import { commitCandidates } from "./commit-candidates.ts";
 import { applyChainRules } from "./chain-rules.ts";
@@ -129,6 +130,16 @@ export interface OrchestratorOptions {
   nucleiBinPath?: string;
   /** Explicit nuclei template repository root; otherwise auto-detected. */
   nucleiTemplateDir?: string;
+  /**
+   * Seal off hints for every Task in this process.
+   *
+   * Set when the point of the run is to measure what the agent can do
+   * unaided: the effort/score gate would otherwise open mid-run and spend
+   * points on the agent's behalf. See `hint-policy.ts`.
+   */
+  hintsDisabled?: boolean;
+  /** Explicit hint policy, overriding `hintsDisabled` where both are set. */
+  hintPolicy?: Partial<HintPolicy>;
   /** Called for logging. */
   log?: (level: "info" | "warn" | "error", message: string) => void;
 }
@@ -473,6 +484,16 @@ export class Orchestrator {
         // "stuck". Without it the gate fails closed — safe, but it would
         // never open.
         repos: this.options.repos,
+        // `hintsDisabled` is the operator's "measure the agent unaided"
+        // switch; a `hintPolicy` override takes precedence when both are set.
+        ...(this.options.hintPolicy ?? this.options.hintsDisabled
+          ? {
+              hintPolicy: {
+                ...(this.options.hintsDisabled ? { disabled: true } : {}),
+                ...(this.options.hintPolicy ?? {}),
+              },
+            }
+          : {}),
       }),
       createSubmitFlagTool({
         graph: this.options.graph,

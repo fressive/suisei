@@ -659,6 +659,16 @@ export class ApiServer {
         token?: string;
         teamId?: string;
         saveConfig?: boolean;
+        /** Restrict the sync to matching challenge codes (substring match). */
+        only?: string[];
+        /** Skip challenges the platform already reports as fully solved. */
+        skipCompleted?: boolean;
+        /**
+         * Fetch each challenge's hint during sync and record it as a Fact.
+         * Hints cost points, so this is opt-in. `true` = all challenges;
+         * a string array restricts the spend to matching codes.
+         */
+        includeHints?: boolean | string[];
       };
       const saved = project.settings.platform;
       const kind = (body.kind ?? saved?.kind ?? "").trim();
@@ -685,10 +695,31 @@ export class ApiServer {
         throw new HttpError(400, "同步平台题目需要填写平台 API 地址 (URL) 和访问 Token");
       }
 
+      const only = Array.isArray(body.only)
+        ? body.only.map((item) => String(item).trim()).filter((item) => item.length > 0)
+        : [];
+
+      const includeHints: boolean | string[] | undefined = (() => {
+        if (body.includeHints === undefined) return undefined;
+        if (body.includeHints === true || body.includeHints === false) {
+          return body.includeHints ? true : undefined;
+        }
+        if (Array.isArray(body.includeHints)) {
+          const list = body.includeHints
+            .map((item) => String(item).trim())
+            .filter((item) => item.length > 0);
+          return list.length > 0 ? list : undefined;
+        }
+        return undefined;
+      })();
+
       const plugin = provider.createPlugin({
         baseUrl,
         token,
         ...(teamId ? { teamId } : {}),
+        ...(only.length > 0 ? { only } : {}),
+        ...(body.skipCompleted !== undefined ? { skipCompleted: Boolean(body.skipCompleted) } : {}),
+        ...(includeHints ? { includeHints } : {}),
       });
 
       const summary = await syncPlatformTasks(

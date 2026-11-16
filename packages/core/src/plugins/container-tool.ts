@@ -2,6 +2,8 @@ import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { GraphService } from "../graph/graph-service.ts";
 import { markContainerAssetsStopped } from "./sync.ts";
+import type { Repositories } from "../repositories/interfaces.ts";
+import { evaluateHintGate, type HintPolicy } from "./hint-policy.ts";
 import type {
   PlatformConfigInput,
   PlatformContainerPlugin,
@@ -62,6 +64,21 @@ export interface ContainerToolOptions {
   recordAddresses?: (taskId: string, addresses: string[]) => void;
   /** Optional hook invoked after a container closes cleanly. */
   onClosed?: (taskId: string) => void;
+  /**
+   * Repositories, so the hint gate can count the Task's spent effort.
+   *
+   * Without this the gate cannot tell "barely started" from "stuck", and the
+   * only safe default is to deny — which is the correct failure direction
+   * when points are at stake.
+   */
+  repos?: Repositories;
+  /**
+   * Policy for spending a hint.
+   *
+   * Hints cost points, so the tool refuses one until the Task has spent real
+   * effort on a challenge worth the discount. See `hint-policy.ts`.
+   */
+  hintPolicy?: Partial<HintPolicy>;
 }
 
 /**
@@ -110,8 +127,10 @@ export function createContainerTool(
     name: "container",
     label: "Container",
     description:
-      "操作靶场容器：start 启动并返回入口地址，close 关闭释放资源，hint 获取提示（扣分）。" +
+      "操作靶场容器：start 启动并返回入口地址，close 关闭释放资源，" +
+      "hint 获取提示（**会按比例扣分，是最后手段**）。" +
       "入口地址只有容器启动后才有 —— 拿到地址才能攻击目标。" +
+      "hint 只应在自己多轮推进仍无突破、且题目分值较高时才用；工具会在时机不合适时拒绝并说明原因。" +
       "不要用 shell 去跑平台 CLI，直接用这个工具。",
     promptSnippet: "container(action, detail?)",
     parameters: containerSchema,
@@ -170,9 +189,36 @@ export function createContainerTool(
           };
         }
 
-        // hint
+        // hint — gated.
+        //
+        // A hint costs points against the challenge's whole score, with no
+        // refund and no un-fetch. Spending it on a challenge the agent is
+        // about to solve anyway is a pure loss, so the tool refuses until
+        // real effort has been spent on a challenge worth the discount.
         if (!plugin.getHint) {
           return fail(`平台 "${provider.label}" 不提供提示。`, "hints unsupported");
+        }
+        if (options.repos) {
+          const gate = evaluateHintGate({
+            graph: options.graph,
+            repos: options.repos,
+            taskId,
+            ...(options.hintPolicy ? { policy: options.hintPolicy } : {}),
+          });
+          if (!gate.allowed) {
+            return {
+              content: [
+                {
+                  type: "text" as const,
+                  text:
+                    `提示暂不可取：${gate.reason}\n\n` +
+                    "取提示会按比例扣分且不可撤销，所以它被设计成最后手段。",
+                },
+              ],
+              details: { ok: false, reason: "hint gate closed", gate: gate.reason },
+              isError: true,
+            };
+          }
         }
         const result = await plugin.getHint(externalId);
         return {

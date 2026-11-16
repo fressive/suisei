@@ -1,0 +1,197 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { Database } from "../db/database.ts";
+import { createSqliteRepositories } from "../repositories/sqlite/index.ts";
+import { GraphService } from "../graph/graph-service.ts";
+import {
+  applyChainRules,
+  classifyFact,
+  openDirectionsByKind,
+  pathToKind,
+} from "../orchestrator/chain-rules.ts";
+import type { Fact } from "../types.ts";
+
+/**
+ * Chain rules.
+ *
+ * The property that matters: a Fact whose shape licenses a next step causes
+ * that step to be declared, once, with the Fact as its source. The live
+ * failure this exists for is a turn that discovered credentials and then
+ * stopped — the graph knew a password existed and nothing ever proposed using
+ * it.
+ */
+
+describe("chain rule classification", () => {
+  const fact = (content: string, path = "recon/host-a"): Fact => ({
+    id: `f_${content.length}_${path}`,
+    taskId: "t",
+    content,
+    path,
+    assetId: null,
+    origin: "agent",
+    discoveredBy: null,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    seq: 1,
+  });
+
+  it("reads a discovered credential as a credential", () => {
+    expect(classifyFact(fact("在 /login 爆破得到弱口令 admin:ofbiz"))).toBe("credential");
+  });
+
+  it("reads an authenticated session as a session", () => {
+    expect(classifyFact(fact("用 admin:ofbiz 登录后台成功，拿到 session cookie"))).toBe("session");
+  });
+
+  it("does not mistake sighting a login page for holding a session", () => {
+    // "8080 返回后台登录页" reports that a login form exists. Deriving
+    // "enumerate behind the authenticated identity" from it invents a line
+    // that cannot be worked — and it did exactly that during development.
+    expect(classifyFact(fact("8080 返回后台登录页"))).toBeNull();
+    expect(classifyFact(fact("发现 /admin/login.php 登录表单"))).toBeNull();
+    expect(classifyFact(fact("尝试登录失败，账号被锁定"))).toBeNull();
+  });
+
+  it("does not read a description of the login flow as an accomplished login", () => {
+    expect(classifyFact(fact("登录成功后跳转到 /dashboard"))).toBeNull();
+  });
+
+  it("prefers the session reading when a fact is both", () => {
+    // A session is the further-along state; the more specific rule wins.
+    expect(classifyFact(fact("登录成功，已获得认证会话"))).toBe("session");
+  });
+
+  it("reads code execution as execution", () => {
+    expect(classifyFact(fact("通过 groovyProgram 实现 RCE，命令回显 uid=0(root)"))).toBe("execution");
+  });
+
+  it("reads arbitrary file read as read", () => {
+    expect(classifyFact(fact("利用路径穿越实现任意文件读取，读到 /etc/passwd 内容为 ..."))).toBe("read");
+  });
+
+  it("reads a new reachable host as host", () => {
+    expect(classifyFact(fact("内网扫描发现新主机 10.0.0.15 开放 22 端口"))).toBe("host");
+  });
+
+  it("returns null for a Fact that licenses nothing", () => {
+    expect(classifyFact(fact("首页标题是 Welcome"))).toBeNull();
+  });
+
+  it("maps paths back onto rule families", () => {
+    expect(pathToKind("cred/use")).toBe("credential");
+    expect(pathToKind("enum/recon-host-a")).toBe("session");
+    expect(pathToKind("harvest/exec")).toBe("execution");
+    expect(pathToKind("unknown/x")).toBeNull();
+  });
+});
+
+describe("chain rule application", () => {
+  let db: Database;
+  let repos: ReturnType<typeof createSqliteRepositories>;
+  let graph: GraphService;
+  let taskId: string;
+
+  beforeEach(() => {
+    db = new Database(":memory:");
+    repos = createSqliteRepositories(db);
+    graph = new GraphService(repos);
+    const project = graph.createProject("P");
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "b-01",
+      origin: "o",
+      goals: [{ description: "取得 flag", checkerKind: "manual" }],
+    });
+    taskId = task.id;
+  });
+
+  const addFact = (content: string, path: string): Fact => {
+    const fact = graph.addFact({ taskId, content, path, origin: "agent" });
+    if (!fact) throw new Error("fact did not land");
+    return fact;
+  };
+
+  it("declares the next direction licensed by a credential Fact", () => {
+    const fact = addFact("爆破得到弱口令 admin:ofbiz", "recon/host-a");
+    const derived = applyChainRules({ graph, repos, taskId, facts: [fact] });
+
+    expect(derived).toHaveLength(1);
+    expect(derived[0]?.kind).toBe("credential");
+    expect(derived[0]?.fromFactId).toBe(fact.id);
+
+    const declared = graph.getPossibility(derived[0]!.possibilityId);
+    expect(declared?.creator).toBe("chain-rules");
+    expect(repos.possibilities.listSources(declared!.id)).toEqual([fact.id]);
+  });
+
+  it("is idempotent — a cited Fact is never declared twice", () => {
+    const fact = addFact("爆破得到弱口令 admin:ofbiz", "recon/host-a");
+    applyChainRules({ graph, repos, taskId, facts: [fact] });
+    const second = applyChainRules({ graph, repos, taskId, facts: [fact] });
+    expect(second).toHaveLength(0);
+  });
+
+  it("does not fight an agent that already declared the same step", () => {
+    const fact = addFact("爆破得到弱口令 admin:ofbiz", "recon/host-a");
+    // The agent drew the implication itself, citing the same Fact.
+    graph.declarePossibility({
+      taskId,
+      description: "用 admin:ofbiz 登录后台",
+      from: [fact.id],
+      path: "cred/use",
+      creator: "agent_x",
+    });
+    expect(applyChainRules({ graph, repos, taskId, facts: [fact] })).toHaveLength(0);
+  });
+
+  it("caps the batch so a chatty turn cannot flood the graph", () => {
+    // Four facts, four different families — each licenses its own direction.
+    const facts = [
+      addFact("爆破得到弱口令 admin:pw1", "recon/a"),
+      addFact("通过 groovyProgram 实现 RCE，回显 uid=0(root)", "recon/b"),
+      addFact("利用路径穿越任意文件读取，读到 /etc/hosts", "recon/c"),
+      addFact("内网扫描发现新主机 10.0.0.15 开放 22 端口", "recon/d"),
+    ];
+    const derived = applyChainRules({ graph, repos, taskId, facts, maxPerBatch: 2 });
+    expect(derived).toHaveLength(2);
+  });
+
+  it("collapses several credentials into one direction", () => {
+    // Two credential Facts license the same next step: "try the credentials".
+    // Declaring that line twice would just be noise in the planner's view.
+    const facts = [
+      addFact("凭据 A: admin:pw1", "recon/a"),
+      addFact("凭据 B: root:toor", "recon/b"),
+    ];
+    expect(applyChainRules({ graph, repos, taskId, facts })).toHaveLength(1);
+  });
+
+  it("declares nothing once every Goal is satisfied", () => {
+    const goal = repos.goals.listByTask(taskId)[0]!;
+    // Seal it through a real edge so the graph sees it as satisfied.
+    const seed = addFact("已取得 flag{test}", "validation/b-01");
+    const edge = graph.declarePossibility({
+      taskId,
+      description: "封口目标",
+      from: [seed.id],
+      path: "harvest/exec",
+    });
+    graph.sealGoal({ goalId: goal.id, factId: seed.id, possibilityId: edge.id });
+    expect(repos.goals.get(goal.id)?.satisfied).toBe(true);
+
+    const credFact = addFact("爆破得到弱口令 admin:ofbiz", "recon/host-a");
+    expect(applyChainRules({ graph, repos, taskId, facts: [credFact] })).toHaveLength(0);
+  });
+
+  it("returns nothing for an empty batch", () => {
+    expect(applyChainRules({ graph, repos, taskId, facts: [] })).toEqual([]);
+  });
+
+  it("groups open directions by family", () => {
+    const credFact = addFact("凭据 admin:pw", "recon/a");
+    const execFact = addFact("命令执行 RCE 回显 uid=0", "recon/b");
+    applyChainRules({ graph, repos, taskId, facts: [credFact, execFact] });
+
+    const groups = openDirectionsByKind(graph.listPossibilities(taskId));
+    expect(groups.credential.length).toBeGreaterThanOrEqual(1);
+    expect(groups.execution.length).toBeGreaterThanOrEqual(1);
+  });
+});

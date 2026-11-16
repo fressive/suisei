@@ -162,21 +162,58 @@ export async function runAbortablePrompt(
   }
 }
 
-function findLastAssistantOutcome(
-  messages: AgentSession["messages"],
-): { stopReason?: string; errorMessage?: string } | undefined {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const msg = messages[i] as
-      | { role?: unknown; stopReason?: unknown; errorMessage?: unknown }
-      | undefined;
-    if (msg?.role === "assistant") {
+export interface SessionFailure {
+  failed: boolean;
+  stopReason?: string;
+  errorMessage?: string;
+}
+
+/**
+ * Inspect the session's message log for a terminal model error.
+ *
+ * Only the *last* assistant message counts: an earlier turn may have errored
+ * and been retried successfully by Pi, in which case the run is fine.
+ * `stopReason === "aborted"` is deliberately not a failure — an operator
+ * stop is a deliberate interruption, and the orchestrator has a dedicated
+ * path for it.
+ *
+ * Some providers report the failure only through `errorMessage` without
+ * setting `stopReason`, so a non-empty error message on the final assistant
+ * message is also a failure.
+ */
+export function describeSessionFailure(session: {
+  messages: readonly unknown[];
+}): SessionFailure {
+  const messages = session.messages ?? [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const raw = messages[i];
+    if (!raw || typeof raw !== "object") continue;
+    const msg = raw as Record<string, unknown>;
+    if (msg["role"] !== "assistant") continue;
+
+    const stopReason = typeof msg["stopReason"] === "string" ? msg["stopReason"] : undefined;
+    const errorMessage =
+      typeof msg["errorMessage"] === "string" && msg["errorMessage"].trim().length > 0
+        ? msg["errorMessage"]
+        : undefined;
+
+    if (stopReason === "error") {
       return {
-        ...(typeof msg.stopReason === "string" ? { stopReason: msg.stopReason } : {}),
-        ...(typeof msg.errorMessage === "string" ? { errorMessage: msg.errorMessage } : {}),
+        failed: true,
+        stopReason,
+        ...(errorMessage ? { errorMessage } : {}),
       };
     }
+    if (errorMessage) {
+      return {
+        failed: true,
+        ...(stopReason ? { stopReason } : {}),
+        errorMessage,
+      };
+    }
+    return { failed: false, ...(stopReason ? { stopReason } : {}) };
   }
-  return undefined;
+  return { failed: false };
 }
 
 /**
@@ -239,9 +276,9 @@ export async function runPrompt(
     unsubscribe();
   }
 
-  const lastAssistant = findLastAssistantOutcome(handle.session.messages);
-  if (lastAssistant?.stopReason === "error") {
-    const detail = lastAssistant.errorMessage?.trim() || "LLM API 调用失败";
+  const failure = describeSessionFailure(handle.session);
+  if (failure.failed) {
+    const detail = failure.errorMessage?.trim() || "LLM API 调用失败";
     throw new LlmApiError(detail, {
       retryExhausted: autoRetryFailed,
       retryAttempts,

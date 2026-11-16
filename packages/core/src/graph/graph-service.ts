@@ -332,6 +332,79 @@ export class GraphService {
   }
 
   /**
+   * Reconcile a Task's Goals against what the platform now says they are.
+   *
+   * A re-sync must be able to correct a Task whose Goals were described
+   * wrongly the first time. The concrete case: a multi-flag challenge used
+   * to get a single `全部 N 个 flag` Goal, which the per-submission checker
+   * can never seal. Re-syncing has to replace it with one Goal per flag, or
+   * the Task stays open forever.
+   *
+   * The rules keep this safe to call on every sync:
+   *
+   *  - A **satisfied** Goal is never touched. Sealing is terminal, and the
+   *    judgment Fact behind it is history (spec §3.3).
+   *  - Only **unsatisfied** Goals are removed, and only when their
+   *    description is not among the desired ones.
+   *  - A desired Goal whose description already exists (satisfied or not) is
+   *    left alone, so re-syncing an unchanged challenge is a no-op.
+   *  - An unsatisfied Goal carrying a Possibility edge is kept: something is
+   *    mid-flight on it, and deleting it would orphan that line.
+   *
+   * Returns the number of Goals added and removed.
+   */
+  reconcileTaskGoals(
+    taskId: string,
+    desired: Array<{
+      description: string;
+      checkerKind: CheckerKind;
+      checkerName?: string | null;
+      criteria?: string;
+    }>,
+  ): { added: number; removed: number } {
+    const task = this.repos.tasks.get(taskId);
+    if (!task) throw new Error(`task ${taskId} does not exist`);
+
+    const existing = this.repos.goals.listByTask(taskId);
+    const desiredByDescription = new Map(
+      desired.map((goal) => [goal.description.trim(), goal] as const),
+    );
+    // A Goal an in-flight Possibility is aiming at must survive: deleting it
+    // would leave that line pointing at nothing.
+    const claimedGoalIds = new Set(
+      this.repos.possibilities
+        .listByTask(taskId)
+        .map((possibility) => possibility.toGoalId)
+        .filter((goalId): goalId is string => Boolean(goalId)),
+    );
+    let added = 0;
+    let removed = 0;
+
+    for (const goal of existing) {
+      if (goal.satisfied) continue;
+      if (desiredByDescription.has(goal.description.trim())) continue;
+      if (claimedGoalIds.has(goal.id)) continue;
+      if (this.repos.goals.delete(goal.id)) removed += 1;
+    }
+
+    const remaining = new Set(
+      this.repos.goals.listByTask(taskId).map((goal) => goal.description.trim()),
+    );
+    for (const goal of desired) {
+      const description = goal.description.trim();
+      if (remaining.has(description)) continue;
+      const created = this.createGoalRecord(taskId, { ...goal, description });
+      this.emit?.({ type: "goal_added", goal: created });
+      added += 1;
+    }
+
+    if (added > 0 || removed > 0) {
+      this.syncTaskCompletion(taskId);
+    }
+    return { added, removed };
+  }
+
+  /**
    * Seal a Goal.
    *
    * Order matters (spec §6.5): the sealing Fact must exist before the

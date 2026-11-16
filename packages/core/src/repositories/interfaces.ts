@@ -67,6 +67,15 @@ export interface GoalRepository {
   ): void;
   /** Mark a Goal satisfied. Does not write the sealing Fact — see GraphService. */
   markSatisfied(id: string, factId: string, at: string): void;
+  /**
+   * Remove an unsatisfied Goal.
+   *
+   * Only for correcting a Goal that was described wrongly on an earlier sync
+   * (see `GraphService.reconcileTaskGoals`). A satisfied Goal must never be
+   * deleted — sealing is terminal and the judgment Fact behind it is history.
+   * Returns false when the id does not exist.
+   */
+  delete(id: string): boolean;
 }
 
 // ---------------------------------------------------------------------------

@@ -14,6 +14,8 @@ export interface PlatformSyncSummary {
   existing: number;
   assetsAdded: number;
   factsAdded: number;
+  /** Existing Tasks whose Goal set was corrected during this sync. */
+  goalsReconciled: number;
   taskIds: string[];
 }
 
@@ -52,6 +54,7 @@ export async function syncPlatformTasks(
   let existing = 0;
   let assetsAdded = 0;
   let factsAdded = 0;
+  let goalsReconciled = 0;
   const taskIds: string[] = [];
 
   for (const spec of specs) {
@@ -77,6 +80,23 @@ export async function syncPlatformTasks(
       created += 1;
     } else {
       existing += 1;
+      // Goals are reconciled rather than frozen: a challenge re-synced with a
+      // different `flag_count` must gain the Goals it is actually judged by.
+      // Without this, a Task created before a multi-flag challenge was split
+      // into per-flag Goals keeps its unsealable lump Goal forever, so the
+      // per-submission checker can never complete it.
+      const reconciled = graph.reconcileTaskGoals(
+        task.id,
+        spec.goals.map((goal) => ({
+          description: goal.description,
+          checkerKind: goal.checkerKind,
+          checkerName: goal.checkerName ?? null,
+          criteria: goal.criteria ?? "",
+        })),
+      );
+      if (reconciled.added > 0 || reconciled.removed > 0) {
+        goalsReconciled += 1;
+      }
       if (spec.meta) {
         const merged = {
           ...spec.meta,
@@ -144,6 +164,7 @@ export async function syncPlatformTasks(
     existing,
     assetsAdded,
     factsAdded,
+    goalsReconciled,
     taskIds,
   };
 }

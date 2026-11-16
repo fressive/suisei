@@ -204,6 +204,117 @@ describe("container tool", () => {
     expect(result.isError).toBe(true);
     expect((result.content[0] as { text: string }).text).toContain("没有绑定平台");
   });
+
+  /**
+   * The hint gate.
+   *
+   * A hint costs points against the challenge score with no refund, so the
+   * tool must refuse one until real effort has been spent on a challenge
+   * worth the discount. The failure direction matters: refusing when unsure
+   * costs a little effort; allowing when unsure costs points.
+   */
+  describe("hint gate", () => {
+    const hintTool = (taskId: string, projectId: string) =>
+      createContainerTool({
+        graph,
+        repos,
+        providers: registry.providers,
+        taskId,
+        resolveConfig: () => ({
+          kind: "tsec-benchmark",
+          config: { baseUrl: "https://x", token: "t" },
+        }),
+        resolveExternalId: () => graph.getTask(taskId)?.externalId ?? undefined,
+        recordAddresses: () => {},
+        hintPolicy: { minAttempts: 2, minScore: 300 },
+      });
+
+    const seedScore = (taskId: string, score: number): void => {
+      const task = graph.getTask(taskId)!;
+      graph.updateTaskMeta(taskId, { ...task.meta, score });
+    };
+
+    it("refuses a hint before the Task has spent enough effort", async () => {
+      const { project, task } = setup();
+      seedScore(task.id, 1200);
+      const result = await hintTool(task.id, project.id).execute(
+        "c1",
+        { action: "hint" },
+        undefined,
+        undefined,
+        undefined as never,
+      );
+      expect(result.isError).toBe(true);
+      expect((result.content[0] as { text: string }).text).toContain("最后手段");
+    });
+
+    it("refuses a hint on a low-value challenge even after several attempts", async () => {
+      const { project, task } = setup();
+      seedScore(task.id, 100);
+      // Three planner runs = real effort, but not on a prize worth a discount.
+      for (let i = 0; i < 3; i++) {
+        repos.agentRuns.create({
+          id: `run_${i}`,
+          taskId: task.id,
+          kind: "planner",
+          parentAgentId: null,
+          possibilityId: null,
+          round: i,
+          model: null,
+          status: "completed",
+          startedAt: "2026-01-01T00:00:00.000Z",
+          finishedAt: "2026-01-01T00:00:01.000Z",
+          error: null,
+          factIds: [],
+          spawnedPossibilityIds: [],
+          claimedGoalIds: [],
+          messages: [],
+        });
+      }
+      const result = await hintTool(task.id, project.id).execute(
+        "c1",
+        { action: "hint" },
+        undefined,
+        undefined,
+        undefined as never,
+      );
+      expect(result.isError).toBe(true);
+      expect((result.content[0] as { text: string }).text).toContain("阈值");
+    });
+
+    it("allows the hint once the gate opens", async () => {
+      const { project, task } = setup();
+      seedScore(task.id, 1200);
+      for (let i = 0; i < 2; i++) {
+        repos.agentRuns.create({
+          id: `run_${i}`,
+          taskId: task.id,
+          kind: "planner",
+          parentAgentId: null,
+          possibilityId: null,
+          round: i,
+          model: null,
+          status: "completed",
+          startedAt: "2026-01-01T00:00:00.000Z",
+          finishedAt: "2026-01-01T00:00:01.000Z",
+          error: null,
+          factIds: [],
+          spawnedPossibilityIds: [],
+          claimedGoalIds: [],
+          messages: [],
+        });
+      }
+      const result = await hintTool(task.id, project.id).execute(
+        "c1",
+        { action: "hint" },
+        undefined,
+        undefined,
+        undefined as never,
+      );
+      expect(result.isError).toBeFalsy();
+      expect((result.content[0] as { text: string }).text).toContain("单引号");
+    });
+  });
 });
 
 describe("submit_flag tool", () => {

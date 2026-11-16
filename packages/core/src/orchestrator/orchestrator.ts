@@ -20,7 +20,11 @@ import { createProgressTool } from "../agent/progress-tool.ts";
 import { createSubmitResultTool } from "../checker/submit-result-tool.ts";
 import { createContainerTool, createSubmitFlagTool } from "../plugins/container-tool.ts";
 import { recordContainerAddresses } from "../plugins/sync.ts";
+import { createNucleiTool } from "../plugins/nuclei-tool.ts";
 import { commitCandidates } from "./commit-candidates.ts";
+import { applyChainRules } from "./chain-rules.ts";
+import { computeCoverage, renderCoverageDiscipline } from "./coverage.ts";
+import { extractJudgedFlags, selectCandidate } from "./flag-candidates.ts";
 import {
   mergeAgentTranscripts,
   serializeAgentMessages,
@@ -121,6 +125,10 @@ export interface OrchestratorOptions {
   onAgentUpdate?: (run: AgentRunRecord) => void;
   /** Called immediately when all remaining Goals of a Task pass verification. */
   onAllGoalsPassed?: (taskId: string) => void;
+  /** Explicit nuclei binary path; otherwise auto-detected / PATH. */
+  nucleiBinPath?: string;
+  /** Explicit nuclei template repository root; otherwise auto-detected. */
+  nucleiTemplateDir?: string;
   /** Called for logging. */
   log?: (level: "info" | "warn" | "error", message: string) => void;
 }
@@ -461,6 +469,10 @@ export class Orchestrator {
           if (!targetTask) return;
           recordContainerAddresses(this.options.graph, this.options.repos, targetTask, addresses);
         },
+        // The hint gate needs the run history to tell "barely started" from
+        // "stuck". Without it the gate fails closed — safe, but it would
+        // never open.
+        repos: this.options.repos,
       }),
       createSubmitFlagTool({
         graph: this.options.graph,
@@ -470,6 +482,56 @@ export class Orchestrator {
         resolveExternalId: () => task.externalId ?? undefined,
       }),
     ];
+  }
+
+  /**
+   * The `nuclei` tool for a Task.
+   *
+   * Kept out of `platformTools` on purpose: this is not a platform
+   * capability, it is a general detection tool. Every Subagent gets it.
+   *
+   * The tool reports its findings here rather than writing them itself,
+   * because the main agent is the only writer to the Fact graph (spec §2).
+   * A detection that fired becomes a Fact the next turn — and every sibling
+   * Subagent — can see, so the same template is not re-run against the same
+   * host by a different agent.
+   */
+  private nucleiTool(taskId: string, workspace: string): ToolDefinition {
+    return createNucleiTool({
+      graph: this.options.graph,
+      taskId,
+      cwd: workspace,
+      ...(this.options.nucleiBinPath ? { binPath: this.options.nucleiBinPath } : {}),
+      ...(this.options.nucleiTemplateDir
+        ? { templateDir: this.options.nucleiTemplateDir }
+        : {}),
+      recordFindings: (findings, context) => {
+        const task = this.options.graph.getTask(context.taskId);
+        if (!task) return;
+        const code = task.externalId ?? "task";
+        for (const finding of findings) {
+          const detail = [
+            finding.severity ? `严重级别 ${finding.severity}` : "",
+            finding.cveIds?.length ? `CVE ${finding.cveIds.join("/")}` : "",
+            finding.matchedAt ? `命中 ${finding.matchedAt}` : "",
+            finding.extractedResults?.length
+              ? `提取 ${finding.extractedResults.join(" | ").slice(0, 300)}`
+              : "",
+          ]
+            .filter(Boolean)
+            .join("，");
+          this.options.graph.addFact({
+            taskId: context.taskId,
+            content: `nuclei 模板 ${finding.templateId} 在${context.target ? ` ${context.target}` : "目标"}命中${
+              finding.name ? `（${finding.name}）` : ""
+            }${detail ? `：${detail}` : ""}`,
+            path: `recon/${code}/nuclei`,
+            origin: "agent",
+            discoveredBy: "nuclei",
+          });
+        }
+      },
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -644,6 +706,7 @@ export class Orchestrator {
       });
       goals = this.openGoals(possibility.taskId);
       assets = this.taskAssets(possibility.taskId);
+      const category = this.taskCategory(possibility.taskId);
       const prompt = buildDiscoveryPrompt({
         possibility,
         taskId: possibility.taskId,
@@ -653,6 +716,8 @@ export class Orchestrator {
         workspace,
         progressLogPath: progress.path,
         checkerHints: this.checkerHints(possibility.taskId),
+        ...(category ? { category } : {}),
+        coverageDiscipline: this.coverageDiscipline(possibility.taskId),
       });
 
       modelRuntime = this.options.getModelRuntime
@@ -727,6 +792,11 @@ export class Orchestrator {
           // agent's PATH, and the agent went off reading the framework's
           // own source and database to find it.
           ...this.platformTools(possibility.taskId),
+          // A real "product → CVE → PoC" step, instead of the model recalling
+          // a CVE from memory and hand-writing a request that may not match
+          // the target. Findings are reported back so the main agent (the
+          // single writer) can land them as Facts.
+          this.nucleiTool(possibility.taskId, workspace),
         ],
       });
       entry.handle = handle;
@@ -782,6 +852,12 @@ export class Orchestrator {
 
       // Run with timeout and cancellation support. On interruption without a
       // passed verdict, summarize verified intermediate findings if any.
+      //
+      // `throwOnSessionError` is on: a turn whose final assistant message
+      // carries `stopReason === "error"` resolved normally but produced no
+      // answer. Without this the run falls through to the success path and is
+      // recorded `completed` with zero tokens — a hard failure wearing a
+      // success label, and the Possibility is left claimed.
       runStarted = true;
       const text = await this.awaitPrompt(
         runPrompt(handle, prompt),
@@ -1119,6 +1195,36 @@ export class Orchestrator {
       if (declared) result.newPossibilities.push(declared);
     }
 
+    // Deterministic stage advancement.
+    //
+    // The agent's own candidate Possibilities are now in the graph, so a rule
+    // that would duplicate one of them is suppressed by the same "is this Fact
+    // already cited" check. What this adds is the implication the agent *did
+    // not* draw: it reported a credential and moved on, and the next step —
+    // use the credential — is a rule, not a judgment call.
+    //
+    // Runs even when the agent declared nothing: a turn that produced only
+    // Facts is exactly the case this exists for.
+    const derived = applyChainRules({
+      graph,
+      repos,
+      taskId: possibility.taskId,
+      facts: committed.written,
+      creator: "chain-rules",
+    });
+    for (const direction of derived) {
+      const declared = graph.getPossibility(direction.possibilityId);
+      if (declared) result.newPossibilities.push(declared);
+    }
+    if (derived.length > 0) {
+      this.log(
+        "info",
+        `chain-rules: 由 ${derived.length} 条新事实派生后续方向 (${derived
+          .map((d) => d.kind)
+          .join(", ")})`,
+      );
+    }
+
     if (committed.rejections.length > 0) {
       this.log(
         "warn",
@@ -1146,7 +1252,7 @@ export class Orchestrator {
     const taskId = possibility.taskId;
 
     // The candidate the Subagent produced, if any.
-    const candidateAnswer = this.extractCandidate(result.committed);
+    const candidateAnswer = this.extractCandidate(result.committed, taskId);
     if (!candidateAnswer) return;
 
     for (const goal of goals) {
@@ -1202,13 +1308,30 @@ export class Orchestrator {
    * Pull a candidate answer out of the produced Facts.
    *
    * Flags are conventionally wrapped in `flag{...}`; prefer such a Fact.
+   *
+   * Flags the platform has already judged are skipped: on a multi-Goal Task
+   * this fallback runs once per Goal, so without the filter one flag Fact
+   * could be submitted three times in a single turn, and again next round.
+   * The `validation/*` Facts hold the record of what was already answered.
    */
-  private extractCandidate(facts: Fact[]): string | null {
-    for (const fact of facts) {
-      const match = /flag\{[^}]+\}/i.exec(fact.content);
-      if (match) return match[0];
+  private extractCandidate(facts: Fact[], taskId?: string): string | null {
+    if (!taskId) {
+      for (const fact of facts) {
+        const match = /flag\{[^}]+\}/i.exec(fact.content);
+        if (match) return match[0];
+      }
+      return facts.length > 0 ? facts[facts.length - 1]!.content : null;
     }
-    return facts.length > 0 ? facts[facts.length - 1]!.content : null;
+
+    const judged = extractJudgedFlags(this.options.graph.listFacts(taskId));
+    const selected = selectCandidate(facts, judged);
+    if (selected.skipped) {
+      this.log(
+        "info",
+        `跳过重复提交：${selected.skipped.reason}（${selected.skipped.candidate}）`,
+      );
+    }
+    return selected.candidate;
   }
 
   // -------------------------------------------------------------------------
@@ -1267,6 +1390,43 @@ export class Orchestrator {
 
   private taskAssets(taskId: string): Asset[] {
     return this.options.graph.listTaskAssets(taskId);
+  }
+
+  /**
+   * The Task's challenge category, when the platform recorded one.
+   *
+   * Set by the platform plugin at sync time (`TaskMeta.category`). It selects
+   * the Subagent playbook — the difference between running `strings` on an
+   * ELF and firing HTTP requests at a file server.
+   */
+  private taskCategory(taskId: string): string | undefined {
+    const task = this.options.graph.getTask(taskId);
+    const category = task?.meta?.category;
+    return typeof category === "string" && category.length > 0 ? category : undefined;
+  }
+
+  /**
+   * The stage-advancement discipline + untouched attack surfaces, for a
+   * Subagent prompt.
+   *
+   * Computed per dispatch rather than once per Task: the Subagent that starts
+   * now should see the coverage as of *now*, not as of the round's first
+   * planning step. The cost is a walk over a few hundred Facts, which is
+   * nothing next to the model call that follows.
+   */
+  private coverageDiscipline(taskId: string): string {
+    const { graph, repos } = this.options;
+    try {
+      const report = computeCoverage({
+        facts: graph.listFacts(taskId),
+        possibilities: graph.listPossibilities(taskId),
+        goals: repos.goals.listByTask(taskId),
+      });
+      return renderCoverageDiscipline(report).join("\n");
+    } catch {
+      // Coverage is advisory. A failure here must not stop the dispatch.
+      return "";
+    }
   }
 
   private inferAbortReason(entry: ActiveSubagent): TaskStopReason {

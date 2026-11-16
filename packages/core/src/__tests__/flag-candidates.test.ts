@@ -1,0 +1,136 @@
+import { describe, expect, it } from "vitest";
+import {
+  extractAcceptedFlags,
+  extractFlagTokens,
+  extractJudgedFlags,
+  isAlreadyJudged,
+  selectCandidate,
+} from "../orchestrator/flag-candidates.ts";
+import type { Fact } from "../types.ts";
+
+/**
+ * Flag candidates.
+ *
+ * On a multi-Goal Task the fallback judgment runs once per Goal, so without
+ * this filter a single flag Fact could be submitted three times in one turn
+ * and again the next round. The `validation/*` Facts record what has already
+ * been answered; these functions read them back and skip the repeats.
+ */
+
+const fact = (path: string, content: string, seq = 1): Fact => ({
+  id: `f_${path}_${seq}`,
+  taskId: "t",
+  content,
+  path,
+  assetId: null,
+  origin: "system",
+  discoveredBy: null,
+  createdAt: "2026-01-01T00:00:00.000Z",
+  seq,
+});
+
+describe("flag token extraction", () => {
+  it("pulls every flag{...} token", () => {
+    expect(extractFlagTokens("拿到 flag{abc123} 和 flag{def456}")).toEqual([
+      "flag{abc123}",
+      "flag{def456}",
+    ]);
+  });
+
+  it("ignores a bare token that is not wrapped", () => {
+    expect(extractFlagTokens("admin flag is set, and the password is x")).toEqual([]);
+  });
+
+  it("finds nothing in ordinary prose", () => {
+    expect(extractFlagTokens("页面标题是 Welcome")).toEqual([]);
+  });
+});
+
+describe("judged flag bookkeeping", () => {
+  it("collects flags from validation Facts, accepted or not", () => {
+    const facts = [
+      fact("validation/b-01", "平台接受提交的 flag: flag{aaa}（获得 50 分）"),
+      fact("validation/b-01", "平台拒绝提交的 flag: flag{bbb}（flag 错误）", 2),
+    ];
+    const judged = extractJudgedFlags(facts);
+    expect(judged.has("flag{aaa}")).toBe(true);
+    expect(judged.has("flag{bbb}")).toBe(true);
+  });
+
+  it("separates the accepted set", () => {
+    const facts = [
+      fact("validation/b-01", "平台接受提交的 flag: flag{aaa}"),
+      fact("validation/b-01", "平台拒绝提交的 flag: flag{bbb}", 2),
+    ];
+    const accepted = extractAcceptedFlags(facts);
+    expect(accepted.has("flag{aaa}")).toBe(true);
+    expect(accepted.has("flag{bbb}")).toBe(false);
+  });
+
+  it("ignores non-validation namespaces", () => {
+    const facts = [fact("recon/host-a", "候选 flag{ccc} 待验证")];
+    expect(extractJudgedFlags(facts).size).toBe(0);
+  });
+
+  it("matches a candidate against the judged set", () => {
+    const judged = new Set(["flag{aaa}"]);
+    expect(isAlreadyJudged(" flag{aaa} ", judged)).toBe(true);
+    expect(isAlreadyJudged("flag{zzz}", judged)).toBe(false);
+    expect(isAlreadyJudged("", judged)).toBe(false);
+  });
+});
+
+describe("candidate selection", () => {
+  it("prefers an unjudged flag over a generic Fact", () => {
+    const verdict = selectCandidate(
+      [fact("x", "随便一句结论"), fact("y", "拿到 flag{aaa}", 2)],
+      new Set(),
+    );
+    expect(verdict.candidate).toBe("flag{aaa}");
+  });
+
+  it("skips an already-judged flag in favour of a new one", () => {
+    const verdict = selectCandidate(
+      [fact("x", "旧的 flag{aaa}"), fact("y", "新的 flag{bbb}", 2)],
+      new Set(["flag{aaa}"]),
+    );
+    expect(verdict.candidate).toBe("flag{bbb}");
+  });
+
+  it("returns null when the only flag was already judged", () => {
+    const verdict = selectCandidate([fact("x", "flag{aaa}")], new Set(["flag{aaa}"]));
+    expect(verdict.candidate).toBeNull();
+    expect(verdict.skipped?.reason).toContain("已提交过");
+  });
+
+  it("falls back to the last Fact when no flag is present", () => {
+    const verdict = selectCandidate(
+      [fact("x", "第一句", 1), fact("y", "最后一句结论", 2)],
+      new Set(),
+    );
+    expect(verdict.candidate).toBe("最后一句结论");
+  });
+
+  it("returns null for an empty batch", () => {
+    expect(selectCandidate([], new Set()).candidate).toBeNull();
+  });
+
+  it("yields only the new flag when a Fact carries both a judged and a fresh one", () => {
+    const verdict = selectCandidate(
+      [fact("x", "复测确认 flag{aaa}，另外拿到 flag{bbb}")],
+      new Set(["flag{aaa}"]),
+    );
+    expect(verdict.candidate).toBe("flag{bbb}");
+  });
+
+  it("skips a Fact whose only flags were all judged, rather than resubmitting its prose", () => {
+    // Handing the raw sentence to a flag checker is meaningless, and the flag
+    // in it was already answered — there is nothing here to submit.
+    const verdict = selectCandidate(
+      [fact("x", "复测确认 flag{aaa}，附带新的 SQLi 位置")],
+      new Set(["flag{aaa}"]),
+    );
+    expect(verdict.candidate).toBeNull();
+    expect(verdict.skipped?.candidate).toBe("flag{aaa}");
+  });
+});

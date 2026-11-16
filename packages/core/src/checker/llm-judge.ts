@@ -156,6 +156,10 @@ export class LlmJudgeChecker implements GoalChecker {
         });
       }
 
+      // `throwOnSessionError` is on: an errored judge turn resolves with no
+      // verdict. Throwing lands in the catch below, which reports the judge
+      // as failed with the model's own error message instead of the much
+      // weaker "评判者没有给出可解析的结论".
       const text = await runPrompt(handle, prompt);
       const parsed = parseJudgeOutput(text);
       if (repos && shouldPersist) {

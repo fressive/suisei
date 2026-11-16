@@ -1,0 +1,321 @@
+import type { GraphService } from "../graph/graph-service.ts";
+import type { Repositories } from "../repositories/interfaces.ts";
+import type { Fact, PossibilityWithSources } from "../types.ts";
+
+/**
+ * Chain rules — deterministic stage advancement.
+ *
+ * The graph records what is *known*; it does not, by itself, say what that
+ * knowledge *entitles you to try next*. In the live runs that gap was the
+ * dominant failure: an agent would land a set of credentials, report them as
+ * a Fact, and the next round's planner — an LLM reading a flat fact list —
+ * would start somewhere else entirely. The credentials sat in the graph
+ * unused. Across the eight challenges, the same shape repeated: a foothold
+ * was reached and never converted, because converting it required someone to
+ * notice that "we have a password" implies "try to log in with it".
+ *
+ * That inference is not a judgment call. It is a rule. So it is implemented
+ * as one, outside the model.
+ *
+ * Each rule looks at a Fact that just landed and, if the Fact's *shape*
+ * matches, declares the next Possibility with that Fact as its source. The
+ * Possibility is an ordinary one: the planner may dispatch it, a Subagent may
+ * claim it, and the supervisor sees it. Nothing bypasses the graph.
+ *
+ * Three deliberate properties:
+ *
+ *  1. **Idempotent.** A Fact whose implication has already been declared is
+ *     never declared twice. The check is "does any Possibility already cite
+ *     this Fact as a source" — which also correctly suppresses a rule when an
+ *     agent independently declared the same next step.
+ *  2. **Bounded.** At most `maxPerBatch` Possibilities per commit. A rule
+ *     firing on a verbose agent's twenty facts must not flood the graph with
+ *     twenty directions; the planner dispatches three at a time, and a queue
+ *     of duplicates is just noise.
+ *  3. **Advisory, never authoritative.** A rule proposes. It cannot seal a
+ *     Goal, cannot conclude a Possibility, and does not claim anything. The
+ *     worst case of a wrong rule is one extra line in the planner's view.
+ *
+ * The rules are keyed on *content shape*, not on challenge-specific strings,
+ * so they generalize across the challenge set rather than encoding one box.
+ */
+
+/** Which implication an agent's Fact licenses. */
+export type ChainRuleKind =
+  | "credential" // a secret was found -> authenticate with it
+  | "session" // an authenticated session exists -> enumerate behind it
+  | "execution" // code execution -> harvest the objective
+  | "read" // arbitrary file read -> harvest the objective
+  | "host"; // a new reachable host -> reconnoiter it
+
+export interface ChainRule {
+  kind: ChainRuleKind;
+  /** Namespace for the declared Possibility (`cred/<...>`, `exploit/<...>`). */
+  path: (fact: Fact) => string;
+  /** Human-readable direction the planner will see. */
+  describe: (fact: Fact) => string;
+  /** Whether this rule's premise holds for the Fact. */
+  matches: (fact: Fact) => boolean;
+}
+
+/**
+ * Detectors.
+ *
+ * Ordered by specificity: a Fact that says "SSH 登录成功 admin:pass" is both a
+ * credential and a session, and the session reading is the more advanced one.
+ * `classifyFact` returns the *first* match, so the specific rules come first.
+ *
+ * The patterns are intentionally loose on wording and strict on shape — an
+ * agent writes "凭据", "password", "用户名/口令", "admin:ofbiz" in any
+ * combination, and all of those mean the same thing to the next step.
+ */
+const CREDENTIAL_HINT =
+  /(凭据|凭证|口令|密码|弱口令|password|credential|hash|ntlm|用户名[:：]|账号[:：]|admin[:：]|爆破成功|爆破得到|猜解)/i;
+/**
+ * A *possessed* session, not a discovered login form.
+ *
+ * The distinction is load-bearing. "返回后台登录页" reports that a login page
+ * exists; it is not an authenticated identity, and deriving "enumerate behind
+ * the authenticated identity" from it invents a line that cannot be worked.
+ * Every alternative below therefore requires a possession/success marker, and
+ * the mere sighting of a login page is excluded explicitly.
+ */
+const SESSION_HINT =
+  /(获得|得到|拿到|取得|已持有|成功获取|窃取|窃取到)[^，。;；]{0,12}(会话|session|cookie|jwt|token)|(cookie|jwt|bearer)[^，。;；]{0,6}(已获取|到手|in hand)|登录成功|已登录|authenticated/i;
+/**
+ * Rejected: content that only *mentions* a login surface.
+ *
+ * Acts as a veto so a phrase like "登录成功后跳转" inside a description of the
+ * page's flow does not read as an accomplished login. Kept deliberately narrow
+ * — it must not cancel a genuine "登录成功，拿到 cookie".
+ */
+const SESSION_NEGATIVE_HINT =
+  /(登录页|登录界面|登录框|登录表单|登录入口|登录失败|尝试登录|准备登录|登录成功(?:后|则|跳转))/;
+const EXECUTION_HINT =
+  /(命令执行|代码执行|rce|getshell|shell|反弹|reverse shell|webshell|写马|上传.*(成功|webshell)|whoami|uid=|系统权限|命令回显)/i;
+const READ_HINT =
+  /(任意文件读|文件读取|目录遍历|path traversal|\.\.\/|lfi|读取到|内容为|文件内容|数据库.*(读出|读取))/i;
+const HOST_HINT =
+  /(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})/;
+
+/** Does the Fact describe something that *is* a secret to be used? */
+function looksLikeCredential(content: string): boolean {
+  return CREDENTIAL_HINT.test(content);
+}
+
+/**
+ * The ordered rule table.
+ *
+ * The `path` returned by a rule is the same namespace the corresponding
+ * Subagent is expected to write its follow-up Facts into, so the planner and
+ * the coverage view group them consistently.
+ */
+export const CHAIN_RULES: readonly ChainRule[] = [
+  {
+    kind: "session",
+    matches: (fact) =>
+      SESSION_HINT.test(fact.content) && !SESSION_NEGATIVE_HINT.test(fact.content),
+    path: (fact) => `enum/${slug(fact.path)}`,
+    describe: () =>
+      "已获得认证会话/凭据 —— 在已认证身份下枚举可访问的接口、文件与数据，寻找 flag 或通往内网的跳板",
+  },
+  {
+    kind: "credential",
+    matches: (fact) => looksLikeCredential(fact.content),
+    path: () => "cred/use",
+    describe: () =>
+      "已获得凭据 —— 立即用这组凭据尝试登录已发现的服务（SSH / Web 后台 / 数据库 / 域账号），不要停在“已发现凭据”",
+  },
+  {
+    kind: "execution",
+    matches: (fact) => EXECUTION_HINT.test(fact.content),
+    path: () => "harvest/exec",
+    describe: () =>
+      "已获得命令/代码执行 —— 立即在目标上定位并读取 flag（常见位置：根目录、/flag*、网站根目录、环境变量、数据库），并检查网卡与内网段准备横向",
+  },
+  {
+    kind: "read",
+    matches: (fact) => READ_HINT.test(fact.content),
+    path: () => "harvest/read",
+    describe: () =>
+      "已获得任意文件读取/数据库读取 —— 用同一手法直接读取 flag 文件与凭据文件（/flag*、/root/、/etc/shadow、应用配置），不要另起一条无关路线",
+  },
+  {
+    kind: "host",
+    matches: (fact) => HOST_HINT.test(fact.content) && /(主机|host|服务|端口|port|网段|可达|recon|扫描)/i.test(fact.content),
+    path: (fact) => `recon/${slug(fact.path)}`,
+    describe: () =>
+      "发现新主机 / 新可达网段 —— 对新目标做侦察与指纹识别，寻找入口服务（不要重复扫描已知主机）",
+  },
+];
+
+/** Map a Fact onto the first rule whose premise it satisfies. */
+export function classifyFact(fact: Fact): ChainRuleKind | null {
+  for (const rule of CHAIN_RULES) {
+    try {
+      if (rule.matches(fact)) return rule.kind;
+    } catch {
+      /* a malformed content string must not break the sweep */
+    }
+  }
+  return null;
+}
+
+/** A direction the rules derived from one Fact. */
+export interface DerivedDirection {
+  kind: ChainRuleKind;
+  description: string;
+  path: string;
+  fromFactId: string;
+  /** The Possibility id, once declared. */
+  possibilityId: string;
+}
+
+export interface ChainRulesInput {
+  graph: GraphService;
+  repos: Repositories;
+  taskId: string;
+  /** The Facts committed by the turn that just finished. */
+  facts: readonly Fact[];
+  /** Cap on declarations per call. Default 3 (the dispatch width). */
+  maxPerBatch?: number;
+  /** Creator label written onto the Possibility. */
+  creator?: string;
+  /**
+   * When the Task's Goals are already all satisfied, nothing is declared —
+   * there is no objective left to advance toward.
+   */
+  stopWhenGoalsDone?: boolean;
+}
+
+/**
+ * Derive and declare the follow-up directions licensed by `facts`.
+ *
+ * Returns the declarations that actually landed (skipping duplicates and
+ * capped at `maxPerBatch`), so the caller can log them and the planner sees
+ * them on the next round.
+ */
+export function applyChainRules(input: ChainRulesInput): DerivedDirection[] {
+  const { graph, repos, taskId, facts } = input;
+  const maxPerBatch = Math.max(1, input.maxPerBatch ?? 3);
+  const creator = input.creator ?? "chain-rules";
+  const derived: DerivedDirection[] = [];
+
+  if (facts.length === 0) return derived;
+  if (input.stopWhenGoalsDone !== false) {
+    const goals = repos.goals.listByTask(taskId);
+    if (goals.length > 0 && goals.every((goal) => goal.satisfied)) return derived;
+  }
+
+  // The dedupe key is the source Fact, not the description: if any
+  // Possibility — ours or an agent's — already cites this Fact, the
+  // implication is on the board and a second copy is noise.
+  const cited = new Set<string>();
+  for (const possibility of repos.possibilities.listByTaskWithSources(taskId)) {
+    for (const sourceId of possibility.sources ?? []) cited.add(sourceId);
+  }
+
+  // Also suppress a *fresh* declaration against a line that already exists
+  // with the same path and near-identical meaning. Content addresses the
+  // Fact, but two different Facts can license the same next step (e.g. two
+  // credential Facts), and the planner does not need both.
+  const declaredPaths = new Set(
+    repos.possibilities
+      .listByTask(taskId)
+      .filter((possibility) => !possibility.toFactId && !possibility.toGoalId)
+      .map((possibility) => possibility.path),
+  );
+
+  // Newest first: the most recent finding is the most actionable.
+  const ordered = [...facts].sort((a, b) => b.seq - a.seq);
+
+  for (const fact of ordered) {
+    if (derived.length >= maxPerBatch) break;
+    if (cited.has(fact.id)) continue;
+
+    const kind = classifyFact(fact);
+    if (!kind) continue;
+
+    const rule = CHAIN_RULES.find((candidate) => candidate.kind === kind);
+    if (!rule) continue;
+
+    const path = rule.path(fact);
+    if (declaredPaths.has(path)) continue;
+
+    // A rule's `from` is the Fact that licensed it — never empty, which is
+    // the invariant `declarePossibility` enforces.
+    try {
+      const possibility = graph.declarePossibility({
+        taskId,
+        description: rule.describe(fact),
+        from: [fact.id],
+        path,
+        creator,
+      });
+      declaredPaths.add(path);
+      derived.push({
+        kind,
+        description: possibility.description,
+        path,
+        fromFactId: fact.id,
+        possibilityId: possibility.id,
+      });
+    } catch {
+      // A dangling reference here would mean the Fact vanished mid-call,
+      // which cannot happen inside one process. Skip rather than throw: a
+      // failed chain rule must never fail the turn that produced it.
+    }
+  }
+
+  return derived;
+}
+
+/**
+ * The currently open directions, grouped by rule family.
+ *
+ * Used by the coverage view (#39) so the planner can see which stage lines
+ * are already waiting versus which are untouched.
+ */
+export function openDirectionsByKind(
+  possibilities: readonly PossibilityWithSources[],
+): Record<ChainRuleKind, PossibilityWithSources[]> {
+  const groups: Record<ChainRuleKind, PossibilityWithSources[]> = {
+    credential: [],
+    session: [],
+    execution: [],
+    read: [],
+    host: [],
+  };
+  for (const possibility of possibilities) {
+    if (possibility.toFactId || possibility.toGoalId) continue;
+    const kind = pathToKind(possibility.path);
+    if (kind) groups[kind].push(possibility);
+  }
+  return groups;
+}
+
+/** Reverse-map a Possibility path onto the rule family that would create it. */
+export function pathToKind(path: string): ChainRuleKind | null {
+  const head = path.split("/")[0]?.toLowerCase() ?? "";
+  switch (head) {
+    case "cred":
+      return "credential";
+    case "enum":
+      return "session";
+    case "harvest":
+      return "execution";
+    case "recon":
+      return "host";
+    default:
+      return null;
+  }
+}
+
+/** A filesystem-safe fragment of a Fact's namespace, for use inside a path. */
+function slug(value: string): string {
+  const cleaned = value
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return cleaned.length > 0 ? cleaned.slice(0, 40) : "target";
+}

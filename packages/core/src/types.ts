@@ -200,6 +200,15 @@ export interface TaskMeta {
   solveCount?: number;
   /** Challenge category (web / pwn / misc / ...). */
   category?: string;
+  /**
+   * How many flags the challenge holds.
+   *
+   * Recorded so a re-sync can tell whether the Task's Goal set is still
+   * right: a multi-flag challenge needs one Goal per flag, and a Task
+   * created before that rule existed has to be repaired rather than left
+   * with an unsealable lump Goal.
+   */
+  flagCount?: number;
 }
 
 export type QueueEntryStatus = "queued" | "dispatched";

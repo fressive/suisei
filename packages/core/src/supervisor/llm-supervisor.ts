@@ -171,6 +171,11 @@ export class LlmSupervisor {
         });
       }
 
+      // runAbortablePrompt delegates to runPrompt, which now throws LlmApiError
+      // on an errored turn unconditionally. That keeps the rule-engine verdict
+      // and logs the LLM review as not-run, instead of merging an empty verdict
+      // that looks like a real "no action" conclusion — while still honoring
+      // the abort signal.
       const text = await runAbortablePrompt(handle, prompt, input.signal);
       const serialized = serializeAgentMessages(handle.session.messages);
       const parsed = parseSupervisorOutput(text, input);

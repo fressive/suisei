@@ -79,10 +79,18 @@ function usage(): void {
   suisei project export <project-id> [--out <file>] [--gzip] [--no-agents] [--no-progress] [--include-secrets]
   suisei project import <file> [--on-conflict copy|clone|replace|fail] [--title "<名称>"] [--no-agents] [--no-progress] [--strip-secrets]
   suisei platform fetch [--kind ctf|tsec] [--url <平台API>] [--token <token>] [--project <project-id>]
+                         [--only <题号> ...] [--skip-completed] [--hints [题号] ...]
                          # tsec 用 BENCHMARK_BASE_URL / BENCHMARK_TOKEN
+                         # --only 可重复，题号按子串匹配（--only c-01 --only b-）；
+                         # 也可用 BENCH_TARGETS="c-01,c-02" 逗号分隔，BENCH_SKIP_COMPLETED=1 跳过已完成
+                         # --hints 在同步时就拉取提示写入 Fact（会按比例扣分，慎用）。
+                         # 不带值时对全部题目拉取，带题号时只对匹配题目拉取。
+                         # 也可用 BENCH_HINTS=1 或 BENCH_HINTS="c-01,b-"。
+                         # 正常路径不用它：提示是最后手段，由 agent 在「已花够轮次 + 该题分值够高」
+                         # 时通过 container 工具自行获取（闸门见 plugins/hint-policy.ts）
   suisei tsec start <task-id>     启动 TSec 靶场容器，拿到入口地址
   suisei tsec close <task-id>     关闭容器，释放资源
-  suisei tsec hint <task-id>      获取提示（会扣分，需 --yes 确认）
+  suisei tsec hint <task-id>      操作者强制获取提示（会按比例扣分，需 --yes 确认，越过闸门）
   suisei task create <project-id> <title> [--goal "<描述>" ...] [--kind programmatic|llm|manual] [--checker <name>] [--criteria "<标准>"]
   suisei task list [project-id]
   suisei task show <task-id>
@@ -372,6 +380,34 @@ async function main(): Promise<number> {
             return 1;
           }
 
+          // Targeted-run controls. `--only` is repeatable (`--only c-01 --only b-`)
+          // and falls back to the comma-separated `BENCH_TARGETS` env var, so a
+          // subset can be re-run without queuing the whole challenge set.
+          const onlyFromArgs = flags("only");
+          const onlyFromEnv = (process.env["BENCH_TARGETS"] ?? "")
+            .split(",")
+            .map((item) => item.trim())
+            .filter((item) => item.length > 0);
+          const only = onlyFromArgs.length > 0 ? onlyFromArgs : onlyFromEnv;
+          const skipCompleted =
+            switchFlag("skip-completed") || process.env["BENCH_SKIP_COMPLETED"] === "1";
+
+          // Hints cost points, so they are opt-in. `--hints` pulls one per
+          // challenge; `--hints c-01 --hints b-` restricts the spend. The
+          // env var mirrors it: BENCH_HINTS=1 for all, or a comma list.
+          const hintFlag = flags("hints");
+          const hintEnvRaw = (process.env["BENCH_HINTS"] ?? "").trim();
+          const hintEnvList = hintEnvRaw
+            .split(",")
+            .map((item) => item.trim())
+            .filter((item) => item.length > 0);
+          const includeHints: boolean | string[] | undefined = (() => {
+            if (hintFlag.length > 0) return hintFlag;
+            if (hintEnvRaw === "1" || hintEnvRaw.toLowerCase() === "true") return true;
+            if (hintEnvList.length > 0) return hintEnvList;
+            return undefined;
+          })();
+
           // Pick the platform. Each one registers its own checker, because
           // the submit API is the checker (spec §7.3).
           let plugin: InputPlugin & OutputPlugin;
@@ -382,7 +418,13 @@ async function main(): Promise<number> {
               console.error("需要 --url 和 --token，或设置 BENCHMARK_BASE_URL / BENCHMARK_TOKEN");
               return 1;
             }
-            const tsec = registerTsecBenchmark(app.plugins, { baseUrl, token });
+            const tsec = registerTsecBenchmark(app.plugins, {
+              baseUrl,
+              token,
+              ...(only.length > 0 ? { only } : {}),
+              ...(skipCompleted ? { skipCompleted: true } : {}),
+              ...(includeHints ? { includeHints } : {}),
+            });
             app.checkerRegistry.register(tsec.asChecker());
             plugin = tsec;
           } else {
@@ -402,8 +444,16 @@ async function main(): Promise<number> {
           }
 
           const summary = await syncPlatformTasks(app.graph, app.repos, project.id, plugin);
+          const filterNote =
+            which === "tsec" && (only.length > 0 || skipCompleted || includeHints)
+              ? `　[过滤器: ${only.length > 0 ? `only=${only.join(",")}` : "全部"}` +
+                `${skipCompleted ? " +跳过已完成" : ""}` +
+                `${includeHints ? ` +提示(${includeHints === true ? "全部" : includeHints.join(",")})` : ""}]`
+              : "";
+          const reconcileNote =
+            summary.goalsReconciled > 0 ? `，修正 ${summary.goalsReconciled} 个任务的 Goal` : "";
           console.log(
-            `从平台获取到 ${summary.fetched} 个任务（新建 ${summary.created}，已存在 ${summary.existing}，新增资产 ${summary.assetsAdded}）`,
+            `从平台获取到 ${summary.fetched} 个任务（新建 ${summary.created}，已存在 ${summary.existing}，新增资产 ${summary.assetsAdded}${reconcileNote}）${filterNote}`,
           );
           for (const taskId of summary.taskIds) {
             const task = app.graph.getTask(taskId);

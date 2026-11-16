@@ -97,6 +97,22 @@ export interface PlatformConfigInput {
   baseUrl: string;
   token: string;
   teamId?: string;
+  /**
+   * Restrict a sync to matching challenge identifiers (substring match).
+   *
+   * Empty/undefined means "everything". Used for targeted re-runs.
+   */
+  only?: string[];
+  /** Skip challenges the platform already reports as fully solved. */
+  skipCompleted?: boolean;
+  /**
+   * Whether to fetch each challenge's hint during sync and record it as a
+   * Fact on the Task. Hints cost points, so this is opt-in.
+   *
+   * `true` means every challenge; an array restricts the spend to matching
+   * `unique_code` substrings.
+   */
+  includeHints?: boolean | string[];
 }
 
 export interface PlatformContainerStatus {

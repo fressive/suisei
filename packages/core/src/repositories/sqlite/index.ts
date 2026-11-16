@@ -275,6 +275,19 @@ class SqliteGoalRepository implements GoalRepository {
       id,
     );
   }
+
+  delete(id: string): boolean {
+    // Never delete a satisfied Goal: sealing is terminal, and the judgment
+    // Fact that sealed it would be left pointing at a missing Goal.
+    const existing = this.get(id);
+    if (!existing || existing.satisfied) return false;
+    // A Possibility sealing this Goal would violate the FK; the caller is
+    // expected to have checked, but guard here too.
+    const sealed = this.db.get("SELECT id FROM possibilities WHERE to_goal_id = ? LIMIT 1", id);
+    if (sealed) return false;
+    const changes = this.db.run("DELETE FROM goals WHERE id = ? AND satisfied = 0", id);
+    return changes > 0;
+  }
 }
 
 // ---------------------------------------------------------------------------

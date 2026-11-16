@@ -16,6 +16,9 @@ dispatch.config.json
 .env.*
 !.env.example
 
+# Platform VPN profiles (contain client certs/keys)
+*.ovpn
+
 # Build artifacts / caches
 .vite/
 .vp/

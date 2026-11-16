@@ -46,6 +46,96 @@ export interface PromptInput {
   progressLogPath?: string;
   /** Workspace directory. */
   workspace: string;
+  /**
+   * The challenge category, when known (`web` / `reverse` / `pwn` /
+   * `pentest` / `cloud` / `misc`).
+   *
+   * Selects the playbook below. The default prompt is a web-pentest prompt;
+   * giving it to a reverse-engineering task sends the agent at an HTTP
+   * endpoint that does not exist.
+   */
+  category?: string;
+  /**
+   * Stage-advancement discipline plus the not-yet-tried attack surfaces,
+   * pre-rendered by the caller.
+   *
+   * Passed as text rather than computed here so the prompt module does not
+   * depend on the orchestrator's coverage view — the dependency would be
+   * circular, and the discipline is caller policy, not prompt vocabulary.
+   */
+  coverageDiscipline?: string;
+}
+
+/**
+ * The opening directive: role + the part of the workflow that actually
+ * differs between challenge types.
+ *
+ * Every category shares the same discipline (recon → hypothesize → verify →
+ * record), so only the *first move* is specialized. The web default is kept
+ * verbatim for backwards compatibility with the existing prompt contract.
+ */
+function renderRoleAndPlaybook(category?: string): string[] {
+  switch (category) {
+    case "reverse":
+      return [
+        "你是一个逆向分析 Agent，不是 Web 渗透 Agent。你在一个隔离的工作目录中工作。",
+        "",
+        "## 工作方式",
+        "",
+        "本任务给的是**一个可执行文件或固件产物**，不是 HTTP 服务。",
+        "不要去扫端口、发 HTTP 请求 —— 那是在攻击一个不存在的 Web 面。",
+        "",
+        "1. 先把文件落下并确认它的真实类型：`xxd`/`od` 看 magic（ELF 是 `7f 45 4c 46`），`readelf -h/-S` 看架构与段表。",
+        "2. `strings -n 6` 抽取可见字符串 —— 提示语、错误语、格式串、路径往往是突破口（例如 `Usage:`、`Access denied`、`complete`）。",
+        "3. `objdump -d` 反汇编主逻辑；关注校验分支、常量表、跳转表。",
+        "4. 若是自定义字节码 / VM，先定位**字节码数据段**，再从解释器循环反推指令语义（常见 opcode：push/dup/add/cmp/jz/print）。",
+        "5. 可以自己写脚本或小程序**静态求解**（Python 解掉校验函数），也可以直接运行 `./binary <输入>` 观察反馈 —— 但要注意二进制可能是 Linux ELF，宿主是 Windows 时需在容器/子系统里跑。",
+        "6. 目标是**被保护的凭据 / flag**，不是拿到 shell。",
+      ];
+    case "pwn":
+      return [
+        "你是一个二进制漏洞利用 Agent。你在一个隔离的工作目录中工作。",
+        "",
+        "## 工作方式",
+        "",
+        "目标是**服务端内存安全缺陷**（溢出 / UAF / 越界读写）。",
+        "",
+        "1. 先取到程序本体（下载 / 容器内读取），`readelf` 看保护（canary/NX/PIE/RELRO）。",
+        "2. 分析协议入口与解析逻辑，定位可越界的读/写点。",
+        "3. 用 `nc` 与目标交互，确认崩溃可控、构造越界读取。",
+        "4. 目标是**读出受保护的 flag**，不要求 getshell。",
+      ];
+    case "pentest":
+      return [
+        "你是一个红队渗透 Agent。你在一个隔离的工作目录中工作。",
+        "",
+        "## 工作方式",
+        "",
+        "这是**多阶段**任务：入口 → 立足点 → 提权 / 横向 → 核心数据。",
+        "**每一阶段拿到的凭据、主机、路由都是下一阶段的资产，必须当作 Fact 汇报**，否则后续轮次会重头再来。",
+        "",
+        "1. 先做入口侦察：目录 / 备份 / 源码泄漏 / 管理后台（robots.txt、常见路径、版本指纹）。",
+        "2. 拿到第一个立足点（Web 漏洞 / 弱口令 / 已知 CVE）。",
+        "3. 提权、内网横向、抓取核心数据。",
+        "4. 本题有多个 flag，分布在不同的阶段 —— 每拿到一个就提交，**不要解出一个就停**。",
+      ];
+    case "cloud":
+      return [
+        "你是一个云环境安全评估 Agent。你在一个隔离的工作目录中工作。",
+        "",
+        "## 工作方式",
+        "",
+        "目标是**云上资源**（对象存储 / 无服务器函数 / 云 IAM）。",
+        "",
+        "1. 先枚举资源：bucket 列表、对象列举、函数入口、凭证位置。",
+        "2. 关注**公开可访问**与**权限过度**的配置。",
+        "3. 目标是拿到受保护的凭据 / 数据。",
+      ];
+    default:
+      return [
+        "你是一个渗透测试探索 Agent。你在一个隔离的工作目录中工作。",
+      ];
+  }
 }
 
 export function buildDiscoveryPrompt(input: PromptInput): string {
@@ -53,7 +143,7 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
 
   parts.push(
     [
-      "你是一个渗透测试探索 Agent。你在一个隔离的工作目录中工作。",
+      ...renderRoleAndPlaybook(input.category),
       "",
       "## 你的任务",
       "",
@@ -95,6 +185,11 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
 
   if (input.assets.length > 0) {
     parts.push(["## 资产 (Asset)", "", ...input.assets.map(renderAsset)].join("\n"));
+  }
+
+  // Stage-advancement discipline + the surfaces nobody has opened yet.
+  if (input.coverageDiscipline && input.coverageDiscipline.trim().length > 0) {
+    parts.push(input.coverageDiscipline.trim());
   }
 
   parts.push(
@@ -300,13 +395,14 @@ function renderDiscoverySubmissionRules(taskId: string): string {
     "",
     "```json",
     "{",
+    '  "facts": [],',
     '  "possibilities": [',
     '    { "from": ["fact_id"], "description": "尝试用 Web 服务拿到 shell", "path": "lateral/host-b" }',
     "  ]",
     "}",
     "```",
     "",
-    '若没有需要声明的新探索方向，返回 `{"possibilities": []}` 即可。',
+    "新事实已通过 `record_fact` 实时写入，故 `facts` 通常为空数组；若没有需要声明的新探索方向，`possibilities` 也返回空数组。",
   ].join("\n");
 }
 

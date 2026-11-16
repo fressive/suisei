@@ -59,6 +59,7 @@ const goal: Goal = {
 const build = (checkerHints?: string) =>
   buildDiscoveryPrompt({
     possibility,
+    taskId: "task_1",
     context: emptyContext,
     goals: [goal],
     assets: [],
@@ -101,11 +102,13 @@ describe("discovery prompt", () => {
     expect(prompt).toContain("平台接受提交的 flag");
   });
 
-  it("always states the JSON output contract", () => {
+  it("instructs incremental record_fact usage and JSON possibilities output contract", () => {
     const prompt = build();
-    expect(prompt).toContain('"facts"');
+    expect(prompt).toContain("record_fact");
+    expect(prompt).toContain("一条一条");
     expect(prompt).toContain('"possibilities"');
     expect(prompt).toContain("只包含 JSON");
+    expect(prompt).toContain("当前任务 `task_id`: `task_1`");
   });
 });
 
@@ -161,7 +164,15 @@ describe("interrupted summary prompt", () => {
       taskId: "task_1",
       stopReason: "timeout",
       knownFacts: [knownFact],
-      assets: [{ id: "asset_1", name: "http://127.0.0.1:8080", kind: "url", state: "up" }],
+      assets: [
+        {
+          id: "asset_1",
+          name: "http://127.0.0.1:8080",
+          kind: "url",
+          state: "up",
+          meta: { product: "Apache httpd", version: "2.4.54" },
+        },
+      ],
       goals: [goal],
       progressEntries: [
         {
@@ -197,6 +208,7 @@ describe("interrupted summary prompt", () => {
     expect(prompt).toContain("Found /admin panel (HTTP 200)");
     expect(prompt).toContain("正在进一步分析 /admin 页面...");
     expect(prompt).toContain("task_id: `task_1`");
+    expect(prompt).toContain("[Apache httpd 2.4.54]");
     expect(prompt).toContain("宁可少一条，不可脏一条");
     expect(prompt).not.toContain("ORIGINAL_DIRECTIVE_SKIP");
   });

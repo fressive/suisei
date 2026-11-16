@@ -88,6 +88,29 @@ export interface Project {
   createdAt: string;
 }
 
+export type ImportConflictStrategy = "copy" | "clone" | "replace" | "fail";
+export type ProjectExportFormatOption = "gzip" | "json";
+
+export interface ImportProjectResult {
+  project: Project;
+  remappedIds: boolean;
+  replacedExisting: boolean;
+  counts: {
+    assets: number;
+    tasks: number;
+    goals: number;
+    facts: number;
+    possibilities: number;
+    branches: number;
+    refs: number;
+    reflog: number;
+    agentRuns: number;
+    seenFacts: number;
+    progressLogs: number;
+  };
+  warnings: string[];
+}
+
 export type TaskStatus = "pending" | "active" | "running" | "stopped" | "completed" | "finished";
 
 export type AgentKind = "planner" | "subagent" | "judge" | "supervisor";
@@ -330,12 +353,20 @@ export interface Goal {
 export type AssetKind = "host" | "domain" | "url" | "service" | "credential";
 export type AssetState = "unknown" | "alive" | "suspicious" | "compromised";
 
+export interface AssetMeta extends Record<string, unknown> {
+  product?: string;
+  version?: string;
+  unique_code?: string;
+  container_status?: string;
+}
+
 export interface Asset {
   id: string;
   projectId: string;
+  taskId?: string | null;
   kind: AssetKind;
   name: string;
-  meta: Record<string, unknown>;
+  meta: AssetMeta;
   state: AssetState;
 }
 
@@ -709,6 +740,105 @@ export const api = {
       method: "DELETE",
     }),
 
+  exportProjectDownload: async (
+    projectId: string,
+    options?: {
+      format?: ProjectExportFormatOption;
+      includeAgentRuns?: boolean;
+      includeSecrets?: boolean;
+      includeProgressLogs?: boolean;
+    },
+  ): Promise<{ blob: Blob; filename: string }> => {
+    const query = new URLSearchParams();
+    const format = options?.format ?? "gzip";
+    query.set("format", format);
+    query.set("download", "1");
+    if (options?.includeAgentRuns === false) query.set("includeAgentRuns", "0");
+    if (options?.includeSecrets === true) query.set("includeSecrets", "1");
+    if (options?.includeProgressLogs === false) query.set("includeProgressLogs", "0");
+
+    const response = await fetch(
+      `/api/projects/${encodeURIComponent(projectId)}/export?${query.toString()}`,
+    );
+    if (!response.ok) {
+      const body = (await response.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(body?.error ?? `${response.status} ${response.statusText}`);
+    }
+    const contentTypeHeader = (response.headers.get("Content-Type") ?? "").toLowerCase();
+    if (contentTypeHeader.includes("text/html")) {
+      throw new Error("后端返回了 HTML 页面而非项目归档（请确认 suisei serve 已重启更新）");
+    }
+    const blob = await response.blob();
+    if (blob.size === 0) {
+      throw new Error("导出失败：服务端返回了空归档");
+    }
+    if (format === "gzip") {
+      const magic = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
+      if (magic.length < 2 || magic[0] !== 0x1f || magic[1] !== 0x8b) {
+        throw new Error("导出失败：返回数据不是有效的 gzip 归档（请确认 suisei serve 已重启更新）");
+      }
+    } else {
+      const prefix = (await blob.slice(0, 16).text()).trimStart();
+      if (prefix.startsWith("<")) {
+        throw new Error("导出失败：返回数据不是有效的 JSON 归档（请确认 suisei serve 已重启更新）");
+      }
+    }
+    const disposition = response.headers.get("Content-Disposition") ?? "";
+    const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
+    const plainMatch = /filename="([^"]+)"/i.exec(disposition);
+    const fallbackName = `${projectId}.${format === "gzip" ? "suisei.json.gz" : "suisei.json"}`;
+    let filename = fallbackName;
+    if (utf8Match?.[1]) {
+      try {
+        filename = decodeURIComponent(utf8Match[1]);
+      } catch {
+        filename = plainMatch?.[1] ?? fallbackName;
+      }
+    } else if (plainMatch?.[1]) {
+      filename = plainMatch[1];
+    }
+    return { blob, filename };
+  },
+
+  importProjectFile: async (
+    file: Blob,
+    options?: {
+      onConflict?: ImportConflictStrategy;
+      title?: string;
+      includeAgentRuns?: boolean;
+      includeSecrets?: boolean;
+      includeProgressLogs?: boolean;
+    },
+  ): Promise<ImportProjectResult> => {
+    const query = new URLSearchParams();
+    if (options?.onConflict) query.set("onConflict", options.onConflict);
+    if (options?.title?.trim()) query.set("title", options.title.trim());
+    if (options?.includeAgentRuns === false) query.set("includeAgentRuns", "0");
+    if (options?.includeSecrets === false) query.set("includeSecrets", "0");
+    if (options?.includeProgressLogs === false) query.set("includeProgressLogs", "0");
+
+    const suffix = query.toString();
+    const fileName =
+      "name" in file && typeof (file as File).name === "string" ? (file as File).name : "";
+    const isGzip =
+      file.type === "application/gzip" ||
+      file.type === "application/x-gzip" ||
+      fileName.toLowerCase().endsWith(".gz");
+
+    const response = await fetch(`/api/projects/import${suffix ? `?${suffix}` : ""}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": isGzip ? "application/gzip" : "application/json",
+      },
+      body: file,
+    });
+    if (!response.ok) {
+      const body = (await response.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(body?.error ?? `${response.status} ${response.statusText}`);
+    }
+    return (await response.json()) as ImportProjectResult;
+  },
+
   syncProjectPlatform: (
     projectId: string,
     input?: {
@@ -729,14 +859,30 @@ export const api = {
 
   createAsset: (
     projectId: string,
-    input: { kind: AssetKind; name: string; state?: AssetState; meta?: Record<string, unknown> },
+    input: {
+      taskId?: string | null;
+      kind: AssetKind;
+      name: string;
+      state?: AssetState;
+      product?: string | null;
+      version?: string | null;
+      meta?: AssetMeta;
+    },
   ) =>
     request<Asset>(`/api/projects/${projectId}/assets`, {
       method: "POST",
       body: JSON.stringify(input),
     }),
 
-  updateAsset: (assetId: string, patch: { state?: AssetState; meta?: Record<string, unknown> }) =>
+  updateAsset: (
+    assetId: string,
+    patch: {
+      state?: AssetState;
+      product?: string | null;
+      version?: string | null;
+      meta?: AssetMeta;
+    },
+  ) =>
     request<Asset>(`/api/assets/${assetId}`, {
       method: "PATCH",
       body: JSON.stringify(patch),
@@ -822,6 +968,9 @@ export const api = {
       kind: AssetKind;
       name: string;
       state?: AssetState;
+      product?: string | null;
+      version?: string | null;
+      taskScoped?: boolean;
     }>;
   }) =>
     request<Task>("/api/tasks", {

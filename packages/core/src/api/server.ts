@@ -28,6 +28,14 @@ import {
 import { ProgressLog } from "../agent/progress-log.ts";
 import { createEmptyTokenUsageSummary, mergeTokenUsageSummaries } from "../agent/usage.ts";
 import { ModelService, type CustomProviderInput } from "../models/model-service.ts";
+import {
+  ProjectImportConflictError,
+  ProjectImportValidationError,
+  buildProjectExportFilename,
+  exportProjectBundle,
+  importProjectBundle,
+  serializeProjectBundle,
+} from "../export/project-archive.ts";
 import { loadRuntimeSettings, saveRuntimeSettings } from "../settings.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import { summarizeAgentRun } from "../repositories/sqlite/mappers.ts";
@@ -42,6 +50,8 @@ import type {
   CheckerKind,
   Fact,
   GraphEvent,
+  ImportConflictStrategy,
+  ImportProjectOptions,
   Possibility,
   Project,
   ProjectSettings,
@@ -115,15 +125,25 @@ interface Route {
    * from "here is the thing you asked for".
    */
   status: number;
+  rawBody?: boolean;
 }
 
 interface RequestContext {
   params: Record<string, string>;
   query: URLSearchParams;
   body: unknown;
+  rawBody?: Buffer;
   req: IncomingMessage;
   res: ServerResponse;
 }
+
+const MAX_BODY_BYTES = 256 * 1024 * 1024;
+const VALID_IMPORT_CONFLICT_STRATEGIES = new Set<ImportConflictStrategy>([
+  "copy",
+  "clone",
+  "replace",
+  "fail",
+]);
 
 const VALID_CHECKER_KINDS = new Set<CheckerKind>(["programmatic", "llm", "manual"]);
 const VALID_ASSET_KINDS = new Set<AssetKind>(["host", "domain", "url", "service", "credential"]);
@@ -142,6 +162,7 @@ export class ApiServer {
   private readonly server: Server;
   private readonly routes: Route[] = [];
   private readonly listeners = new Set<(event: GraphEvent) => void>();
+  private readonly activeStreams = new Set<() => void>();
   private readonly recentLogs: RuntimeLogEntry[] = [];
   private logSeq = 0;
   private readonly log: (level: "info" | "warn" | "error", message: string) => void;
@@ -253,10 +274,18 @@ export class ApiServer {
   }
 
   async close(): Promise<void> {
+    this.fallbackScheduler?.dispose();
+    for (const closeStream of Array.from(this.activeStreams)) {
+      closeStream();
+    }
     // Closing a server that never started throws; treat that as a no-op.
     if (!this.server.listening) return;
     await new Promise<void>((resolve, reject) => {
       this.server.close((error) => (error ? reject(error) : resolve()));
+      // End keep-alive HTTP connections so shutdown does not stall waiting on
+      // idle sockets from open browser tabs or fetch clients.
+      this.server.closeIdleConnections?.();
+      this.server.closeAllConnections?.();
     });
   }
 
@@ -268,7 +297,7 @@ export class ApiServer {
     method: string,
     path: string,
     handler: (ctx: RequestContext) => unknown,
-    status = 200,
+    statusOrOptions: number | { status?: number; rawBody?: boolean } = 200,
   ): void {
     const keys: string[] = [];
     const pattern = new RegExp(
@@ -277,7 +306,10 @@ export class ApiServer {
         return "([^/]+)";
       })}$`,
     );
-    this.routes.push({ method, pattern, keys, handler, status });
+    const status =
+      typeof statusOrOptions === "number" ? statusOrOptions : (statusOrOptions.status ?? 200);
+    const rawBody = typeof statusOrOptions === "number" ? false : Boolean(statusOrOptions.rawBody);
+    this.routes.push({ method, pattern, keys, handler, status, rawBody });
   }
 
   private registerRoutes(): void {
@@ -330,6 +362,181 @@ export class ApiServer {
         ...(settings ? { settings } : {}),
       });
       return sanitizeProject(created);
+    });
+
+    this.route(
+      "POST",
+      "/api/projects/import",
+      (ctx) => {
+        const rawBody = ctx.rawBody;
+        if (!rawBody || rawBody.length === 0) {
+          throw new HttpError(400, "请上传有效的项目归档文件或 JSON 数据");
+        }
+
+        const queryFlag = (key: string): boolean | undefined => {
+          const val = ctx.query.get(key);
+          if (val === null) return undefined;
+          if (val === "1" || val === "true") return true;
+          if (val === "0" || val === "false") return false;
+          throw new HttpError(400, `${key} 仅支持 1/0 或 true/false`);
+        };
+
+        let bundleInput: unknown = rawBody;
+        const bodyOptions: Partial<ImportProjectOptions> = {};
+        const isGzip = rawBody.length >= 2 && rawBody[0] === 0x1f && rawBody[1] === 0x8b;
+        if (!isGzip) {
+          let parsedJson: unknown;
+          try {
+            parsedJson = JSON.parse(rawBody.toString("utf8"));
+          } catch {
+            throw new HttpError(400, "导入请求体不是有效的 JSON 或 gzip 归档");
+          }
+          if (
+            parsedJson &&
+            typeof parsedJson === "object" &&
+            !Array.isArray(parsedJson) &&
+            "bundle" in parsedJson
+          ) {
+            const envelope = parsedJson as {
+              bundle?: unknown;
+              onConflict?: unknown;
+              title?: unknown;
+              includeAgentRuns?: unknown;
+              includeSecrets?: unknown;
+              includeProgressLogs?: unknown;
+            };
+            bundleInput = envelope.bundle;
+            if (typeof envelope.onConflict === "string") {
+              bodyOptions.onConflict = envelope.onConflict as ImportConflictStrategy;
+            }
+            if (typeof envelope.title === "string") {
+              bodyOptions.title = envelope.title;
+            }
+            if (typeof envelope.includeAgentRuns === "boolean") {
+              bodyOptions.includeAgentRuns = envelope.includeAgentRuns;
+            }
+            if (typeof envelope.includeSecrets === "boolean") {
+              bodyOptions.includeSecrets = envelope.includeSecrets;
+            }
+            if (typeof envelope.includeProgressLogs === "boolean") {
+              bodyOptions.includeProgressLogs = envelope.includeProgressLogs;
+            }
+          } else {
+            bundleInput = parsedJson;
+          }
+        }
+
+        const queryOnConflict = ctx.query.get("onConflict")?.trim();
+        const onConflict = (queryOnConflict ||
+          bodyOptions.onConflict ||
+          "copy") as ImportConflictStrategy;
+        if (!VALID_IMPORT_CONFLICT_STRATEGIES.has(onConflict)) {
+          throw new HttpError(
+            400,
+            `不支持的 onConflict 策略 "${String(onConflict)}"，可选 copy | clone | replace | fail`,
+          );
+        }
+
+        const queryTitle = ctx.query.get("title");
+        const queryIncludeAgentRuns = queryFlag("includeAgentRuns");
+        const queryIncludeSecrets = queryFlag("includeSecrets");
+        const queryIncludeProgressLogs = queryFlag("includeProgressLogs");
+
+        const options: ImportProjectOptions = {
+          onConflict,
+          ...(queryTitle !== null
+            ? { title: queryTitle }
+            : bodyOptions.title !== undefined
+              ? { title: bodyOptions.title }
+              : {}),
+          includeAgentRuns: queryIncludeAgentRuns ?? bodyOptions.includeAgentRuns ?? true,
+          includeSecrets: queryIncludeSecrets ?? bodyOptions.includeSecrets ?? true,
+          includeProgressLogs: queryIncludeProgressLogs ?? bodyOptions.includeProgressLogs ?? true,
+        };
+
+        try {
+          const result = importProjectBundle({
+            bundle: bundleInput,
+            graph: this.options.graph,
+            repos: this.options.repos,
+            ...(this.options.workspaces ? { workspaces: this.options.workspaces } : {}),
+            options,
+            isTaskRunning: (taskId) =>
+              this.options.runtime?.isTaskRunning(taskId) ??
+              this.options.graph.getTask(taskId)?.status === "running",
+            onProjectReplaced: () => {
+              this.emit({ type: "scheduler_updated", state: this.getSchedulerState() });
+            },
+          });
+
+          this.emit({
+            type: "log",
+            level: "info",
+            projectId: result.project.id,
+            message: `已导入项目 "${result.project.title}"（${result.counts.tasks} 个任务，${result.counts.facts} 条 Fact）`,
+          });
+
+          return {
+            ...result,
+            project: sanitizeProject(result.project),
+          };
+        } catch (error) {
+          if (error instanceof ProjectImportValidationError) {
+            throw new HttpError(400, error.message);
+          }
+          if (error instanceof ProjectImportConflictError) {
+            throw new HttpError(409, error.message);
+          }
+          throw error;
+        }
+      },
+      { rawBody: true },
+    );
+
+    this.route("GET", "/api/projects/:pid/export", (ctx) => {
+      const projectId = ctx.params["pid"] as string;
+      const project = this.options.graph.getProject(projectId);
+      if (!project) throw new HttpError(404, "project not found");
+
+      const formatParam = (ctx.query.get("format") ?? "json").trim().toLowerCase();
+      if (formatParam !== "json" && formatParam !== "gzip") {
+        throw new HttpError(400, 'format 仅支持 "json" 或 "gzip"');
+      }
+      const format = formatParam as "json" | "gzip";
+
+      const includeAgentRuns = ctx.query.get("includeAgentRuns") !== "0";
+      const includeSecrets = ctx.query.get("includeSecrets") === "1";
+      const includeProgressLogs = ctx.query.get("includeProgressLogs") !== "0";
+      const download = format === "gzip" || ctx.query.get("download") === "1";
+
+      const bundle = exportProjectBundle({
+        projectId,
+        repos: this.options.repos,
+        ...(this.options.workspaces ? { workspaces: this.options.workspaces } : {}),
+        options: {
+          includeAgentRuns,
+          includeSecrets,
+          includeProgressLogs,
+        },
+      });
+      const payload = serializeProjectBundle(bundle, format);
+      const { filename, asciiFallback } = buildProjectExportFilename(
+        bundle.project.title,
+        format,
+        bundle.exportedAt,
+      );
+
+      const headers: Record<string, string | number> = {
+        "Content-Type": format === "gzip" ? "application/gzip" : "application/json; charset=utf-8",
+        "Content-Length": payload.length,
+      };
+      if (download) {
+        headers["Content-Disposition"] =
+          `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
+      }
+      ctx.res.writeHead(200, headers);
+      ctx.res.end(payload);
+      return undefined;
     });
 
     this.route("GET", "/api/projects/:pid", (ctx) => {
@@ -539,10 +746,13 @@ export class ApiServer {
         throw new HttpError(404, "project not found");
       }
       const body = ctx.body as {
+        taskId?: string | null;
         kind?: AssetKind;
         name?: string;
         state?: AssetState;
         meta?: Record<string, unknown>;
+        product?: string | null;
+        version?: string | null;
       };
       const name = typeof body?.name === "string" ? body.name.trim() : "";
       if (!name) throw new HttpError(400, "name is required");
@@ -554,37 +764,90 @@ export class ApiServer {
       if (!VALID_ASSET_STATES.has(state)) {
         throw new HttpError(400, "invalid asset state");
       }
-      const existing = this.options.repos.assets.findByName(projectId, kind, name);
+      let taskId: string | null = null;
+      if (body?.taskId !== undefined && body.taskId !== null) {
+        if (typeof body.taskId !== "string" || !body.taskId.trim()) {
+          throw new HttpError(400, "invalid asset taskId");
+        }
+        taskId = body.taskId.trim();
+        const targetTask = this.options.graph.getTask(taskId);
+        if (!targetTask || targetTask.projectId !== projectId) {
+          throw new HttpError(404, "task not found in project");
+        }
+      }
+      if (
+        body?.product !== undefined &&
+        body.product !== null &&
+        typeof body.product !== "string"
+      ) {
+        throw new HttpError(400, "invalid asset product");
+      }
+      if (
+        body?.version !== undefined &&
+        body.version !== null &&
+        typeof body.version !== "string"
+      ) {
+        throw new HttpError(400, "invalid asset version");
+      }
+      const existing = this.options.repos.assets.findByName(projectId, kind, name, taskId);
       if (existing) {
+        const hasMeta = body?.meta !== undefined;
+        const hasFingerprint = body?.product !== undefined || body?.version !== undefined;
         return this.options.graph.updateAsset(existing.id, {
           state,
-          ...(body?.meta ? { meta: body.meta } : {}),
+          ...(hasMeta || hasFingerprint
+            ? { meta: body?.meta ? { ...existing.meta, ...body.meta } : { ...existing.meta } }
+            : {}),
+          ...(body?.product !== undefined ? { product: body.product } : {}),
+          ...(body?.version !== undefined ? { version: body.version } : {}),
         });
       }
       return this.options.graph.createAsset({
         projectId,
+        taskId,
         kind,
         name,
         state,
         ...(body?.meta ? { meta: body.meta } : {}),
+        ...(body?.product !== undefined ? { product: body.product } : {}),
+        ...(body?.version !== undefined ? { version: body.version } : {}),
       });
     });
 
     this.route("PATCH", "/api/assets/:aid", (ctx) => {
       const assetId = ctx.params["aid"] as string;
-      if (!this.options.graph.getAsset(assetId)) {
+      const existing = this.options.graph.getAsset(assetId);
+      if (!existing) {
         throw new HttpError(404, "asset not found");
       }
       const body = ctx.body as {
         state?: AssetState;
         meta?: Record<string, unknown>;
+        product?: string | null;
+        version?: string | null;
       };
       if (body?.state !== undefined && !VALID_ASSET_STATES.has(body.state)) {
         throw new HttpError(400, "invalid asset state");
       }
+      if (
+        body?.product !== undefined &&
+        body.product !== null &&
+        typeof body.product !== "string"
+      ) {
+        throw new HttpError(400, "invalid asset product");
+      }
+      if (
+        body?.version !== undefined &&
+        body.version !== null &&
+        typeof body.version !== "string"
+      ) {
+        throw new HttpError(400, "invalid asset version");
+      }
       return this.options.graph.updateAsset(assetId, {
         ...(body?.state !== undefined ? { state: body.state } : {}),
-        ...(body?.meta !== undefined ? { meta: body.meta } : {}),
+        ...(body?.meta !== undefined ? { meta: { ...existing.meta, ...body.meta } } : {}),
+        ...(body?.product !== undefined ? { product: body.product } : {}),
+        ...(body?.version !== undefined ? { version: body.version } : {}),
       });
     });
 
@@ -606,7 +869,7 @@ export class ApiServer {
       return {
         task,
         goals: this.options.graph.listGoals(taskId),
-        assets: this.options.graph.listAssets(task.projectId),
+        assets: this.options.graph.listTaskAssets(taskId),
         running: this.options.runtime?.isTaskRunning(taskId) ?? false,
         runInfo: this.options.runtime?.getTaskRunInfo?.(taskId) ?? null,
         tokenUsage: this.options.repos.agentRuns.summarizeTokenUsageByTask(taskId),
@@ -807,6 +1070,9 @@ export class ApiServer {
           name: string;
           state?: AssetState;
           meta?: Record<string, unknown>;
+          product?: string | null;
+          version?: string | null;
+          taskScoped?: boolean;
         }>;
       };
       if (!body?.projectId) throw new HttpError(400, "projectId is required");
@@ -846,16 +1112,16 @@ export class ApiServer {
       for (const asset of body.assets ?? []) {
         const name = asset.name?.trim();
         if (!name || !VALID_ASSET_KINDS.has(asset.kind)) continue;
-        const existing = this.options.repos.assets.findByName(body.projectId, asset.kind, name);
-        if (!existing) {
-          this.options.graph.createAsset({
-            projectId: body.projectId,
-            kind: asset.kind,
-            name,
-            state: asset.state && VALID_ASSET_STATES.has(asset.state) ? asset.state : "unknown",
-            ...(asset.meta ? { meta: asset.meta } : {}),
-          });
-        }
+        this.options.graph.createAsset({
+          projectId: body.projectId,
+          ...(asset.taskScoped ? { taskId: task.id } : {}),
+          kind: asset.kind,
+          name,
+          state: asset.state && VALID_ASSET_STATES.has(asset.state) ? asset.state : "unknown",
+          ...(asset.meta ? { meta: asset.meta } : {}),
+          ...(asset.product !== undefined ? { product: asset.product } : {}),
+          ...(asset.version !== undefined ? { version: asset.version } : {}),
+        });
       }
 
       return task;
@@ -1492,6 +1758,7 @@ export class ApiServer {
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Methods", "GET,POST,PATCH,PUT,DELETE,OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+    res.setHeader("Access-Control-Expose-Headers", "Content-Disposition");
     if (req.method === "OPTIONS") {
       res.writeHead(204).end();
       return;
@@ -1502,8 +1769,9 @@ export class ApiServer {
     );
 
     if (!route) {
-      // Fall back to the static web app.
-      if (req.method === "GET" && this.options.webRoot) {
+      // Fall back to the static web app only for non-API GET routes.
+      const isApiPath = url.pathname === "/api" || url.pathname.startsWith("/api/");
+      if (!isApiPath && req.method === "GET" && this.options.webRoot) {
         if (this.serveStatic(url.pathname, res)) return;
       }
       this.sendJson(res, 404, { error: "not found" });
@@ -1518,11 +1786,13 @@ export class ApiServer {
           params[key] = decodeURIComponent(match[index + 1] ?? "");
         });
       }
-      const body = await this.readBody(req);
+      const rawBody = await this.readRawBody(req);
+      const body = route.rawBody ? undefined : this.parseJsonBuffer(rawBody);
       const result = await route.handler({
         params,
         query: url.searchParams,
         body,
+        ...(route.rawBody && rawBody ? { rawBody } : {}),
         req,
         res,
       });
@@ -1540,14 +1810,28 @@ export class ApiServer {
     }
   }
 
-  private async readBody(req: IncomingMessage): Promise<unknown> {
+  private async readRawBody(req: IncomingMessage): Promise<Buffer | undefined> {
     if (req.method === "GET" || req.method === "HEAD") return undefined;
     const chunks: Buffer[] = [];
-    for await (const chunk of req) chunks.push(chunk as Buffer);
-    if (chunks.length === 0) return undefined;
-    const text = Buffer.concat(chunks).toString("utf8");
+    let totalBytes = 0;
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > MAX_BODY_BYTES) {
+        throw new HttpError(
+          413,
+          `请求体超过最大限制 (${Math.floor(MAX_BODY_BYTES / (1024 * 1024))} MB)`,
+        );
+      }
+      chunks.push(buf);
+    }
+    return chunks.length > 0 ? Buffer.concat(chunks) : undefined;
+  }
+
+  private parseJsonBuffer(raw: Buffer | undefined): unknown {
+    if (!raw || raw.length === 0) return undefined;
     try {
-      return JSON.parse(text);
+      return JSON.parse(raw.toString("utf8"));
     } catch {
       return undefined;
     }
@@ -1580,6 +1864,7 @@ export class ApiServer {
     res.write(": connected\n\n");
 
     const unsubscribe = this.onEvent((event) => {
+      if (res.writableEnded || res.destroyed) return;
       if (filter.types && !filter.types.has(event.type)) return;
       if (filter.taskId) {
         const targetTaskId = eventTaskId(event);
@@ -1595,13 +1880,20 @@ export class ApiServer {
     });
     // Keep-alive comment frames stop proxies from closing the connection.
     const heartbeat = setInterval(() => {
+      if (res.writableEnded || res.destroyed) return;
       res.write(": ping\n\n");
     }, 25000);
 
-    res.on("close", () => {
+    const closeStream = (): void => {
+      if (!this.activeStreams.delete(closeStream)) return;
       clearInterval(heartbeat);
       unsubscribe();
-    });
+      if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
+    };
+    this.activeStreams.add(closeStream);
+    res.on("close", closeStream);
   }
 
   private eventBelongsToProject(event: GraphEvent, projectId: string): boolean {
@@ -1763,6 +2055,7 @@ function eventTaskId(event: GraphEvent): string | undefined {
     case "agent_updated":
       return event.agent.taskId;
     case "asset_updated":
+      return event.asset.taskId ?? undefined;
     case "scheduler_updated":
       return undefined;
   }

@@ -8,7 +8,7 @@
  * Never edit an applied migration in place.
  */
 
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 10;
 
 export const MIGRATIONS: string[] = [
   // --- v1: initial schema -------------------------------------------------
@@ -225,5 +225,84 @@ WHERE to_fact_id IS NOT NULL;
 UPDATE tasks
 SET status = 'finished'
 WHERE status = 'completed';
+`,
+  // --- v9: deduplicate existing assets and enforce uniqueness ------------
+  // Keep one canonical row per (project_id, kind, TRIM(name)), preferring
+  // the row referenced by the most Facts (tie-broken by earliest rowid),
+  // remap any Facts pointing to duplicates, then add a UNIQUE index so
+  // concurrent or repeated callers can never create duplicate targets.
+  `
+CREATE TEMP TABLE _asset_dedup AS
+SELECT
+  a.id AS old_id,
+  (
+    SELECT a2.id
+    FROM assets a2
+    WHERE a2.project_id = a.project_id
+      AND a2.kind = a.kind
+      AND TRIM(a2.name) = TRIM(a.name)
+    ORDER BY (SELECT COUNT(*) FROM facts f WHERE f.asset_id = a2.id) DESC, a2.rowid ASC
+    LIMIT 1
+  ) AS keep_id
+FROM assets a;
+
+UPDATE facts
+SET asset_id = (SELECT d.keep_id FROM _asset_dedup d WHERE d.old_id = facts.asset_id)
+WHERE asset_id IN (SELECT old_id FROM _asset_dedup WHERE old_id != keep_id);
+
+DELETE FROM assets
+WHERE id IN (SELECT old_id FROM _asset_dedup WHERE old_id != keep_id);
+
+DROP TABLE _asset_dedup;
+
+UPDATE assets
+SET name = TRIM(name)
+WHERE name != TRIM(name);
+
+CREATE UNIQUE INDEX idx_assets_unique_target ON assets(project_id, kind, name);
+`,
+  // --- v10: scope container/task assets cleanly to their owning Task -------
+  // Single-task container targets belong only to that Task (`task_id`) so
+  // reused container IPs across tasks do not cross-contaminate prompts,
+  // graphs, or Project-level assets.
+  `
+ALTER TABLE assets ADD COLUMN task_id TEXT REFERENCES tasks(id) ON DELETE CASCADE;
+CREATE INDEX idx_assets_task ON assets(task_id);
+
+DROP INDEX IF EXISTS idx_assets_unique_target;
+
+UPDATE assets
+SET task_id = (
+  SELECT t.id
+  FROM tasks t
+  WHERE t.project_id = assets.project_id
+    AND t.external_id = json_extract(assets.meta, '$.unique_code')
+  LIMIT 1
+)
+WHERE task_id IS NULL
+  AND json_valid(meta)
+  AND json_extract(meta, '$.unique_code') IS NOT NULL;
+
+UPDATE assets
+SET task_id = (
+  SELECT f.task_id
+  FROM facts f
+  WHERE f.asset_id = assets.id
+  GROUP BY f.task_id
+  ORDER BY COUNT(*) DESC, MIN(f.seq) ASC
+  LIMIT 1
+)
+WHERE task_id IS NULL
+  AND json_valid(meta)
+  AND json_extract(meta, '$.container_status') IS NOT NULL
+  AND EXISTS (SELECT 1 FROM facts f WHERE f.asset_id = assets.id);
+
+CREATE UNIQUE INDEX idx_assets_unique_project
+  ON assets(project_id, kind, name)
+  WHERE task_id IS NULL;
+
+CREATE UNIQUE INDEX idx_assets_unique_task
+  ON assets(task_id, kind, name)
+  WHERE task_id IS NOT NULL;
 `,
 ];

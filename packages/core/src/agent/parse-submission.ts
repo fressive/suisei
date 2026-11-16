@@ -18,6 +18,8 @@ export interface CandidateFact {
   content: string;
   path: string;
   asset?: string | null;
+  product?: string | null;
+  version?: string | null;
 }
 
 export interface CandidatePossibility {
@@ -173,7 +175,29 @@ function parseCandidateFact(entry: unknown): CandidateFact | null {
       : typeof obj["assetId"] === "string"
         ? obj["assetId"].trim()
         : null;
-  return { content, path, asset: asset || null };
+  const productRaw =
+    typeof obj["product"] === "string"
+      ? obj["product"].trim()
+      : typeof obj["assetProduct"] === "string"
+        ? obj["assetProduct"].trim()
+        : typeof obj["asset_product"] === "string"
+          ? obj["asset_product"].trim()
+          : null;
+  const versionRaw =
+    typeof obj["version"] === "string"
+      ? obj["version"].trim()
+      : typeof obj["assetVersion"] === "string"
+        ? obj["assetVersion"].trim()
+        : typeof obj["asset_version"] === "string"
+          ? obj["asset_version"].trim()
+          : null;
+  return {
+    content,
+    path,
+    asset: asset || null,
+    ...(productRaw ? { product: productRaw } : {}),
+    ...(versionRaw ? { version: versionRaw } : {}),
+  };
 }
 
 function parseCandidatePossibility(entry: unknown): CandidatePossibility | null {

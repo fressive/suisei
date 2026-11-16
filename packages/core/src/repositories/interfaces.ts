@@ -76,10 +76,22 @@ export interface GoalRepository {
 export interface AssetRepository {
   create(asset: Asset): void;
   get(id: string): Asset | undefined;
+  /** Shared Project-level assets only (`task_id IS NULL`). */
   listByProject(projectId: string): Asset[];
+  /** All assets under a Project, including Task-scoped container assets. */
+  listAllByProject(projectId: string): Asset[];
+  /** Assets belonging exclusively to a single Task (`task_id = taskId`). */
+  listByTask(taskId: string): Asset[];
+  /** Assets visible inside a Task: its own Task-scoped assets plus Project-shared assets. */
+  listForTask(projectId: string, taskId: string): Asset[];
   updateState(id: string, state: AssetState): void;
   updateMeta(id: string, meta: Record<string, unknown>): void;
-  findByName(projectId: string, kind: AssetKind, name: string): Asset | undefined;
+  findByName(
+    projectId: string,
+    kind: AssetKind,
+    name: string,
+    taskId?: string | null,
+  ): Asset | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -127,6 +139,7 @@ export interface PossibilityRepository {
     at: string,
   ): void;
   addSources(possibilityId: string, factIds: string[], taskId: string): void;
+  addTargets(possibilityId: string, factIds: string[], taskId: string): void;
   listSources(possibilityId: string): string[];
   /** Target Fact ids produced by concluding this Possibility. */
   listTargets(possibilityId: string): string[];
@@ -165,6 +178,7 @@ export interface RefRepository {
 export interface SeenFactRepository {
   markSeen(agentKey: string, factIds: string[], at: string): void;
   listSeen(agentKey: string): string[];
+  listByTask(taskId: string): Array<{ agentKey: string; factId: string; seenAt: string }>;
   clear(agentKey: string): void;
 }
 
@@ -213,6 +227,8 @@ export interface SchedulerQueueRepository {
     items: Array<{ taskId: string; projectId: string; addedAt: string }>,
     options?: { front?: boolean },
   ): StoredQueueEntry[];
+  /** Move an existing entry (or append a new one) to the tail as `queued`. */
+  requeueToBack(item: { taskId: string; projectId: string; addedAt: string }): StoredQueueEntry;
   remove(taskIds: string[]): number;
   clear(projectId?: string): number;
   reorder(orderedTaskIds: string[], projectId?: string): StoredQueueEntry[];
@@ -237,6 +253,8 @@ export interface Repositories {
   settings: SettingsRepository;
   agentRuns: AgentRunRepository;
   schedulerQueue: SchedulerQueueRepository;
+  /** Run multiple repository mutations inside a single atomic transaction when supported. */
+  transaction?: <T>(fn: () => T) => T;
 }
 
 /** Options accepted when creating a Goal. */

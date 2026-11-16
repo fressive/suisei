@@ -51,11 +51,17 @@ export interface CheckContext {
 
 export interface CheckResult {
   passed: boolean;
+  /**
+   * True when the submitted item itself was valid/accepted (for example, one
+   * flag out of N on a multi-flag challenge) while the Goal as a whole is
+   * not yet satisfied (`passed: false`).
+   */
+  accepted?: boolean;
   /** Why. Required — recorded as a Fact either way. */
   reason: string;
   /**
-   * Optional Fact content produced by a passing check (e.g. the flag value
-   * itself). Recorded as the sealing Fact.
+   * Optional Fact content produced by a passing or accepted check (e.g. the
+   * flag value itself). Recorded as part of the verdict Fact.
    */
   factContent?: string;
 }

@@ -58,6 +58,7 @@ export interface SupervisorInspectOptions {
   maxDispatch?: number;
   enableLlm?: boolean;
   nowMs?: number;
+  signal?: AbortSignal;
 }
 
 export interface DroppedCandidate {
@@ -282,7 +283,7 @@ export class SupervisorRuntime {
     let llmMessages: AgentTranscriptMessage[] = [];
     let resolvedModel: string | null = "rule-engine";
 
-    if (wantsLlm && this.llmSupervisor && task) {
+    if (wantsLlm && this.llmSupervisor && task && !options.signal?.aborted) {
       this.lastLlmSignatureByTask.set(taskId, llmSignature);
       try {
         const verdict = await this.llmSupervisor.review({
@@ -297,6 +298,7 @@ export class SupervisorRuntime {
           ...(options.round !== undefined ? { round: options.round } : {}),
           ...(agentId ? { agentId } : {}),
           ...(options.parentAgentId !== undefined ? { parentAgentId: options.parentAgentId } : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
         });
         escalatedToLlm = true;
         llmMessages = verdict.messages;
@@ -305,13 +307,35 @@ export class SupervisorRuntime {
         }
         finalDecision = mergeDecisions(ruleDecision, verdict, active.length);
       } catch (error) {
-        this.log(
-          "warn",
-          `Supervisor LLM 语义复核未运行，沿用规则结论: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
+        if (!options.signal?.aborted) {
+          this.log(
+            "warn",
+            `Supervisor LLM 语义复核未运行，沿用规则结论: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        }
       }
+    }
+
+    if (options.signal?.aborted) {
+      if (repos && agentId) {
+        repos.agentRuns.update(agentId, {
+          model: wantsLlm ? resolvedModel : "rule-engine",
+          status: "failed",
+          finishedAt: now(),
+          error: "程序停止，任务已暂停",
+          messages: [...initialMessages, ...llmMessages],
+        });
+        emitUpdate();
+      }
+      return {
+        decision: ruleDecision,
+        candidates: [],
+        droppedDuplicates: dispatchSelection.droppedDuplicates,
+        escalatedToLlm,
+        ...(agentId ? { agentId } : {}),
+      };
     }
 
     // Apply terminations & stalls (both graph release and live Subagent abort).

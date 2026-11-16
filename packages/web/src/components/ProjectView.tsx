@@ -28,6 +28,7 @@ interface ProjectViewProps {
   project: Project;
   onSelectTask: (taskId: string) => void;
   onOpenProjectSettings: (project: Project) => void;
+  onExportProject?: (project: Project) => void;
   onOpenSchedulerSettings?: () => void;
   onCreateTask: () => void;
   onSyncProject: (project: Project) => Promise<void>;
@@ -194,6 +195,7 @@ export function ProjectView({
   project,
   onSelectTask,
   onOpenProjectSettings,
+  onExportProject,
   onOpenSchedulerSettings,
   onCreateTask,
   onSyncProject,
@@ -247,9 +249,11 @@ export function ProjectView({
               const previous = prevContainers.get(summary.task.id);
               if (!previous) return summary;
               const mergedAddresses =
-                summary.container && summary.container.addresses.length > 0
-                  ? summary.container.addresses
-                  : previous.addresses;
+                summary.container?.containerStatus === "stopped"
+                  ? []
+                  : summary.container && summary.container.addresses.length > 0
+                    ? summary.container.addresses
+                    : previous.addresses;
               const mergedContainer: ProjectContainerInfo | null = summary.container
                 ? {
                     ...previous,
@@ -912,6 +916,16 @@ export function ProjectView({
               >
                 {refreshingContainers ? "刷新中…" : "↻ 刷新"}
               </Button>
+              {onExportProject && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => onExportProject(overview?.project ?? project)}
+                  title="导出该项目数据为 .suisei.json.gz / .suisei.json"
+                >
+                  导出
+                </Button>
+              )}
               <Button
                 size="sm"
                 variant="ghost"

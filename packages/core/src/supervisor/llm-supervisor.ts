@@ -1,5 +1,5 @@
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { createSubagentSession, runPrompt } from "../agent/pi-runtime.ts";
+import { createSubagentSession, isAbortError, runAbortablePrompt } from "../agent/pi-runtime.ts";
 import { extractJsonObject } from "../agent/parse-submission.ts";
 import { serializeAgentMessages, trackSessionTranscript } from "../agent/transcript.ts";
 import { newId, now } from "../ids.ts";
@@ -39,6 +39,7 @@ export interface LlmSupervisorInput {
   parentAgentId?: string | null;
   model?: string;
   thinkingLevel?: ThinkingLevel;
+  signal?: AbortSignal;
 }
 
 export interface LlmSupervisorVerdict {
@@ -87,6 +88,11 @@ export class LlmSupervisor {
   }
 
   async review(input: LlmSupervisorInput): Promise<LlmSupervisorVerdict> {
+    if (input.signal?.aborted) {
+      const err = new Error("程序停止，任务已暂停");
+      err.name = "AbortError";
+      throw err;
+    }
     const repos = this.options.repos;
     const task = repos?.tasks.get(input.taskId);
     const model =
@@ -144,6 +150,11 @@ export class LlmSupervisor {
       const modelRuntime = this.options.getModelRuntime
         ? await this.options.getModelRuntime()
         : undefined;
+      if (input.signal?.aborted) {
+        const err = new Error("程序停止，任务已暂停");
+        err.name = "AbortError";
+        throw err;
+      }
       handle = await createSubagentSession({
         cwd: this.cwdFor(input.taskId),
         ...(model ? { model } : {}),
@@ -160,7 +171,7 @@ export class LlmSupervisor {
         });
       }
 
-      const text = await runPrompt(handle, prompt);
+      const text = await runAbortablePrompt(handle, prompt, input.signal);
       const serialized = serializeAgentMessages(handle.session.messages);
       const parsed = parseSupervisorOutput(text, input);
 
@@ -178,11 +189,16 @@ export class LlmSupervisor {
         model: model ?? null,
       };
     } catch (error) {
+      const aborted = Boolean(input.signal?.aborted || isAbortError(error));
       if (repos && shouldPersist && createdHere) {
         repos.agentRuns.update(agentId, {
           status: "failed",
           finishedAt: now(),
-          error: error instanceof Error ? error.message : String(error),
+          error: aborted
+            ? "程序停止，任务已暂停"
+            : error instanceof Error
+              ? error.message
+              : String(error),
           ...(handle ? { messages: serializeAgentMessages(handle.session.messages) } : {}),
         });
         emitUpdate();

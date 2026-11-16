@@ -3,6 +3,7 @@ import {
   api,
   type AgentRunSummary,
   type GraphEvent,
+  type ImportProjectResult,
   type ModelCatalogResponse,
   type PlatformSyncResult,
   type Project,
@@ -20,6 +21,7 @@ import { GraphView } from "./components/GraphView.tsx";
 import { InspectorPanel, type LogEntry } from "./components/InspectorPanel.tsx";
 import { ModelsModal } from "./components/ModelsModal.tsx";
 import { ProjectModal } from "./components/ProjectModal.tsx";
+import { ProjectExportModal, ProjectImportModal } from "./components/ProjectTransferModals.tsx";
 import { ProjectView } from "./components/ProjectView.tsx";
 import { SettingsModal } from "./components/SettingsModal.tsx";
 import { TaskModal } from "./components/TaskModal.tsx";
@@ -116,6 +118,9 @@ export function App(): React.ReactElement {
     open: false,
     project: null,
   });
+  const [exportProjectTarget, setExportProjectTarget] = useState<Project | null>(null);
+  const [importProjectModalOpen, setImportProjectModalOpen] = useState(false);
+  const [projectViewRevision, setProjectViewRevision] = useState(0);
   const [syncingProjectId, setSyncingProjectId] = useState<string | null>(null);
   const [taskModalOpen, setTaskModalOpen] = useState(false);
   const [reopenTaskAfterProject, setReopenTaskAfterProject] = useState(false);
@@ -524,6 +529,26 @@ export function App(): React.ReactElement {
     }
   };
 
+  const handleProjectImported = useCallback(
+    async (result: ImportProjectResult) => {
+      await loadOverview();
+      setSelectedProjectId(result.project.id);
+      setSelectedTaskId(null);
+      setSelectedNode(null);
+      setGraph(null);
+      setMainView("project");
+      setProjectViewRevision((rev) => rev + 1);
+      appendLog(
+        "info",
+        `已导入项目 "${result.project.title}"（${result.counts.tasks} 个任务，${result.counts.facts} 条 Fact）`,
+      );
+      for (const warning of result.warnings) {
+        appendLog("warn", warning);
+      }
+    },
+    [appendLog, loadOverview],
+  );
+
   const handleRefreshAll = useCallback(async () => {
     if (selectedTaskId) {
       await refreshTaskDetail(selectedTaskId);
@@ -721,13 +746,23 @@ export function App(): React.ReactElement {
           <div className="border-b border-[var(--color-border)] p-3">
             <div className="flex items-center justify-between">
               <SectionTitle>项目 ({projects.length})</SectionTitle>
-              <button
-                type="button"
-                onClick={() => setProjectModal({ open: true, project: null })}
-                className="cursor-pointer text-[11px] text-[var(--color-accent)] hover:underline"
-              >
-                + 新建
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setImportProjectModalOpen(true)}
+                  className="cursor-pointer text-[11px] text-[var(--color-muted)] hover:text-[var(--color-text)] hover:underline"
+                  title="从 .suisei.json / .suisei.json.gz 导入项目备份"
+                >
+                  导入
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setProjectModal({ open: true, project: null })}
+                  className="cursor-pointer text-[11px] text-[var(--color-accent)] hover:underline"
+                >
+                  + 新建
+                </button>
+              </div>
             </div>
 
             <ul className="mt-2 space-y-1">
@@ -914,9 +949,11 @@ export function App(): React.ReactElement {
         <main className="flex min-h-0 min-w-0 flex-col bg-[var(--color-bg)]">
           {isProjectView && focusedProject ? (
             <ProjectView
+              key={`${focusedProject.id}:${projectViewRevision}`}
               project={focusedProject}
               onSelectTask={(taskId) => handleSelectTask(taskId)}
               onOpenProjectSettings={(project) => setProjectModal({ open: true, project })}
+              onExportProject={(project) => setExportProjectTarget(project)}
               onOpenSchedulerSettings={() => setSettingsModalOpen(true)}
               onCreateTask={() => setTaskModalOpen(true)}
               onSyncProject={(project) => handleQuickSyncProject(project)}
@@ -1077,6 +1114,13 @@ export function App(): React.ReactElement {
                     + 新建项目
                   </Button>
                   <Button
+                    variant="secondary"
+                    size="md"
+                    onClick={() => setImportProjectModalOpen(true)}
+                  >
+                    导入项目
+                  </Button>
+                  <Button
                     variant={projects.length > 0 ? "primary" : "secondary"}
                     size="md"
                     onClick={() => setTaskModalOpen(true)}
@@ -1127,7 +1171,29 @@ export function App(): React.ReactElement {
         }}
         onSaved={handleProjectSaved}
         onSynced={(result) => void handlePlatformSynced(result)}
+        onExport={(target) => {
+          setProjectModal({ open: false, project: null });
+          setExportProjectTarget(target);
+        }}
         onDeleted={handleProjectDeleted}
+      />
+
+      <ProjectExportModal
+        open={Boolean(exportProjectTarget)}
+        project={exportProjectTarget}
+        onClose={() => setExportProjectTarget(null)}
+        onExported={(project, filename, sizeBytes) => {
+          appendLog(
+            "info",
+            `已导出项目 "${project.title}" → ${filename} (${(sizeBytes / 1024).toFixed(1)} KB)`,
+          );
+        }}
+      />
+
+      <ProjectImportModal
+        open={importProjectModalOpen}
+        onClose={() => setImportProjectModalOpen(false)}
+        onImported={(result) => void handleProjectImported(result)}
       />
 
       <TaskModal

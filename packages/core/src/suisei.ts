@@ -23,10 +23,15 @@ import {
   type PlatformProvider,
   type PluginRegistry,
 } from "./plugins/types.ts";
+import { exportProjectBundle, importProjectBundle } from "./export/project-archive.ts";
 import { loadRuntimeSettings, saveRuntimeSettings } from "./settings.ts";
 import { now } from "./ids.ts";
 import type {
   AgentRunRecord,
+  ExportProjectOptions,
+  ImportProjectOptions,
+  ImportProjectResult,
+  ProjectExportBundle,
   RuntimeSettings,
   TaskRunInfo,
   TaskRunPhase,
@@ -90,6 +95,7 @@ export class Suisei {
   private readonly llmSupervisor: LlmSupervisor;
   private readonly api: ApiServer | undefined;
   private readonly runningTasks = new Map<string, Promise<RunSummary>>();
+  private readonly runControllers = new Map<string, AbortController>();
   private readonly activeRuns = new Map<string, TaskRunInfo>();
   private readonly terminalCloseStates = new Map<
     string,
@@ -101,6 +107,8 @@ export class Suisei {
   private runtimeSettings: RuntimeSettings;
   private runtimeLock: RuntimeLockHandle | null = null;
   private staleRecovered = false;
+  private shuttingDown = false;
+  private closePromise: Promise<void> | undefined;
 
   constructor(options: SuiseiOptions) {
     this.options = options;
@@ -248,7 +256,7 @@ export class Suisei {
       isTaskRunning: (taskId) => this.isTaskRunning(taskId),
       listRunningTaskIds: () => Array.from(this.runningTasks.keys()),
       prepareTask: async (taskId, requiresRemote) => {
-        if (!requiresRemote) return;
+        if (!requiresRemote || this.shuttingDown) return;
         const task = this.graph.getTask(taskId);
         if (!task) return;
         const prep = await prepareTaskContainer(this.graph, this.repos, task, this.plugins);
@@ -264,6 +272,9 @@ export class Suisei {
                 : "自动调度已请求启动靶场容器",
           });
         }
+      },
+      onDisposedLaunch: async (taskId) => {
+        await this.closeTaskContainer(taskId, { force: false });
       },
       startTask: (taskId) => this.startTaskRun(taskId),
       onStateChange: (state) => {
@@ -397,6 +408,9 @@ export class Suisei {
 
   /** Trigger a background run of `taskRunner.run(taskId)`. */
   startTaskRun(taskId: string, runOptions?: { maxRounds?: number }): void {
+    if (this.shuttingDown) {
+      throw new Error("程序正在停止，无法启动新任务");
+    }
     const task = this.graph.getTask(taskId);
     if (!task) throw new Error(`task ${taskId} does not exist`);
     if (this.runningTasks.has(taskId)) {
@@ -447,9 +461,14 @@ export class Suisei {
       this.api?.emit({ type: "task_run", taskId, running: true, runInfo: { ...updated } });
     };
 
+    const runController = new AbortController();
+    this.runControllers.set(taskId, runController);
+    let deferredReason: string | undefined;
+
     const runPromise = this.taskRunner
       .run(taskId, {
         ...(runOptions?.maxRounds !== undefined ? { maxRounds: runOptions.maxRounds } : {}),
+        signal: runController.signal,
         onRound: (round) => {
           updateRunInfo({ round });
         },
@@ -458,6 +477,9 @@ export class Suisei {
         },
       })
       .then(async (summary) => {
+        if (summary.deferredReason) {
+          deferredReason = summary.deferredReason;
+        }
         this.api?.emit({
           type: "log",
           level: "info",
@@ -492,6 +514,7 @@ export class Suisei {
         };
       })
       .finally(() => {
+        this.runControllers.delete(taskId);
         this.runningTasks.delete(taskId);
         this.activeRuns.delete(taskId);
         const current = this.graph.getTask(taskId);
@@ -510,7 +533,11 @@ export class Suisei {
           void this.closeTaskContainer(taskId, { force: false });
         }
         this.api?.emit({ type: "task_run", taskId, running: false });
-        this.scheduler.onTaskRunFinished(taskId);
+        const shouldDefer = Boolean(deferredReason) && !this.shuttingDown;
+        this.scheduler.onTaskRunFinished(
+          taskId,
+          shouldDefer ? { deferToBack: true, reason: deferredReason } : {},
+        );
       });
 
     this.runningTasks.set(taskId, runPromise);
@@ -615,6 +642,34 @@ export class Suisei {
   releaseRuntimeLock(): void {
     this.runtimeLock?.release();
     this.runtimeLock = null;
+  }
+
+  /** Export a project's full dataset (graph, assets, tasks, runs, progress logs). */
+  exportProject(projectId: string, options?: ExportProjectOptions): ProjectExportBundle {
+    return exportProjectBundle({
+      projectId,
+      repos: this.repos,
+      workspaces: this.workspaces,
+      options,
+    });
+  }
+
+  /** Import a project archive bundle into this Suisei database and workspaces. */
+  importProject(
+    bundle: ProjectExportBundle | Buffer | string | unknown,
+    options?: ImportProjectOptions,
+  ): ImportProjectResult {
+    return importProjectBundle({
+      bundle,
+      graph: this.graph,
+      repos: this.repos,
+      workspaces: this.workspaces,
+      options,
+      isTaskRunning: (taskId) => this.isTaskRunning(taskId),
+      onProjectReplaced: () => {
+        this.api?.emit({ type: "scheduler_updated", state: this.scheduler.getState() });
+      },
+    });
   }
 
   /** Start the HTTP API. */
@@ -727,22 +782,88 @@ export class Suisei {
     }
   }
 
-  /** Stop the HTTP API and close the database. */
-  async close(): Promise<void> {
+  /**
+   * Gracefully pause all running tasks, stop in-flight Planner/Supervisor/Subagent
+   * sessions, freeze the scheduler, and wait for container reclamation (bounded
+   * by `timeoutMs`, default 15s) before shutting down.
+   */
+  async pauseAllTasks(options?: {
+    timeoutMs?: number;
+  }): Promise<{ pausedTasks: number; stoppedAgents: number }> {
+    this.shuttingDown = true;
     this.scheduler.dispose();
-    try {
+
+    const pausedTaskIds = Array.from(this.runningTasks.keys());
+    for (const controller of this.runControllers.values()) {
+      if (!controller.signal.aborted) {
+        controller.abort("task_paused");
+      }
+    }
+    const runnerStopped = this.taskRunner.stopAll("task_paused");
+    const stoppedAgents = this.orchestrator.stopAllAgents("task_paused");
+
+    if (pausedTaskIds.length > 0 || runnerStopped > 0 || stoppedAgents > 0) {
+      const msg = `程序停止，正在暂停 ${Math.max(pausedTaskIds.length, runnerStopped)} 个运行中任务并终止 ${stoppedAgents} 个 Subagent`;
+      this.options.log?.("info", msg);
+      this.api?.emit({ type: "log", level: "info", message: msg });
+    }
+
+    const timeoutMs = Math.max(0, options?.timeoutMs ?? 15_000);
+    const drain = async (): Promise<void> => {
+      await this.scheduler.waitForIdle();
+      if (this.runningTasks.size > 0) {
+        await Promise.allSettled(Array.from(this.runningTasks.values()));
+      }
+      await this.taskRunner.waitForAll();
       if (this.terminalCloseStates.size > 0) {
         await Promise.allSettled(Array.from(this.terminalCloseStates.values(), (s) => s.promise));
       }
+    };
+
+    const drainPromise = drain();
+    if (timeoutMs === 0) {
+      await drainPromise;
+    } else {
+      let timer: NodeJS.Timeout | undefined;
       try {
-        await this.api?.close();
-      } catch {
-        // The server may never have been started; closing a stopped
-        // server is not an error worth surfacing.
+        await Promise.race([
+          drainPromise,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              this.options.log?.("warn", `等待任务暂停与容器回收超时 (${timeoutMs}ms)，继续关闭`);
+              resolve();
+            }, timeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
       }
-      this.db.close();
-    } finally {
-      this.releaseRuntimeLock();
     }
+
+    return {
+      pausedTasks: Math.max(pausedTaskIds.length, runnerStopped),
+      stoppedAgents,
+    };
+  }
+
+  /** Stop all running tasks cleanly, close HTTP API & SQLite, and release the lock. */
+  async close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
+    this.closePromise = (async () => {
+      try {
+        await this.pauseAllTasks();
+        try {
+          await this.api?.close();
+        } catch {
+          // The server may never have been started; closing a stopped
+          // server is not an error worth surfacing.
+        }
+        this.db.close();
+      } finally {
+        this.releaseRuntimeLock();
+      }
+    })();
+    return this.closePromise;
   }
 }

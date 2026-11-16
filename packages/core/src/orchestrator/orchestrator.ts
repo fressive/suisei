@@ -5,17 +5,21 @@ import { GraphService } from "../graph/graph-service.ts";
 import { assembleContext, type AssembledContext } from "../context/context.ts";
 import { CheckerService } from "../checker/checker-service.ts";
 import { createSubagentSession, runPrompt, type AgentSessionHandle } from "../agent/pi-runtime.ts";
+import { isLlmRetryExhaustedError } from "../agent/llm-errors.ts";
 import {
   buildDiscoveryPrompt,
   buildInterruptedSummaryPrompt,
   hasInterruptedHistory,
   type InterruptedStopReason,
+  type PromptAsset,
 } from "../agent/prompts.ts";
 import { parseSubmission } from "../agent/parse-submission.ts";
+import { createFactTool, type AssetResolveDetails } from "../agent/fact-tool.ts";
 import { ProgressLog, type ProgressEntry } from "../agent/progress-log.ts";
 import { createProgressTool } from "../agent/progress-tool.ts";
 import { createSubmitResultTool } from "../checker/submit-result-tool.ts";
 import { createContainerTool, createSubmitFlagTool } from "../plugins/container-tool.ts";
+import { recordContainerAddresses } from "../plugins/sync.ts";
 import { commitCandidates } from "./commit-candidates.ts";
 import {
   mergeAgentTranscripts,
@@ -32,6 +36,7 @@ import type {
   Goal,
   Possibility,
   PossibilityWithSources,
+  Task,
   ThinkingLevel,
 } from "../types.ts";
 import { ConcurrencyLimiter, type ConcurrencyConfig } from "./concurrency.ts";
@@ -56,8 +61,20 @@ import { WorkspaceManager } from "./workspace.ts";
 export type TaskStopReason =
   | "goal_satisfied"
   | "task_stopped"
+  | "task_paused"
   | "supervisor_terminated"
-  | "supervisor_stalled";
+  | "supervisor_stalled"
+  | "llm_retry_exhausted";
+
+interface PendingJudgment {
+  goalId: string;
+  result: string;
+  detail?: string;
+  passed: boolean;
+  accepted?: boolean;
+  reason: string;
+  factContent?: string;
+}
 
 interface ActiveSubagent {
   taskId: string;
@@ -136,6 +153,8 @@ export interface DispatchResult {
   claimedGoalIds: string[];
   timedOut: boolean;
   error?: string;
+  /** True when the Subagent failed because an LLM API call exhausted consecutive retries. */
+  llmRetryExhausted?: boolean;
 }
 
 export class Orchestrator {
@@ -188,11 +207,53 @@ export class Orchestrator {
     const active = this.activeByTask.get(taskId);
     if (!active || active.size === 0) return 0;
 
+    const stopped = this.abortTaskMap(active, reason, options);
+    if (stopped > 0) {
+      const why =
+        reason === "goal_satisfied"
+          ? "任务已达成 Goal"
+          : reason === "task_paused"
+            ? "程序正在暂停任务"
+            : reason === "llm_retry_exhausted"
+              ? "同任务 Agent LLM API 重试均失败"
+              : "任务已停止";
+      this.log("info", `${why}，正在终止 task ${taskId} 的 ${stopped} 个运行/等待中 Subagent`);
+    }
+    return stopped;
+  }
+
+  /**
+   * Abort all active or queued Subagents across all tasks (used on shutdown).
+   *
+   * Returns the total number of newly signalled Subagents.
+   */
+  stopAllAgents(reason: TaskStopReason = "task_paused"): number {
+    let total = 0;
+    for (const [taskId, active] of this.activeByTask) {
+      if (active.size === 0) continue;
+      const stopped = this.abortTaskMap(active, reason);
+      if (stopped > 0) {
+        total += stopped;
+        this.log("info", `程序正在暂停任务，终止 task ${taskId} 的 ${stopped} 个 Subagent`);
+      }
+    }
+    return total;
+  }
+
+  private abortTaskMap(
+    active: Map<string, ActiveSubagent>,
+    reason: TaskStopReason,
+    options?: { excludeAgentKey?: string },
+  ): number {
     let stopped = 0;
     for (const [key, entry] of active) {
       if (options?.excludeAgentKey === key) continue;
       if (entry.finalizing) {
-        if (reason === "goal_satisfied") {
+        if (
+          reason === "goal_satisfied" ||
+          reason === "task_paused" ||
+          reason === "llm_retry_exhausted"
+        ) {
           entry.summaryAbort?.();
         }
         continue;
@@ -200,11 +261,6 @@ export class Orchestrator {
       if (entry.stopReason) continue;
       this.abortSubagent(entry, reason);
       stopped += 1;
-    }
-
-    if (stopped > 0) {
-      const why = reason === "goal_satisfied" ? "任务已达成 Goal" : "任务已停止";
-      this.log("info", `${why}，正在终止 task ${taskId} 的 ${stopped} 个运行/等待中 Subagent`);
     }
     return stopped;
   }
@@ -401,7 +457,9 @@ export class Orchestrator {
         resolveConfig,
         resolveExternalId: () => task.externalId ?? undefined,
         recordAddresses: (id, addresses) => {
-          this.recordContainerAddresses(id, addresses);
+          const targetTask = this.options.graph.getTask(id);
+          if (!targetTask) return;
+          recordContainerAddresses(this.options.graph, this.options.repos, targetTask, addresses);
         },
       }),
       createSubmitFlagTool({
@@ -412,34 +470,6 @@ export class Orchestrator {
         resolveExternalId: () => task.externalId ?? undefined,
       }),
     ];
-  }
-
-  /**
-   * Record the container's addresses as Assets and Facts.
-   *
-   * The agent needs the address in its next turn's context; a Fact is the
-   * only way it gets there.
-   */
-  private recordContainerAddresses(taskId: string, addresses: string[]): void {
-    const task = this.options.graph.getTask(taskId);
-    if (!task) return;
-    const code = task.externalId ?? "container";
-    for (const address of addresses) {
-      const asset = this.options.graph.createAsset({
-        projectId: task.projectId,
-        kind: "host",
-        name: address,
-        meta: { unique_code: code },
-        state: "alive",
-      });
-      this.options.graph.addFact({
-        taskId,
-        content: `靶场容器已就绪，入口地址 ${address}`,
-        path: `recon/${code}`,
-        assetId: asset.id,
-        origin: "external",
-      });
-    }
   }
 
   // -------------------------------------------------------------------------
@@ -488,7 +518,7 @@ export class Orchestrator {
     let untrack: (() => void) | undefined;
     let context: AssembledContext | undefined;
     let goals: Goal[] = [];
-    let assets: Array<{ id: string; name: string; kind: string; state: string }> = [];
+    let assets: PromptAsset[] = [];
     let workspace: string | undefined;
     let model: string | undefined;
     let thinkingLevel: ThinkingLevel | undefined;
@@ -496,6 +526,25 @@ export class Orchestrator {
     let runStarted = false;
     let lastText: string | undefined;
     const ownProgressEntries: ProgressEntry[] = [];
+    const fallbackConfirmedFactIds = new Set<string>();
+    const sourceFactIds = new Set(repos.possibilities.listSources(possibility.id));
+    const appendCommittedFact = (fact: Fact, syncRun = true): boolean => {
+      if (result.committed.some((existing) => existing.id === fact.id)) {
+        return false;
+      }
+      result.committed.push(fact);
+      if (syncRun && runPersisted) {
+        repos.agentRuns.update(agentKey, {
+          factIds: result.committed.map((f) => f.id),
+        });
+        emitAgentUpdate();
+      }
+      return true;
+    };
+    // Verdicts the Subagent collected through `submit_result`. The tool
+    // itself writes nothing; the orchestrator commits them when the run
+    // completes or is interrupted after collecting progress.
+    const pendingJudgments: PendingJudgment[] = [];
 
     const emitAgentUpdate = (): void => {
       if (!shouldPersistRun) return;
@@ -504,10 +553,15 @@ export class Orchestrator {
     };
 
     try {
-      if (this.isTaskHalted(possibility.taskId)) {
+      if (
+        entry.stopReason ||
+        entry.controller.signal.aborted ||
+        this.isTaskHalted(possibility.taskId)
+      ) {
         entry.stopReason = this.inferAbortReason(entry);
         graph.releasePossibility(possibility.id);
-        if (entry.stopReason === "task_stopped") result.error = "任务已停止";
+        const errMsg = this.stopReasonError(entry.stopReason);
+        if (errMsg) result.error = errMsg;
         return result;
       }
 
@@ -601,17 +655,6 @@ export class Orchestrator {
         checkerHints: this.checkerHints(possibility.taskId),
       });
 
-      // Verdicts the Subagent collected through `submit_result`. The tool
-      // itself writes nothing; the main agent commits them once the agent
-      // has finished and its Facts are in the graph.
-      const pendingJudgments: Array<{
-        goalId: string;
-        result: string;
-        detail?: string;
-        passed: boolean;
-        reason: string;
-      }> = [];
-
       modelRuntime = this.options.getModelRuntime
         ? await this.options.getModelRuntime()
         : undefined;
@@ -631,6 +674,31 @@ export class Orchestrator {
               ownProgressEntries.push(progressEntry);
               if (!entry.stopReason && !entry.controller.signal.aborted) {
                 graph.touchPossibility(possibility.id);
+              }
+            },
+          }),
+          // Incremental fact persistence: each verified finding enters the
+          // graph and SSE stream immediately instead of waiting for completion.
+          createFactTool({
+            graph,
+            taskId: possibility.taskId,
+            agentKey,
+            signal: entry.controller.signal,
+            resolveAsset: (reference, details) => {
+              const currentTask = graph.getTask(possibility.taskId);
+              if (!currentTask) {
+                throw new Error(`task ${possibility.taskId} does not exist`);
+              }
+              return this.resolveAsset(currentTask, reference, details);
+            },
+            onRecord: (fact, meta) => {
+              if (!entry.stopReason && !entry.controller.signal.aborted) {
+                graph.touchPossibility(possibility.id);
+              }
+              if (meta.created) {
+                appendCommittedFact(fact, true);
+              } else if (!fact.path.startsWith("__") && !sourceFactIds.has(fact.id)) {
+                fallbackConfirmedFactIds.add(fact.id);
               }
             },
           }),
@@ -739,6 +807,8 @@ export class Orchestrator {
           untrack,
           runStarted,
           progressEntries: ownProgressEntries,
+          pendingJudgments,
+          fallbackConfirmedFactIds: Array.from(fallbackConfirmedFactIds),
           lastText: text,
           context,
           goals,
@@ -766,6 +836,8 @@ export class Orchestrator {
           untrack,
           runStarted,
           progressEntries: ownProgressEntries,
+          pendingJudgments,
+          fallbackConfirmedFactIds: Array.from(fallbackConfirmedFactIds),
           lastText: text,
           context,
           goals,
@@ -780,8 +852,10 @@ export class Orchestrator {
 
       if (
         (entry.stopReason === "goal_satisfied" ||
+          entry.stopReason === "task_paused" ||
           entry.stopReason === "supervisor_terminated" ||
-          entry.stopReason === "supervisor_stalled") &&
+          entry.stopReason === "supervisor_stalled" ||
+          entry.stopReason === "llm_retry_exhausted") &&
         !hasPassedVerdict
       ) {
         return await this.finalizeInterruptedRun({
@@ -795,6 +869,8 @@ export class Orchestrator {
           untrack,
           runStarted,
           progressEntries: ownProgressEntries,
+          pendingJudgments,
+          fallbackConfirmedFactIds: Array.from(fallbackConfirmedFactIds),
           lastText: text,
           context,
           goals,
@@ -817,13 +893,12 @@ export class Orchestrator {
       // passed mid-run, the checker consumes the still-open exploration
       // Possibility as its Goal-sealing edge — leaving every discovered Fact
       // and the judgment Fact without causal edges.
-      const stored = graph.getPossibility(possibility.id);
-      if (result.committed.length > 0 && stored && !stored.toFactId && !stored.toGoalId) {
-        graph.concludePossibility({
-          possibilityId: possibility.id,
-          factIds: result.committed.map((fact) => fact.id),
-        });
-      }
+      this.concludeOrReleasePossibility(
+        possibility.id,
+        result,
+        Array.from(fallbackConfirmedFactIds),
+        { releaseWhenEmpty: false },
+      );
 
       // Commit the verdicts the Subagent collected through `submit_result`.
       // This happens after both the candidate Facts and the exploration
@@ -849,10 +924,11 @@ export class Orchestrator {
       // A Possibility that produced no Fact is still open — the line was
       // explored but not resolved. Release the claim so another agent
       // can pick it up, and so the next round can retry it.
-      const after = graph.getPossibility(possibility.id);
-      if (after && !after.toFactId && !after.toGoalId) {
-        graph.releasePossibility(possibility.id);
-      }
+      this.concludeOrReleasePossibility(
+        possibility.id,
+        result,
+        Array.from(fallbackConfirmedFactIds),
+      );
 
       if (runPersisted) {
         repos.agentRuns.update(agentKey, {
@@ -880,6 +956,8 @@ export class Orchestrator {
           untrack,
           runStarted,
           progressEntries: ownProgressEntries,
+          pendingJudgments,
+          fallbackConfirmedFactIds: Array.from(fallbackConfirmedFactIds),
           lastText: lastText ?? handle?.lastText(),
           context,
           goals,
@@ -892,14 +970,23 @@ export class Orchestrator {
         });
       }
       result.error = error instanceof Error ? error.message : String(error);
+      if (isLlmRetryExhaustedError(error)) {
+        result.llmRetryExhausted = true;
+      }
       this.log("error", `agent ${agentKey} failed: ${result.error}`);
-      // Release the claim so another agent can pick the line up.
-      graph.releasePossibility(possibility.id);
+      // Conclude if `record_fact` already wrote Facts, otherwise release the claim.
+      this.concludeOrReleasePossibility(
+        possibility.id,
+        result,
+        Array.from(fallbackConfirmedFactIds),
+      );
       if (runPersisted) {
         repos.agentRuns.update(agentKey, {
           status: "failed",
           finishedAt: now(),
           error: result.error,
+          factIds: result.committed.map((f) => f.id),
+          spawnedPossibilityIds: result.newPossibilities.map((p) => p.id),
           ...(handle ? { messages: serializeAgentMessages(handle.session.messages) } : {}),
         });
         emitAgentUpdate();
@@ -934,13 +1021,7 @@ export class Orchestrator {
    */
   private async commitPendingJudgments(
     result: DispatchResult,
-    pending: Array<{
-      goalId: string;
-      result: string;
-      detail?: string;
-      passed: boolean;
-      reason: string;
-    }>,
+    pending: PendingJudgment[],
     possibility: Possibility,
   ): Promise<void> {
     const { graph, checker } = this.options;
@@ -962,7 +1043,9 @@ export class Orchestrator {
         taskId,
         goalId: goal.id,
         passed: verdict.passed,
+        ...(verdict.accepted ? { accepted: true } : {}),
         reason: verdict.reason,
+        ...(verdict.factContent ? { factContent: verdict.factContent } : {}),
         possibilityId: possibility.id,
         evidenceFactIds,
         checkedBy: result.agentKey,
@@ -971,10 +1054,38 @@ export class Orchestrator {
       if (outcome.passed) {
         this.log("info", `goal ${goal.id} 已封口: ${outcome.reason}`);
         result.claimedGoalIds.push(goal.id);
+      } else if (outcome.accepted) {
+        this.log("info", `goal ${goal.id} 阶段成果已记录（Goal 尚未全部满足）: ${outcome.reason}`);
       } else {
         this.log("info", `goal ${goal.id} 判定未通过: ${outcome.reason}`);
       }
     }
+  }
+
+  private concludeOrReleasePossibility(
+    possibilityId: string,
+    result: DispatchResult,
+    fallbackFactIds: ReadonlyArray<string> = [],
+    options: { releaseWhenEmpty?: boolean } = {},
+  ): boolean {
+    const { graph } = this.options;
+    const stored = graph.getPossibility(possibilityId);
+    if (!stored || stored.toFactId || stored.toGoalId) return false;
+
+    const factIds =
+      result.committed.length > 0 ? result.committed.map((fact) => fact.id) : [...fallbackFactIds];
+    if (factIds.length > 0) {
+      graph.concludePossibility({
+        possibilityId,
+        factIds,
+      });
+      return true;
+    }
+
+    if (options.releaseWhenEmpty !== false) {
+      graph.releasePossibility(possibilityId);
+    }
+    return false;
   }
 
   private async commitCandidates(
@@ -992,11 +1103,17 @@ export class Orchestrator {
       taskId: possibility.taskId,
       agentKey: result.agentKey,
       text,
-      resolveAsset: (reference) => this.resolveAsset(task.projectId, reference),
+      resolveAsset: (reference, details) => this.resolveAsset(task, reference, details),
     });
 
-    result.committed = committed.written;
-    result.rejected = committed.rejections;
+    const existingIds = new Set(result.committed.map((fact) => fact.id));
+    for (const fact of committed.written) {
+      if (!existingIds.has(fact.id)) {
+        existingIds.add(fact.id);
+        result.committed.push(fact);
+      }
+    }
+    result.rejected.push(...committed.rejections);
     for (const id of committed.possibilities) {
       const declared = graph.getPossibility(id);
       if (declared) result.newPossibilities.push(declared);
@@ -1110,31 +1227,46 @@ export class Orchestrator {
    * The kind is inferred from the name when possible, so `10.0.0.5` becomes
    * a `host` and `example.com` a `domain`.
    */
-  private resolveAsset(projectId: string, reference: string): Asset {
+  private resolveAsset(task: Task, reference: string, details?: AssetResolveDetails): Asset {
     const { graph } = this.options;
-    const assets = graph.listAssets(projectId);
+    const assets = graph.listTaskAssets(task.id);
+    const cleanRef = reference.trim();
 
-    // By id.
-    const byId = assets.find((asset) => asset.id === reference);
-    if (byId) return byId;
+    const product = details?.product?.trim();
+    const version = details?.version?.trim();
 
-    // By name.
-    const byName = assets.find((asset) => asset.name === reference);
-    if (byName) return byName;
+    // By id or by name (task-owned assets appear before project-shared ones).
+    const existing =
+      assets.find((asset) => asset.id === cleanRef) ??
+      assets.find((asset) => asset.name === cleanRef);
+    if (existing) {
+      const productPatch = product && existing.meta["product"] !== product ? product : undefined;
+      const versionPatch = version && existing.meta["version"] !== version ? version : undefined;
+      if (productPatch !== undefined || versionPatch !== undefined) {
+        return graph.updateAsset(existing.id, {
+          ...(productPatch !== undefined ? { product: productPatch } : {}),
+          ...(versionPatch !== undefined ? { version: versionPatch } : {}),
+        });
+      }
+      return existing;
+    }
 
-    // New asset — register it.
+    const scopeToTask = Boolean(task.externalId) || graph.listTaskOwnedAssets(task.id).length > 0;
+
+    // New asset — register it cleanly with optional product/version fingerprint.
     return graph.createAsset({
-      projectId,
-      kind: inferAssetKind(reference),
-      name: reference,
+      projectId: task.projectId,
+      ...(scopeToTask ? { taskId: task.id } : {}),
+      kind: inferAssetKind(cleanRef),
+      name: cleanRef,
       state: "unknown",
+      ...(product ? { product } : {}),
+      ...(version ? { version } : {}),
     });
   }
 
   private taskAssets(taskId: string): Asset[] {
-    const task = this.options.graph.getTask(taskId);
-    if (!task) return [];
-    return this.options.graph.listAssets(task.projectId);
+    return this.options.graph.listTaskAssets(taskId);
   }
 
   private inferAbortReason(entry: ActiveSubagent): TaskStopReason {
@@ -1148,10 +1280,14 @@ export class Orchestrator {
     switch (reason) {
       case "task_stopped":
         return "任务已停止";
+      case "task_paused":
+        return "程序停止，任务已暂停";
       case "supervisor_terminated":
         return "被 Supervisor 终止：探索方向重复";
       case "supervisor_stalled":
         return "被 Supervisor 回收：探索长时间停滞";
+      case "llm_retry_exhausted":
+        return "同任务 Agent LLM API 重试均失败，已中止本轮执行";
       case "goal_satisfied":
         return undefined;
     }
@@ -1168,10 +1304,12 @@ export class Orchestrator {
     untrack?: () => void;
     runStarted: boolean;
     progressEntries: ProgressEntry[];
+    pendingJudgments?: PendingJudgment[];
+    fallbackConfirmedFactIds?: string[];
     lastText?: string;
     context?: AssembledContext;
     goals: Goal[];
-    assets: Array<{ id: string; name: string; kind: string; state: string }>;
+    assets: PromptAsset[];
     workspace?: string;
     model?: string;
     modelRuntime?: ModelRuntime;
@@ -1189,6 +1327,8 @@ export class Orchestrator {
 
     const shouldSummarize =
       options.reason !== "goal_satisfied" &&
+      options.reason !== "task_paused" &&
+      options.reason !== "llm_retry_exhausted" &&
       options.runStarted &&
       options.workspace !== undefined &&
       !this.areAllTaskGoalsCovered(options.possibility.taskId) &&
@@ -1198,6 +1338,8 @@ export class Orchestrator {
         lastText: options.lastText,
       });
 
+    const preSummaryCount = options.result.committed.length;
+    let summarizedNow = false;
     if (shouldSummarize && options.workspace) {
       const summary = await this.summarizeInterruptedRun({
         reason: options.reason as InterruptedStopReason,
@@ -1222,28 +1364,40 @@ export class Orchestrator {
           graph.markSeen(options.agentKey, options.context.seenFactIds);
         }
         await this.commitCandidates(options.result, options.possibility, summary.text);
-        const stored = graph.getPossibility(options.possibility.id);
-        if (options.result.committed.length > 0 && stored && !stored.toFactId && !stored.toGoalId) {
-          graph.concludePossibility({
-            possibilityId: options.possibility.id,
-            factIds: options.result.committed.map((fact) => fact.id),
-          });
-          this.log(
-            "info",
-            `agent ${options.agentKey} 在 ${options.reason} 后总结沉淀 ${options.result.committed.length} 条 Fact${
-              options.result.newPossibilities.length > 0
-                ? `、${options.result.newPossibilities.length} 个后续方向`
-                : ""
-            }`,
-          );
-        }
+        summarizedNow = options.result.committed.length > preSummaryCount;
       }
     }
 
-    const after = graph.getPossibility(options.possibility.id);
-    if (after && !after.toFactId && !after.toGoalId) {
-      graph.releasePossibility(options.possibility.id);
+    const concludedBeforeJudgment = this.concludeOrReleasePossibility(
+      options.possibility.id,
+      options.result,
+      options.fallbackConfirmedFactIds ?? [],
+      { releaseWhenEmpty: false },
+    );
+    if (concludedBeforeJudgment && summarizedNow) {
+      this.log(
+        "info",
+        `agent ${options.agentKey} 在 ${options.reason} 后总结沉淀 ${options.result.committed.length} 条 Fact${
+          options.result.newPossibilities.length > 0
+            ? `、${options.result.newPossibilities.length} 个后续方向`
+            : ""
+        }`,
+      );
     }
+
+    if (options.pendingJudgments?.length && options.reason !== "goal_satisfied") {
+      await this.commitPendingJudgments(
+        options.result,
+        options.pendingJudgments,
+        options.possibility,
+      );
+    }
+
+    this.concludeOrReleasePossibility(
+      options.possibility.id,
+      options.result,
+      options.fallbackConfirmedFactIds ?? [],
+    );
 
     const factIds = options.result.committed.map((f) => f.id);
     const spawnedPossibilityIds = options.result.newPossibilities.map((p) => p.id);
@@ -1312,7 +1466,7 @@ export class Orchestrator {
     progressEntries: ProgressEntry[];
     lastText?: string;
     goals: Goal[];
-    assets: Array<{ id: string; name: string; kind: string; state: string }>;
+    assets: PromptAsset[];
     workspace: string;
     model?: string;
     modelRuntime?: ModelRuntime;
@@ -1341,8 +1495,12 @@ export class Orchestrator {
     let timer: NodeJS.Timeout | undefined;
     let abortedForGoal = false;
     const summaryTimeoutMs = Math.max(10, this.options.summaryTimeoutMs ?? 60_000);
-    const fallbackSubmission = (): string =>
-      parseSubmission(options.lastText ?? "")?.facts.length ? (options.lastText ?? "") : "";
+    const fallbackSubmission = (): string => {
+      const parsed = parseSubmission(options.lastText ?? "");
+      return parsed && (parsed.facts.length > 0 || parsed.possibilities.length > 0)
+        ? (options.lastText ?? "")
+        : "";
+    };
 
     try {
       summaryHandle = await createSubagentSession({

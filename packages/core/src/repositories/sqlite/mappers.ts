@@ -120,6 +120,7 @@ export function toAsset(row: Row): Asset {
   return {
     id: str(row, "id"),
     projectId: str(row, "project_id"),
+    taskId: strOrNull(row, "task_id"),
     kind: str(row, "kind") as AssetKind,
     name: str(row, "name"),
     meta: parseMeta(row["meta"]),

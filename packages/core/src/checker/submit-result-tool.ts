@@ -55,7 +55,14 @@ export interface SubmitResultToolOptions {
    * Called when a verdict comes back. The orchestrator uses this to collect
    * pending judgments for the main agent to commit.
    */
-  onVerdict?: (request: CheckRequest & { passed: boolean; reason: string }) => void;
+  onVerdict?: (
+    request: CheckRequest & {
+      passed: boolean;
+      accepted?: boolean;
+      reason: string;
+      factContent?: string;
+    },
+  ) => void;
   /**
    * Returns true if passing this Goal satisfies all remaining open Goals for
    * the Task, so the tool can tell the Subagent to stop exploring immediately.
@@ -70,17 +77,26 @@ export function createSubmitResultTool(
   options: SubmitResultToolOptions,
 ): ToolDefinition<typeof submitResultSchema> {
   // Cache verdicts so the checker does not run twice for the same result.
-  const verdicts = new Map<string, { passed: boolean; reason: string }>();
+  const verdicts = new Map<
+    string,
+    { passed: boolean; accepted?: boolean; reason: string; factContent?: string }
+  >();
 
   const formatVerdictText = (
-    verdict: { passed: boolean; reason: string },
+    verdict: { passed: boolean; accepted?: boolean; reason: string },
     goalId: string,
   ): string => {
-    const base = `checker 判定: ${verdict.passed ? "通过" : "不通过"} — ${verdict.reason}`;
-    if (verdict.passed && options.shouldStopAfterPass?.(goalId)) {
-      return `${base}\n\n全部 Goal 已达成。请立即停止继续探测或调用其他工具，直接输出最终 JSON 总结结束本次探索。`;
+    if (verdict.passed) {
+      const base = `checker 判定: 通过 — ${verdict.reason}`;
+      if (options.shouldStopAfterPass?.(goalId)) {
+        return `${base}\n\n全部 Goal 已达成。请立即停止继续探测或调用其他工具，直接输出最终 JSON 总结结束本次探索。`;
+      }
+      return base;
     }
-    return base;
+    if (verdict.accepted) {
+      return `checker 判定: 部分成果已接受（Goal 尚未全部完成）— ${verdict.reason}\n\n请继续探索并提交剩余目标，不要停止或重复提交同一结果。`;
+    }
+    return `checker 判定: 不通过 — ${verdict.reason}`;
   };
 
   return {
@@ -139,7 +155,12 @@ export function createSubmitResultTool(
         ...(params.detail ? { detail: params.detail } : {}),
       });
       verdicts.set(cacheKey, verdict);
-      options.onVerdict?.({ goalId: params.goal_id, result, ...verdict });
+      options.onVerdict?.({
+        goalId: params.goal_id,
+        result,
+        ...(params.detail ? { detail: params.detail } : {}),
+        ...verdict,
+      });
 
       return {
         content: [{ type: "text", text: formatVerdictText(verdict, params.goal_id) }],

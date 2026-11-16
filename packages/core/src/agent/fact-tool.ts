@@ -1,0 +1,201 @@
+import { Type } from "typebox";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { GraphService } from "../graph/graph-service.ts";
+import type { Asset, Fact } from "../types.ts";
+
+/**
+ * The `record_fact` tool and shared Fact-recording helper.
+ *
+ * Asking a discovery Subagent to accumulate all findings and dump one large
+ * JSON batch at the very end delays graph visibility, activity streams, and
+ * `agent_runs` metrics until completion — and loses un-emitted findings if a
+ * session aborts mid-run.
+ *
+ * `record_fact` makes Fact persistence incremental and immediate: one verified
+ * finding, one tool call, one Fact row + `fact_added` SSE event, returning the
+ * persisted short id right away so subsequent `possibilities` can cite it
+ * directly without guessing SHA-256 hashes.
+ */
+
+const factSchema = Type.Object({
+  content: Type.String({
+    description:
+      "已经过命令输出、文件内容或工具返回值证实的客观事实结论（例如开放端口、有效路由、源码定位、可用凭据或已复现漏洞）。不要写入猜测或计划。",
+  }),
+  path: Type.String({
+    description: "事实分类标签，例如 recon/host-a、cred/db、vuln/sqli、exploit/rce。必须显式指定。",
+  }),
+  asset: Type.Optional(
+    Type.String({
+      description: "关联的 Asset id 或目标地址/名称（可选，如 asset_xxx 或 10.0.0.5:8080）。",
+    }),
+  ),
+  product: Type.Optional(
+    Type.String({
+      description:
+        "关联资产识别出的产品/组件/框架名称（可选，需配合 asset 使用，如 nginx、Apache httpd、OpenSSH、ComfyUI）。",
+    }),
+  ),
+  version: Type.Optional(
+    Type.String({
+      description: "关联资产识别出的版本号（可选，需配合 asset 使用，如 1.24.0、2.4.54、8.9p1）。",
+    }),
+  ),
+});
+
+export interface AssetResolveDetails {
+  product?: string;
+  version?: string;
+}
+
+export interface RecordFactInput {
+  graph: GraphService;
+  taskId: string;
+  agentKey: string;
+  content: string;
+  path: string;
+  asset?: string | null;
+  product?: string | null;
+  version?: string | null;
+  resolveAsset: (reference: string, details?: AssetResolveDetails) => Asset;
+}
+
+export type RecordFactOutcome =
+  | { ok: true; fact: Fact; created: boolean }
+  | { ok: false; reason: string };
+
+/**
+ * Validate and persist a single agent-discovered Fact into the Fact graph.
+ *
+ * Shared by both the live `record_fact` Subagent tool and the end-of-turn
+ * `commitCandidates` fallback so validation and dedup behave identically.
+ */
+export function recordAgentFact(input: RecordFactInput): RecordFactOutcome {
+  const content = input.content.trim();
+  if (!content) {
+    return { ok: false, reason: "内容为空" };
+  }
+  const path = input.path.trim();
+  if (!path) {
+    return { ok: false, reason: "缺少 path" };
+  }
+
+  let assetId: string | null = null;
+  const assetRef = input.asset?.trim();
+  if (assetRef) {
+    const product = input.product?.trim();
+    const version = input.version?.trim();
+    const details: AssetResolveDetails | undefined =
+      product || version
+        ? {
+            ...(product ? { product } : {}),
+            ...(version ? { version } : {}),
+          }
+        : undefined;
+    // An agent discovering a new target should not fail for naming a host
+    // nobody pre-registered yet.
+    assetId = input.resolveAsset(assetRef, details).id;
+  }
+
+  const createdFact = input.graph.addFact({
+    taskId: input.taskId,
+    content,
+    path,
+    assetId,
+    origin: "agent",
+    discoveredBy: input.agentKey,
+  });
+  if (createdFact) {
+    return { ok: true, fact: createdFact, created: true };
+  }
+
+  // `undefined` from `addFact` means an identical Fact already exists in this Task.
+  const existing = input.graph.getFact(input.graph.factId(input.taskId, content));
+  if (existing) {
+    return { ok: true, fact: existing, created: false };
+  }
+  return { ok: false, reason: "写入 Fact 失败" };
+}
+
+export interface FactToolOptions {
+  graph: GraphService;
+  taskId: string;
+  agentKey: string;
+  resolveAsset: (reference: string, details?: AssetResolveDetails) => Asset;
+  /** Optional signal aborted when the enclosing Task stops or halts. */
+  signal?: AbortSignal;
+  /** Called right after resolving/recording the Fact (e.g. heartbeat + agent run tracking). */
+  onRecord?: (fact: Fact, meta: { created: boolean }) => void;
+}
+
+/**
+ * Build the `record_fact` tool for a discovery Subagent session.
+ */
+export function createFactTool(options: FactToolOptions): ToolDefinition<typeof factSchema> {
+  return {
+    name: "record_fact",
+    label: "Record Fact",
+    description:
+      "每确认一条可独立复核的客观发现时立即调用，将单个 Fact 实时写入事实图谱并返回短 id（可用于后续 possibilities 引用）。不要把所有发现攒到最后才写。",
+    promptSnippet: "record_fact(content, path, asset?, product?, version?)",
+    parameters: factSchema,
+    async execute(_toolCallId, params, signal) {
+      if (options.signal?.aborted || signal?.aborted) {
+        return {
+          content: [{ type: "text", text: "任务已停止或已结束，停止记录新的 Fact。" }],
+          details: { ok: false, reason: "aborted" },
+          isError: true,
+        };
+      }
+
+      if (!options.graph.getTask(options.taskId)) {
+        return {
+          content: [{ type: "text", text: `找不到任务 ${options.taskId}，无法记录 Fact。` }],
+          details: { ok: false, reason: "unknown task" },
+          isError: true,
+        };
+      }
+
+      const outcome = recordAgentFact({
+        graph: options.graph,
+        taskId: options.taskId,
+        agentKey: options.agentKey,
+        content: params.content,
+        path: params.path,
+        ...(params.asset !== undefined ? { asset: params.asset } : {}),
+        ...(params.product !== undefined ? { product: params.product } : {}),
+        ...(params.version !== undefined ? { version: params.version } : {}),
+        resolveAsset: options.resolveAsset,
+      });
+
+      if (!outcome.ok) {
+        return {
+          content: [{ type: "text", text: `无法记录 Fact: ${outcome.reason}` }],
+          details: { ok: false, reason: outcome.reason },
+          isError: true,
+        };
+      }
+
+      options.onRecord?.(outcome.fact, { created: outcome.created });
+      const shortId = outcome.fact.id.slice(0, 8);
+      const statusText = outcome.created
+        ? `已实时写入 Fact [${shortId}] (${outcome.fact.path}): ${outcome.fact.content}`
+        : `该 Fact 已存在 [${shortId}] (${outcome.fact.path}): ${outcome.fact.content}`;
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: `${statusText}\n如需据此衍生下一步探索方向 (possibilities)，直接在 from 中引用 \`${shortId}\` 即可。`,
+          },
+        ],
+        details: {
+          ok: true,
+          factId: outcome.fact.id,
+          shortId,
+          created: outcome.created,
+        },
+      };
+    },
+  };
+}

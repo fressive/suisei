@@ -69,11 +69,12 @@ export interface PossibilityLike {
 
 export function buildPossibilityElements(params: {
   possibilities: PossibilityLike[];
+  facts?: Array<{ id: string; discoveredBy: string | null }>;
   nodeIds: Set<string>;
   pathFilter?: string | null;
   showUnclaimed: boolean;
 }): { nodes: GraphNode[]; edges: GraphEdge[] } {
-  const { possibilities, nodeIds, pathFilter, showUnclaimed } = params;
+  const { possibilities, facts, nodeIds, pathFilter, showUnclaimed } = params;
   const nodes: GraphNode[] = [];
   const edges: GraphEdge[] = [];
 
@@ -194,6 +195,24 @@ export function buildPossibilityElements(params: {
           path: possibility.path,
         },
       });
+    }
+    if (possibility.owner && facts?.length) {
+      const sourceIds = new Set(possibility.sources ?? []);
+      for (const fact of facts) {
+        if (sourceIds.has(fact.id) || fact.discoveredBy !== possibility.owner) continue;
+        const factCy = `fact:${fact.id}`;
+        if (!nodeIds.has(factCy)) continue;
+        edges.push({
+          group: "edges",
+          data: {
+            id: `edge:${possibility.id}:live:${fact.id}`,
+            source: posId,
+            target: factCy,
+            label: "",
+            path: possibility.path,
+          },
+        });
+      }
     }
   }
 
@@ -694,6 +713,11 @@ export function GraphView({
       for (const asset of graph.assets) {
         const id = `asset:${asset.id}`;
         nodeIds.add(id);
+        const product =
+          typeof asset.meta["product"] === "string" ? asset.meta["product"].trim() : "";
+        const version =
+          typeof asset.meta["version"] === "string" ? asset.meta["version"].trim() : "";
+        const fingerprint = [product, version].filter(Boolean).join(" ");
         nodes.push({
           group: "nodes",
           data: {
@@ -701,7 +725,9 @@ export function GraphView({
             label: truncateLabel(asset.name, 32),
             kind: "asset",
             path: "",
-            detail: `${asset.kind} / ${asset.state}`,
+            detail: fingerprint
+              ? `${asset.kind} / ${asset.state} / ${fingerprint}`
+              : `${asset.kind} / ${asset.state}`,
           },
         });
       }
@@ -733,6 +759,7 @@ export function GraphView({
 
     const possibilityElements = buildPossibilityElements({
       possibilities: graph.possibilities,
+      facts: graph.facts,
       nodeIds,
       pathFilter,
       showUnclaimed: uiPrefs.showUnclaimed,

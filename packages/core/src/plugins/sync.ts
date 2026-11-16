@@ -97,7 +97,12 @@ export async function syncPlatformTasks(
 
     const assetIdByName = new Map<string, string>();
     for (const assetSpec of discovered.assets) {
-      const existingAsset = repos.assets.findByName(projectId, assetSpec.kind, assetSpec.name);
+      const existingAsset = repos.assets.findByName(
+        projectId,
+        assetSpec.kind,
+        assetSpec.name,
+        task.id,
+      );
       if (existingAsset) {
         assetIdByName.set(assetSpec.name, existingAsset.id);
         if (assetSpec.meta) {
@@ -108,6 +113,7 @@ export async function syncPlatformTasks(
       } else {
         const createdAsset = graph.createAsset({
           projectId,
+          taskId: task.id,
           kind: assetSpec.kind,
           name: assetSpec.name,
           ...(assetSpec.meta ? { meta: assetSpec.meta } : {}),
@@ -157,35 +163,47 @@ export function recordContainerAddresses(
   const code = task.externalId;
   const path = code ? `recon/${code}` : "recon/container";
 
+  const seenAddresses = new Set<string>();
+  const taskHostAssets = repos.assets.listByTask(task.id).filter((asset) => asset.kind === "host");
+
   for (const address of addresses) {
     const clean = address.trim();
-    if (!clean) continue;
+    if (!clean || seenAddresses.has(clean)) continue;
+    seenAddresses.add(clean);
 
-    const existingAsset = repos.assets.findByName(task.projectId, "host", clean);
-    const nextMeta = {
-      ...existingAsset?.meta,
-      ...(code ? { unique_code: code } : {}),
-      container_status: "available",
-    };
+    const existing = taskHostAssets.find((asset) => asset.name === clean);
+    let primaryAsset;
+    if (existing) {
+      primaryAsset = graph.updateAsset(existing.id, {
+        state: "alive",
+        meta: {
+          ...existing.meta,
+          ...(code ? { unique_code: code } : {}),
+          container_status: "available",
+        },
+      });
+    } else {
+      assetsAdded += 1;
+      primaryAsset = graph.createAsset({
+        projectId: task.projectId,
+        taskId: task.id,
+        kind: "host",
+        name: clean,
+        state: "alive",
+        meta: {
+          ...(code ? { unique_code: code } : {}),
+          container_status: "available",
+        },
+      });
+    }
 
-    const asset = existingAsset
-      ? graph.updateAsset(existingAsset.id, { state: "alive", meta: nextMeta })
-      : (() => {
-          assetsAdded += 1;
-          return graph.createAsset({
-            projectId: task.projectId,
-            kind: "host",
-            name: clean,
-            state: "alive",
-            meta: nextMeta,
-          });
-        })();
+    if (!primaryAsset) continue;
 
     const added = graph.addAnchoredFact({
       taskId: task.id,
       content: `靶场容器已就绪，入口地址 ${clean}`,
       path,
-      assetId: asset.id,
+      assetId: primaryAsset.id,
       origin: "external",
       edgeDescription: "靶场容器就绪",
       edgeCreator: "sync",
@@ -322,14 +340,12 @@ export function isPlatformRunFinishedError(error: unknown): boolean {
  */
 export function markContainerAssetsStopped(graph: GraphService, task: Task): number {
   const code = task.externalId;
-  if (!code) return 0;
   let updated = 0;
-  for (const asset of graph.listAssets(task.projectId)) {
-    if (
-      asset.meta["unique_code"] === code &&
-      asset.meta["container_status"] &&
-      asset.meta["container_status"] !== "stopped"
-    ) {
+  for (const asset of graph.listTaskAssets(task.id)) {
+    const isOwnedContainer =
+      asset.taskId === task.id && typeof asset.meta["container_status"] === "string";
+    const matchesCode = Boolean(code && asset.meta["unique_code"] === code);
+    if ((isOwnedContainer || matchesCode) && asset.meta["container_status"] !== "stopped") {
       graph.updateAsset(asset.id, {
         meta: { ...asset.meta, container_status: "stopped" },
       });

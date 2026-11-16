@@ -165,23 +165,46 @@ describe("api server", () => {
     expect(patchedProj.settings.scope).toBe("10.10.0.0/16");
     expect(patchedProj.settings.plannerModel).toBe("openai/gpt-5.4-mini");
 
-    // Create & update project asset
+    // Create & update project asset (including product/version metadata preservation)
     const assetRes = await fetch(`${base}/api/projects/${createdProj.id}/assets`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ kind: "host", name: "10.10.1.5", state: "unknown" }),
+      body: JSON.stringify({
+        kind: "host",
+        name: "10.10.1.5",
+        state: "unknown",
+        product: "nginx",
+        version: "1.24.0",
+        meta: { unique_code: "c-01" },
+      }),
     });
     expect(assetRes.status).toBe(200);
-    const asset = (await assetRes.json()) as { id: string; state: string };
+    const asset = (await assetRes.json()) as {
+      id: string;
+      state: string;
+      meta: Record<string, unknown>;
+    };
+    expect(asset.meta).toMatchObject({
+      unique_code: "c-01",
+      product: "nginx",
+      version: "1.24.0",
+    });
 
     const assetPatchRes = await fetch(`${base}/api/assets/${asset.id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ state: "alive" }),
+      body: JSON.stringify({ state: "alive", product: "OpenResty", version: null }),
     });
     expect(assetPatchRes.status).toBe(200);
-    const updatedAsset = (await assetPatchRes.json()) as { state: string };
+    const updatedAsset = (await assetPatchRes.json()) as {
+      state: string;
+      meta: Record<string, unknown>;
+    };
     expect(updatedAsset.state).toBe("alive");
+    expect(updatedAsset.meta).toEqual({
+      unique_code: "c-01",
+      product: "OpenResty",
+    });
 
     // Create task with origin + goals + initial assets
     const taskRes = await fetch(`${base}/api/tasks`, {
@@ -192,11 +215,21 @@ describe("api server", () => {
         title: "Web enum",
         origin: "Start from 10.10.1.5:8080",
         goals: [{ description: "Find admin panel", checkerKind: "manual", criteria: "HTTP 200" }],
-        assets: [{ kind: "url", name: "http://10.10.1.5:8080" }],
+        assets: [{ kind: "url", name: "http://10.10.1.5:8080", product: "Flask", version: "3.0" }],
       }),
     });
     expect(taskRes.status).toBe(200);
     const newTask = (await taskRes.json()) as { id: string };
+    const projectAssets = (await (
+      await fetch(`${base}/api/projects/${createdProj.id}/assets`)
+    ).json()) as Array<{
+      name: string;
+      meta: Record<string, unknown>;
+    }>;
+    expect(projectAssets.find((a) => a.name === "http://10.10.1.5:8080")?.meta).toMatchObject({
+      product: "Flask",
+      version: "3.0",
+    });
 
     // Add manual fact & declare possibility referencing it
     const factRes = await fetch(`${base}/api/tasks/${newTask.id}/facts`, {
@@ -504,6 +537,33 @@ describe("api server", () => {
       expect(startRes.containerStatus).toBe("available");
       expect(startRes.addresses).toEqual(["10.99.0.1:8080"]);
       expect(startRes.assetsAdded).toBe(1);
+
+      // Single-task container asset is NOT a project asset and is invisible to sibling tasks.
+      const projAssetsAfterContainer = (await fetch(`${base}/api/projects/${proj.id}/assets`).then(
+        (r) => r.json(),
+      )) as Array<{ id: string }>;
+      expect(projAssetsAfterContainer).toHaveLength(0);
+
+      const ownTaskGraph = (await fetch(`${base}/api/tasks/${taskId}/graph`).then((r) =>
+        r.json(),
+      )) as { assets: Array<{ name: string; taskId: string | null }> };
+      expect(ownTaskGraph.assets).toHaveLength(1);
+      expect(ownTaskGraph.assets[0]?.name).toBe("10.99.0.1:8080");
+      expect(ownTaskGraph.assets[0]?.taskId).toBe(taskId);
+
+      const siblingTask = (await fetch(`${base}/api/tasks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          projectId: proj.id,
+          title: "sibling-task",
+          origin: "Sibling origin",
+        }),
+      }).then((r) => r.json())) as { id: string };
+      const siblingGraph = (await fetch(`${base}/api/tasks/${siblingTask.id}/graph`).then((r) =>
+        r.json(),
+      )) as { assets: Array<{ name: string }> };
+      expect(siblingGraph.assets).toHaveLength(0);
 
       // Check container status & hint
       const statusRes = (await fetch(`${base}/api/tasks/${taskId}/platform/status`).then((r) =>
@@ -1746,8 +1806,14 @@ describe("api server", () => {
       expect(ov2.containers.find((c) => c.taskId === task2.id)?.containerStatus).toBe("stopped");
       expect(ov2.containerNotice).toContain("平台运行任务已结束");
 
+      // Container asset belongs strictly to task1 (not project-level, not visible to task2).
+      expect(app.graph.listAssets(project.id)).toHaveLength(0);
+      expect(app.graph.listTaskAssets(task2.id)).toHaveLength(0);
+
       // Re-mark the existing host asset active and verify per-task status & close endpoints reconcile cleanly too.
-      const hostAsset = app.graph.listAssets(project.id).find((a) => a.name === "10.0.179.201:80")!;
+      const hostAsset = app.graph
+        .listTaskOwnedAssets(task1.id)
+        .find((a) => a.name === "10.0.179.201:80")!;
       app.graph.updateAsset(hostAsset.id, {
         state: "alive",
         meta: { unique_code: "e1-04", container_status: "available" },
@@ -1778,7 +1844,7 @@ describe("api server", () => {
       expect(closeBody.closed).toBe(true);
       expect(closeBody.containerStatus).toBe("stopped");
       expect(
-        app.graph.listAssets(project.id).find((a) => a.name === "10.0.179.201:80")?.meta[
+        app.graph.listTaskOwnedAssets(task1.id).find((a) => a.name === "10.0.179.201:80")?.meta[
           "container_status"
         ],
       ).toBe("stopped");
@@ -1972,6 +2038,147 @@ describe("api server", () => {
 
       controller.abort();
       await reader.cancel().catch(() => undefined);
+    } finally {
+      await app.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes cleanly without hanging when an SSE client connection is still open", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-api-sse-close-"));
+    const app = new Suisei({
+      databasePath: join(tempDir, "test.db"),
+      dataRoot: join(tempDir, "data"),
+      log: () => undefined,
+    });
+
+    try {
+      const { port } = await app.serve(0, "127.0.0.1");
+      const base = `http://127.0.0.1:${port}`;
+      const res = await fetch(`${base}/api/events`);
+      expect(res.status).toBe(200);
+      const reader = res.body!.getReader();
+      const preamble = await reader.read();
+      expect(new TextDecoder().decode(preamble.value)).toContain(": connected");
+
+      // Deliberately keep the SSE reader open and call app.close(): must terminate immediately.
+      await app.close();
+      const tail = await reader.read();
+      expect(tail.done).toBe(true);
+    } finally {
+      await app.close().catch(() => undefined);
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("overview?containers=0 ignores legacy assets without container_status, deduplicates addresses, and excludes stopped tasks", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-api-overview-legacy-"));
+    const app = new Suisei({
+      databasePath: join(tempDir, "test.db"),
+      dataRoot: join(tempDir, "data"),
+      log: () => undefined,
+    });
+    app.registerPlatformProvider({
+      kind: "mock-light",
+      label: "Mock Light Platform",
+      checkerName: "mock-light-submit",
+      supportsContainer: true,
+      supportsHint: false,
+      createPlugin: () => ({
+        name: "mock-light",
+        fetchTasks: async () => [],
+        submit: async () => ({ submitted: true, correct: false }),
+        asChecker: () => ({
+          name: "mock-light-submit",
+          verify: async () => ({ passed: false, reason: "" }),
+        }),
+      }),
+    });
+
+    try {
+      const { port } = await app.serve(0, "127.0.0.1");
+      const base = `http://127.0.0.1:${port}`;
+      const proj = app.graph.createProject("Light Overview Legacy", {
+        settings: {
+          platform: {
+            kind: "mock-light",
+            baseUrl: "https://platform.test",
+            token: "tok",
+          },
+        },
+      });
+      app.graph.createTask({
+        projectId: proj.id,
+        title: "b-01",
+        origin: "ctf",
+        externalId: "b-01",
+        status: "running",
+      });
+      app.graph.createTask({
+        projectId: proj.id,
+        title: "c-01",
+        origin: "ctf",
+        externalId: "c-01",
+        status: "finished",
+      });
+
+      // Open task with duplicate host assets
+      app.graph.createAsset({
+        projectId: proj.id,
+        kind: "host",
+        name: "10.99.0.1:8080",
+        state: "alive",
+        meta: { unique_code: "b-01", container_status: "available" },
+      });
+      app.graph.createAsset({
+        projectId: proj.id,
+        kind: "host",
+        name: "10.99.0.1:8080",
+        state: "alive",
+        meta: { unique_code: "b-01", container_status: "available" },
+      });
+
+      // Finished task with both a stopped asset and legacy duplicate alive assets missing container_status
+      app.graph.createAsset({
+        projectId: proj.id,
+        kind: "host",
+        name: "10.99.0.2:9000",
+        state: "alive",
+        meta: { unique_code: "c-01", container_status: "stopped" },
+      });
+      app.graph.createAsset({
+        projectId: proj.id,
+        kind: "host",
+        name: "10.99.0.2:9000",
+        state: "alive",
+        meta: { unique_code: "c-01" },
+      });
+      app.graph.createAsset({
+        projectId: proj.id,
+        kind: "host",
+        name: "10.99.0.2:9001",
+        state: "alive",
+        meta: { unique_code: "c-01" },
+      });
+
+      const res = await fetch(`${base}/api/projects/${proj.id}/overview?containers=0`);
+      expect(res.status).toBe(200);
+      const overview = (await res.json()) as {
+        stats: { activeContainers: number };
+        containers: Array<{
+          externalId: string;
+          containerStatus: string;
+          addresses: string[];
+        }>;
+      };
+
+      expect(overview.stats.activeContainers).toBe(1);
+      const b01 = overview.containers.find((c) => c.externalId === "b-01");
+      const c01 = overview.containers.find((c) => c.externalId === "c-01");
+      expect(b01?.containerStatus).toBe("available");
+      expect(b01?.addresses).toEqual(["10.99.0.1:8080"]);
+      expect(c01?.containerStatus).toBe("stopped");
+      expect(c01?.addresses).toEqual([]);
     } finally {
       await app.close();
       rmSync(tempDir, { recursive: true, force: true });

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { LlmApiError } from "../agent/llm-errors.ts";
 import type { AgentSessionHandle } from "../agent/pi-runtime.ts";
 import { CheckerService } from "../checker/checker-service.ts";
 import { CheckerRegistry } from "../checker/types.ts";
@@ -15,6 +16,8 @@ import { TaskRunner } from "../orchestrator/task-runner.ts";
 import { WorkspaceManager } from "../orchestrator/workspace.ts";
 import { createSqliteRepositories } from "../repositories/sqlite/index.ts";
 import { LlmSupervisor } from "../supervisor/llm-supervisor.ts";
+import { Suisei } from "../suisei.ts";
+import type { PlatformProvider } from "../plugins/types.ts";
 import type { AgentRunRecord, TaskRunPhase } from "../types.ts";
 
 interface MockPromptCtx {
@@ -32,6 +35,25 @@ let runPromptHook:
   | undefined;
 
 vi.mock("../agent/pi-runtime.ts", () => {
+  const runPromptFn = vi.fn(async (handle: AgentSessionHandle, prompt: string) => {
+    const ext = handle as AgentSessionHandle & {
+      __tools?: ToolDefinition[];
+      __options?: { tools?: string[]; model?: string };
+      __setText?: (t: string) => void;
+      __ctx?: MockPromptCtx;
+    };
+    const out = runPromptHook
+      ? await runPromptHook(
+          ext.__tools ?? [],
+          prompt,
+          ext.__ctx ?? { aborted: new Promise(() => {}), isAborted: () => false },
+          ext.__options ?? {},
+        )
+      : "{}";
+    ext.__setText?.(out);
+    return out;
+  });
+
   return {
     createSubagentSession: vi.fn(
       async (options: { customTools?: ToolDefinition[]; tools?: string[]; model?: string }) => {
@@ -91,24 +113,35 @@ vi.mock("../agent/pi-runtime.ts", () => {
         return handle;
       },
     ),
-    runPrompt: vi.fn(async (handle: AgentSessionHandle, prompt: string) => {
-      const ext = handle as AgentSessionHandle & {
-        __tools?: ToolDefinition[];
-        __options?: { tools?: string[]; model?: string };
-        __setText?: (t: string) => void;
-        __ctx?: MockPromptCtx;
-      };
-      const out = runPromptHook
-        ? await runPromptHook(
-            ext.__tools ?? [],
-            prompt,
-            ext.__ctx ?? { aborted: new Promise(() => {}), isAborted: () => false },
-            ext.__options ?? {},
-          )
-        : "{}";
-      ext.__setText?.(out);
-      return out;
-    }),
+    runPrompt: runPromptFn,
+    isAbortError: (error: unknown) =>
+      Boolean(
+        error && typeof error === "object" && (error as { name?: unknown }).name === "AbortError",
+      ),
+    runAbortablePrompt: vi.fn(
+      async (handle: AgentSessionHandle, prompt: string, signal?: AbortSignal) => {
+        if (signal?.aborted) {
+          const err = new Error("aborted");
+          err.name = "AbortError";
+          throw err;
+        }
+        const onAbort = (): void => {
+          void handle.abort();
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        try {
+          const res = await runPromptFn(handle, prompt);
+          if (signal?.aborted) {
+            const err = new Error("aborted");
+            err.name = "AbortError";
+            throw err;
+          }
+          return res;
+        } finally {
+          signal?.removeEventListener("abort", onAbort);
+        }
+      },
+    ),
   };
 });
 
@@ -449,6 +482,380 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
       expect(receivedInputs[1]?.supervisorFeedback?.terminate).toContain(p2.id);
       expect(receivedInputs[1]?.supervisorFeedback?.replan).toBe(true);
     } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("pauses all running tasks cleanly on shutdown without leaving crash errors or launching queued tasks", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-graceful-stop-"));
+    const dbPath = join(tempDir, "suisei.db");
+
+    const closedExternalIds: string[] = [];
+    const provider: PlatformProvider = {
+      kind: "mock-stop-platform",
+      label: "Mock Stop Platform",
+      checkerName: "mock-stop-submit",
+      supportsContainer: true,
+      supportsHint: false,
+      createPlugin: () => ({
+        name: "mock-stop-platform",
+        fetchTasks: async () => [],
+        submit: async () => ({ submitted: false, correct: false }),
+        getChallengeStatus: async (externalId) => ({
+          externalId,
+          containerStatus: "available",
+          addresses: ["10.99.0.1:8080"],
+          flagCount: 1,
+          correctFlagCount: 0,
+          isCompleted: false,
+        }),
+        closeContainer: async (externalId) => {
+          closedExternalIds.push(externalId);
+          return { closed: true };
+        },
+        asChecker: () => ({
+          name: "mock-stop-submit",
+          verify: async () => ({ passed: false, reason: "nope" }),
+        }),
+      }),
+    };
+
+    const app = new Suisei({
+      databasePath: dbPath,
+      dataRoot: tempDir,
+      log: () => undefined,
+    });
+    app.registerPlatformProvider(provider);
+
+    try {
+      const proj = app.graph.createProject("GracefulStop", {
+        settings: {
+          platform: {
+            kind: "mock-stop-platform",
+            baseUrl: "https://platform.test",
+            token: "tok",
+          },
+        },
+      });
+      const runningTask = app.graph.createTask({
+        projectId: proj.id,
+        title: "Running Chal",
+        origin: "chal-running",
+        externalId: "ext_run_1",
+        goals: [{ description: "Find flag", checkerKind: "manual" }],
+      });
+      app.graph.createAsset({
+        projectId: proj.id,
+        kind: "container",
+        name: "ext_run_1",
+        state: "running",
+        meta: { container_status: "available", addresses: ["10.99.0.1:8080"] },
+      });
+
+      const queuedTask = app.graph.createTask({
+        projectId: proj.id,
+        title: "Queued Chal",
+        origin: "chal-queued",
+        status: "pending",
+        goals: [{ description: "Find flag 2", checkerKind: "manual" }],
+      });
+
+      const originFact = app.graph.listFacts(runningTask.id)[0]!;
+      const pRun = app.graph.declarePossibility({
+        taskId: runningTask.id,
+        description: "Probe telnet service",
+        from: [originFact.id],
+        path: "recon/telnet",
+        creator: "main-agent",
+      });
+
+      let subagentStarted!: () => void;
+      const startedPromise = new Promise<void>((resolve) => {
+        subagentStarted = resolve;
+      });
+      let promptCalls = 0;
+
+      runPromptHook = async (_tools, _prompt, ctx, options) => {
+        promptCalls += 1;
+        // Planner session (tools: []) proposes dispatching pRun, then in-flight Subagent hangs until aborted.
+        if (options.tools && options.tools.length === 0) {
+          return JSON.stringify({
+            declare: [],
+            dispatch: [pRun.id],
+            reasoning: "dispatch pRun",
+          });
+        }
+        subagentStarted();
+        await ctx.aborted;
+        return "";
+      };
+
+      // Queue another task while shutting down limit is tested; scheduler must not launch it on stop.
+      app.updateRuntimeSettings({
+        maxConcurrentTasks: 1,
+        maxConcurrentRemoteTasks: 1,
+        maxConcurrentLocalTasks: 1,
+        autoScheduleEnabled: true,
+      });
+      app.startTaskRun(runningTask.id);
+      app.scheduler.enqueue([queuedTask.id]);
+
+      await startedPromise;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(app.isTaskRunning(runningTask.id)).toBe(true);
+      expect(app.isTaskRunning(queuedTask.id)).toBe(false);
+
+      // Closing Suisei pauses all active tasks, settles agents, closes containers, and freezes scheduler.
+      await app.close();
+
+      expect(promptCalls).toBe(2); // Planner + 1 Subagent only; no summary LLM session & queued task not started.
+      expect(closedExternalIds).toContain("ext_run_1");
+
+      // Reopen on the same DB: nothing was left running so crash recovery does not trigger `进程异常中断`.
+      const reopened = new Suisei({
+        databasePath: dbPath,
+        dataRoot: tempDir,
+        log: () => undefined,
+      });
+      try {
+        expect(reopened.graph.getTask(runningTask.id)?.status).toBe("active");
+        expect(reopened.graph.getTask(queuedTask.id)?.status).toBe("pending");
+        const updatedPoss = reopened.graph.getPossibility(pRun.id);
+        expect(updatedPoss?.owner).toBeNull();
+
+        const subagentRun = reopened.repos.agentRuns
+          .listByTask(runningTask.id)
+          .find((r) => r.kind === "subagent");
+        expect(subagentRun?.status).toBe("failed");
+        expect(subagentRun?.error).toBe("程序停止，任务已暂停");
+        expect(subagentRun?.error).not.toBe("进程异常中断");
+        expect(reopened.repos.schedulerQueue.get(queuedTask.id)?.status).toBe("queued");
+      } finally {
+        await reopened.close();
+      }
+    } finally {
+      await app.close().catch(() => undefined);
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("defers task to queue tail when Planner or Subagent exhausts 3 LLM retries and dispatches next task", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-llm-defer-e2e-"));
+    const dbPath = join(tempDir, "test.db");
+    const closedExternalIds: string[] = [];
+    const app = new Suisei({
+      databasePath: dbPath,
+      dataRoot: tempDir,
+      log: () => undefined,
+    });
+
+    try {
+      const provider: PlatformProvider = {
+        kind: "mock-defer",
+        label: "Mock Defer",
+        supportsContainer: true,
+        createPlugin: () => ({
+          kind: "mock-defer",
+          fetchTasks: async () => [],
+          startContainer: async (externalId) => ({
+            externalId,
+            addresses: ["127.0.0.1:8080"],
+            status: "running",
+          }),
+          closeContainer: async (externalId) => {
+            closedExternalIds.push(externalId);
+          },
+          submitFlag: async () => ({ accepted: true, message: "ok" }),
+        }),
+      };
+      app.registerPlatformProvider(provider);
+
+      const proj = app.graph.createProject("llm-defer-proj", {
+        settings: {
+          platform: { kind: "mock-defer", baseUrl: "http://mock", token: "tok" },
+        },
+      });
+      const task1 = app.graph.createTask({
+        projectId: proj.id,
+        title: "task-1-planner-fail",
+        origin: "task-1",
+        externalId: "ext_defer_1",
+        meta: { requiresContainer: true },
+        goals: [{ description: "Find flag 1", checkerKind: "llm" }],
+      });
+      const task2 = app.graph.createTask({
+        projectId: proj.id,
+        title: "task-2-subagent-fail",
+        origin: "task-2",
+        externalId: "ext_defer_2",
+        meta: { requiresContainer: true },
+        goals: [{ description: "Find flag 2", checkerKind: "llm" }],
+      });
+      const task3 = app.graph.createTask({
+        projectId: proj.id,
+        title: "task-3-succeeds",
+        origin: "task-3",
+        externalId: "ext_defer_3",
+        meta: { requiresContainer: true },
+        goals: [{ description: "Find flag 3", checkerKind: "llm" }],
+      });
+
+      const task2Origin = app.graph.listFacts(task2.id)[0]!;
+      const task2P1 = app.graph.declarePossibility({
+        taskId: task2.id,
+        description: "Branch A on task 2",
+        from: [task2Origin.id],
+        path: "web/a",
+        creator: "main-agent",
+      });
+      const task2P2 = app.graph.declarePossibility({
+        taskId: task2.id,
+        description: "Branch B on task 2",
+        from: [task2Origin.id],
+        path: "api/b",
+        creator: "main-agent",
+      });
+
+      let siblingStarted!: () => void;
+      const siblingStartedPromise = new Promise<void>((resolve) => {
+        siblingStarted = resolve;
+      });
+      let task3Started!: () => void;
+      const task3StartedPromise = new Promise<void>((resolve) => {
+        task3Started = resolve;
+      });
+      let subagent2BranchACalls = 0;
+      let task3PromptCount = 0;
+
+      runPromptHook = async (_tools, prompt, ctx, options) => {
+        // Planner calls have `tools: []`.
+        if (options.tools && options.tools.length === 0) {
+          if (prompt.includes("task-1-planner-fail")) {
+            throw new LlmApiError("429 Too Many Requests", {
+              retryExhausted: true,
+              retryAttempts: 3,
+            });
+          }
+          if (prompt.includes("task-2-subagent-fail")) {
+            return JSON.stringify({
+              declare: [],
+              dispatch: [task2P1.id, task2P2.id],
+              reasoning: "dispatch both branches",
+            });
+          }
+          if (prompt.includes("task-3-succeeds")) {
+            task3PromptCount += 1;
+            task3Started();
+            await ctx.aborted;
+            return JSON.stringify({ declare: [], dispatch: [], reasoning: "" });
+          }
+        }
+
+        // Subagents for task-2: branch A exhausts 3 LLM retries; branch B runs concurrently and must be aborted.
+        if (prompt.includes("Branch A on task 2")) {
+          subagent2BranchACalls += 1;
+          await siblingStartedPromise;
+          throw new LlmApiError("500 Internal Server Error", {
+            retryExhausted: true,
+            retryAttempts: 3,
+          });
+        }
+        if (prompt.includes("Branch B on task 2")) {
+          siblingStarted();
+          await ctx.aborted;
+          return "";
+        }
+        return "{}";
+      };
+
+      app.updateRuntimeSettings({
+        maxConcurrentTasks: 1,
+        maxConcurrentRemoteTasks: 1,
+        maxConcurrentLocalTasks: 1,
+        autoScheduleEnabled: true,
+      });
+      app.scheduler.enqueue([task1.id, task2.id, task3.id]);
+
+      await task3StartedPromise;
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      // Both task1 (Planner failure) and task2 (Subagent failure) were deferred behind task3!
+      expect(subagent2BranchACalls).toBe(1);
+      expect(task3PromptCount).toBe(1);
+      expect(closedExternalIds).toContain("ext_defer_1");
+      expect(closedExternalIds).toContain("ext_defer_2");
+
+      expect(app.graph.getTask(task1.id)?.status).toBe("active");
+      expect(app.graph.getTask(task2.id)?.status).toBe("active");
+      expect(app.graph.getPossibility(task2P1.id)?.owner).toBeNull();
+      expect(app.graph.getPossibility(task2P2.id)?.owner).toBeNull();
+
+      const task1PlannerRun = app.repos.agentRuns
+        .listByTask(task1.id)
+        .find((r) => r.kind === "planner");
+      expect(task1PlannerRun?.status).toBe("failed");
+      expect(task1PlannerRun?.error).toContain("429 Too Many Requests");
+
+      const task2SubagentRuns = app.repos.agentRuns
+        .listByTask(task2.id)
+        .filter((r) => r.kind === "subagent");
+      expect(task2SubagentRuns.length).toBe(2);
+      expect(task2SubagentRuns.every((r) => r.status === "failed")).toBe(true);
+
+      const queueOrder = app.repos.schedulerQueue.list();
+      expect(queueOrder.map((e) => ({ id: e.taskId, status: e.status }))).toEqual([
+        { id: task3.id, status: "dispatched" },
+        { id: task1.id, status: "queued" },
+        { id: task2.id, status: "queued" },
+      ]);
+
+      // Verify non-retryable LlmApiError (retryExhausted=false) does NOT requeue to back.
+      const task4 = app.graph.createTask({
+        projectId: proj.id,
+        title: "task-4-auth-fail",
+        origin: "task-4",
+        externalId: "ext_defer_4",
+        meta: { requiresContainer: true },
+        goals: [{ description: "Find flag 4", checkerKind: "llm" }],
+      });
+      await app.close();
+
+      // Re-open with a fresh Suisei instance where task4 hits a non-retryable 401 error.
+      const app2 = new Suisei({
+        databasePath: dbPath,
+        dataRoot: tempDir,
+        log: () => undefined,
+      });
+      app2.registerPlatformProvider(provider);
+      try {
+        let task4Done = false;
+        runPromptHook = async (_tools, prompt) => {
+          if (prompt.includes("task-4-auth-fail")) {
+            task4Done = true;
+            throw new LlmApiError("401 Unauthorized", { retryExhausted: false, retryAttempts: 0 });
+          }
+          return JSON.stringify({ declare: [], dispatch: [], reasoning: "" });
+        };
+        app2.repos.schedulerQueue.clear();
+        app2.updateRuntimeSettings({
+          maxConcurrentTasks: 1,
+          maxConcurrentRemoteTasks: 1,
+          maxConcurrentLocalTasks: 1,
+          autoScheduleEnabled: true,
+        });
+        app2.scheduler.enqueue([task4.id]);
+        for (let i = 0; i < 40; i += 1) {
+          if (task4Done && !app2.isTaskRunning(task4.id)) break;
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        expect(task4Done).toBe(true);
+        expect(app2.repos.schedulerQueue.get(task4.id)).toBeUndefined();
+      } finally {
+        await app2.close().catch(() => undefined);
+      }
+    } finally {
+      await app.close().catch(() => undefined);
       rmSync(tempDir, { recursive: true, force: true });
     }
   });

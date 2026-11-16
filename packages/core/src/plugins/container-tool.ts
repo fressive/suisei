@@ -1,6 +1,7 @@
 import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { GraphService } from "../graph/graph-service.ts";
+import { markContainerAssetsStopped } from "./sync.ts";
 import type {
   PlatformConfigInput,
   PlatformContainerPlugin,
@@ -59,6 +60,8 @@ export interface ContainerToolOptions {
   resolveExternalId: (taskId: string) => string | undefined;
   /** Record an address as an Asset + Fact on the Task. */
   recordAddresses?: (taskId: string, addresses: string[]) => void;
+  /** Optional hook invoked after a container closes cleanly. */
+  onClosed?: (taskId: string) => void;
 }
 
 /**
@@ -149,6 +152,13 @@ export function createContainerTool(
             return fail(`平台 "${provider.label}" 不支持关闭容器。`, "containers unsupported");
           }
           const result = await plugin.closeContainer(externalId);
+          if (result.closed) {
+            const task = options.graph.getTask(options.taskId);
+            if (task) {
+              markContainerAssetsStopped(options.graph, task);
+            }
+            options.onClosed?.(options.taskId);
+          }
           return {
             content: [
               {
@@ -264,13 +274,18 @@ export function createSubmitFlagTool(
           origin: "system",
           discoveredBy: "platform",
         });
+        const responseText = !result.correct
+          ? `平台拒绝了这个 flag。${result.message ?? ""}`
+          : result.completed === false
+            ? `平台接受了这个 flag。${result.message ?? ""} 题目尚未全部完成，请继续探索并提交剩余 flag。`
+            : result.completed === true
+              ? `平台接受了这个 flag。${result.message ?? ""} 若仍有未封口的 Goal，请调用 submit_result 提交该 flag 以完成 Goal 封口。`
+              : `平台接受了这个 flag。${result.message ?? ""}`;
         return {
           content: [
             {
               type: "text",
-              text: result.correct
-                ? `平台接受了这个 flag。${result.message ?? ""}`
-                : `平台拒绝了这个 flag。${result.message ?? ""}`,
+              text: responseText,
             },
           ],
           details: { ok: true, ...result },

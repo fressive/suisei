@@ -235,6 +235,59 @@ describe("submit_result tool", () => {
     expect(abortedRes.isError).toBe(true);
     expect(judgeCalls).toBe(1);
   });
+
+  it("reports partial accepted verdicts without invoking shouldStopAfterPass or stopping exploration", async () => {
+    const { goal } = setup();
+    registry.register({
+      name: "v",
+      async verify() {
+        return {
+          passed: false,
+          accepted: true,
+          reason: "flag 正确，还剩 5 个 flag",
+        };
+      },
+    });
+
+    let stopChecked = 0;
+    const collected: Array<{
+      goalId: string;
+      result: string;
+      passed: boolean;
+      accepted?: boolean;
+    }> = [];
+    const tool = createSubmitResultTool({
+      checker,
+      goals: [goal],
+      shouldStopAfterPass: () => {
+        stopChecked++;
+        return true;
+      },
+      onVerdict: (verdict) => {
+        collected.push(verdict);
+      },
+    });
+
+    const res = await tool.execute(
+      "call-partial",
+      { goal_id: goal.id, result: "flag{part-1}" },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    const text = (res.content[0] as { text: string }).text;
+    expect(text).toContain("部分成果已接受（Goal 尚未全部完成）");
+    expect(text).toContain("请继续探索并提交剩余目标，不要停止或重复提交同一结果。");
+    expect(text).not.toContain("立即停止");
+    expect(stopChecked).toBe(0);
+    expect(collected).toHaveLength(1);
+    expect(collected[0]).toMatchObject({
+      goalId: goal.id,
+      result: "flag{part-1}",
+      passed: false,
+      accepted: true,
+    });
+  });
 });
 
 describe("commitVerdict", () => {
@@ -309,6 +362,45 @@ describe("commitVerdict", () => {
     // The failure is recorded — it rules out the direction.
     const judgment = graph.listFacts(task.id).find((fact) => fact.path === `validation/${goal.id}`);
     expect(judgment?.content).toContain("flag 错误");
+    db.close();
+  });
+
+  it("records a partial accepted verdict without sealing", async () => {
+    const db = new Database(":memory:");
+    const repos = createSqliteRepositories(db);
+    const graph = new GraphService(repos);
+    const checker = new CheckerService(graph, repos, new CheckerRegistry());
+    const project = graph.createProject("Partial Verdict");
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "Multi-flag Challenge",
+      origin: "ctf",
+      goals: [
+        {
+          description: "取得全部 6 个 flag",
+          checkerKind: "programmatic",
+          checkerName: "tsec-submit",
+        },
+      ],
+    });
+    const goal = graph.listGoals(task.id)[0]!;
+
+    const partialOutcome = await checker.commitVerdict({
+      taskId: task.id,
+      goalId: goal.id,
+      passed: false,
+      accepted: true,
+      reason: "累计 1/6",
+      factContent: "flag 1/6 已接受：获得 270 分",
+    });
+    expect(partialOutcome.passed).toBe(false);
+    expect(partialOutcome.accepted).toBe(true);
+    expect(graph.getGoal(goal.id)?.satisfied).toBe(false);
+    const updatedJudgment = graph
+      .listFacts(task.id)
+      .find((fact) => fact.path === `validation/${goal.id}`);
+    expect(updatedJudgment?.content).toContain("部分成果已提交");
+    expect(updatedJudgment?.content).toContain("flag 1/6 已接受");
     db.close();
   });
 });

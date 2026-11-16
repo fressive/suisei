@@ -63,6 +63,16 @@ export interface FactSpec {
 export interface SubmitResult {
   submitted: boolean;
   correct?: boolean;
+  /**
+   * Whether the underlying challenge/goal is now fully satisfied after this
+   * submission (`true` once all required flags have been accepted). When
+   * omitted, callers fall back to `correct === true`.
+   */
+  completed?: boolean;
+  /** Number of flags accepted on the platform so far, when known. */
+  correctFlagCount?: number;
+  /** Total number of flags required by the challenge, when known. */
+  totalFlagCount?: number;
   message?: string;
 }
 
@@ -181,11 +191,14 @@ export function checkerFromSubmit(
         };
       }
       const result = await submit(candidate);
+      const correct = result.correct === true;
+      const completed = result.completed ?? correct;
+      const passed = correct && completed;
       return {
-        passed: result.correct === true,
-        reason:
-          result.message ?? (result.correct === true ? "提交被平台接受。" : "提交被平台拒绝。"),
-        ...(result.correct === true ? { factContent: `已提交并被接受: ${candidate}` } : {}),
+        passed,
+        ...(correct && !passed ? { accepted: true } : {}),
+        reason: result.message ?? (correct ? "提交被平台接受。" : "提交被平台拒绝。"),
+        ...(correct ? { factContent: `已提交并被接受: ${candidate}` } : {}),
       };
     },
   };

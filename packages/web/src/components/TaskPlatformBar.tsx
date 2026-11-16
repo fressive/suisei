@@ -43,18 +43,32 @@ export function TaskPlatformBar({
     return null;
   }
 
-  const knownAddresses = statusInfo?.addresses?.length
-    ? statusInfo.addresses
-    : assets
-        .filter((asset) => {
-          const code = asset.meta["unique_code"];
-          return (
-            asset.state === "alive" &&
-            asset.meta["container_status"] !== "stopped" &&
-            (typeof code === "string" ? code === platform.externalId : false)
+  const knownAddresses =
+    statusInfo?.containerStatus === "stopped"
+      ? []
+      : statusInfo?.addresses?.length
+        ? Array.from(new Set(statusInfo.addresses))
+        : Array.from(
+            new Set(
+              assets
+                .filter((asset) => {
+                  const code = asset.meta["unique_code"];
+                  const status = asset.meta["container_status"];
+                  const belongsToTask =
+                    asset.taskId === task.id ||
+                    (asset.taskId == null &&
+                      typeof code === "string" &&
+                      code === platform.externalId);
+                  return (
+                    asset.state === "alive" &&
+                    typeof status === "string" &&
+                    status !== "stopped" &&
+                    belongsToTask
+                  );
+                })
+                .map((asset) => asset.name),
+            ),
           );
-        })
-        .map((asset) => asset.name);
 
   const badge = containerStatusStyle(
     statusInfo?.containerStatus ?? (knownAddresses.length > 0 ? "available" : undefined),

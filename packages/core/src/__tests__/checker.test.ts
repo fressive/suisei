@@ -317,6 +317,42 @@ describe("checker service", () => {
     expect(failEdges).toHaveLength(1);
     expect(failEdges[0]?.sources).toEqual([evidence.id]);
 
+    const partialCommit = await checker.commitVerdict({
+      taskId: task.id,
+      goalId: goal.id,
+      passed: false,
+      accepted: true,
+      reason: "获得 270 分，还剩 5 个 flag",
+      factContent: "flag 已提交（累计 1/6）：还剩 5 个 flag",
+    });
+    expect(partialCommit.passed).toBe(false);
+    expect(partialCommit.accepted).toBe(true);
+    expect(graph.getGoal(goal.id)?.satisfied).toBe(false);
+    expect(partialCommit.fact.content).toContain("部分成果已提交");
+    expect(partialCommit.fact.content).toContain("累计 1/6");
+
+    verdictToReturn = { passed: false, accepted: true, reason: "flag 1 正确，还剩 5 个 flag" };
+    const partialCheck = await checker.check({
+      taskId: task.id,
+      goalId: goal.id,
+      result: "flag{part-1}",
+      evidenceFactIds: [evidence.id],
+    });
+    expect(partialCheck.passed).toBe(false);
+    expect(partialCheck.accepted).toBe(true);
+    expect(graph.getGoal(goal.id)?.satisfied).toBe(false);
+    expect(partialCheck.fact.content).toContain("部分成果已提交");
+    const partialEdges = graph
+      .getGraph(task.id)
+      .possibilities.filter(
+        (p) => p.toFactId === partialCheck.fact.id || p.targets?.includes(partialCheck.fact.id),
+      );
+    expect(
+      partialEdges.some(
+        (p) => p.sources?.includes(evidence.id) && p.description.includes("阶段验证"),
+      ),
+    ).toBe(true);
+
     verdictToReturn = { passed: true, reason: "correct flag" };
     const passed = await checker.check({
       taskId: task.id,

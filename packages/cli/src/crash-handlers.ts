@@ -28,8 +28,8 @@ export interface CrashLogOptions {
   dataRoot: string;
   /** The crash log's file name. Defaults to "crash.log". */
   fileName?: string;
-  /** Called before the process exits — used to flush the database. */
-  onExit?: () => void | Promise<void>;
+  /** Called before the process exits — used to pause tasks and flush the database. */
+  onExit?: (reason: ExitReason) => void | Promise<void>;
   /** Called to print the message. Defaults to stderr. */
   print?: (message: string) => void;
   /**
@@ -72,23 +72,31 @@ export function installCrashHandlers(options: CrashLogOptions): () => void {
     print(`\n[suisei] ${reason} — 详情见 ${logPath}\n${text}\n`);
   };
 
+  let signalClosing = false;
+
   const onUncaught = (error: unknown): void => {
     write("uncaught-exception", error);
-    void options.onExit?.();
+    void options.onExit?.("uncaught-exception");
     exit(1);
   };
 
   const onUnhandled = (reason: unknown): void => {
     write("unhandled-rejection", reason);
-    void options.onExit?.();
+    void options.onExit?.("unhandled-rejection");
     exit(1);
   };
 
   const onSignal = (signal: NodeJS.Signals): void => {
-    print(`\n[suisei] 收到 ${signal}，正在关闭…\n`);
+    if (signalClosing) {
+      print(`\n[suisei] 再次收到 ${signal}，强制退出\n`);
+      exit(130);
+      return;
+    }
+    signalClosing = true;
+    print(`\n[suisei] 收到 ${signal}，正在暂停所有任务并关闭…\n`);
     void (async () => {
       try {
-        await options.onExit?.();
+        await options.onExit?.("signal");
       } catch {
         // Nothing more to do on the way out.
       }

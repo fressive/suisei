@@ -25,6 +25,7 @@ const DB_DIR_MODE = 0o700;
 
 export class Database {
   readonly handle: DatabaseSync;
+  private transactionDepth = 0;
 
   constructor(path: string) {
     if (path !== ":memory:") {
@@ -128,16 +129,38 @@ export class Database {
     return this.handle.prepare(sql).all(...(params as never[])) as T[];
   }
 
-  /** Run `fn` inside a transaction. Rolls back on throw. */
+  /** Run `fn` inside a transaction (using SQLite savepoints when nested). Rolls back on throw. */
   transaction<T>(fn: () => T): T {
-    this.handle.exec("BEGIN");
+    const depth = this.transactionDepth;
+    const savepoint = `sp_${depth}`;
+    if (depth === 0) {
+      this.handle.exec("BEGIN");
+    } else {
+      this.handle.exec(`SAVEPOINT ${savepoint}`);
+    }
+    this.transactionDepth = depth + 1;
     try {
       const result = fn();
-      this.handle.exec("COMMIT");
+      if (depth === 0) {
+        this.handle.exec("COMMIT");
+      } else {
+        this.handle.exec(`RELEASE SAVEPOINT ${savepoint}`);
+      }
       return result;
     } catch (error) {
-      this.handle.exec("ROLLBACK");
+      try {
+        if (depth === 0) {
+          this.handle.exec("ROLLBACK");
+        } else {
+          this.handle.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+          this.handle.exec(`RELEASE SAVEPOINT ${savepoint}`);
+        }
+      } catch {
+        // Ignore rollback failure so the original error propagates cleanly.
+      }
       throw error;
+    } finally {
+      this.transactionDepth = depth;
     }
   }
 

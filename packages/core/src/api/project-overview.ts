@@ -186,32 +186,45 @@ export function parseProgressEntries(content: string): ProgressEntrySummary[] {
   return parsed;
 }
 
-function knownAddressesForExternalId(assets: Asset[], externalId: string): string[] {
-  return assets
-    .filter((asset) => {
-      const code = asset.meta["unique_code"];
-      return (
-        asset.state === "alive" &&
-        typeof code === "string" &&
-        code === externalId &&
-        asset.meta["container_status"] !== "stopped"
-      );
-    })
-    .map((asset) => asset.name);
+function assetMatchesContainerTask(asset: Asset, task: Task & { externalId: string }): boolean {
+  if (asset.taskId !== null) {
+    return asset.taskId === task.id;
+  }
+  return asset.meta["unique_code"] === task.externalId;
 }
 
-function knownContainerStatus(assets: Asset[], externalId: string): string {
-  let sawStopped = false;
+function knownAddressesForExternalId(
+  assets: Asset[],
+  task: Task & { externalId: string },
+): string[] {
+  const addresses = new Set<string>();
   for (const asset of assets) {
-    if (asset.meta["unique_code"] !== externalId) continue;
+    if (!assetMatchesContainerTask(asset, task)) continue;
+    const status = asset.meta["container_status"];
+    if (asset.state === "alive" && typeof status === "string" && status !== "stopped") {
+      addresses.add(asset.name);
+    }
+  }
+  return [...addresses];
+}
+
+function knownContainerStatus(assets: Asset[], task: Task & { externalId: string }): string {
+  let sawStopped = false;
+  let pendingStatus: string | null = null;
+  for (const asset of assets) {
+    if (!assetMatchesContainerTask(asset, task)) continue;
     const status = asset.meta["container_status"];
     if (status === "available" && asset.state === "alive") {
       return "available";
+    }
+    if ((status === "pending" || status === "stop_pending") && asset.state === "alive") {
+      pendingStatus ??= status;
     }
     if (status === "stopped") {
       sawStopped = true;
     }
   }
+  if (pendingStatus) return pendingStatus;
   return sawStopped ? "stopped" : "unknown";
 }
 
@@ -297,7 +310,7 @@ function fallbackContainerFromKnown(
     taskId: task.id,
     taskTitle: task.title,
     externalId: task.externalId,
-    containerStatus: known.length > 0 ? "available" : knownContainerStatus(assets, task.externalId),
+    containerStatus: known.length > 0 ? "available" : knownContainerStatus(assets, task),
     addresses: known,
     ...(errorMessage ? { error: errorMessage } : {}),
   };
@@ -310,7 +323,7 @@ export async function buildProjectOverview(
   const includeContainers = options.includeContainers !== false;
 
   const tasks = graph.listTasks(project.id);
-  const assets = graph.listAssets(project.id);
+  const assets = graph.listAllAssets(project.id);
 
   const byStatus: Record<TaskStatus, number> = {
     pending: 0,
@@ -344,7 +357,7 @@ export async function buildProjectOverview(
       (!platformPlugin?.listChallengeStatuses && !platformPlugin?.getChallengeStatus)
     ) {
       for (const task of containerTasks) {
-        const known = knownAddressesForExternalId(assets, task.externalId);
+        const known = knownAddressesForExternalId(assets, task);
         containerByTaskId.set(task.id, fallbackContainerFromKnown(task, assets, known));
       }
     } else if (platformPlugin.listChallengeStatuses) {
@@ -352,7 +365,7 @@ export async function buildProjectOverview(
         const allStatuses = await withTimeout(platformPlugin.listChallengeStatuses(), 5000);
         const byExternalId = new Map(allStatuses.map((s) => [s.externalId, s]));
         for (const task of containerTasks) {
-          const known = knownAddressesForExternalId(assets, task.externalId);
+          const known = knownAddressesForExternalId(assets, task);
           const status = byExternalId.get(task.externalId);
           containerByTaskId.set(
             task.id,
@@ -378,7 +391,7 @@ export async function buildProjectOverview(
               addresses: [],
             });
           } else {
-            const known = knownAddressesForExternalId(assets, task.externalId);
+            const known = knownAddressesForExternalId(assets, task);
             containerByTaskId.set(
               task.id,
               fallbackContainerFromKnown(task, assets, known, message),
@@ -388,7 +401,7 @@ export async function buildProjectOverview(
       }
     } else {
       const queried = await mapWithConcurrency(containerTasks, 6, async (task) => {
-        const known = knownAddressesForExternalId(assets, task.externalId);
+        const known = knownAddressesForExternalId(assets, task);
         try {
           const status: PlatformContainerStatus = await withTimeout(
             platformPlugin.getChallengeStatus!(task.externalId),

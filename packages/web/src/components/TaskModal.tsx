@@ -22,6 +22,8 @@ interface AssetDraft {
   kind: AssetKind;
   name: string;
   state: AssetState;
+  product: string;
+  version: string;
 }
 
 interface TaskModalProps {
@@ -135,7 +137,13 @@ export function TaskModal({
 
     const validAssets = assets
       .filter((a) => a.name.trim().length > 0)
-      .map((a) => ({ kind: a.kind, name: a.name.trim(), state: a.state }));
+      .map((a) => ({
+        kind: a.kind,
+        name: a.name.trim(),
+        state: a.state,
+        ...(a.product.trim() ? { product: a.product.trim() } : {}),
+        ...(a.version.trim() ? { version: a.version.trim() } : {}),
+      }));
 
     setCreating(true);
     setError(null);
@@ -395,7 +403,10 @@ export function TaskModal({
               <Button
                 size="xs"
                 onClick={() =>
-                  setAssets((current) => [...current, { kind: "host", name: "", state: "unknown" }])
+                  setAssets((current) => [
+                    ...current,
+                    { kind: "host", name: "", state: "unknown", product: "", version: "" },
+                  ])
                 }
               >
                 + 添加资产
@@ -405,39 +416,55 @@ export function TaskModal({
             {assets.map((asset, index) => (
               <div
                 key={index}
-                className="grid grid-cols-[120px_1fr_120px_auto] items-center gap-2 rounded border border-[var(--color-border)] bg-[var(--color-bg)]/60 p-2"
+                className="space-y-1.5 rounded border border-[var(--color-border)] bg-[var(--color-bg)]/60 p-2"
               >
-                <Select
-                  value={asset.kind}
-                  onChange={(e) => updateAsset(index, { kind: e.target.value as AssetKind })}
-                >
-                  <option value="host">host</option>
-                  <option value="domain">domain</option>
-                  <option value="url">url</option>
-                  <option value="service">service</option>
-                  <option value="credential">credential</option>
-                </Select>
-                <TextInput
-                  value={asset.name}
-                  onChange={(e) => updateAsset(index, { name: e.target.value })}
-                  placeholder="10.0.0.5 / https://..."
-                />
-                <Select
-                  value={asset.state}
-                  onChange={(e) => updateAsset(index, { state: e.target.value as AssetState })}
-                >
-                  <option value="unknown">unknown</option>
-                  <option value="alive">alive</option>
-                  <option value="suspicious">suspicious</option>
-                  <option value="compromised">compromised</option>
-                </Select>
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  onClick={() => setAssets((current) => current.filter((_, idx) => idx !== index))}
-                >
-                  ×
-                </Button>
+                <div className="grid grid-cols-[120px_1fr_120px_auto] items-center gap-2">
+                  <Select
+                    value={asset.kind}
+                    onChange={(e) => updateAsset(index, { kind: e.target.value as AssetKind })}
+                  >
+                    <option value="host">host</option>
+                    <option value="domain">domain</option>
+                    <option value="url">url</option>
+                    <option value="service">service</option>
+                    <option value="credential">credential</option>
+                  </Select>
+                  <TextInput
+                    value={asset.name}
+                    onChange={(e) => updateAsset(index, { name: e.target.value })}
+                    placeholder="10.0.0.5 / https://..."
+                  />
+                  <Select
+                    value={asset.state}
+                    onChange={(e) => updateAsset(index, { state: e.target.value as AssetState })}
+                  >
+                    <option value="unknown">unknown</option>
+                    <option value="alive">alive</option>
+                    <option value="suspicious">suspicious</option>
+                    <option value="compromised">compromised</option>
+                  </Select>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={() =>
+                      setAssets((current) => current.filter((_, idx) => idx !== index))
+                    }
+                  >
+                    ×
+                  </Button>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <TextInput
+                    value={asset.product}
+                    onChange={(e) => updateAsset(index, { product: e.target.value })}
+                    placeholder="产品 / 组件（可选，如 nginx）"
+                  />
+                  <TextInput
+                    value={asset.version}
+                    onChange={(e) => updateAsset(index, { version: e.target.value })}
+                    placeholder="版本（可选，如 1.24.0）"
+                  />
+                </div>
               </div>
             ))}
           </div>

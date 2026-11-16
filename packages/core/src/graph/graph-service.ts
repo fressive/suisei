@@ -5,6 +5,7 @@ import {
   validationPath,
   type Asset,
   type AssetKind,
+  type AssetMeta,
   type AssetState,
   type Branch,
   type CheckerKind,
@@ -51,6 +52,13 @@ export class GraphService {
     if (emit) this.listeners.add(emit);
     const existing = this.repos.facts.listAllSeq();
     this.seqCounter = existing.length > 0 ? Math.max(...existing) : 0;
+  }
+
+  /** Advance `seqCounter` so subsequent writes stay strictly ordered after external imports. */
+  bumpSeqCounter(minSeq: number): void {
+    if (Number.isFinite(minSeq) && minSeq > this.seqCounter) {
+      this.seqCounter = Math.floor(minSeq);
+    }
   }
 
   /**
@@ -369,19 +377,61 @@ export class GraphService {
   // Assets
   // -------------------------------------------------------------------------
 
+  /**
+   * Register an asset (target host, domain, url, service, or credential).
+   *
+   * When `taskId` is omitted or `null`, registers a Project-shared asset visible
+   * to all Tasks under the Project. When `taskId` is provided, scopes the asset
+   * exclusively to that Task (e.g. an isolated challenge container) so it does
+   * not leak into Project-level assets or sibling Tasks.
+   */
   createAsset(input: {
     projectId: string;
+    taskId?: string | null;
     kind: AssetKind;
     name: string;
-    meta?: Record<string, unknown>;
+    meta?: AssetMeta;
+    product?: string | null;
+    version?: string | null;
     state?: AssetState;
   }): Asset {
+    const name = input.name.trim();
+    if (!name) {
+      throw new Error("asset name cannot be empty");
+    }
+    const taskId = input.taskId ?? null;
+    const incomingMeta = normalizeAssetMetaPatch(input.meta, {
+      ...(input.product !== undefined ? { product: input.product } : {}),
+      ...(input.version !== undefined ? { version: input.version } : {}),
+    });
+    const existing = this.repos.assets.findByName(input.projectId, input.kind, name, taskId);
+    if (existing) {
+      const nextMeta = applyMergedAssetMeta(existing.meta, incomingMeta);
+      const hasMetaChange =
+        Object.keys(nextMeta).length !== Object.keys(existing.meta).length ||
+        Object.entries(nextMeta).some(
+          ([key, val]) => JSON.stringify(existing.meta[key]) !== JSON.stringify(val),
+        );
+      const nextState =
+        input.state !== undefined && input.state !== "unknown" && input.state !== existing.state
+          ? input.state
+          : undefined;
+      if (hasMetaChange || nextState !== undefined) {
+        return this.updateAsset(existing.id, {
+          ...(nextState !== undefined ? { state: nextState } : {}),
+          ...(hasMetaChange ? { meta: nextMeta } : {}),
+        });
+      }
+      return existing;
+    }
+
     const asset: Asset = {
       id: newId("asset"),
       projectId: input.projectId,
+      taskId,
       kind: input.kind,
-      name: input.name,
-      meta: input.meta ?? {},
+      name,
+      meta: applyMergedAssetMeta({}, incomingMeta),
       state: input.state ?? "unknown",
     };
     this.repos.assets.create(asset);
@@ -389,8 +439,26 @@ export class GraphService {
     return asset;
   }
 
+  /** List Project-shared assets (`task_id IS NULL`). Does not include per-task containers. */
   listAssets(projectId: string): Asset[] {
     return this.repos.assets.listByProject(projectId);
+  }
+
+  /** List all assets in a Project, including Task-scoped container assets (e.g. for exports). */
+  listAllAssets(projectId: string): Asset[] {
+    return this.repos.assets.listAllByProject(projectId);
+  }
+
+  /** List assets visible to a single Task: its own Task-scoped assets plus Project-shared assets. */
+  listTaskAssets(taskId: string): Asset[] {
+    const task = this.repos.tasks.get(taskId);
+    if (!task) return [];
+    return this.repos.assets.listForTask(task.projectId, taskId);
+  }
+
+  /** List assets owned exclusively by a single Task (`task_id = taskId`). */
+  listTaskOwnedAssets(taskId: string): Asset[] {
+    return this.repos.assets.listByTask(taskId);
   }
 
   getAsset(id: string): Asset | undefined {
@@ -405,15 +473,26 @@ export class GraphService {
 
   updateAsset(
     assetId: string,
-    patch: { state?: AssetState; meta?: Record<string, unknown> },
+    patch: {
+      state?: AssetState;
+      meta?: AssetMeta;
+      product?: string | null;
+      version?: string | null;
+    },
   ): Asset {
     const existing = this.repos.assets.get(assetId);
     if (!existing) throw new Error(`asset ${assetId} does not exist`);
     if (patch.state !== undefined) {
       this.repos.assets.updateState(assetId, patch.state);
     }
-    if (patch.meta !== undefined) {
-      this.repos.assets.updateMeta(assetId, patch.meta);
+    const hasFingerprintPatch = patch.product !== undefined || patch.version !== undefined;
+    if (patch.meta !== undefined || hasFingerprintPatch) {
+      const baseMeta = patch.meta !== undefined ? { ...patch.meta } : { ...existing.meta };
+      const normalized = normalizeAssetMetaPatch(baseMeta, {
+        ...(patch.product !== undefined ? { product: patch.product } : {}),
+        ...(patch.version !== undefined ? { version: patch.version } : {}),
+      });
+      this.repos.assets.updateMeta(assetId, applyMergedAssetMeta({}, normalized));
     }
     const updated = this.repos.assets.get(assetId) as Asset;
     this.emit?.({ type: "asset_updated", asset: updated });
@@ -820,7 +899,7 @@ export class GraphService {
     return {
       facts: this.repos.facts.listByTask(taskId),
       possibilities: this.repos.possibilities.listByTaskWithSources(taskId),
-      assets: this.repos.assets.listByProject(task.projectId),
+      assets: this.repos.assets.listForTask(task.projectId, taskId),
       branches: this.repos.branches.listByTask(taskId),
       refs: this.repos.refs.listByTask(taskId),
       goals: this.repos.goals.listByTask(taskId),
@@ -922,5 +1001,39 @@ function mergeProjectSettings(existing: ProjectSettings, patch: ProjectSettings)
     ...(maxContainers !== undefined ? { maxContainers } : {}),
     ...(lastSyncedAt ? { lastSyncedAt } : {}),
   };
+  return next;
+}
+
+function normalizeAssetMetaPatch(
+  meta: AssetMeta | undefined,
+  extra: { product?: string | null; version?: string | null },
+): { values: AssetMeta; unset: Array<"product" | "version"> } {
+  const values: AssetMeta = meta ? { ...meta } : {};
+  const unset: Array<"product" | "version"> = [];
+
+  for (const field of ["product", "version"] as const) {
+    const raw = extra[field] !== undefined ? extra[field] : values[field];
+    if (extra[field] === null || (typeof raw === "string" && raw.trim() === "")) {
+      delete values[field];
+      unset.push(field);
+    } else if (typeof raw === "string") {
+      values[field] = raw.trim();
+    } else if (values[field] === null) {
+      delete values[field];
+      unset.push(field);
+    }
+  }
+
+  return { values, unset };
+}
+
+function applyMergedAssetMeta(
+  base: AssetMeta,
+  patch: { values: AssetMeta; unset: Array<"product" | "version"> },
+): AssetMeta {
+  const next: AssetMeta = { ...base, ...patch.values };
+  for (const field of patch.unset) {
+    delete next[field];
+  }
   return next;
 }

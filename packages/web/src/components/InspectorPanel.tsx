@@ -73,6 +73,7 @@ export function InspectorPanel({
 
   const satisfiedCount = graph.goals.filter((g) => g.satisfied).length;
   const openPosCount = graph.possibilities.filter((p) => !p.toFactId && !p.toGoalId).length;
+  const taskAssetCount = filterTaskAssets(task, graph).length;
 
   const handleJumpDeclareFromFact = (factId: string): void => {
     setDeclarePresetFactId(factId);
@@ -87,6 +88,8 @@ export function InspectorPanel({
           selectedNode={selectedNode}
           onSelectNode={onSelectNode}
           onDeclareFromFact={handleJumpDeclareFromFact}
+          onGraphMutated={onGraphMutated}
+          onError={setActionError}
         />
       )}
 
@@ -108,7 +111,11 @@ export function InspectorPanel({
           active={tab === "assets"}
           onClick={() => setTab("assets")}
           label="资产"
-          badge={String(graph.assets.length)}
+          badge={
+            graph.assets.length > taskAssetCount
+              ? `${taskAssetCount}/${graph.assets.length}`
+              : String(taskAssetCount)
+          }
         />
         <TabButton
           active={tab === "trace"}
@@ -153,6 +160,7 @@ export function InspectorPanel({
         {tab === "assets" && (
           <AssetsTab
             projectId={projectId ?? task.projectId}
+            task={task}
             graph={graph}
             selectedNode={selectedNode}
             onSelectNode={onSelectNode}
@@ -200,18 +208,53 @@ function TabButton({
   );
 }
 
+function getAssetFingerprint(asset: Asset): { product: string; version: string; label: string } {
+  const product = typeof asset.meta["product"] === "string" ? asset.meta["product"].trim() : "";
+  const version = typeof asset.meta["version"] === "string" ? asset.meta["version"].trim() : "";
+  return {
+    product,
+    version,
+    label: [product, version].filter(Boolean).join(" "),
+  };
+}
+
 function SelectedNodeCard({
   graph,
   selectedNode,
   onSelectNode,
   onDeclareFromFact,
+  onGraphMutated,
+  onError,
 }: {
   graph: TaskGraph;
   selectedNode: NonNullable<SelectedNode>;
   onSelectNode: (node: SelectedNode) => void;
   onDeclareFromFact: (factId: string) => void;
+  onGraphMutated: (nextGraph: TaskGraph) => void;
+  onError: (msg: string | null) => void;
 }): React.ReactElement | null {
   const [copied, setCopied] = useState(false);
+  const [editingAsset, setEditingAsset] = useState(false);
+  const [productInput, setProductInput] = useState("");
+  const [versionInput, setVersionInput] = useState("");
+  const [savingAsset, setSavingAsset] = useState(false);
+
+  const selectedAsset =
+    selectedNode.kind === "asset"
+      ? (graph.assets.find((a) => a.id === selectedNode.id) ?? null)
+      : null;
+
+  useEffect(() => {
+    setEditingAsset(false);
+    if (selectedAsset) {
+      const fp = getAssetFingerprint(selectedAsset);
+      setProductInput(fp.product);
+      setVersionInput(fp.version);
+    } else {
+      setProductInput("");
+      setVersionInput("");
+    }
+  }, [selectedAsset?.id]);
 
   const handleCopyId = (id: string): void => {
     void navigator.clipboard?.writeText(id);
@@ -337,16 +380,76 @@ function SelectedNodeCard({
       </>
     );
   } else {
-    const asset = graph.assets.find((a) => a.id === selectedNode.id);
+    const asset = selectedAsset;
     if (!asset) return null;
+    const fp = getAssetFingerprint(asset);
+    const handleSaveAssetFingerprint = async (event: React.FormEvent): Promise<void> => {
+      event.preventDefault();
+      setSavingAsset(true);
+      onError(null);
+      try {
+        const updated = await api.updateAsset(asset.id, {
+          product: productInput.trim() || null,
+          version: versionInput.trim() || null,
+        });
+        onGraphMutated({
+          ...graph,
+          assets: graph.assets.map((a) => (a.id === updated.id ? updated : a)),
+        });
+        setEditingAsset(false);
+      } catch (err) {
+        onError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSavingAsset(false);
+      }
+    };
     badge = `ASSET · ${asset.kind.toUpperCase()}`;
     badgeColor = "var(--color-muted)";
     body = (
       <>
         <p className="mt-1 font-mono text-xs text-[var(--color-text)]">{asset.name}</p>
-        <div className="mt-1.5 font-mono text-[10px] text-[var(--color-muted)]">
-          状态: {asset.state}
+        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-[var(--color-muted)]">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span>状态: {asset.state}</span>
+            <span>产品: {fp.product || "-"}</span>
+            <span>版本: {fp.version || "-"}</span>
+          </div>
+          <Button
+            size="xs"
+            variant="ghost"
+            onClick={() => {
+              setProductInput(fp.product);
+              setVersionInput(fp.version);
+              setEditingAsset(!editingAsset);
+            }}
+          >
+            {editingAsset ? "取消" : "补充/编辑"}
+          </Button>
         </div>
+        {editingAsset && (
+          <form
+            onSubmit={handleSaveAssetFingerprint}
+            className="mt-2 space-y-1.5 rounded border border-[var(--color-border)] bg-[var(--color-bg)]/60 p-2"
+          >
+            <div className="grid grid-cols-2 gap-1.5">
+              <TextInput
+                value={productInput}
+                onChange={(e) => setProductInput(e.target.value)}
+                placeholder="产品 / 组件（如 nginx）"
+              />
+              <TextInput
+                value={versionInput}
+                onChange={(e) => setVersionInput(e.target.value)}
+                placeholder="版本（如 1.24.0）"
+              />
+            </div>
+            <div className="flex justify-end">
+              <Button type="submit" size="xs" variant="primary" disabled={savingAsset}>
+                {savingAsset ? "保存中…" : "保存补充信息"}
+              </Button>
+            </div>
+          </form>
+        )}
         {Object.keys(asset.meta).length > 0 && (
           <pre className="mt-1.5 overflow-x-auto rounded bg-[var(--color-bg)] p-1.5 font-mono text-[10px] text-[var(--color-muted)]">
             {JSON.stringify(asset.meta, null, 2)}
@@ -1227,8 +1330,26 @@ function FactRow({
   );
 }
 
+function filterTaskAssets(task: Task, graph: TaskGraph): Asset[] {
+  const referencedIds = new Set<string>();
+  for (const fact of graph.facts) {
+    if (fact.assetId) {
+      referencedIds.add(fact.assetId);
+    }
+  }
+  return graph.assets.filter(
+    (asset) =>
+      asset.taskId === task.id ||
+      referencedIds.has(asset.id) ||
+      Boolean(
+        task.externalId && asset.taskId == null && asset.meta["unique_code"] === task.externalId,
+      ),
+  );
+}
+
 function AssetsTab({
   projectId,
+  task,
   graph,
   selectedNode,
   onSelectNode,
@@ -1237,6 +1358,7 @@ function AssetsTab({
   onError,
 }: {
   projectId: string;
+  task: Task;
   graph: TaskGraph;
   selectedNode: SelectedNode;
   onSelectNode: (node: SelectedNode) => void;
@@ -1244,11 +1366,22 @@ function AssetsTab({
   onRefreshAll: () => Promise<void>;
   onError: (msg: string | null) => void;
 }): React.ReactElement {
+  const [scope, setScope] = useState<"task" | "project">("task");
   const [showAdd, setShowAdd] = useState(false);
   const [kind, setKind] = useState<AssetKind>("host");
   const [name, setName] = useState("");
+  const [product, setProduct] = useState("");
+  const [version, setVersion] = useState("");
   const [state, setState] = useState<AssetState>("unknown");
+  const [taskOnly, setTaskOnly] = useState(Boolean(task.externalId));
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    setTaskOnly(Boolean(task.externalId));
+  }, [task.id, task.externalId]);
+
+  const taskAssets = useMemo(() => filterTaskAssets(task, graph), [task, graph]);
+  const visibleAssets = scope === "task" ? taskAssets : graph.assets;
 
   const handleAddAsset = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault();
@@ -1257,12 +1390,18 @@ function AssetsTab({
     onError(null);
     try {
       await api.createAsset(projectId, {
+        ...(taskOnly ? { taskId: task.id } : {}),
         kind,
         name: name.trim(),
         state,
+        ...(product.trim() ? { product: product.trim() } : {}),
+        ...(version.trim() ? { version: version.trim() } : {}),
       });
       await onRefreshAll();
+      setScope(taskOnly ? "task" : "project");
       setName("");
+      setProduct("");
+      setVersion("");
       setShowAdd(false);
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
@@ -1286,8 +1425,36 @@ function AssetsTab({
 
   return (
     <div className="space-y-3">
-      <div className="flex items-center justify-between">
-        <SectionTitle>项目资产 ({graph.assets.length})</SectionTitle>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <SectionTitle>
+            {scope === "task" ? "任务资产" : "全部可见资产"} ({visibleAssets.length})
+          </SectionTitle>
+          <div className="inline-flex rounded border border-[var(--color-border)] bg-[var(--color-panel-2)]/50 p-0.5 text-[10px]">
+            <button
+              type="button"
+              onClick={() => setScope("task")}
+              className={`cursor-pointer rounded px-1.5 py-0.5 ${
+                scope === "task"
+                  ? "bg-[var(--color-accent)]/20 text-[var(--color-text)]"
+                  : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
+              }`}
+            >
+              本任务 {taskAssets.length}
+            </button>
+            <button
+              type="button"
+              onClick={() => setScope("project")}
+              className={`cursor-pointer rounded px-1.5 py-0.5 ${
+                scope === "project"
+                  ? "bg-[var(--color-accent)]/20 text-[var(--color-text)]"
+                  : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
+              }`}
+            >
+              含项目共享 {graph.assets.length}
+            </button>
+          </div>
+        </div>
         <Button
           size="xs"
           variant={showAdd ? "ghost" : "primary"}
@@ -1323,6 +1490,27 @@ function AssetsTab({
             onChange={(e) => setName(e.target.value)}
             placeholder="资产标识（IP / URL / 域名 / 服务）*"
           />
+          <div className="grid grid-cols-2 gap-2">
+            <TextInput
+              value={product}
+              onChange={(e) => setProduct(e.target.value)}
+              placeholder="产品 / 组件（可选，如 nginx）"
+            />
+            <TextInput
+              value={version}
+              onChange={(e) => setVersion(e.target.value)}
+              placeholder="版本（可选，如 1.24.0）"
+            />
+          </div>
+          <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--color-muted)]">
+            <input
+              type="checkbox"
+              checked={taskOnly}
+              onChange={(e) => setTaskOnly(e.target.checked)}
+              className="rounded border-[var(--color-border)] bg-[var(--color-bg)]"
+            />
+            <span>仅当前任务可见（单任务容器/私有目标，不计入项目资产）</span>
+          </label>
           <div className="flex justify-end">
             <Button type="submit" size="xs" variant="primary" disabled={busy || !name.trim()}>
               {busy ? "创建中…" : "添加资产"}
@@ -1331,12 +1519,28 @@ function AssetsTab({
         </form>
       )}
 
-      {graph.assets.length === 0 ? (
-        <p className="text-xs text-[var(--color-muted)]">当前项目暂无资产记录。</p>
+      {visibleAssets.length === 0 ? (
+        <div className="space-y-1.5 text-xs text-[var(--color-muted)]">
+          <p>{scope === "task" ? "当前任务暂无专属或已关联资产。" : "当前暂无可用资产记录。"}</p>
+          {scope === "task" && graph.assets.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setScope("project")}
+              className="cursor-pointer text-[11px] text-[var(--color-accent)] hover:underline"
+            >
+              查看项目共享资产 ({graph.assets.length})
+            </button>
+          )}
+        </div>
       ) : (
         <ul className="space-y-1.5">
-          {graph.assets.map((asset) => {
+          {visibleAssets.map((asset) => {
             const isSelected = selectedNode?.kind === "asset" && selectedNode.id === asset.id;
+            const shortId = asset.id.replace(/^asset_/, "").slice(0, 6);
+            const uniqueCode =
+              typeof asset.meta["unique_code"] === "string" ? asset.meta["unique_code"] : "";
+            const fp = getAssetFingerprint(asset);
+            const scopeLabel = asset.taskId === task.id ? "本任务" : "项目共享";
             return (
               <li
                 key={asset.id}
@@ -1351,11 +1555,19 @@ function AssetsTab({
                   onClick={() => onSelectNode({ kind: "asset", id: asset.id })}
                   className="min-w-0 flex-1 cursor-pointer text-left"
                 >
-                  <div className="truncate font-mono text-[11px] text-[var(--color-text)]">
-                    {asset.name}
+                  <div className="flex items-center gap-1.5">
+                    <span className="truncate font-mono text-[11px] text-[var(--color-text)]">
+                      {asset.name}
+                    </span>
+                    {fp.label && (
+                      <span className="shrink-0 rounded bg-[var(--color-accent)]/15 px-1.5 py-0.2 font-mono text-[10px] text-[var(--color-accent)]">
+                        {fp.label}
+                      </span>
+                    )}
                   </div>
                   <div className="font-mono text-[10px] text-[var(--color-muted)]">
-                    {asset.kind} · {asset.id.slice(0, 6)}
+                    {asset.kind} · {scopeLabel}
+                    {uniqueCode ? ` · ${uniqueCode}` : ""} · {shortId}
                   </div>
                 </button>
                 <Select

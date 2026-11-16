@@ -214,12 +214,17 @@ export class TsecBenchmarkPlugin implements InputPlugin, OutputPlugin, PlatformC
         body: JSON.stringify({ unique_code: uniqueCode, flag }),
       });
 
-      const remaining = result.total_flag_count - result.correct_flag_count;
+      const remaining = Math.max(0, result.total_flag_count - result.correct_flag_count);
+      const completed =
+        result.correct === true && (result.total_flag_count > 0 ? remaining === 0 : true);
       const progress = remaining > 0 ? `，还剩 ${remaining} 个 flag` : "，本题已全部通关";
 
       return {
         submitted: true,
         correct: result.correct,
+        completed,
+        correctFlagCount: result.correct_flag_count,
+        totalFlagCount: result.total_flag_count,
         message: result.correct
           ? `flag 正确，获得 ${result.awarded} 分，累计 ${result.cumulative_score} 分${progress}`
           : `flag 错误${progress}`,
@@ -228,13 +233,32 @@ export class TsecBenchmarkPlugin implements InputPlugin, OutputPlugin, PlatformC
       if (error instanceof TsecApiError) {
         // `duplicate` means this flag was already accepted — the challenge
         // is further along than the agent thinks, but the flag is not wrong.
-        // The platform *did* judge it, so it counts as submitted.
+        // Query challenge progress when possible so multi-flag challenges are
+        // not falsely marked completed from a duplicate single-flag submit.
         if (error.code === "duplicate") {
-          return {
-            submitted: true,
-            correct: true,
-            message: "该 flag 已提交过，幂等保护触发。",
-          };
+          try {
+            const challenge = await this.getChallenge(uniqueCode);
+            const remaining = Math.max(0, challenge.flag_count - challenge.correct_flag_count);
+            const completed =
+              challenge.is_completed || (challenge.flag_count > 0 && remaining === 0);
+            const progress = completed
+              ? "，本题已全部通关"
+              : `，当前已解 ${challenge.correct_flag_count}/${challenge.flag_count}，还剩 ${remaining} 个 flag`;
+            return {
+              submitted: true,
+              correct: true,
+              completed,
+              correctFlagCount: challenge.correct_flag_count,
+              totalFlagCount: challenge.flag_count,
+              message: `该 flag 已提交过，幂等保护触发${progress}。`,
+            };
+          } catch {
+            return {
+              submitted: true,
+              correct: true,
+              message: "该 flag 已提交过，幂等保护触发。",
+            };
+          }
         }
         // Any other error means the platform never judged this flag. A
         // validation failure, a missing challenge, a server error — reporting
@@ -366,11 +390,49 @@ export class TsecBenchmarkPlugin implements InputPlugin, OutputPlugin, PlatformC
           };
         }
 
-        const result = await submit(uniqueCode, ctx.result || ctx.candidate || "");
+        const candidate = (ctx.result || ctx.candidate || "").trim();
+        if (!candidate) {
+          return {
+            passed: false,
+            reason: "没有提交结果可供验证。",
+          };
+        }
+
+        const result = await submit(uniqueCode, candidate);
+        if (result.correct !== true) {
+          return {
+            passed: false,
+            reason: result.message ?? "平台拒绝。",
+          };
+        }
+
+        // A multi-flag challenge is only satisfied when every required flag
+        // has been accepted (`completed === true`), never on the first partial
+        // flag.
+        if (result.completed === false) {
+          return {
+            passed: false,
+            accepted: true,
+            reason: result.message ?? "该 flag 已被平台接受，但仍有未提交的 flag。",
+            factContent: `平台接受提交的 flag: ${candidate}`,
+          };
+        }
+
+        // `duplicate` without a successful `/challenges` status lookup cannot
+        // confirm whether remaining flags exist — fail closed on Goal sealing.
+        if (result.completed === undefined) {
+          return {
+            passed: false,
+            accepted: true,
+            reason: `${result.message ?? "该 flag 已提交过。"} 无法从平台确认剩余 flag 数量，暂不判定 Goal 完成。`,
+            factContent: `平台已接收过该 flag: ${candidate}`,
+          };
+        }
+
         return {
-          passed: result.correct === true,
-          reason: result.message ?? (result.correct ? "平台接受。" : "平台拒绝。"),
-          ...(result.correct === true ? { factContent: `平台接受提交的 flag: ${ctx.result}` } : {}),
+          passed: true,
+          reason: result.message ?? "平台接受。",
+          factContent: `平台接受提交的 flag: ${candidate}`,
         };
       },
     };
@@ -402,7 +464,10 @@ export class TsecBenchmarkPlugin implements InputPlugin, OutputPlugin, PlatformC
               : `取得 ${challenge.unique_code} 的 flag`,
           checkerKind: "programmatic",
           checkerName: "tsec-submit",
-          criteria: "平台接受提交的 flag",
+          criteria:
+            challenge.flag_count > 1
+              ? `平台接受全部 ${challenge.flag_count} 个 flag`
+              : "平台接受提交的 flag",
         },
       ],
       assets: this.toAssets(challenge),

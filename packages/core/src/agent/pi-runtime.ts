@@ -7,6 +7,9 @@ import {
   type CreateAgentSessionOptions,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { LlmApiError, isLlmApiError, isLlmRetryExhaustedError } from "./llm-errors.ts";
+
+export { LlmApiError, isLlmApiError, isLlmRetryExhaustedError };
 
 /**
  * Pi session factory.
@@ -149,28 +152,85 @@ export async function runAbortablePrompt(
       throw createAbortError(signal.reason);
     }
     return text;
+  } catch (error) {
+    if (signal.aborted) {
+      throw createAbortError(signal.reason);
+    }
+    throw error;
   } finally {
     signal.removeEventListener("abort", onAbort);
   }
+}
+
+function findLastAssistantOutcome(
+  messages: AgentSession["messages"],
+): { stopReason?: string; errorMessage?: string } | undefined {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i] as
+      | { role?: unknown; stopReason?: unknown; errorMessage?: unknown }
+      | undefined;
+    if (msg?.role === "assistant") {
+      return {
+        ...(typeof msg.stopReason === "string" ? { stopReason: msg.stopReason } : {}),
+        ...(typeof msg.errorMessage === "string" ? { errorMessage: msg.errorMessage } : {}),
+      };
+    }
+  }
+  return undefined;
 }
 
 /**
  * Run a prompt to completion and return the final assistant text.
  *
  * `prompt()` resolves when the run finishes, including Pi's own retries.
+ * When the session finishes with `stopReason === "error"`, throws
+ * `LlmApiError` (carrying whether Pi's consecutive auto-retries were exhausted)
+ * instead of silently returning an empty string.
  */
 export async function runPrompt(
   handle: AgentSessionHandle,
   prompt: string,
   onText?: (delta: string) => void,
 ): Promise<string> {
+  let autoRetryFailed = false;
+  let retryAttempts = 0;
+
   const unsubscribe = handle.session.subscribe((event) => {
+    const record = event as {
+      type?: unknown;
+      assistantMessageEvent?: { type?: unknown; delta?: unknown };
+      attempt?: unknown;
+      success?: unknown;
+    };
     if (
       onText &&
-      event.type === "message_update" &&
-      event.assistantMessageEvent.type === "text_delta"
+      record.type === "message_update" &&
+      record.assistantMessageEvent?.type === "text_delta" &&
+      typeof record.assistantMessageEvent.delta === "string"
     ) {
-      onText(event.assistantMessageEvent.delta);
+      onText(record.assistantMessageEvent.delta);
+      return;
+    }
+    if (record.type === "auto_retry_start") {
+      autoRetryFailed = false;
+      const attempt = Number(record.attempt);
+      if (Number.isFinite(attempt) && attempt > retryAttempts) {
+        retryAttempts = attempt;
+      }
+      return;
+    }
+    if (record.type === "auto_retry_end") {
+      if (record.success === true) {
+        // Pi resets its consecutive retry counter after any successful turn.
+        autoRetryFailed = false;
+        retryAttempts = 0;
+      } else {
+        autoRetryFailed = true;
+        const attempt = Number(record.attempt);
+        if (Number.isFinite(attempt) && attempt > retryAttempts) {
+          retryAttempts = attempt;
+        }
+      }
     }
   });
   try {
@@ -178,5 +238,15 @@ export async function runPrompt(
   } finally {
     unsubscribe();
   }
+
+  const lastAssistant = findLastAssistantOutcome(handle.session.messages);
+  if (lastAssistant?.stopReason === "error") {
+    const detail = lastAssistant.errorMessage?.trim() || "LLM API 调用失败";
+    throw new LlmApiError(detail, {
+      retryExhausted: autoRetryFailed,
+      retryAttempts,
+    });
+  }
+
   return handle.lastText() ?? "";
 }

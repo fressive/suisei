@@ -20,6 +20,7 @@ interface ProjectModalProps {
   onClose: () => void;
   onSaved: (project: Project, isNew: boolean) => void;
   onSynced?: (result: PlatformSyncResult) => void;
+  onExport?: (project: Project) => void;
   onDeleted: (projectId: string) => void;
 }
 
@@ -32,6 +33,7 @@ export function ProjectModal({
   onClose,
   onSaved,
   onSynced,
+  onExport,
   onDeleted,
 }: ProjectModalProps): React.ReactElement | null {
   const [createdInSession, setCreatedInSession] = useState<Project | null>(null);
@@ -301,7 +303,7 @@ export function ProjectModal({
         onClose={onClose}
         footer={
           <div className="flex w-full items-center justify-between gap-2">
-            <div>
+            <div className="flex items-center gap-2">
               {isEdit && (
                 <Button
                   variant="danger"
@@ -310,6 +312,16 @@ export function ProjectModal({
                   disabled={saving || syncing || deleting}
                 >
                   删除项目
+                </Button>
+              )}
+              {effectiveProject && onExport && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => onExport(effectiveProject)}
+                  disabled={saving || syncing || deleting}
+                >
+                  导出备份
                 </Button>
               )}
             </div>

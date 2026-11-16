@@ -60,8 +60,9 @@ export {
   type PiSessionOptions,
   type AgentSessionHandle,
 } from "./agent/pi-runtime.ts";
+export { LlmApiError, isLlmApiError, isLlmRetryExhaustedError } from "./agent/llm-errors.ts";
 
-export { buildDiscoveryPrompt, type PromptInput } from "./agent/prompts.ts";
+export { buildDiscoveryPrompt, type PromptAsset, type PromptInput } from "./agent/prompts.ts";
 export { serializeAgentMessages, trackSessionTranscript } from "./agent/transcript.ts";
 export {
   createEmptyTokenUsageCounters,
@@ -73,6 +74,14 @@ export {
 } from "./agent/usage.ts";
 export { ProgressLog, type ProgressEntry } from "./agent/progress-log.ts";
 export { createProgressTool, type ProgressToolOptions } from "./agent/progress-tool.ts";
+export {
+  createFactTool,
+  recordAgentFact,
+  type AssetResolveDetails,
+  type FactToolOptions,
+  type RecordFactInput,
+  type RecordFactOutcome,
+} from "./agent/fact-tool.ts";
 
 export {
   CheckerRegistry,
@@ -141,6 +150,18 @@ export {
   type SupervisorInspectResult,
   type SupervisorRuntimeOptions,
 } from "./orchestrator/supervisor-runtime.ts";
+
+export {
+  PROJECT_EXPORT_FORMAT,
+  PROJECT_EXPORT_VERSION,
+  ProjectImportConflictError,
+  ProjectImportValidationError,
+  buildProjectExportFilename,
+  exportProjectBundle,
+  importProjectBundle,
+  parseProjectBundle,
+  serializeProjectBundle,
+} from "./export/project-archive.ts";
 
 export { ApiServer, type ApiOptions, type ApiRuntimeHooks } from "./api/server.ts";
 export {

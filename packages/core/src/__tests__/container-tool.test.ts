@@ -294,4 +294,83 @@ describe("submit_flag tool", () => {
     expect(verdict).toBeDefined();
     expect(verdict?.content).toContain("拒绝");
   });
+
+  it("distinguishes partial accepted flags (completed=false) from final completion (completed=true)", async () => {
+    const { task } = setup();
+    registry.providers.set("tsec-benchmark", {
+      kind: "tsec-benchmark",
+      label: "TSec",
+      createPlugin: () => ({
+        name: "tsec",
+        async fetchTasks() {
+          return [];
+        },
+        async submit(_task, candidate) {
+          submitted.push({ flag: candidate });
+          if (candidate === "flag{part-1}") {
+            return {
+              submitted: true,
+              correct: true,
+              completed: false,
+              correctFlagCount: 1,
+              totalFlagCount: 6,
+              message: "flag 正确，获得 270 分，累计 270 分，还剩 5 个 flag",
+            };
+          }
+          return {
+            submitted: true,
+            correct: true,
+            completed: true,
+            correctFlagCount: 6,
+            totalFlagCount: 6,
+            message: "全部 6 个 flag 已提交",
+          };
+        },
+        asChecker() {
+          return {
+            name: "tsec-submit",
+            async verify() {
+              return { passed: false, reason: "" };
+            },
+          };
+        },
+      }),
+    });
+
+    const tool = createSubmitFlagTool({
+      graph,
+      providers: registry.providers,
+      taskId: task.id,
+      resolveConfig: () => ({
+        kind: "tsec-benchmark",
+        config: { baseUrl: "https://x", token: "t" },
+      }),
+      resolveExternalId: () => task.externalId ?? undefined,
+    });
+
+    const partialRes = await tool.execute(
+      "c-partial",
+      { flag: "flag{part-1}" },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect(partialRes.isError).toBeFalsy();
+    const partialText = (partialRes.content[0] as { text: string }).text;
+    expect(partialText).toContain("接受");
+    expect(partialText).toContain("还剩 5 个 flag");
+
+    const finalRes = await tool.execute(
+      "c-final",
+      { flag: "flag{part-6}" },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect(finalRes.isError).toBeFalsy();
+    const finalText = (finalRes.content[0] as { text: string }).text;
+    expect(finalText).toContain("接受");
+    expect(finalText).toContain("全部 6 个 flag 已提交");
+    expect(finalText).toContain("submit_result");
+  });
 });

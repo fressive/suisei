@@ -14,8 +14,12 @@ import { Orchestrator } from "../orchestrator/orchestrator.ts";
 import { WorkspaceManager } from "../orchestrator/workspace.ts";
 import { computeFactId } from "../ids.ts";
 import { computeDelta, computeScope } from "../context/context.ts";
-import { recordContainerAddresses, syncPlatformTasks } from "../plugins/sync.ts";
-import type { InputPlugin } from "../plugins/types.ts";
+import {
+  markContainerAssetsStopped,
+  recordContainerAddresses,
+  syncPlatformTasks,
+} from "../plugins/sync.ts";
+import { createPluginRegistry, type InputPlugin } from "../plugins/types.ts";
 import type { AgentSessionHandle } from "../agent/pi-runtime.ts";
 
 interface MockPromptCtx {
@@ -30,6 +34,28 @@ let runPromptHook:
   | undefined;
 
 vi.mock("../agent/pi-runtime.ts", () => {
+  const runPromptFn = vi.fn(async (handle: AgentSessionHandle, prompt: string) => {
+    const ext = handle as AgentSessionHandle & {
+      __tools?: ToolDefinition[];
+      __setText?: (t: string) => void;
+      __ctx?: MockPromptCtx;
+    };
+    const out = runPromptHook
+      ? await runPromptHook(
+          ext.__tools ?? [],
+          prompt,
+          ext.__ctx ?? {
+            aborted: new Promise(() => {}),
+            isAborted: () => false,
+            messages: [],
+            sessionTools: undefined,
+          },
+        )
+      : "{}";
+    ext.__setText?.(out);
+    return out;
+  });
+
   return {
     createSubagentSession: vi.fn(
       async (options: { customTools?: ToolDefinition[]; tools?: string[] }) => {
@@ -81,27 +107,35 @@ vi.mock("../agent/pi-runtime.ts", () => {
         return handle;
       },
     ),
-    runPrompt: vi.fn(async (handle: AgentSessionHandle, prompt: string) => {
-      const ext = handle as AgentSessionHandle & {
-        __tools?: ToolDefinition[];
-        __setText?: (t: string) => void;
-        __ctx?: MockPromptCtx;
-      };
-      const out = runPromptHook
-        ? await runPromptHook(
-            ext.__tools ?? [],
-            prompt,
-            ext.__ctx ?? {
-              aborted: new Promise(() => {}),
-              isAborted: () => false,
-              messages: [],
-              sessionTools: undefined,
-            },
-          )
-        : "{}";
-      ext.__setText?.(out);
-      return out;
-    }),
+    runPrompt: runPromptFn,
+    isAbortError: (error: unknown) =>
+      Boolean(
+        error && typeof error === "object" && (error as { name?: unknown }).name === "AbortError",
+      ),
+    runAbortablePrompt: vi.fn(
+      async (handle: AgentSessionHandle, prompt: string, signal?: AbortSignal) => {
+        if (signal?.aborted) {
+          const err = new Error("aborted");
+          err.name = "AbortError";
+          throw err;
+        }
+        const onAbort = (): void => {
+          void handle.abort();
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        try {
+          const res = await runPromptFn(handle, prompt);
+          if (signal?.aborted) {
+            const err = new Error("aborted");
+            err.name = "AbortError";
+            throw err;
+          }
+          return res;
+        } finally {
+          signal?.removeEventListener("abort", onAbort);
+        }
+      },
+    ),
   };
 });
 
@@ -906,14 +940,11 @@ describe("causal graph connectivity & multi-target integration", () => {
       expect(timeoutRun?.messages.some((m) => m.usage?.output === 60)).toBe(true);
 
       // Next-round agent sees the salvaged Fact in delta/scope context.
-      const followUpPos = resTimeout.newPossibilities[0]!;
-      const nextContext = computeDelta({
-        repos,
-        taskId: task.id,
-        possibility: graph.listPossibilities(task.id).find((p) => p.id === followUpPos.id)!,
-        agentKey: "agent-next-round",
-      });
-      expect(nextContext.delta.some((f) => f.id === expectedFactId)).toBe(true);
+      const followUpPos = graph
+        .listPossibilities(task.id)
+        .find((p) => p.id === resTimeout.newPossibilities[0]!.id)!;
+      const nextDelta = computeDelta(repos, followUpPos, []);
+      expect(nextDelta.some((f) => f.id === expectedFactId)).toBe(true);
 
       // 2) Supervisor interruption (supervisor_stalled) with intermediate evidence also summarizes Facts.
       const longOrchestrator = new Orchestrator({
@@ -1042,6 +1073,880 @@ describe("causal graph connectivity & multi-target integration", () => {
       expect(graph.getPossibility(pSummaryTimeout.id)?.toFactId).toBeNull();
       expect(repos.agentRuns.get("agent-summary-timeout")?.status).toBe("timeout");
       expect(failingSummaryOrch.concurrency.stats().global).toBe(0);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("createAsset is idempotent by (projectId, kind, name), recordContainerAddresses stays unique, and markContainerAssetsStopped stops assets without container_status", () => {
+    const db = new Database(":memory:");
+    const repos = createSqliteRepositories(db);
+    const graph = new GraphService(repos);
+    const project = graph.createProject("Asset Dedup Test");
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "c-01",
+      origin: "ctf",
+      externalId: "c-01",
+    });
+
+    const a1 = graph.createAsset({
+      projectId: project.id,
+      taskId: task.id,
+      kind: "host",
+      name: "10.0.0.9:8080",
+      state: "alive",
+      meta: { unique_code: "c-01" },
+    });
+    // Repeated createAsset calls (including trailing whitespace or unknown state) reuse the same row.
+    const a2 = graph.createAsset({
+      projectId: project.id,
+      taskId: task.id,
+      kind: "host",
+      name: " 10.0.0.9:8080 ",
+      state: "unknown",
+      meta: { extra: "kept" },
+    });
+    expect(a2.id).toBe(a1.id);
+    expect(a2.taskId).toBe(task.id);
+    expect(a2.state).toBe("alive");
+    expect(a2.meta).toEqual({ unique_code: "c-01", extra: "kept" });
+
+    const a3 = graph.createAsset({
+      projectId: project.id,
+      taskId: task.id,
+      kind: "host",
+      name: "10.0.0.9:9090",
+      state: "alive",
+      meta: { unique_code: "c-01" },
+    });
+
+    const recorded = recordContainerAddresses(graph, repos, task, [
+      "10.0.0.9:8080",
+      "10.0.0.9:8080",
+    ]);
+    expect(recorded.assetsAdded).toBe(0);
+    expect(recorded.factsAdded).toBe(1);
+    expect(graph.listAssets(project.id)).toHaveLength(0);
+    expect(graph.listTaskAssets(task.id)).toHaveLength(2);
+    expect(graph.getAsset(a1.id)?.meta["container_status"]).toBe("available");
+
+    const stopped = markContainerAssetsStopped(graph, task);
+    expect(stopped).toBe(2);
+    expect(graph.getAsset(a1.id)?.meta["container_status"]).toBe("stopped");
+    expect(graph.getAsset(a3.id)?.meta["container_status"]).toBe("stopped");
+  });
+
+  it("migrates v8 databases to v10 by deduplicating assets, scoping container assets to owning tasks, and enforcing unique indexes", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-mig-v10-"));
+    try {
+      const dbPath = join(tempDir, "v8.db");
+      const raw = new DatabaseSync(dbPath);
+      raw.exec("CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+      for (const sql of MIGRATIONS.slice(0, 8)) {
+        raw.exec(sql);
+      }
+      raw.prepare("INSERT INTO _meta (key, value) VALUES ('schema_version', '8')").run();
+      raw
+        .prepare("INSERT INTO projects (id, title, created_at) VALUES ('p1', 'Proj', '2026-01-01')")
+        .run();
+      raw
+        .prepare(
+          "INSERT INTO tasks (id, project_id, title, status, created_at, external_id) VALUES ('t1', 'p1', 'Task 1', 'active', '2026-01-01', 'b-01')",
+        )
+        .run();
+      raw
+        .prepare(
+          "INSERT INTO tasks (id, project_id, title, status, created_at, external_id) VALUES ('t2', 'p1', 'Task 2', 'active', '2026-01-01', 'a-01')",
+        )
+        .run();
+      // Duplicate container assets: `asset_unreferenced` appeared first, while `asset_referenced` has Facts pointing to it,
+      // and `asset_whitespace` has surrounding spaces.
+      raw
+        .prepare(
+          "INSERT INTO assets (id, project_id, kind, name, meta, state) VALUES ('asset_unreferenced', 'p1', 'host', '10.0.165.0:80', '{}', 'alive')",
+        )
+        .run();
+      raw
+        .prepare(
+          "INSERT INTO assets (id, project_id, kind, name, meta, state) VALUES ('asset_referenced', 'p1', 'host', '10.0.165.0:80', '{\"unique_code\":\"b-01\",\"container_status\":\"stopped\"}', 'alive')",
+        )
+        .run();
+      raw
+        .prepare(
+          "INSERT INTO assets (id, project_id, kind, name, meta, state) VALUES ('asset_whitespace', 'p1', 'host', ' 10.0.165.0:80 ', '{}', 'alive')",
+        )
+        .run();
+      // Shared project asset without unique_code/container_status
+      raw
+        .prepare(
+          "INSERT INTO assets (id, project_id, kind, name, meta, state) VALUES ('asset_trimmed', 'p1', 'url', ' http://example.com ', '{}', 'alive')",
+        )
+        .run();
+      raw
+        .prepare(
+          "INSERT INTO facts (id, task_id, content, path, asset_id, origin, created_at, seq) VALUES ('f1', 't1', 'fact 1', 'recon', 'asset_referenced', 'external', '2026-01-01', 1)",
+        )
+        .run();
+      raw
+        .prepare(
+          "INSERT INTO facts (id, task_id, content, path, asset_id, origin, created_at, seq) VALUES ('f2', 't1', 'fact 2', 'recon', 'asset_whitespace', 'agent', '2026-01-01', 2)",
+        )
+        .run();
+      raw.close();
+
+      const upgraded = new Database(dbPath);
+      const repos = createSqliteRepositories(upgraded);
+      const graph = new GraphService(repos);
+
+      // Project assets contain only shared `asset_trimmed`; `asset_referenced` was scoped to `t1`.
+      const projectAssets = graph.listAssets("p1");
+      expect(projectAssets).toHaveLength(1);
+      expect(projectAssets[0]?.id).toBe("asset_trimmed");
+      expect(projectAssets[0]?.name).toBe("http://example.com");
+      expect(projectAssets[0]?.taskId).toBeNull();
+
+      const t1Assets = graph.listTaskAssets("t1");
+      expect(t1Assets.map((a) => a.id)).toEqual(["asset_referenced", "asset_trimmed"]);
+      expect(graph.getAsset("asset_referenced")?.taskId).toBe("t1");
+
+      // Sibling task t2 sees shared project asset, NOT t1's container asset!
+      const t2Assets = graph.listTaskAssets("t2");
+      expect(t2Assets.map((a) => a.id)).toEqual(["asset_trimmed"]);
+
+      // t2 can register its own reused IP 10.0.165.0:80 without colliding with t1.
+      const t2Host = graph.createAsset({
+        projectId: "p1",
+        taskId: "t2",
+        kind: "host",
+        name: "10.0.165.0:80",
+        state: "alive",
+        product: "nginx",
+        version: "1.24.0",
+      });
+      expect(t2Host.id).not.toBe("asset_referenced");
+      expect(t2Host.taskId).toBe("t2");
+      expect(graph.listTaskAssets("t1").some((a) => a.id === t2Host.id)).toBe(false);
+
+      // Both facts now point cleanly to the surviving canonical asset
+      expect(graph.getFact("f1")?.assetId).toBe("asset_referenced");
+      expect(graph.getFact("f2")?.assetId).toBe("asset_referenced");
+
+      // Unique indexes block duplicate inserts within the same task or within project scope
+      expect(() =>
+        repos.assets.create({
+          id: "asset_dup_attempt",
+          projectId: "p1",
+          taskId: "t1",
+          kind: "host",
+          name: "10.0.165.0:80",
+          meta: {},
+          state: "alive",
+        }),
+      ).toThrow();
+      expect(() =>
+        repos.assets.create({
+          id: "asset_dup_proj",
+          projectId: "p1",
+          taskId: null,
+          kind: "url",
+          name: "http://example.com",
+          meta: {},
+          state: "alive",
+        }),
+      ).toThrow();
+
+      upgraded.close();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("orchestrator container tool sets container_status without duplicating assets and marks stopped on close", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-orch-container-"));
+    try {
+      const db = new Database(":memory:");
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const checker = new CheckerService(graph, repos, new CheckerRegistry());
+      const workspaces = new WorkspaceManager(tempDir);
+      const plugins = createPluginRegistry();
+
+      plugins.providers.set("tsec-benchmark", {
+        kind: "tsec-benchmark",
+        label: "TSec",
+        checkerName: "tsec-submit",
+        supportsContainer: true,
+        supportsHint: false,
+        createPlugin: () => ({
+          name: "tsec",
+          fetchTasks: async () => [],
+          submit: async () => ({ submitted: true, correct: false }),
+          startContainer: async (externalId) => ({
+            externalId,
+            addresses: ["10.88.0.5:8000"],
+          }),
+          closeContainer: async (externalId) => ({
+            externalId,
+            closed: true,
+          }),
+          asChecker: () => ({
+            name: "tsec-submit",
+            verify: async () => ({ passed: false, reason: "" }),
+          }),
+        }),
+      });
+
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        plugins,
+        timeoutMs: 10_000,
+        log: () => undefined,
+      });
+
+      const project = graph.createProject("Container Tool Project", {
+        settings: {
+          platform: {
+            kind: "tsec-benchmark",
+            baseUrl: "https://tsec.test",
+            token: "tok",
+          },
+        },
+      });
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "b-01",
+        origin: "ctf",
+        externalId: "b-01",
+      });
+      const siblingTask = graph.createTask({
+        projectId: project.id,
+        title: "a-13",
+        origin: "ctf",
+        externalId: "a-13",
+      });
+      const originFact = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+      const pStart = graph.declarePossibility({
+        taskId: task.id,
+        description: "start and close container",
+        from: [originFact.id],
+        path: "recon/container",
+      });
+
+      let statusAfterStart: unknown;
+      let assetCountAfterStart = -1;
+      let projectAssetCountAfterStart = -1;
+      let siblingAssetCountDuringStart = -1;
+      runPromptHook = async (tools) => {
+        const containerTool = tools.find((tool) => tool.name === "container")!;
+        await containerTool.execute(
+          "c1",
+          { action: "start" },
+          undefined,
+          undefined,
+          undefined as never,
+        );
+        await containerTool.execute(
+          "c2",
+          { action: "start" },
+          undefined,
+          undefined,
+          undefined as never,
+        );
+        const taskAssetsNow = graph.listTaskAssets(task.id);
+        assetCountAfterStart = taskAssetsNow.length;
+        statusAfterStart = taskAssetsNow[0]?.meta["container_status"];
+        projectAssetCountAfterStart = graph.listAssets(project.id).length;
+        siblingAssetCountDuringStart = graph.listTaskAssets(siblingTask.id).length;
+
+        await containerTool.execute(
+          "c3",
+          { action: "close" },
+          undefined,
+          undefined,
+          undefined as never,
+        );
+        return JSON.stringify({ facts: [], possibilities: [] });
+      };
+
+      await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: pStart,
+        agentKey: "agent-container-1",
+      });
+
+      expect(assetCountAfterStart).toBe(1);
+      expect(statusAfterStart).toBe("available");
+      expect(projectAssetCountAfterStart).toBe(0);
+      expect(siblingAssetCountDuringStart).toBe(0);
+
+      const finalProjectAssets = graph.listAssets(project.id);
+      expect(finalProjectAssets).toHaveLength(0);
+      const finalTaskAssets = graph.listTaskAssets(task.id);
+      expect(finalTaskAssets).toHaveLength(1);
+      expect(finalTaskAssets[0]?.taskId).toBe(task.id);
+      expect(finalTaskAssets[0]?.meta).toEqual({
+        unique_code: "b-01",
+        container_status: "stopped",
+      });
+
+      // Sibling task receiving the same reused container IP gets an isolated asset and
+      // its product/version updates never bleed back into `task`.
+      const siblingOrigin = graph.listFacts(siblingTask.id).find((f) => f.path === "__origin__")!;
+      const pSibling = graph.declarePossibility({
+        taskId: siblingTask.id,
+        description: "start reused ip container and fingerprint",
+        from: [siblingOrigin.id],
+        path: "recon/container",
+      });
+      runPromptHook = async (tools) => {
+        const containerTool = tools.find((tool) => tool.name === "container")!;
+        const factTool = tools.find((tool) => tool.name === "record_fact")!;
+        await containerTool.execute(
+          "s1",
+          { action: "start" },
+          undefined,
+          undefined,
+          undefined as never,
+        );
+        await factTool.execute(
+          "s2",
+          {
+            content: "目标运行 nginx 1.24.0",
+            path: "recon/http",
+            asset: "10.88.0.5:8000",
+            product: "nginx",
+            version: "1.24.0",
+          },
+          undefined,
+          undefined,
+          undefined as never,
+        );
+        return JSON.stringify({ facts: [], possibilities: [] });
+      };
+      await orchestrator.dispatch({
+        taskId: siblingTask.id,
+        possibility: pSibling,
+        agentKey: "agent-container-2",
+      });
+
+      expect(graph.listAssets(project.id)).toHaveLength(0);
+      const siblingAssets = graph.listTaskAssets(siblingTask.id);
+      expect(siblingAssets).toHaveLength(1);
+      expect(siblingAssets[0]?.id).not.toBe(finalTaskAssets[0]?.id);
+      expect(siblingAssets[0]?.taskId).toBe(siblingTask.id);
+      expect(siblingAssets[0]?.meta).toMatchObject({
+        unique_code: "a-13",
+        container_status: "available",
+        product: "nginx",
+        version: "1.24.0",
+      });
+      expect(graph.getAsset(finalTaskAssets[0]!.id)?.meta).toEqual({
+        unique_code: "b-01",
+        container_status: "stopped",
+      });
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps siblings running on partial accepted verdicts, preserves pendingJudgments on timeout, and finishes only on final passed verdict", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-orch-partial-"));
+    try {
+      const db = new Database(":memory:");
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const registry = new CheckerRegistry();
+      registry.register({
+        name: "multi-flag-check",
+        async verify(ctx) {
+          if (ctx.result === "flag{1}") {
+            return {
+              passed: false,
+              accepted: true,
+              reason: "flag 1 正确，累计 1/2，还剩 1 个 flag",
+            };
+          }
+          if (ctx.result === "flag{2}") {
+            return {
+              passed: true,
+              reason: "全部 2 个 flag 已完成",
+            };
+          }
+          return { passed: false, reason: "wrong" };
+        },
+      });
+      const checker = new CheckerService(graph, repos, registry);
+      const workspaces = new WorkspaceManager(tempDir);
+
+      const reclaimedTaskIds: string[] = [];
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        concurrency: {
+          maxConcurrentSubagents: 2,
+          maxConcurrentPerTask: 2,
+          maxConcurrentPerProvider: 2,
+        },
+        timeoutMs: 30_000,
+        goalWrapUpGraceMs: 5_000,
+        onAllGoalsPassed: (tid) => {
+          reclaimedTaskIds.push(tid);
+        },
+        log: () => undefined,
+      });
+
+      const project = graph.createProject("Multi-flag Test");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "Two Flag Challenge",
+        origin: "ctf",
+        goals: [
+          {
+            description: "取得全部 2 个 flag",
+            checkerKind: "programmatic",
+            checkerName: "multi-flag-check",
+          },
+        ],
+      });
+      const goal = graph.listGoals(task.id)[0]!;
+      const originFact = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+
+      const pFirst = graph.declarePossibility({
+        taskId: task.id,
+        description: "first flag path",
+        from: [originFact.id],
+        path: "web/p1",
+      });
+      const pSibling = graph.declarePossibility({
+        taskId: task.id,
+        description: "second flag path",
+        from: [originFact.id],
+        path: "web/p2",
+      });
+
+      let partialToolReply = "";
+      let finalToolReply = "";
+      let siblingWasAbortedAfterPartial = true;
+      let goalSatisfiedAfterPartial = true;
+      let taskStatusAfterPartial = "";
+      let releaseSiblingEntered!: () => void;
+      const siblingEntered = new Promise<void>((resolve) => {
+        releaseSiblingEntered = resolve;
+      });
+      let releaseFirstCommitted!: () => void;
+      const firstCommitted = new Promise<void>((resolve) => {
+        releaseFirstCommitted = resolve;
+      });
+
+      runPromptHook = async (tools, prompt, ctx) => {
+        const submit = tools.find((tool) => tool.name === "submit_result")!;
+        if (prompt.includes("first flag path")) {
+          await siblingEntered;
+          const res = await submit.execute(
+            "call-p1",
+            { goal_id: goal.id, result: "flag{1}" },
+            undefined,
+            undefined,
+            undefined as never,
+          );
+          partialToolReply = (res.content[0] as { text: string }).text;
+          return JSON.stringify({
+            facts: [{ content: "Exploit 1 succeeded: flag{1}", path: "web/p1" }],
+            possibilities: [],
+          });
+        }
+        releaseSiblingEntered();
+        await firstCommitted;
+        siblingWasAbortedAfterPartial = ctx.isAborted();
+        goalSatisfiedAfterPartial = graph.getGoal(goal.id)?.satisfied ?? true;
+        taskStatusAfterPartial = graph.getTask(task.id)?.status ?? "";
+        const res = await submit.execute(
+          "call-p2",
+          { goal_id: goal.id, result: "flag{2}" },
+          undefined,
+          undefined,
+          undefined as never,
+        );
+        finalToolReply = (res.content[0] as { text: string }).text;
+        return JSON.stringify({
+          facts: [{ content: "Exploit 2 succeeded: flag{2}", path: "web/p2" }],
+          possibilities: [],
+        });
+      };
+
+      const d1 = orchestrator
+        .dispatch({
+          taskId: task.id,
+          possibility: pFirst,
+          agentKey: "agent-p1",
+        })
+        .finally(() => {
+          releaseFirstCommitted();
+        });
+      const d2 = orchestrator.dispatch({
+        taskId: task.id,
+        possibility: pSibling,
+        agentKey: "agent-p2",
+      });
+
+      const [r1, r2] = await Promise.all([d1, d2]);
+
+      expect(partialToolReply).toContain("部分成果已接受");
+      expect(partialToolReply).toContain("不要停止");
+      expect(siblingWasAbortedAfterPartial).toBe(false);
+      expect(goalSatisfiedAfterPartial).toBe(false);
+      expect(taskStatusAfterPartial).not.toBe("finished");
+      expect(r1.claimedGoalIds).toEqual([]);
+
+      expect(finalToolReply).toContain("立即停止继续探测");
+      expect(reclaimedTaskIds).toEqual([task.id]);
+      expect(r2.claimedGoalIds).toEqual([goal.id]);
+      expect(graph.getGoal(goal.id)?.satisfied).toBe(true);
+      expect(graph.getTask(task.id)?.status).toBe("finished");
+
+      // Interrupted / timed-out subagent must still persist accepted partial pendingJudgments.
+      const timeoutOrchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        concurrency: {
+          maxConcurrentSubagents: 2,
+          maxConcurrentPerTask: 2,
+          maxConcurrentPerProvider: 2,
+        },
+        timeoutMs: 40,
+        goalWrapUpGraceMs: 20,
+        log: () => undefined,
+      });
+
+      const taskTimeout = graph.createTask({
+        projectId: project.id,
+        title: "Timeout Partial Challenge",
+        origin: "ctf",
+        goals: [
+          {
+            description: "取得全部 2 个 flag（超时测试）",
+            checkerKind: "programmatic",
+            checkerName: "multi-flag-check",
+          },
+        ],
+      });
+      const goalTimeout = graph.listGoals(taskTimeout.id)[0]!;
+      const originTimeout = graph.listFacts(taskTimeout.id).find((f) => f.path === "__origin__")!;
+      const pTimeout = graph.declarePossibility({
+        taskId: taskTimeout.id,
+        description: "timeout partial path",
+        from: [originTimeout.id],
+        path: "web/timeout-partial",
+      });
+
+      runPromptHook = async (tools, _prompt, ctx) => {
+        const submit = tools.find((tool) => tool.name === "submit_result")!;
+        await submit.execute(
+          "call-timeout-partial",
+          { goal_id: goalTimeout.id, result: "flag{1}" },
+          undefined,
+          undefined,
+          undefined as never,
+        );
+        await ctx.aborted;
+        return "{}";
+      };
+
+      const rTimeout = await timeoutOrchestrator.dispatch({
+        taskId: taskTimeout.id,
+        possibility: pTimeout,
+        agentKey: "agent-timeout-partial",
+      });
+
+      expect(rTimeout.timedOut).toBe(true);
+      expect(graph.getGoal(goalTimeout.id)?.satisfied).toBe(false);
+      expect(graph.getTask(taskTimeout.id)?.status).not.toBe("finished");
+      const timeoutJudgment = graph
+        .listFacts(taskTimeout.id)
+        .find((fact) => fact.path === `validation/${goalTimeout.id}`);
+      expect(timeoutJudgment).toBeDefined();
+      expect(timeoutJudgment?.content).toContain("部分成果已提交");
+      expect(timeoutJudgment?.content).toContain("累计 1/2");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("writes Facts one-by-one via record_fact during Subagent execution, updates agent_runs live, and concludes from returned ids", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-orch-live-facts-"));
+    try {
+      const db = new Database(":memory:");
+      const repos = createSqliteRepositories(db);
+      const liveEvents: Array<{ type: string; id?: string }> = [];
+      const graph = new GraphService(repos, (ev) => {
+        if (ev.type === "fact_added") {
+          liveEvents.push({ type: ev.type, id: ev.fact.id });
+        }
+      });
+      const checker = new CheckerService(graph, repos, new CheckerRegistry());
+      const workspaces = new WorkspaceManager(tempDir);
+      const agentUpdates: Array<{ status: string; factCount: number }> = [];
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        onAgentUpdate: (run) => {
+          agentUpdates.push({ status: run.status, factCount: run.factIds.length });
+        },
+        log: () => undefined,
+      });
+
+      const project = graph.createProject("Live Facts Project");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "Live Fact Streaming",
+        origin: "http://target:8080",
+        goals: [{ description: "get flag", checkerKind: "manual" }],
+      });
+      const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+      const pExplore = graph.declarePossibility({
+        taskId: task.id,
+        description: "探测服务并逐步记录 Fact",
+        from: [origin.id],
+        path: "recon/http",
+      });
+      const pWithSources = graph
+        .listPossibilities(task.id)
+        .find((item) => item.id === pExplore.id)!;
+
+      liveEvents.length = 0;
+      const midRunObservations: Array<{
+        step: number;
+        factCountInDb: number;
+        sseEventsSoFar: number;
+        runFactIdsSoFar: string[];
+        shortId: string;
+      }> = [];
+
+      runPromptHook = async (tools) => {
+        const factTool = tools.find((tool) => tool.name === "record_fact")!;
+        expect(factTool).toBeDefined();
+
+        const res1 = await factTool.execute(
+          "fact-call-1",
+          {
+            content: "目标 8080 端口运行 FastAPI 服务",
+            path: "recon/http",
+            asset: "10.0.0.10:8080",
+          },
+          undefined,
+          undefined,
+          undefined as never,
+        );
+        const short1 = (res1.details as { shortId: string }).shortId;
+        midRunObservations.push({
+          step: 1,
+          factCountInDb: graph.listFacts(task.id).filter((f) => f.origin === "agent").length,
+          sseEventsSoFar: liveEvents.length,
+          runFactIdsSoFar: [...(repos.agentRuns.get("agent-live-1")?.factIds ?? [])],
+          shortId: short1,
+        });
+
+        const res2 = await factTool.execute(
+          "fact-call-2",
+          {
+            content: "接口 /api/item 参数存在 UNION SQL 注入",
+            path: "vuln/sqli",
+          },
+          undefined,
+          undefined,
+          undefined as never,
+        );
+        const short2 = (res2.details as { shortId: string }).shortId;
+        midRunObservations.push({
+          step: 2,
+          factCountInDb: graph.listFacts(task.id).filter((f) => f.origin === "agent").length,
+          sseEventsSoFar: liveEvents.length,
+          runFactIdsSoFar: [...(repos.agentRuns.get("agent-live-1")?.factIds ?? [])],
+          shortId: short2,
+        });
+
+        // Final reply declares follow-up possibility using the live returned shortId (no "facts" batch).
+        return JSON.stringify({
+          possibilities: [
+            {
+              from: [short2],
+              description: "利用 /api/item UNION 注入读取数据库 flag",
+              path: "exploit/sqli",
+            },
+          ],
+        });
+      };
+
+      const dispatchRes = await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: pWithSources,
+        agentKey: "agent-live-1",
+      });
+
+      // Verify each Fact landed immediately BEFORE dispatch completed.
+      expect(midRunObservations).toHaveLength(2);
+      expect(midRunObservations[0]?.factCountInDb).toBe(1);
+      expect(midRunObservations[0]?.sseEventsSoFar).toBe(1);
+      expect(midRunObservations[0]?.runFactIdsSoFar).toHaveLength(1);
+      expect(midRunObservations[1]?.factCountInDb).toBe(2);
+      expect(midRunObservations[1]?.sseEventsSoFar).toBe(2);
+      expect(midRunObservations[1]?.runFactIdsSoFar).toHaveLength(2);
+      expect(
+        agentUpdates.some((u) => u.status === "running" && u.factCount === 1) &&
+          agentUpdates.some((u) => u.status === "running" && u.factCount === 2),
+      ).toBe(true);
+
+      // Final graph state concludes pExplore with both live Facts and spawns follow-up.
+      expect(dispatchRes.committed).toHaveLength(2);
+      expect(dispatchRes.rejected).toEqual([]);
+      expect(dispatchRes.newPossibilities).toHaveLength(1);
+      const spawnedPos = graph
+        .listPossibilities(task.id)
+        .find((item) => item.id === dispatchRes.newPossibilities[0]!.id);
+      expect(spawnedPos?.sources ?? []).toEqual([dispatchRes.committed[1]!.id]);
+
+      const storedExplore = graph.getGraph(task.id).possibilities.find((p) => p.id === pExplore.id);
+      expect(storedExplore?.targets).toEqual(dispatchRes.committed.map((f) => f.id));
+      const connected = connectedFactIds(graph.getGraph(task.id));
+      for (const fact of nonReservedFacts(graph.getGraph(task.id).facts)) {
+        expect(connected.has(fact.id)).toBe(true);
+      }
+
+      const finalRun = repos.agentRuns.get("agent-live-1");
+      expect(finalRun?.status).toBe("completed");
+      expect(finalRun?.factIds).toEqual(dispatchRes.committed.map((f) => f.id));
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves live record_fact Facts across timeout with and without extra summary facts", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-orch-live-timeout-"));
+    try {
+      const db = new Database(":memory:");
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const checker = new CheckerService(graph, repos, new CheckerRegistry());
+      const workspaces = new WorkspaceManager(tempDir);
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        timeoutMs: 40,
+        summaryTimeoutMs: 1_000,
+        log: () => undefined,
+      });
+
+      const project = graph.createProject("Live Timeout Project");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "Timeout with live facts",
+        origin: "ctf",
+        goals: [{ description: "get flag", checkerKind: "manual" }],
+      });
+      const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+
+      // Case 1: Live record_fact before timeout + summary adds 1 extra fact -> both survive without overwriting.
+      const p1 = graph.declarePossibility({
+        taskId: task.id,
+        description: "live fact + summary",
+        from: [origin.id],
+        path: "recon/metrics",
+      });
+      runPromptHook = async (tools, prompt, ctx) => {
+        if (ctx.sessionTools === undefined) {
+          const factTool = tools.find((t) => t.name === "record_fact")!;
+          await factTool.execute(
+            "ft-1",
+            { content: "发现 /metrics 未鉴权接口", path: "recon/metrics" },
+            undefined,
+            undefined,
+            undefined as never,
+          );
+          ctx.messages.push(
+            { role: "user", timestamp: 1, content: [{ type: "text", text: "explore" }] },
+            {
+              role: "toolResult",
+              timestamp: 2,
+              toolName: "bash",
+              content: [{ type: "text", text: "admin_email=root@example.com" }],
+            },
+          );
+          await ctx.aborted;
+          return "";
+        }
+        // Summary prompt must already see live-written Fact in knownFacts.
+        expect(prompt).toContain("发现 /metrics 未鉴权接口");
+        return JSON.stringify({
+          facts: [{ content: "/metrics 暴露管理员邮箱 root@example.com", path: "recon/metrics" }],
+          possibilities: [],
+        });
+      };
+
+      const res1 = await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: p1,
+        agentKey: "agent-to-mixed",
+      });
+      expect(res1.timedOut).toBe(true);
+      expect(res1.committed.map((f) => f.content)).toEqual([
+        "发现 /metrics 未鉴权接口",
+        "/metrics 暴露管理员邮箱 root@example.com",
+      ]);
+      expect(repos.agentRuns.get("agent-to-mixed")?.factIds).toEqual(
+        res1.committed.map((f) => f.id),
+      );
+      expect(graph.getGraph(task.id).possibilities.find((p) => p.id === p1.id)?.targets).toEqual(
+        res1.committed.map((f) => f.id),
+      );
+
+      // Case 2: Live record_fact before timeout + empty summary -> live Fact still concludes p2!
+      const p2 = graph.declarePossibility({
+        taskId: task.id,
+        description: "live fact + empty summary",
+        from: [origin.id],
+        path: "recon/env",
+      });
+      runPromptHook = async (tools, _prompt, ctx) => {
+        if (ctx.sessionTools === undefined) {
+          const factTool = tools.find((t) => t.name === "record_fact")!;
+          await factTool.execute(
+            "ft-2",
+            { content: "发现 /.env 配置文件泄露", path: "recon/env" },
+            undefined,
+            undefined,
+            undefined as never,
+          );
+          await ctx.aborted;
+          return "";
+        }
+        return JSON.stringify({ facts: [], possibilities: [] });
+      };
+
+      const res2 = await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: p2,
+        agentKey: "agent-to-live-only",
+      });
+      expect(res2.timedOut).toBe(true);
+      expect(res2.committed.map((f) => f.content)).toEqual(["发现 /.env 配置文件泄露"]);
+      expect(graph.getPossibility(p2.id)?.toFactId).toBe(res2.committed[0]!.id);
+      expect(repos.agentRuns.get("agent-to-live-only")?.factIds).toEqual([res2.committed[0]!.id]);
+      const connected = connectedFactIds(graph.getGraph(task.id));
+      for (const fact of nonReservedFacts(graph.getGraph(task.id).facts)) {
+        expect(connected.has(fact.id)).toBe(true);
+      }
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

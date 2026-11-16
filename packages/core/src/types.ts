@@ -341,13 +341,27 @@ export interface Goal {
   createdAt: string;
 }
 
+/** Structured fingerprint and lifecycle metadata stored on an Asset. */
+export interface AssetMeta extends Record<string, unknown> {
+  /** Identified product/software/service name (e.g. "nginx", "Apache httpd", "OpenSSH"). */
+  product?: string;
+  /** Identified version string (e.g. "1.24.0", "2.4.54", "8.9p1"). */
+  version?: string;
+  /** Platform external task identifier associated with container hosts. */
+  unique_code?: string;
+  /** Latest platform container lifecycle status. */
+  container_status?: string;
+}
+
 export interface Asset {
   id: string;
   projectId: string;
+  /** Non-null when the asset belongs exclusively to a single Task (e.g. challenge container). */
+  taskId: string | null;
   kind: AssetKind;
   name: string;
   /** JSON-encoded object. Stored as TEXT, not JSONB (spec §1.2). */
-  meta: Record<string, unknown>;
+  meta: AssetMeta;
   state: AssetState;
 }
 
@@ -471,3 +485,99 @@ export type GraphEvent =
     };
 
 export type GraphEventListener = (event: GraphEvent) => void;
+
+// ---------------------------------------------------------------------------
+// Project Export / Import
+// ---------------------------------------------------------------------------
+
+export type ProjectExportFormat = "suisei-project-export";
+export type ProjectExportVersion = 1;
+export type ImportConflictStrategy = "copy" | "clone" | "replace" | "fail";
+
+export interface ExportedSeenFact {
+  agentKey: string;
+  factId: string;
+  seenAt: string;
+}
+
+export interface ExportedPossibility extends Possibility {
+  sourceFactIds: string[];
+  targetFactIds: string[];
+}
+
+export interface ExportedTaskData {
+  task: Task;
+  goals: Goal[];
+  facts: Fact[];
+  possibilities: ExportedPossibility[];
+  branches: Branch[];
+  refs: Ref[];
+  reflog: Array<Omit<ReflogEntry, "id"> & { id?: number }>;
+  agentRuns: AgentRunRecord[];
+  seenFacts: ExportedSeenFact[];
+  progressLog?: string;
+}
+
+export interface ProjectExportBundle {
+  format: ProjectExportFormat;
+  version: ProjectExportVersion;
+  schemaVersion: number;
+  exportedAt: string;
+  options: {
+    includeAgentRuns: boolean;
+    includeSecrets: boolean;
+    includeProgressLogs: boolean;
+  };
+  project: Project;
+  assets: Asset[];
+  tasks: ExportedTaskData[];
+}
+
+export interface ExportProjectOptions {
+  /** Include `agent_runs` transcripts & `agent_seen_facts` (default: `true`). */
+  includeAgentRuns?: boolean;
+  /** Include sensitive `settings.platform.token` values (default: `false`). */
+  includeSecrets?: boolean;
+  /** Include per-task `progress.log` contents (default: `true`). */
+  includeProgressLogs?: boolean;
+}
+
+export interface ImportProjectOptions {
+  /**
+   * How to handle existing ID/externalId collisions in the target DB:
+   * - `"copy"` (default): preserve IDs if no collisions exist, otherwise remap
+   *   all IDs into an independent imported copy.
+   * - `"clone"`: always allocate fresh IDs as a separate copy.
+   * - `"replace"`: overwrite an existing project with the same id (if idle).
+   * - `"fail"`: reject with a conflict error on any collision.
+   */
+  onConflict?: ImportConflictStrategy;
+  /** Optional title override for the imported project. */
+  title?: string;
+  /** Whether to import `agentRuns` & `seenFacts` if present (default: `true`). */
+  includeAgentRuns?: boolean;
+  /** Whether to retain `settings.platform.token` if present in bundle (default: `true`). */
+  includeSecrets?: boolean;
+  /** Whether to restore `progress.log` files if present (default: `true`). */
+  includeProgressLogs?: boolean;
+}
+
+export interface ImportProjectResult {
+  project: Project;
+  remappedIds: boolean;
+  replacedExisting: boolean;
+  counts: {
+    assets: number;
+    tasks: number;
+    goals: number;
+    facts: number;
+    possibilities: number;
+    branches: number;
+    refs: number;
+    reflog: number;
+    agentRuns: number;
+    seenFacts: number;
+    progressLogs: number;
+  };
+  warnings: string[];
+}

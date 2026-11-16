@@ -22,6 +22,8 @@ export interface TaskSchedulerOptions {
   isTaskRunning: (taskId: string) => boolean;
   listRunningTaskIds: () => string[];
   prepareTask?: (taskId: string, requiresRemote: boolean) => Promise<void>;
+  /** Called if a task finished `prepareTask` after the scheduler was disposed. */
+  onDisposedLaunch?: (taskId: string) => void | Promise<void>;
   startTask: (taskId: string) => void;
   onStateChange?: (state: SchedulerState) => void;
   onLog?: (
@@ -31,6 +33,8 @@ export interface TaskSchedulerOptions {
   ) => void;
   /** Backoff before retrying remote launch after platform capacity saturation (default 30s). */
   remoteCapacityRetryMs?: number;
+  /** Cooldown (ms) before re-dispatching a task deferred due to LLM retry exhaustion (default 30s). */
+  llmRetryBackoffMs?: number;
 }
 
 export interface EnqueueTasksResult {
@@ -94,7 +98,7 @@ export function classifyRemoteTask(
     }
   }
 
-  const assets = graph.listAssets(task.projectId);
+  const assets = graph.listTaskAssets(task.id);
   if (assets.length === 0) {
     return false;
   }
@@ -202,6 +206,9 @@ export class TaskScheduler {
   private readonly options: TaskSchedulerOptions;
   private readonly preparing = new Map<string, { projectId: string; requiresRemote: boolean }>();
   private readonly closingRemote = new Map<string, { projectId: string }>();
+  private readonly inFlightLaunches = new Set<Promise<void>>();
+  private readonly llmDeferredUntil = new Map<string, number>();
+  private readonly llmDeferredTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private remoteCapacityPaused = false;
   private remoteRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
@@ -212,10 +219,17 @@ export class TaskScheduler {
     this.options = options;
   }
 
-  /** Stop any pending background backoff timers. */
+  /** Stop any pending background backoff timers and prevent further dispatches. */
   dispose(): void {
     this.disposed = true;
     this.clearRemoteRetryTimer();
+    this.clearAllLlmDeferrals();
+  }
+
+  /** Wait for any in-flight `prepareTask` launches to finish cleanly. */
+  async waitForIdle(): Promise<void> {
+    if (this.inFlightLaunches.size === 0) return;
+    await Promise.allSettled(Array.from(this.inFlightLaunches));
   }
 
   /** Record that a task's remote container is currently closing so pump waits for release. */
@@ -258,6 +272,38 @@ export class TaskScheduler {
     }, delayMs);
     timer.unref?.();
     this.remoteRetryTimer = timer;
+  }
+
+  private clearLlmDeferral(taskId: string): void {
+    this.llmDeferredUntil.delete(taskId);
+    const timer = this.llmDeferredTimers.get(taskId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.llmDeferredTimers.delete(taskId);
+    }
+  }
+
+  private clearAllLlmDeferrals(): void {
+    this.llmDeferredUntil.clear();
+    for (const timer of this.llmDeferredTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.llmDeferredTimers.clear();
+  }
+
+  private scheduleLlmDeferral(taskId: string, delayMs: number): void {
+    this.clearLlmDeferral(taskId);
+    if (this.disposed || delayMs <= 0) return;
+    this.llmDeferredUntil.set(taskId, Date.now() + delayMs);
+    const timer = setTimeout(() => {
+      this.llmDeferredTimers.delete(taskId);
+      this.llmDeferredUntil.delete(taskId);
+      if (!this.disposed) {
+        this.pump();
+      }
+    }, delayMs);
+    timer.unref?.();
+    this.llmDeferredTimers.set(taskId, timer);
   }
 
   /**
@@ -352,6 +398,14 @@ export class TaskScheduler {
       .filter((row) => itemIdSet.has(row.taskId))
       .map((row) => this.hydrateEntry(row));
 
+    if (added.length > 0 || options?.front) {
+      for (const taskId of taskIds) {
+        if (!this.options.isTaskRunning(taskId) && !this.preparing.has(taskId)) {
+          this.clearLlmDeferral(taskId);
+        }
+      }
+    }
+
     if (added.length > 0) {
       this.clearRemoteCapacityPause();
       this.pump();
@@ -367,6 +421,9 @@ export class TaskScheduler {
 
   remove(taskIds: string[]): RemoveTasksResult {
     const unique = Array.from(new Set(taskIds.filter(Boolean)));
+    for (const id of unique) {
+      this.clearLlmDeferral(id);
+    }
     const removedCount = unique.length > 0 ? this.options.repos.schedulerQueue.remove(unique) : 0;
     if (removedCount > 0) {
       this.emitState();
@@ -378,6 +435,13 @@ export class TaskScheduler {
   }
 
   reorder(orderedTaskIds: string[], projectId?: string): SchedulerState {
+    if (projectId) {
+      for (const entry of this.options.repos.schedulerQueue.listByProject(projectId)) {
+        this.clearLlmDeferral(entry.taskId);
+      }
+    } else {
+      this.clearAllLlmDeferrals();
+    }
     this.options.repos.schedulerQueue.reorder(orderedTaskIds, projectId);
     this.clearRemoteCapacityPause();
     this.pump();
@@ -387,6 +451,15 @@ export class TaskScheduler {
   }
 
   clear(projectId?: string): RemoveTasksResult {
+    if (projectId) {
+      for (const entry of this.options.repos.schedulerQueue.listByProject(projectId)) {
+        if (entry.status === "queued") {
+          this.clearLlmDeferral(entry.taskId);
+        }
+      }
+    } else {
+      this.clearAllLlmDeferrals();
+    }
     const removedCount = this.options.repos.schedulerQueue.clear(projectId);
     if (!projectId) {
       this.clearRemoteCapacityPause();
@@ -404,6 +477,7 @@ export class TaskScheduler {
     if (!isTerminalTaskStatus(status)) {
       return;
     }
+    this.clearLlmDeferral(taskId);
     const removed = this.options.repos.schedulerQueue.remove([taskId]);
     if (removed > 0) {
       this.emitState();
@@ -411,7 +485,38 @@ export class TaskScheduler {
     this.pump();
   }
 
-  onTaskRunFinished(taskId: string): void {
+  onTaskRunFinished(taskId: string, options?: { deferToBack?: boolean; reason?: string }): void {
+    if (options?.deferToBack && !this.disposed) {
+      const task = this.options.graph.getTask(taskId);
+      const existing = this.options.repos.schedulerQueue.get(taskId);
+      const settings = this.options.getSettings();
+      if (task && isRunnableTaskStatus(task.status) && (existing || settings.autoScheduleEnabled)) {
+        this.options.repos.schedulerQueue.requeueToBack({
+          taskId: task.id,
+          projectId: task.projectId,
+          addedAt: now(),
+        });
+        const backoffMs = Math.max(0, this.options.llmRetryBackoffMs ?? 30_000);
+        if (backoffMs > 0) {
+          this.scheduleLlmDeferral(task.id, backoffMs);
+        } else {
+          this.clearLlmDeferral(task.id);
+        }
+        const cooldownHint =
+          backoffMs > 0 ? `（冷却 ${Math.round(backoffMs / 1000)}s 后可重排）` : "";
+        const reasonHint = options.reason ? `: ${options.reason}` : "";
+        this.options.onLog?.(
+          "warn",
+          `LLM API 连续重试均失败，已将任务 "${task.title}" 移至调度队列末尾${cooldownHint}${reasonHint}`,
+          { taskId: task.id, projectId: task.projectId },
+        );
+        this.emitState();
+        this.pump();
+        return;
+      }
+    }
+
+    this.clearLlmDeferral(taskId);
     this.options.repos.schedulerQueue.remove([taskId]);
     this.emitState();
     this.pump();
@@ -419,6 +524,7 @@ export class TaskScheduler {
 
   notifyConfigChanged(): void {
     this.clearRemoteCapacityPause();
+    this.clearAllLlmDeferrals();
     this.pump();
     this.emitState();
   }
@@ -445,6 +551,9 @@ export class TaskScheduler {
   }
 
   private runPumpPass(): number {
+    if (this.disposed) {
+      return 0;
+    }
     const settings = this.options.getSettings();
     if (
       !settings.autoScheduleEnabled ||
@@ -487,6 +596,13 @@ export class TaskScheduler {
       }
       if (!isRunnableTaskStatus(task.status) || activeIds.has(task.id)) {
         continue;
+      }
+      const deferredUntil = this.llmDeferredUntil.get(task.id);
+      if (deferredUntil !== undefined) {
+        if (deferredUntil > Date.now()) {
+          continue;
+        }
+        this.clearLlmDeferral(task.id);
       }
       candidates.push({
         entry,
@@ -560,7 +676,11 @@ export class TaskScheduler {
     }
 
     for (const item of toLaunch) {
-      void this.launchTask(item.task, item.requiresRemote);
+      const promise = this.launchTask(item.task, item.requiresRemote);
+      this.inFlightLaunches.add(promise);
+      void promise.finally(() => {
+        this.inFlightLaunches.delete(promise);
+      });
     }
 
     return toLaunch.length;
@@ -568,8 +688,16 @@ export class TaskScheduler {
 
   private async launchTask(task: Task, requiresRemote: boolean): Promise<void> {
     try {
-      if (this.options.prepareTask) {
+      if (this.options.prepareTask && !this.disposed) {
         await this.options.prepareTask(task.id, requiresRemote);
+      }
+      if (this.disposed) {
+        const pendingEntry = this.options.repos.schedulerQueue.get(task.id);
+        if (pendingEntry?.status === "dispatched") {
+          this.options.repos.schedulerQueue.markQueued(task.id);
+        }
+        await this.options.onDisposedLaunch?.(task.id);
+        return;
       }
       const latestTask = this.options.graph.getTask(task.id);
       const entry = this.options.repos.schedulerQueue.get(task.id);
@@ -583,6 +711,13 @@ export class TaskScheduler {
       }
       this.options.startTask(task.id);
     } catch (err) {
+      if (this.disposed) {
+        const pendingEntry = this.options.repos.schedulerQueue.get(task.id);
+        if (pendingEntry?.status === "dispatched") {
+          this.options.repos.schedulerQueue.markQueued(task.id);
+        }
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       if (requiresRemote && isContainerCapacityError(err)) {
         this.options.repos.schedulerQueue.markQueued(task.id);
@@ -602,7 +737,9 @@ export class TaskScheduler {
     } finally {
       this.preparing.delete(task.id);
       this.emitState();
-      this.pump();
+      if (!this.disposed) {
+        this.pump();
+      }
     }
   }
 

@@ -90,4 +90,46 @@ describe("crash handlers", () => {
     remove();
     expect(process.listenerCount("uncaughtException")).toBe(before);
   });
+
+  it("awaits async signal shutdown before exiting and force-exits on a second signal", async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), "suisei-signal-"));
+    const exitCodes: number[] = [];
+    const reasons: string[] = [];
+    let releaseShutdown!: () => void;
+    const shutdownGate = new Promise<void>((resolve) => {
+      releaseShutdown = resolve;
+    });
+    let onExitCalls = 0;
+
+    const remove = installCrashHandlers({
+      dataRoot,
+      print: () => undefined,
+      exit: (code) => exitCodes.push(code),
+      onExit: async (reason) => {
+        onExitCalls += 1;
+        reasons.push(reason);
+        await shutdownGate;
+      },
+    });
+
+    try {
+      process.emit("SIGTERM");
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      // Still waiting on async onExit before exiting 0.
+      expect(onExitCalls).toBe(1);
+      expect(reasons).toEqual(["signal"]);
+      expect(exitCodes).toEqual([]);
+
+      // Second signal during shutdown triggers immediate forced exit without re-running onExit.
+      process.emit("SIGINT");
+      expect(onExitCalls).toBe(1);
+      expect(exitCodes).toEqual([130]);
+
+      releaseShutdown();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(exitCodes).toEqual([130, 0]);
+    } finally {
+      remove();
+    }
+  });
 });

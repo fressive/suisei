@@ -146,4 +146,76 @@ describe("buildPossibilityElements", () => {
     expect(updated?.sources).toEqual(["f0"]);
     expect(updated?.targets).toEqual(["f1", "f2"]);
   });
+
+  it("links live tool-recorded Facts to active claimed Possibility and syncs owner on agent_updated", () => {
+    const initial: TaskGraph = {
+      facts: [makeFact("f0"), makeFact("f_live")],
+      possibilities: [makePossibility({ id: "p_live", sources: ["f0"], owner: null })],
+      goals: [],
+      assets: [],
+      branches: [],
+      refs: [],
+    };
+
+    const runningGraph = applyEvent(initial, {
+      type: "agent_updated",
+      agent: {
+        id: "agent-1",
+        taskId: "t1",
+        kind: "subagent",
+        parentAgentId: null,
+        possibilityId: "p_live",
+        round: 1,
+        model: null,
+        status: "running",
+        startedAt: "2026-01-01T00:00:00Z",
+        finishedAt: null,
+        factIds: ["f_live"],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [],
+        messageCount: 1,
+        thinkingCount: 0,
+        toolCallCount: 1,
+        totalTokens: 0,
+        durationMs: null,
+      },
+    });
+    expect(runningGraph?.possibilities[0]?.owner).toBe("agent-1");
+
+    const elements = buildPossibilityElements({
+      possibilities: runningGraph!.possibilities,
+      facts: runningGraph!.facts,
+      nodeIds: new Set(["fact:f0", "fact:f_live"]),
+      showUnclaimed: true,
+    });
+    expect(elements.edges.map((e) => `${e.data.source}->${e.data.target}`)).toEqual([
+      "fact:f0->pos:p_live",
+      "pos:p_live->fact:f_live",
+    ]);
+
+    const failedGraph = applyEvent(runningGraph, {
+      type: "agent_updated",
+      agent: {
+        id: "agent-1",
+        taskId: "t1",
+        kind: "subagent",
+        parentAgentId: null,
+        possibilityId: "p_live",
+        round: 1,
+        model: null,
+        status: "failed",
+        startedAt: "2026-01-01T00:00:00Z",
+        finishedAt: "2026-01-01T00:01:00Z",
+        factIds: [],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [],
+        messageCount: 1,
+        thinkingCount: 0,
+        toolCallCount: 1,
+        totalTokens: 0,
+        durationMs: 1000,
+      },
+    });
+    expect(failedGraph?.possibilities[0]?.owner).toBeNull();
+  });
 });

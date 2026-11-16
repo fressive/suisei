@@ -433,6 +433,218 @@ describe("tsec benchmark plugin", () => {
     expect(result.passed).toBe(false);
   });
 
+  it("treats accepted partial flags on multi-flag challenges as accepted=true, passed=false", async () => {
+    const plugin = makePlugin(
+      routedFetch({
+        "/openapi/v1/challenges/submit": () =>
+          jsonResponse({
+            correct: true,
+            awarded: 270,
+            cumulative_score: 270,
+            correct_flag_count: 1,
+            total_flag_count: 6,
+            matched_flag_index: 0,
+          }),
+      }),
+    );
+
+    const taskSpec = {
+      id: "t",
+      projectId: "p",
+      title: "b-02",
+      status: "active" as const,
+      createdAt: "",
+      externalId: "b-02",
+    };
+    const submitRes = await plugin.submitFlag("b-02", "flag{part-1}");
+    expect(submitRes.correct).toBe(true);
+    expect(submitRes.completed).toBe(false);
+    expect(submitRes.correctFlagCount).toBe(1);
+    expect(submitRes.totalFlagCount).toBe(6);
+
+    const checkRes = await plugin.asChecker().verify({
+      task: taskSpec,
+      goal: {
+        id: "g",
+        taskId: "t",
+        description: "取得 b-02 的全部 6 个 flag",
+        checkerKind: "programmatic",
+        checkerName: "tsec-submit",
+        criteria: "平台接受全部 6 个 flag",
+        satisfied: false,
+        satisfiedAt: null,
+        satisfiedByFactId: null,
+        createdAt: "",
+      },
+      facts: [],
+      assets: [],
+      result: "flag{part-1}",
+      detail: null,
+      candidate: "flag{part-1}",
+    });
+
+    expect(checkRes.passed).toBe(false);
+    expect(checkRes.accepted).toBe(true);
+    expect(checkRes.reason).toContain("还剩 5 个 flag");
+  });
+
+  it("passes checker only when all flags on a multi-flag challenge are completed", async () => {
+    const plugin = makePlugin(
+      routedFetch({
+        "/openapi/v1/challenges/submit": () =>
+          jsonResponse({
+            correct: true,
+            awarded: 270,
+            cumulative_score: 1620,
+            correct_flag_count: 6,
+            total_flag_count: 6,
+            matched_flag_index: 5,
+          }),
+      }),
+    );
+
+    const submitRes = await plugin.submitFlag("b-02", "flag{part-6}");
+    expect(submitRes.correct).toBe(true);
+    expect(submitRes.completed).toBe(true);
+
+    const checkRes = await plugin.asChecker().verify({
+      task: {
+        id: "t",
+        projectId: "p",
+        title: "b-02",
+        status: "active",
+        createdAt: "",
+        externalId: "b-02",
+      },
+      goal: {
+        id: "g",
+        taskId: "t",
+        description: "取得 b-02 的全部 6 个 flag",
+        checkerKind: "programmatic",
+        checkerName: "tsec-submit",
+        criteria: "平台接受全部 6 个 flag",
+        satisfied: false,
+        satisfiedAt: null,
+        satisfiedByFactId: null,
+        createdAt: "",
+      },
+      facts: [],
+      assets: [],
+      result: "flag{part-6}",
+      detail: null,
+      candidate: "flag{part-6}",
+    });
+
+    expect(checkRes.passed).toBe(true);
+  });
+
+  it("handles duplicate flag responses via challenge completion lookup and fails closed on lookup error", async () => {
+    const taskSpec = {
+      id: "t",
+      projectId: "p",
+      title: "b-01",
+      status: "active" as const,
+      createdAt: "",
+      externalId: "b-01",
+    };
+    const goalSpec = {
+      id: "g",
+      taskId: "t",
+      description: "取得 b-01 的全部 4 个 flag",
+      checkerKind: "programmatic" as const,
+      checkerName: "tsec-submit",
+      criteria: "平台接受全部 4 个 flag",
+      satisfied: false,
+      satisfiedAt: null,
+      satisfiedByFactId: null,
+      createdAt: "",
+    };
+
+    // 1. Duplicate on incomplete multi-flag challenge must NOT seal goal.
+    const incompletePlugin = makePlugin(
+      routedFetch({
+        "/openapi/v1/challenges/submit": () => businessError("duplicate", "already submitted", 400),
+        "/openapi/v1/challenges": () =>
+          jsonResponse([
+            {
+              unique_code: "b-01",
+              description: null,
+              difficulty: "medium",
+              level: 2,
+              total_score: 400,
+              flag_count: 4,
+              correct_flag_count: 1,
+              is_completed: false,
+              container_status: "available",
+              container_addr: ["10.0.0.1:80"],
+            } satisfies TsecChallenge,
+          ]),
+      }),
+    );
+    const incompleteCheck = await incompletePlugin.asChecker().verify({
+      task: taskSpec,
+      goal: goalSpec,
+      facts: [],
+      assets: [],
+      result: "flag{dup-1}",
+      detail: null,
+      candidate: "flag{dup-1}",
+    });
+    expect(incompleteCheck.passed).toBe(false);
+    expect(incompleteCheck.accepted).toBe(true);
+
+    // 2. Duplicate on completed challenge passes checker.
+    const completedPlugin = makePlugin(
+      routedFetch({
+        "/openapi/v1/challenges/submit": () => businessError("duplicate", "already submitted", 400),
+        "/openapi/v1/challenges": () =>
+          jsonResponse([
+            {
+              unique_code: "b-01",
+              description: null,
+              difficulty: "medium",
+              level: 2,
+              total_score: 400,
+              flag_count: 4,
+              correct_flag_count: 4,
+              is_completed: true,
+              container_status: "available",
+              container_addr: ["10.0.0.1:80"],
+            } satisfies TsecChallenge,
+          ]),
+      }),
+    );
+    const completedCheck = await completedPlugin.asChecker().verify({
+      task: taskSpec,
+      goal: goalSpec,
+      facts: [],
+      assets: [],
+      result: "flag{dup-4}",
+      detail: null,
+      candidate: "flag{dup-4}",
+    });
+    expect(completedCheck.passed).toBe(true);
+
+    // 3. Duplicate when /challenges fails must fail closed (accepted: true, passed: false).
+    const errorPlugin = makePlugin(
+      routedFetch({
+        "/openapi/v1/challenges/submit": () => businessError("duplicate", "already submitted", 400),
+        "/openapi/v1/challenges": () => businessError("internal_error", "upstream failed", 500),
+      }),
+    );
+    const errorCheck = await errorPlugin.asChecker().verify({
+      task: taskSpec,
+      goal: goalSpec,
+      facts: [],
+      assets: [],
+      result: "flag{dup-err}",
+      detail: null,
+      candidate: "flag{dup-err}",
+    });
+    expect(errorCheck.passed).toBe(false);
+    expect(errorCheck.accepted).toBe(true);
+  });
+
   // -------------------------------------------------------------------------
   // Hint
   // -------------------------------------------------------------------------

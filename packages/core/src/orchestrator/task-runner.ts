@@ -4,6 +4,7 @@ import { CheckerService } from "../checker/checker-service.ts";
 import { newId } from "../ids.ts";
 import type { AgentRunRecord, TaskRunPhase } from "../types.ts";
 import type { SupervisorDecision } from "../supervisor/supervisor.ts";
+import { isLlmRetryExhaustedError } from "../agent/llm-errors.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { LlmPlanner, type Planner } from "./planner.ts";
 import { SupervisorRuntime } from "./supervisor-runtime.ts";
@@ -42,6 +43,7 @@ export interface TaskRunnerOptions {
 
 export interface TaskRunCallbacks {
   maxRounds?: number;
+  signal?: AbortSignal;
   onRound?: (round: number) => void;
   onPhase?: (phase: TaskRunPhase, round: number, detail?: string) => void;
 }
@@ -53,12 +55,16 @@ export interface RunSummary {
   factsAdded: number;
   possibilitiesDeclared: number;
   goalsSatisfied: string[];
+  /** Set when aborted/ended early due to exhausted consecutive LLM API retries. */
+  deferredReason?: string;
 }
 
 export class TaskRunner {
   private readonly log: (level: "info" | "warn" | "error", message: string) => void;
 
   private options: TaskRunnerOptions;
+  private readonly activeControllers = new Map<string, Set<AbortController>>();
+  private readonly activePromises = new Set<Promise<RunSummary>>();
 
   constructor(options: TaskRunnerOptions) {
     this.options = { ...options };
@@ -76,7 +82,73 @@ export class TaskRunner {
     this.options = { ...this.options, ...patch };
   }
 
+  /**
+   * Signal every active `TaskRunner.run()` loop and its in-flight Subagents to
+   * pause cleanly. Returns the number of run loops signalled.
+   */
+  stopAll(reason: "task_paused" | "task_stopped" = "task_paused"): number {
+    let count = 0;
+    for (const [taskId, controllers] of this.activeControllers) {
+      for (const controller of controllers) {
+        if (!controller.signal.aborted) {
+          controller.abort(reason);
+          count += 1;
+        }
+      }
+      this.options.orchestrator.stopTaskAgents(taskId, reason);
+    }
+    return count;
+  }
+
+  /** Wait for all currently tracked `run()` promises to settle. */
+  async waitForAll(): Promise<void> {
+    if (this.activePromises.size === 0) return;
+    await Promise.allSettled(Array.from(this.activePromises));
+  }
+
   async run(taskId: string, runOptions?: TaskRunCallbacks): Promise<RunSummary> {
+    const controller = new AbortController();
+    const externalSignal = runOptions?.signal;
+    const onExternalAbort = (): void => {
+      controller.abort(externalSignal?.reason ?? "task_paused");
+      this.options.orchestrator.stopTaskAgents(taskId, "task_paused");
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort(externalSignal.reason ?? "task_paused");
+      } else {
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+
+    let taskSet = this.activeControllers.get(taskId);
+    if (!taskSet) {
+      taskSet = new Set();
+      this.activeControllers.set(taskId, taskSet);
+    }
+    taskSet.add(controller);
+
+    const promise = this.executeRun(taskId, controller.signal, runOptions);
+    this.activePromises.add(promise);
+    try {
+      return await promise;
+    } finally {
+      this.activePromises.delete(promise);
+      if (externalSignal) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+      taskSet.delete(controller);
+      if (taskSet.size === 0) {
+        this.activeControllers.delete(taskId);
+      }
+    }
+  }
+
+  private async executeRun(
+    taskId: string,
+    signal: AbortSignal,
+    runOptions?: TaskRunCallbacks,
+  ): Promise<RunSummary> {
     const { graph, orchestrator, planner } = this.options;
     const maxRounds = runOptions?.maxRounds ?? this.options.maxRounds ?? 10;
     const maxDispatch = this.options.maxDispatchPerRound ?? 3;
@@ -100,8 +172,13 @@ export class TaskRunner {
     let possibilitiesDeclared = 0;
     const goalsSatisfied: string[] = [];
     let lastSupervisorDecision: SupervisorDecision | undefined;
+    let deferredReason: string | undefined;
 
     while (rounds < maxRounds) {
+      if (signal.aborted) {
+        this.log("info", `task ${taskId} 已暂停`);
+        break;
+      }
       rounds++;
       this.options.onRound?.(rounds);
       runOptions?.onRound?.(rounds);
@@ -149,17 +226,28 @@ export class TaskRunner {
           possibilities: state.possibilities,
           round: rounds,
           agentId: plannerAgentId,
+          signal,
           ...(lastSupervisorDecision ? { supervisorFeedback: lastSupervisorDecision } : {}),
           ...(project?.settings.plannerModel ? { model: project.settings.plannerModel } : {}),
         });
         if (plan.reasoning) this.log("info", `plan: ${plan.reasoning}`);
       } catch (error) {
+        if (isLlmRetryExhaustedError(error) && !signal.aborted) {
+          deferredReason = error instanceof Error ? error.message : String(error);
+          this.log(
+            "error",
+            `task ${taskId}: Planner LLM API 连续重试失败，中止本轮并将任务移至调度队列末尾: ${deferredReason}`,
+          );
+          break;
+        }
         this.log("error", `planner failed: ${String(error)}`);
       }
 
-      if (this.isHalted(taskId) || orchestrator.openGoals(taskId).length === 0) {
+      if (this.isHalted(taskId, signal) || orchestrator.openGoals(taskId).length === 0) {
         if (orchestrator.openGoals(taskId).length === 0) {
           graph.syncTaskCompletion(taskId);
+        } else if (signal.aborted) {
+          this.log("info", `task ${taskId} 已暂停`);
         }
         break;
       }
@@ -200,8 +288,16 @@ export class TaskRunner {
         parentAgentId: plannerAgentId,
         preferredDispatch: plan.dispatch,
         maxDispatch,
+        signal,
       });
       lastSupervisorDecision = inspection.decision;
+
+      if (this.isHalted(taskId, signal)) {
+        if (signal.aborted) {
+          this.log("info", `task ${taskId} 已暂停`);
+        }
+        break;
+      }
 
       const candidates = inspection.candidates;
       if (candidates.length === 0) {
@@ -214,15 +310,23 @@ export class TaskRunner {
       const watchdogMs = this.options.watchdogIntervalMs ?? 20_000;
       let watchdogTimer: NodeJS.Timeout | undefined;
       let watchdogInFlight = false;
-      if (watchdogMs > 0 && Number.isFinite(watchdogMs)) {
+      const stopWatchdog = (): void => {
+        if (watchdogTimer) {
+          clearInterval(watchdogTimer);
+          watchdogTimer = undefined;
+        }
+      };
+      signal.addEventListener("abort", stopWatchdog, { once: true });
+      if (watchdogMs > 0 && Number.isFinite(watchdogMs) && !signal.aborted) {
         watchdogTimer = setInterval(() => {
-          if (watchdogInFlight || this.isHalted(taskId)) return;
+          if (watchdogInFlight || this.isHalted(taskId, signal)) return;
           watchdogInFlight = true;
           void supervisor
             .inspect(taskId, {
               trigger: "watchdog",
               round: rounds,
               parentAgentId: plannerAgentId,
+              signal,
             })
             .then((res) => {
               if (
@@ -250,19 +354,33 @@ export class TaskRunner {
       try {
         results = await Promise.all(
           candidates.map((possibility) =>
-            orchestrator.dispatch({
-              taskId,
-              possibility,
-              round: rounds,
-              plannerAgentId,
-              ...(project?.settings.agentModel ? { agentModel: project.settings.agentModel } : {}),
-            }),
+            orchestrator
+              .dispatch({
+                taskId,
+                possibility,
+                round: rounds,
+                plannerAgentId,
+                ...(project?.settings.agentModel
+                  ? { agentModel: project.settings.agentModel }
+                  : {}),
+              })
+              .then((res) => {
+                if (res.llmRetryExhausted && !signal.aborted && !deferredReason) {
+                  deferredReason = res.error ?? "Subagent LLM API 连续重试失败";
+                  stopWatchdog();
+                  this.log(
+                    "error",
+                    `task ${taskId}: Subagent ${res.agentKey} LLM API 连续重试失败，中止同任务其余 Subagent 并将任务移至调度队列末尾: ${deferredReason}`,
+                  );
+                  orchestrator.stopTaskAgents(taskId, "llm_retry_exhausted");
+                }
+                return res;
+              }),
           ),
         );
       } finally {
-        if (watchdogTimer) {
-          clearInterval(watchdogTimer);
-        }
+        signal.removeEventListener("abort", stopWatchdog);
+        stopWatchdog();
       }
       for (const result of results) {
         factsAdded += result.committed.length;
@@ -277,11 +395,13 @@ export class TaskRunner {
         }
       };
 
-      if (this.isHalted(taskId)) {
+      if (this.isHalted(taskId, signal)) {
         collectSatisfiedGoals();
         const current = graph.getTask(taskId);
         if (current?.status === "completed" || current?.status === "finished") {
           this.log("info", `task ${taskId} 全部 Goal 已满足`);
+        } else if (signal.aborted) {
+          this.log("info", `task ${taskId} 已暂停`);
         } else {
           this.log("info", `task ${taskId} 已停止`);
         }
@@ -295,23 +415,31 @@ export class TaskRunner {
 
       const updated = graph.getTask(taskId);
       if (updated?.status === "completed" || updated?.status === "finished") {
+        deferredReason = undefined;
         this.log("info", `task ${taskId} 全部 Goal 已满足`);
+        break;
+      }
+
+      if (deferredReason) {
         break;
       }
     }
 
     const finalTask = this.options.graph.getTask(taskId);
+    const completed = finalTask?.status === "completed" || finalTask?.status === "finished";
     return {
       taskId,
       rounds,
-      completed: finalTask?.status === "completed" || finalTask?.status === "finished",
+      completed,
       factsAdded,
       possibilitiesDeclared,
       goalsSatisfied,
+      ...(!completed && !signal.aborted && deferredReason ? { deferredReason } : {}),
     };
   }
 
-  private isHalted(taskId: string): boolean {
+  private isHalted(taskId: string, signal?: AbortSignal): boolean {
+    if (signal?.aborted) return true;
     const status = this.options.graph.getTask(taskId)?.status;
     return status === "stopped" || status === "completed" || status === "finished";
   }

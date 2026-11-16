@@ -33,6 +33,8 @@ import {
 
 export interface CheckOutcome {
   passed: boolean;
+  /** True when partial progress was accepted while the Goal remains open. */
+  accepted?: boolean;
   goal: Goal;
   reason: string;
   /** The judgment Fact. Written for both pass and fail. */
@@ -115,7 +117,9 @@ export class CheckerService {
     taskId: string;
     goalId: string;
     passed: boolean;
+    accepted?: boolean;
     reason: string;
+    factContent?: string;
     /** The Possibility to seal when the check passed. */
     possibilityId?: string;
     /** Supporting Fact ids that produced or justify this verdict. */
@@ -140,7 +144,9 @@ export class CheckerService {
 
     const result: CheckResult = {
       passed: input.passed,
+      ...(input.accepted ? { accepted: true } : {}),
       reason: input.reason,
+      ...(input.factContent ? { factContent: input.factContent } : {}),
     };
     const fact = this.recordJudgmentFact(goal, result, input.checkedBy);
 
@@ -237,9 +243,15 @@ export class CheckerService {
   }
 
   private recordJudgmentFact(goal: Goal, result: CheckResult, checkedBy?: string): Fact {
+    const partialDetail =
+      result.accepted && result.factContent && !result.reason.includes(result.factContent)
+        ? `${result.factContent}；${result.reason}`
+        : result.reason;
     const judgmentContent = result.passed
       ? `checker 判定 goal ${goal.id} 已满足，理由：${result.reason}`
-      : `checker 判定 goal ${goal.id} 未满足，理由：${result.reason}`;
+      : result.accepted
+        ? `checker 确认 goal ${goal.id} 部分成果已提交（Goal 尚未全部满足）：${partialDetail}`
+        : `checker 判定 goal ${goal.id} 未满足，理由：${result.reason}`;
 
     const fact = this.graph.addFact({
       taskId: goal.taskId,
@@ -264,6 +276,7 @@ export class CheckerService {
     goal: Goal,
     judgmentFact: Fact,
     passed: boolean,
+    accepted?: boolean,
     evidenceFactIds?: string[],
     possibilityId?: string,
   ): void {
@@ -299,7 +312,9 @@ export class CheckerService {
       taskId: goal.taskId,
       description: passed
         ? `提交 checker 复核 goal ${goal.id}`
-        : `checker 复核未通过 goal ${goal.id}`,
+        : accepted
+          ? `记录 checker 阶段验证 goal ${goal.id}`
+          : `checker 复核未通过 goal ${goal.id}`,
       from: supportingIds,
       path: validationPath(goal.id),
       creator: "checker",
@@ -333,11 +348,24 @@ export class CheckerService {
   ): CheckOutcome {
     const { possibilityId, evidenceFactIds } = options;
 
-    this.linkJudgmentEvidence(goal, fact, result.passed, evidenceFactIds, possibilityId);
+    this.linkJudgmentEvidence(
+      goal,
+      fact,
+      result.passed,
+      result.accepted,
+      evidenceFactIds,
+      possibilityId,
+    );
 
     if (!result.passed) {
-      // Failed judgment: do NOT seal. The linked Fact rules out the attempt.
-      return { passed: false, goal, reason: result.reason, fact };
+      // Failed or partial judgment: do NOT seal. The linked Fact records progress or rules out the attempt.
+      return {
+        passed: false,
+        ...(result.accepted ? { accepted: true } : {}),
+        goal,
+        reason: result.reason,
+        fact,
+      };
     }
 
     // --- Seal the Goal ------------------------------------------------------

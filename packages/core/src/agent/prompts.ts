@@ -10,6 +10,14 @@ import type { ProgressEntry } from "./progress-log.ts";
  * already knows. It never receives the whole graph.
  */
 
+export interface PromptAsset {
+  id: string;
+  name: string;
+  kind: string;
+  state: string;
+  meta?: Record<string, unknown>;
+}
+
 export interface PromptInput {
   possibility: Possibility;
   /**
@@ -23,7 +31,7 @@ export interface PromptInput {
   taskId: string;
   context: AssembledContext;
   goals: Goal[];
-  assets: Array<{ id: string; name: string; kind: string; state: string }>;
+  assets: PromptAsset[];
   /**
    * How this agent can reach its Goals' checkers, and any platform commands
    * it may use to obtain its target.
@@ -86,15 +94,7 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
   }
 
   if (input.assets.length > 0) {
-    parts.push(
-      [
-        "## 资产 (Asset)",
-        "",
-        ...input.assets.map(
-          (asset) => `- [${asset.id}] ${asset.kind} ${asset.name} (${asset.state})`,
-        ),
-      ].join("\n"),
-    );
+    parts.push(["## 资产 (Asset)", "", ...input.assets.map(renderAsset)].join("\n"));
   }
 
   parts.push(
@@ -113,6 +113,23 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
       "",
       "进度文件是过程记录，**不是事实**。",
       "大结果写入 artifacts/ 目录，Fact 里只放结论和引用。",
+    ].join("\n"),
+  );
+
+  parts.push(
+    [
+      "## 实时记录事实 (Fact)",
+      "",
+      "每当你从命令输出、文件内容或平台响应中**确认了一条可独立复核的客观结论**（例如开放端口、有效路由、源码位置、可用凭据或已复现漏洞），请**立刻调用 `record_fact` 工具写入**，一条一条实时落库，不要攒到探索结束再写。",
+      "",
+      "`record_fact` 的参数:",
+      "- `content`: 一条精炼、客观的事实陈述（禁止猜测、计划或未验证的尝试）",
+      "- `path`: 分类标签，如 `recon/host-a`、`cred/db`、`vuln/sqli`（显式指定，不要从因果推导）",
+      "- `asset`: 关联的 Asset id 或目标地址/名称（可选）",
+      "- `product`: 若同时识别出资产运行的产品/组件/框架（如 `nginx`、`Apache httpd`、`OpenSSH`），可配合 `asset` 一并补充（可选）",
+      "- `version`: 若同时识别出资产对应版本号（如 `1.24.0`、`2.4.54`），可配合 `asset` 一并补充（可选）",
+      "",
+      "调用 `record_fact` 会立即返回该 Fact 的短 `id`（8 位，如 `a1b2c3d4`），你可以直接记录并在后续 `possibilities.from` 中引用它。",
     ].join("\n"),
   );
 
@@ -135,12 +152,12 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
         "- `detail`: 复现步骤、目标地址、证据位置（可选，但 checker 复测时需要）",
         "",
         "工具只返回判定结果，**不写入图**。判定结论由主 Agent 记录并封口。",
-        "判定不通过时，那个方向就排除了 —— 换一个方向，不要重复提交同一个结果。",
+        "多目标/多 flag 任务在全部完成前会返回「部分成果已接受」，此时请继续探索并提交其余目标；只有明确判定不通过的结果才需要排除。",
       ].join("\n"),
     );
   }
 
-  parts.push(renderSubmissionRules(input.taskId));
+  parts.push(renderDiscoverySubmissionRules(input.taskId));
 
   return parts.join("\n\n");
 }
@@ -156,7 +173,7 @@ export interface InterruptedSummaryPromptInput {
   taskId: string;
   stopReason: InterruptedStopReason;
   knownFacts: Fact[];
-  assets: Array<{ id: string; name: string; kind: string; state: string }>;
+  assets: PromptAsset[];
   goals: Goal[];
   messages: AgentTranscriptMessage[];
   progressEntries: ProgressEntry[];
@@ -224,15 +241,7 @@ export function buildInterruptedSummaryPrompt(input: InterruptedSummaryPromptInp
   }
 
   if (input.assets.length > 0) {
-    parts.push(
-      [
-        "## 资产 (Asset)",
-        "",
-        ...input.assets.map(
-          (asset) => `- [${asset.id}] ${asset.kind} ${asset.name} (${asset.state})`,
-        ),
-      ].join("\n"),
-    );
+    parts.push(["## 资产 (Asset)", "", ...input.assets.map(renderAsset)].join("\n"));
   }
 
   if (input.progressEntries.length > 0) {
@@ -268,6 +277,39 @@ export function buildInterruptedSummaryPrompt(input: InterruptedSummaryPromptInp
   return parts.join("\n\n");
 }
 
+function renderDiscoverySubmissionRules(taskId: string): string {
+  return [
+    "## 规则",
+    "",
+    "- 只有能被独立复核的结论才作为 Fact 通过 `record_fact` 实时汇报。过程中的观察、未验证的猜测一律不记录。",
+    "- 每条 Fact 必须是客观陈述，不是建议或计划。",
+    "- `path` 是分类标签 (如 `recon/host-a`、`cred/db`、`lateral`)，显式指定，不要从因果推导。",
+    "- Possibility 是待验证的假设，`from` 引用支撑它的事实 id。",
+    "",
+    "### 如何引用事实 id",
+    "",
+    `当前任务 \`task_id\`: \`${taskId}\``,
+    "",
+    "在 `possibilities.from` 中可直接引用：",
+    "- 上下文中已给出的事实 id（前 8 位即可）",
+    "- 本轮每次调用 `record_fact` 后返回给你的新事实短 id",
+    "",
+    "### 最终回复格式",
+    "",
+    "所有发现应当已在探索中通过 `record_fact` 实时写入。探索结束后，你的最终回复必须是下面格式的 JSON，且**只包含 JSON**：",
+    "",
+    "```json",
+    "{",
+    '  "possibilities": [',
+    '    { "from": ["fact_id"], "description": "尝试用 Web 服务拿到 shell", "path": "lateral/host-b" }',
+    "  ]",
+    "}",
+    "```",
+    "",
+    '若没有需要声明的新探索方向，返回 `{"possibilities": []}` 即可。',
+  ].join("\n");
+}
+
 function renderSubmissionRules(taskId: string): string {
   return [
     "## 规则",
@@ -294,7 +336,7 @@ function renderSubmissionRules(taskId: string): string {
     "```json",
     "{",
     '  "facts": [',
-    '    { "content": "host-A 存在可利用的 Web 服务", "path": "recon/host-a", "asset": "asset_id" }',
+    '    { "content": "host-A 存在可利用的 Web 服务", "path": "recon/host-a", "asset": "asset_id", "product": "nginx", "version": "1.24.0" }',
     "  ],",
     '  "possibilities": [',
     '    { "from": ["fact_id"], "description": "尝试用 Web 服务拿到 shell", "path": "lateral/host-b" }',
@@ -443,4 +485,11 @@ function truncateSummaryText(text: string, limit: number, keepTail = false): str
 function renderFact(fact: Fact): string {
   const asset = fact.assetId ? ` [asset:${fact.assetId}]` : "";
   return `- \`${fact.id.slice(0, 8)}\` (${fact.path})${asset}: ${fact.content}`;
+}
+
+function renderAsset(asset: PromptAsset): string {
+  const product = typeof asset.meta?.["product"] === "string" ? asset.meta["product"].trim() : "";
+  const version = typeof asset.meta?.["version"] === "string" ? asset.meta["version"].trim() : "";
+  const fingerprint = [product, version].filter(Boolean).join(" ");
+  return `- [${asset.id}] ${asset.kind} ${asset.name} (${asset.state})${fingerprint ? ` [${fingerprint}]` : ""}`;
 }

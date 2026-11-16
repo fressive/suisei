@@ -75,6 +75,11 @@ function deleteTaskRows(db: Database, taskId: string): number {
   db.run("DELETE FROM possibilities WHERE task_id = ?", taskId);
   db.run("DELETE FROM goals WHERE task_id = ?", taskId);
   db.run("DELETE FROM facts WHERE task_id = ?", taskId);
+  db.run(
+    "UPDATE facts SET asset_id = NULL WHERE asset_id IN (SELECT id FROM assets WHERE task_id = ?)",
+    taskId,
+  );
+  db.run("DELETE FROM assets WHERE task_id = ?", taskId);
   return db.run("DELETE FROM tasks WHERE id = ?", taskId);
 }
 
@@ -285,9 +290,10 @@ class SqliteAssetRepository implements AssetRepository {
 
   create(asset: Asset): void {
     this.db.run(
-      "INSERT INTO assets (id, project_id, kind, name, meta, state) VALUES (?, ?, ?, ?, ?, ?)",
+      "INSERT INTO assets (id, project_id, task_id, kind, name, meta, state) VALUES (?, ?, ?, ?, ?, ?, ?)",
       asset.id,
       asset.projectId,
+      asset.taskId ?? null,
       asset.kind,
       asset.name,
       stringifyMeta(asset.meta),
@@ -302,7 +308,33 @@ class SqliteAssetRepository implements AssetRepository {
 
   listByProject(projectId: string): Asset[] {
     return this.db
+      .all(
+        "SELECT * FROM assets WHERE project_id = ? AND task_id IS NULL ORDER BY name ASC",
+        projectId,
+      )
+      .map(toAsset);
+  }
+
+  listAllByProject(projectId: string): Asset[] {
+    return this.db
       .all("SELECT * FROM assets WHERE project_id = ? ORDER BY name ASC", projectId)
+      .map(toAsset);
+  }
+
+  listByTask(taskId: string): Asset[] {
+    return this.db
+      .all("SELECT * FROM assets WHERE task_id = ? ORDER BY name ASC", taskId)
+      .map(toAsset);
+  }
+
+  listForTask(projectId: string, taskId: string): Asset[] {
+    return this.db
+      .all(
+        "SELECT * FROM assets WHERE project_id = ? AND (task_id IS NULL OR task_id = ?) ORDER BY CASE WHEN task_id = ? THEN 0 ELSE 1 END, name ASC",
+        projectId,
+        taskId,
+        taskId,
+      )
       .map(toAsset);
   }
 
@@ -314,13 +346,27 @@ class SqliteAssetRepository implements AssetRepository {
     this.db.run("UPDATE assets SET meta = ? WHERE id = ?", stringifyMeta(meta), id);
   }
 
-  findByName(projectId: string, kind: AssetKind, name: string): Asset | undefined {
-    const row = this.db.get(
-      "SELECT * FROM assets WHERE project_id = ? AND kind = ? AND name = ?",
-      projectId,
-      kind,
-      name,
-    );
+  findByName(
+    projectId: string,
+    kind: AssetKind,
+    name: string,
+    taskId?: string | null,
+  ): Asset | undefined {
+    const row =
+      typeof taskId === "string" && taskId.length > 0
+        ? this.db.get(
+            "SELECT * FROM assets WHERE project_id = ? AND task_id = ? AND kind = ? AND name = ?",
+            projectId,
+            taskId,
+            kind,
+            name,
+          )
+        : this.db.get(
+            "SELECT * FROM assets WHERE project_id = ? AND task_id IS NULL AND kind = ? AND name = ?",
+            projectId,
+            kind,
+            name,
+          );
     return row ? toAsset(row) : undefined;
   }
 }
@@ -519,25 +565,31 @@ class SqlitePossibilityRepository implements PossibilityRepository {
       throw new Error(`possibility ${id} is already concluded or does not exist`);
     }
 
-    for (const factId of targetFactIds) {
+    this.addTargets(id, targetFactIds, existing.taskId);
+  }
+
+  private addEdgeFacts(
+    table: "possibility_sources" | "possibility_targets",
+    possibilityId: string,
+    factIds: string[],
+    taskId: string,
+  ): void {
+    for (const factId of factIds) {
       this.db.run(
-        "INSERT INTO possibility_targets (possibility_id, task_id, fact_id) VALUES (?, ?, ?) ON CONFLICT(possibility_id, fact_id) DO NOTHING",
-        id,
-        existing.taskId,
+        `INSERT INTO ${table} (possibility_id, task_id, fact_id) VALUES (?, ?, ?) ON CONFLICT(possibility_id, fact_id) DO NOTHING`,
+        possibilityId,
+        taskId,
         factId,
       );
     }
   }
 
   addSources(possibilityId: string, factIds: string[], taskId: string): void {
-    for (const factId of factIds) {
-      this.db.run(
-        "INSERT INTO possibility_sources (possibility_id, task_id, fact_id) VALUES (?, ?, ?) ON CONFLICT(possibility_id, fact_id) DO NOTHING",
-        possibilityId,
-        taskId,
-        factId,
-      );
-    }
+    this.addEdgeFacts("possibility_sources", possibilityId, factIds, taskId);
+  }
+
+  addTargets(possibilityId: string, factIds: string[], taskId: string): void {
+    this.addEdgeFacts("possibility_targets", possibilityId, factIds, taskId);
   }
 
   listSources(possibilityId: string): string[] {
@@ -711,6 +763,23 @@ class SqliteSeenFactRepository implements SeenFactRepository {
     return this.db
       .all("SELECT fact_id FROM agent_seen_facts WHERE agent_key = ?", agentKey)
       .map((row) => String(row["fact_id"]));
+  }
+
+  listByTask(taskId: string): Array<{ agentKey: string; factId: string; seenAt: string }> {
+    return this.db
+      .all(
+        `SELECT asf.agent_key, asf.fact_id, asf.seen_at
+         FROM agent_seen_facts asf
+         JOIN facts f ON f.id = asf.fact_id
+         WHERE f.task_id = ?
+         ORDER BY asf.seen_at ASC, asf.agent_key ASC, asf.fact_id ASC`,
+        taskId,
+      )
+      .map((row) => ({
+        agentKey: String(row["agent_key"]),
+        factId: String(row["fact_id"]),
+        seenAt: String(row["seen_at"]),
+      }));
   }
 
   clear(agentKey: string): void {
@@ -1042,6 +1111,32 @@ class SqliteSchedulerQueueRepository implements SchedulerQueueRepository {
     });
   }
 
+  requeueToBack(item: { taskId: string; projectId: string; addedAt: string }): StoredQueueEntry {
+    return this.db.transaction(() => {
+      const existing = this.list();
+      const tailPos = existing.length > 0 ? existing[existing.length - 1]!.position + 1 : 0;
+      const current = existing.find((entry) => entry.taskId === item.taskId);
+      if (current) {
+        this.db.run(
+          "UPDATE scheduler_queue SET position = ?, status = 'queued', dispatched_at = NULL WHERE task_id = ?",
+          tailPos,
+          item.taskId,
+        );
+      } else {
+        this.db.run(
+          `INSERT INTO scheduler_queue (task_id, project_id, position, status, added_at, dispatched_at)
+           VALUES (?, ?, ?, 'queued', ?, NULL)`,
+          item.taskId,
+          item.projectId,
+          tailPos,
+          item.addedAt,
+        );
+      }
+      this.normalizePositions();
+      return this.get(item.taskId)!;
+    });
+  }
+
   remove(taskIds: string[]): number {
     if (taskIds.length === 0) return 0;
     return this.db.transaction(() => {
@@ -1166,5 +1261,6 @@ export function createSqliteRepositories(db: Database): Repositories {
     settings: new SqliteSettingsRepository(db),
     agentRuns: new SqliteAgentRunRepository(db),
     schedulerQueue: new SqliteSchedulerQueueRepository(db),
+    transaction: <T>(fn: () => T) => db.transaction(fn),
   };
 }

@@ -1,8 +1,13 @@
 #!/usr/bin/env node
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import {
+  buildProjectExportFilename,
   recordContainerAddresses,
+  serializeProjectBundle,
   Suisei,
   syncPlatformTasks,
+  type ImportConflictStrategy,
   type InputPlugin,
   type OutputPlugin,
 } from "@suisei/core";
@@ -18,6 +23,8 @@ import { registerTsecBenchmark, tsecBenchmarkProvider } from "./plugins/tsec-ben
  * Commands:
  *   project create <title>          create a project
  *   project list                     list projects
+ *   project export <project-id>      export project archive (.json / .json.gz)
+ *   project import <file>            import project archive
  *   task create <project-id> <title> create a task with goals
  *   task list [project-id]           list tasks
  *   task show <task-id>              show a task's graph summary
@@ -69,6 +76,8 @@ function usage(): void {
 用法:
   suisei project create <title>
   suisei project list
+  suisei project export <project-id> [--out <file>] [--gzip] [--no-agents] [--no-progress] [--include-secrets]
+  suisei project import <file> [--on-conflict copy|clone|replace|fail] [--title "<名称>"] [--no-agents] [--no-progress] [--strip-secrets]
   suisei platform fetch [--kind ctf|tsec] [--url <平台API>] [--token <token>] [--project <project-id>]
                          # tsec 用 BENCHMARK_BASE_URL / BENCHMARK_TOKEN
   suisei tsec start <task-id>     启动 TSec 靶场容器，拿到入口地址
@@ -117,7 +126,11 @@ async function main(): Promise<number> {
   // scrollback and is lost with the window.
   installCrashHandlers({
     dataRoot: config.dataRoot,
-    onExit: () => {
+    onExit: async (reason) => {
+      if (reason === "signal") {
+        await app.close();
+        return;
+      }
       app.releaseRuntimeLock();
       try {
         app.db.close();
@@ -182,6 +195,66 @@ async function main(): Promise<number> {
           for (const project of projects) {
             const tasks = app.graph.listTasks(project.id);
             console.log(`${project.id}  ${project.title}  (${tasks.length} 个任务)`);
+          }
+          return 0;
+        }
+        if (sub === "export") {
+          const projectId = args[2];
+          if (!projectId) {
+            usage();
+            return 1;
+          }
+          const outArg = flag("out");
+          const format = switchFlag("gzip") || outArg?.endsWith(".gz") ? "gzip" : "json";
+          const bundle = app.exportProject(projectId, {
+            includeAgentRuns: !switchFlag("no-agents"),
+            includeProgressLogs: !switchFlag("no-progress"),
+            includeSecrets: switchFlag("include-secrets"),
+          });
+          const payload = serializeProjectBundle(bundle, format);
+          if (outArg === "-") {
+            process.stdout.write(payload);
+            return 0;
+          }
+          const outPath =
+            outArg ??
+            buildProjectExportFilename(bundle.project.title, format, bundle.exportedAt).filename;
+          mkdirSync(dirname(outPath), { recursive: true });
+          writeFileSync(outPath, payload);
+          const factCount = bundle.tasks.reduce((sum, item) => sum + item.facts.length, 0);
+          console.log(
+            `已导出项目 ${bundle.project.title} (${bundle.project.id}) → ${outPath} (${bundle.tasks.length} 个任务, ${factCount} 条 Fact, ${(payload.length / 1024).toFixed(1)} KB)`,
+          );
+          return 0;
+        }
+        if (sub === "import") {
+          const filePath = args[2];
+          if (!filePath) {
+            usage();
+            return 1;
+          }
+          const conflictArg = (flag("on-conflict") ?? "copy") as ImportConflictStrategy;
+          if (!["copy", "clone", "replace", "fail"].includes(conflictArg)) {
+            console.error(`不支持的冲突策略: ${conflictArg}（可选 copy | clone | replace | fail）`);
+            return 1;
+          }
+          const raw = readFileSync(filePath);
+          const titleOverride = flag("title");
+          const result = app.importProject(raw, {
+            onConflict: conflictArg,
+            ...(titleOverride ? { title: titleOverride } : {}),
+            includeAgentRuns: !switchFlag("no-agents"),
+            includeProgressLogs: !switchFlag("no-progress"),
+            includeSecrets: !switchFlag("strip-secrets"),
+          });
+          console.log(
+            `已导入项目 ${result.project.id}: ${result.project.title} (${result.counts.tasks} 个任务, ${result.counts.facts} 条 Fact, ${result.counts.agentRuns} 条 Agent 记录)`,
+          );
+          if (result.remappedIds) {
+            console.log("  注：检测到同 ID 数据或副本策略，已自动重新分配独立 ID");
+          }
+          for (const warning of result.warnings) {
+            console.warn(`  ▲ ${warning}`);
           }
           return 0;
         }

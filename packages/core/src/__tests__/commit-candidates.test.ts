@@ -44,11 +44,13 @@ describe("commitCandidates", () => {
       taskId,
       agentKey: "agent_1",
       text,
-      resolveAsset: (reference) =>
+      resolveAsset: (reference, details) =>
         graph.createAsset({
           projectId: graph.getTask(taskId)!.projectId,
           kind: "host",
           name: reference,
+          ...(details?.product ? { product: details.product } : {}),
+          ...(details?.version ? { version: details.version } : {}),
         }),
     });
 
@@ -173,5 +175,40 @@ describe("commitCandidates", () => {
     const result = await commit(task.id, "这不是 JSON");
     expect(result.written).toHaveLength(0);
     expect(result.possibilities).toHaveLength(0);
+  });
+
+  it("enriches linked asset meta with product and version from candidate facts", async () => {
+    const { task, project } = setup();
+    const existing = graph.createAsset({
+      projectId: project.id,
+      kind: "host",
+      name: "10.0.0.8:80",
+      state: "alive",
+      meta: { unique_code: "b-01" },
+    });
+
+    const result = await commit(
+      task.id,
+      JSON.stringify({
+        facts: [
+          {
+            content: "目标运行 Apache httpd 2.4.54",
+            path: "recon/http",
+            asset: "10.0.0.8:80",
+            product: "Apache httpd",
+            version: "2.4.54",
+          },
+        ],
+        possibilities: [],
+      }),
+    );
+
+    expect(result.written).toHaveLength(1);
+    expect(result.written[0]?.assetId).toBe(existing.id);
+    expect(graph.getAsset(existing.id)?.meta).toEqual({
+      unique_code: "b-01",
+      product: "Apache httpd",
+      version: "2.4.54",
+    });
   });
 });

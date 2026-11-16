@@ -1,5 +1,6 @@
 import type { GraphService } from "../graph/graph-service.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
+import { recordAgentFact, type AssetResolveDetails } from "../agent/fact-tool.ts";
 import { parseSubmission, type AgentSubmission } from "../agent/parse-submission.ts";
 import type { Asset, Fact } from "../types.ts";
 
@@ -38,12 +39,12 @@ export interface CommitOptions {
   agentKey: string;
   /** The agent's raw reply. */
   text: string;
-  /** Resolve an asset reference to an id, registering it if new. */
-  resolveAsset: (reference: string) => Asset;
+  /** Resolve an asset reference to an id, registering or enriching it if needed. */
+  resolveAsset: (reference: string, details?: AssetResolveDetails) => Asset;
 }
 
 export async function commitCandidates(options: CommitOptions): Promise<CommitResult> {
-  const { graph, repos, taskId, agentKey } = options;
+  const { graph, taskId, agentKey } = options;
   const submission = parseSubmission(options.text);
   const result: CommitResult = { written: [], possibilities: [], rejections: [] };
   if (!submission) return result;
@@ -51,52 +52,25 @@ export async function commitCandidates(options: CommitOptions): Promise<CommitRe
   const task = graph.getTask(taskId);
   if (!task) return result;
 
-  // --- Validate the facts ---------------------------------------------------
-  const validatedFacts: Array<{
-    content: string;
-    path: string;
-    assetId: string | null;
-  }> = [];
-
+  // --- Validate & write the facts ------------------------------------------
   for (const candidate of submission.facts) {
-    if (!candidate.content.trim()) {
-      result.rejections.push({ content: candidate.content, reason: "内容为空" });
-      continue;
-    }
-    if (!candidate.path.trim()) {
-      result.rejections.push({ content: candidate.content, reason: "缺少 path" });
-      continue;
-    }
-    let assetId: string | null = null;
-    if (candidate.asset) {
-      // An agent that discovers a new host should not have its finding
-      // discarded for naming a target nobody registered yet.
-      assetId = options.resolveAsset(candidate.asset).id;
-    }
-    validatedFacts.push({
-      content: candidate.content.trim(),
-      path: candidate.path.trim(),
-      assetId,
-    });
-  }
-
-  // --- Write the facts ------------------------------------------------------
-  for (const candidate of validatedFacts) {
-    const fact = graph.addFact({
+    const outcome = recordAgentFact({
+      graph,
       taskId,
+      agentKey,
       content: candidate.content,
       path: candidate.path,
-      assetId: candidate.assetId,
-      origin: "agent",
-      discoveredBy: agentKey,
+      asset: candidate.asset ?? null,
+      product: candidate.product ?? null,
+      version: candidate.version ?? null,
+      resolveAsset: options.resolveAsset,
     });
-    // `undefined` means an identical Fact already exists — content
-    // addressing deduped it. That is a success, not a failure.
-    if (fact) {
-      result.written.push(fact);
-    } else {
-      const existing = repos.facts.listByTask(taskId).find((f) => f.content === candidate.content);
-      if (existing) result.written.push(existing);
+    if (!outcome.ok) {
+      result.rejections.push({ content: candidate.content, reason: outcome.reason });
+      continue;
+    }
+    if (!result.written.some((existing) => existing.id === outcome.fact.id)) {
+      result.written.push(outcome.fact);
     }
   }
 

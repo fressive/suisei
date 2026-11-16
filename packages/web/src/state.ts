@@ -148,6 +148,24 @@ export function applyEvent(current: TaskGraph | null, event: GraphEvent): TaskGr
       else refs[existing] = event.ref;
       return { ...current, refs };
     }
+    case "agent_updated": {
+      const targetId = event.agent.possibilityId;
+      if (!targetId) return current;
+      let changed = false;
+      const possibilities = current.possibilities.map((p) => {
+        if (p.id !== targetId || p.toFactId || p.toGoalId) return p;
+        const nextOwner =
+          event.agent.status === "running"
+            ? event.agent.id
+            : p.owner === event.agent.id
+              ? null
+              : p.owner;
+        if (nextOwner === p.owner) return p;
+        changed = true;
+        return { ...p, owner: nextOwner };
+      });
+      return changed ? { ...current, possibilities } : current;
+    }
     default:
       return current;
   }

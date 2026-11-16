@@ -499,6 +499,7 @@ describe("TaskScheduler dispatching & constraints", () => {
       });
       const recovered = app.scheduler.getState();
       expect(recovered.queue.map((q) => ({ id: q.taskId, status: q.status }))).toEqual([
+        { id: t3.id, status: "queued" },
         { id: t4.id, status: "queued" },
       ]);
     } finally {
@@ -728,6 +729,112 @@ describe("TaskScheduler dispatching & constraints", () => {
       expect(events.slice(0, 3)).toEqual(["close-begin:c1", "close-end:c1", "start:c2"]);
     } finally {
       await app.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves scheduled tasks on graceful shutdown and auto-pumps queue when serve() starts", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-sched-restart-"));
+    const dbPath = join(tempDir, "suisei.db");
+    const app1 = new Suisei({
+      databasePath: dbPath,
+      dataRoot: join(tempDir, "data"),
+      recoverStale: false,
+      log: () => undefined,
+    });
+
+    try {
+      const proj = app1.graph.createProject("Restart Resume");
+      const t1 = app1.graph.createTask({
+        projectId: proj.id,
+        title: "chal-running",
+        origin: "chal-running",
+        goals: [],
+      });
+      const t2 = app1.graph.createTask({
+        projectId: proj.id,
+        title: "chal-waiting",
+        origin: "chal-waiting",
+        goals: [],
+      });
+
+      app1.updateRuntimeSettings({
+        autoScheduleEnabled: true,
+        maxConcurrentTasks: 1,
+        maxConcurrentRemoteTasks: 1,
+        maxConcurrentLocalTasks: 1,
+      });
+
+      let t1Started!: () => void;
+      const t1StartedPromise = new Promise<void>((resolve) => {
+        t1Started = resolve;
+      });
+      app1.taskRunner.run = async (taskId, runOptions) => {
+        if (taskId === t1.id) {
+          t1Started();
+          await new Promise<void>((resolve) => {
+            if (runOptions?.signal?.aborted) {
+              resolve();
+              return;
+            }
+            runOptions?.signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+        }
+        return {
+          taskId,
+          rounds: 1,
+          completed: false,
+          factsAdded: 0,
+          possibilitiesDeclared: 0,
+          goalsSatisfied: [],
+        };
+      };
+
+      app1.scheduler.enqueue([t1.id, t2.id]);
+      await t1StartedPromise;
+      await app1.close();
+
+      // Both scheduled tasks must remain in the queue as `queued` in original order.
+      const app2 = new Suisei({
+        databasePath: dbPath,
+        dataRoot: join(tempDir, "data"),
+        recoverStale: false,
+        log: () => undefined,
+      });
+      try {
+        expect(
+          app2.repos.schedulerQueue.list().map((q) => ({ id: q.taskId, status: q.status })),
+        ).toEqual([
+          { id: t1.id, status: "queued" },
+          { id: t2.id, status: "queued" },
+        ]);
+
+        const resumed: string[] = [];
+        app2.taskRunner.run = async (taskId) => {
+          resumed.push(taskId);
+          app2.graph.setTaskStatus(taskId, "finished");
+          return {
+            taskId,
+            rounds: 1,
+            completed: true,
+            factsAdded: 0,
+            possibilitiesDeclared: 0,
+            goalsSatisfied: [],
+          };
+        };
+
+        await app2.serve(0, "127.0.0.1");
+        for (let i = 0; i < 40; i += 1) {
+          if (resumed.length >= 2 && app2.scheduler.getState().queuedCount === 0) break;
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+
+        expect(resumed).toEqual([t1.id, t2.id]);
+      } finally {
+        await app2.close().catch(() => undefined);
+      }
+    } finally {
+      await app1.close().catch(() => undefined);
       rmSync(tempDir, { recursive: true, force: true });
     }
   });

@@ -307,12 +307,14 @@ export class TaskScheduler {
   }
 
   /**
-   * Clean up stale `"dispatched"` queue entries left over from a prior crash,
-   * plus entries whose target Task is already deleted or terminal.
+   * Recover stale `"dispatched"` queue entries left over from a prior crash
+   * back to `"queued"` so auto-scheduling can resume them, and remove entries
+   * whose target Task is already deleted or terminal.
    */
   recoverStaleEntries(): void {
     const entries = this.options.repos.schedulerQueue.list();
     const toRemove: string[] = [];
+    let restored = 0;
     for (const entry of entries) {
       const task = this.options.graph.getTask(entry.taskId);
       if (!task || isTerminalTaskStatus(task.status)) {
@@ -320,11 +322,14 @@ export class TaskScheduler {
         continue;
       }
       if (entry.status === "dispatched" && !this.options.isTaskRunning(entry.taskId)) {
-        toRemove.push(entry.taskId);
+        this.options.repos.schedulerQueue.markQueued(entry.taskId);
+        restored += 1;
       }
     }
     if (toRemove.length > 0) {
       this.options.repos.schedulerQueue.remove(toRemove);
+    }
+    if (toRemove.length > 0 || restored > 0) {
       this.emitState();
     }
   }
@@ -485,7 +490,20 @@ export class TaskScheduler {
     this.pump();
   }
 
-  onTaskRunFinished(taskId: string, options?: { deferToBack?: boolean; reason?: string }): void {
+  onTaskRunFinished(
+    taskId: string,
+    options?: { deferToBack?: boolean; preserveOnShutdown?: boolean; reason?: string },
+  ): void {
+    if (options?.preserveOnShutdown || this.disposed) {
+      const task = this.options.graph.getTask(taskId);
+      const existing = this.options.repos.schedulerQueue.get(taskId);
+      if (existing && task && isRunnableTaskStatus(task.status)) {
+        this.clearLlmDeferral(taskId);
+        this.options.repos.schedulerQueue.markQueued(taskId);
+        return;
+      }
+    }
+
     if (options?.deferToBack && !this.disposed) {
       const task = this.options.graph.getTask(taskId);
       const existing = this.options.repos.schedulerQueue.get(taskId);

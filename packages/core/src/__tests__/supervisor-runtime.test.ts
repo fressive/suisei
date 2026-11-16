@@ -859,4 +859,61 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("repairs non-JSON planner output (e.g. DSML tool tags) in-session and retries failed planner round", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-planner-repair-"));
+    const dbPath = join(tempDir, "test.db");
+    const app = new Suisei({
+      databasePath: dbPath,
+      dataRoot: tempDir,
+      log: () => undefined,
+    });
+
+    try {
+      const proj = app.graph.createProject("PlannerRepair");
+      const task = app.graph.createTask({
+        projectId: proj.id,
+        title: "dsml-repair-task",
+        origin: "target http://10.0.0.1",
+        goals: [{ description: "Find flag", checkerKind: "manual" }],
+      });
+
+      let callCount = 0;
+      const prompts: string[] = [];
+      runPromptHook = async (_tools, prompt) => {
+        callCount += 1;
+        prompts.push(prompt);
+        // Session 1 attempt 1 & 2 both emit bogus DSML -> planner run fails;
+        // Session 2 (fresh round retry) emits DSML first, then repairs to valid JSON.
+        if (callCount <= 3) {
+          return '<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="bash">ls</｜｜DSML｜｜ invoke>';
+        }
+        if (callCount === 4) {
+          return JSON.stringify({
+            declare: [],
+            dispatch: [],
+            reasoning: "repaired JSON after prompt nudge",
+          });
+        }
+        return JSON.stringify({ declare: [], dispatch: [], reasoning: "" });
+      };
+
+      const summary = await app.taskRunner.run(task.id, { maxRounds: 3 });
+
+      expect(summary.rounds).toBe(2);
+      expect(callCount).toBe(4);
+      expect(prompts[1]).toContain("没有输出有效 JSON");
+
+      const plannerRuns = app.repos.agentRuns
+        .listByTask(task.id)
+        .filter((r) => r.kind === "planner");
+      expect(plannerRuns.map((r) => ({ status: r.status, error: r.error }))).toEqual([
+        { status: "failed", error: "Planner 输出未包含有效 JSON" },
+        { status: "completed", error: null },
+      ]);
+    } finally {
+      await app.close().catch(() => undefined);
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

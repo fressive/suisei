@@ -173,6 +173,7 @@ export class TaskRunner {
     const goalsSatisfied: string[] = [];
     let lastSupervisorDecision: SupervisorDecision | undefined;
     let deferredReason: string | undefined;
+    let consecutivePlannerErrors = 0;
 
     while (rounds < maxRounds) {
       if (signal.aborted) {
@@ -217,6 +218,7 @@ export class TaskRunner {
         dispatch: [],
         reasoning: "",
       };
+      let plannerFailedThisRound = false;
       try {
         plan = await activePlanner.plan({
           taskId,
@@ -230,6 +232,7 @@ export class TaskRunner {
           ...(lastSupervisorDecision ? { supervisorFeedback: lastSupervisorDecision } : {}),
           ...(project?.settings.plannerModel ? { model: project.settings.plannerModel } : {}),
         });
+        consecutivePlannerErrors = 0;
         if (plan.reasoning) this.log("info", `plan: ${plan.reasoning}`);
       } catch (error) {
         if (isLlmRetryExhaustedError(error) && !signal.aborted) {
@@ -240,6 +243,8 @@ export class TaskRunner {
           );
           break;
         }
+        plannerFailedThisRound = true;
+        consecutivePlannerErrors += 1;
         this.log("error", `planner failed: ${String(error)}`);
       }
 
@@ -301,6 +306,13 @@ export class TaskRunner {
 
       const candidates = inspection.candidates;
       if (candidates.length === 0) {
+        if (plannerFailedThisRound && consecutivePlannerErrors < 2 && rounds < maxRounds) {
+          this.log(
+            "warn",
+            `task ${taskId}: 第 ${rounds} 轮 Planner 输出异常且暂无可执行方向，下一轮重试`,
+          );
+          continue;
+        }
         this.log("warn", `task ${taskId}: 没有可派发的探索方向`);
         break;
       }

@@ -170,7 +170,17 @@ export class LlmPlanner implements Planner {
       }
 
       const text = await runAbortablePrompt(handle, prompt, input.signal);
-      const parsed = parsePlan(text) ?? { declare: [], dispatch: [], reasoning: "" };
+      let parsed = parsePlan(text);
+      if (!parsed && !input.signal?.aborted) {
+        const repaired = await runAbortablePrompt(handle, buildPlanRepairPrompt(), input.signal);
+        parsed = parsePlan(repaired);
+      }
+      if (!parsed) {
+        if (input.signal?.aborted) {
+          return { declare: [], dispatch: [], reasoning: "" };
+        }
+        throw new Error("Planner 输出未包含有效 JSON");
+      }
 
       if (repos && shouldPersist) {
         repos.agentRuns.update(agentId, {
@@ -287,7 +297,7 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
       "2. 选择要立即派发的 Possibility id（按优先级，最多 3 个）。",
       "3. 如果所有 Goal 已满足，`dispatch` 返回空数组。",
       "",
-      "只输出 JSON:",
+      "注意：Planner 阶段无任何可用工具（禁止输出 DSML/XML 工具调用标签或 bash 命令），请严格只输出 JSON:",
       "",
       "```json",
       "{",
@@ -302,6 +312,23 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
   );
 
   return lines.join("\n\n");
+}
+
+function buildPlanRepairPrompt(): string {
+  return [
+    "你上一条回复没有输出有效 JSON。",
+    "Planner 阶段没有任何可执行工具（没有 bash / read / write），请勿输出工具调用标签、伪代码或命令，请根据前面已给事实直接输出唯一一段符合格式要求的 JSON：",
+    "",
+    "```json",
+    "{",
+    '  "declare": [',
+    '    { "description": "尝试 SSH 弱口令登录 host-B", "from": ["fact_id"], "path": "cred/ssh" }',
+    "  ],",
+    '  "dispatch": ["possibility_id"],',
+    '  "reasoning": "为什么这样规划"',
+    "}",
+    "```",
+  ].join("\n");
 }
 
 /** Parse the planner's output. Tolerates prose around the JSON. */

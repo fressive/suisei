@@ -1,8 +1,8 @@
-import { mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { installCrashHandlers } from "../crash-handlers.ts";
+import { installCrashHandlers, isBenignRuntimeError } from "../crash-handlers.ts";
 
 /**
  * Crash handling.
@@ -128,6 +128,39 @@ describe("crash handlers", () => {
       releaseShutdown();
       await new Promise((resolve) => setTimeout(resolve, 25));
       expect(exitCodes).toEqual([130, 0]);
+    } finally {
+      remove();
+    }
+  });
+
+  it("ignores non-fatal undici InformationalError socket idle timeout without crashing", async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), "suisei-benign-err-"));
+    const printed: string[] = [];
+    const exitCodes: number[] = [];
+    let exited = false;
+    const remove = installCrashHandlers({
+      dataRoot,
+      print: (msg) => printed.push(msg),
+      exit: (code) => exitCodes.push(code),
+      onExit: () => {
+        exited = true;
+      },
+    });
+
+    try {
+      const idleErr = new Error("socket idle timeout");
+      idleErr.name = "InformationalError";
+      expect(isBenignRuntimeError(idleErr)).toBe(true);
+      expect(isBenignRuntimeError(new Error("socket idle timeout"))).toBe(false);
+
+      process.emit("uncaughtException", idleErr);
+      process.emit("unhandledRejection", idleErr);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      expect(exited).toBe(false);
+      expect(exitCodes).toEqual([]);
+      expect(existsSync(join(dataRoot, "crash.log"))).toBe(false);
+      expect(printed.join("")).toContain("InformationalError");
     } finally {
       remove();
     }

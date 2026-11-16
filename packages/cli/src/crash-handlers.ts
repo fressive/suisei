@@ -41,6 +41,18 @@ export interface CrashLogOptions {
 }
 
 /**
+ * Return true for non-fatal Node/undici lifecycle notices that should not bring
+ * down the server (e.g. Node 26 `undici` HTTP/2 idle pool timeout).
+ */
+export function isBenignRuntimeError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const record = error as { name?: unknown; code?: unknown; message?: unknown };
+  if (record.name !== "InformationalError") return false;
+  const msg = typeof record.message === "string" ? record.message : "";
+  return record.code === "UND_ERR_INFO" || /socket idle timeout/i.test(msg);
+}
+
+/**
  * Install the crash handlers.
  *
  * Returns a function that removes them — for tests.
@@ -75,12 +87,22 @@ export function installCrashHandlers(options: CrashLogOptions): () => void {
   let signalClosing = false;
 
   const onUncaught = (error: unknown): void => {
+    if (isBenignRuntimeError(error)) {
+      const message = error instanceof Error ? error.message : String(error);
+      print(`\n[suisei] 忽略非致命运行时通知 (InformationalError): ${message}\n`);
+      return;
+    }
     write("uncaught-exception", error);
     void options.onExit?.("uncaught-exception");
     exit(1);
   };
 
   const onUnhandled = (reason: unknown): void => {
+    if (isBenignRuntimeError(reason)) {
+      const message = reason instanceof Error ? reason.message : String(reason);
+      print(`\n[suisei] 忽略非致命异步通知 (InformationalError): ${message}\n`);
+      return;
+    }
     write("unhandled-rejection", reason);
     void options.onExit?.("unhandled-rejection");
     exit(1);

@@ -536,7 +536,11 @@ export class Suisei {
         const shouldDefer = Boolean(deferredReason) && !this.shuttingDown;
         this.scheduler.onTaskRunFinished(
           taskId,
-          shouldDefer ? { deferToBack: true, reason: deferredReason } : {},
+          shouldDefer
+            ? { deferToBack: true, reason: deferredReason }
+            : this.shuttingDown
+              ? { preserveOnShutdown: true }
+              : {},
         );
       });
 
@@ -681,6 +685,7 @@ export class Suisei {
     // Defer stale cleanup until the HTTP socket is bound so a colliding startup
     // that fails with EADDRINUSE never resets live runs in the shared DB.
     this.recoverStaleState();
+    this.scheduler.pump();
     return bound;
   }
 

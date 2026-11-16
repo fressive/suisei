@@ -1,0 +1,58 @@
+SUISEI AGENT TOOL REFERENCE
+===========================
+
+Prefer deterministic, non-interactive commands. Request JSON or machine-readable output
+when available, add explicit timeouts (e.g. `curl --max-time 8`), and limit fuzzing
+concurrency (<= 10). If running on a bare host outside the official Suisei Docker runtime,
+check availability with `command -v` before assuming container-only paths exist.
+
+WEB ENUMERATION & WORDLISTS
+  ffuf -noninteractive -t 10 -maxtime 60 -w /usr/share/wordlists/onelistforallmicro.txt -u 'http://target/FUZZ' -of json -o ./artifacts/ffuf.json
+  ffuf -noninteractive -t 10 -maxtime 90 -w "$ONELISTFORALL" -u 'http://target/FUZZ'
+  - `ONELISTFORALL` defaults to `/usr/share/wordlists/onelistforall.txt` (-> `onelistforallshort.txt`).
+  - Prefer `onelistforallmicro.txt` first; escalate to `onelistforallshort.txt` only when needed.
+
+NETWORK, PROTOCOLS & SERVICE CLIENTS
+  nmap -sT -Pn --top-ports 1000 --max-retries 2 <internal-ip>   # never scan sibling platform IPs in entry /24
+  nc -nv <host> <port>
+  socat - TCP:<host>:<port>
+  tcpdump -nn -i any -c 50 port <port>
+  curl -sS -i --max-time 8 <url>
+  openssl s_client -connect <host>:<port> -servername <host>
+  ssh / sshpass / ftp / smbclient / ldapsearch (ldap-utils)
+  mysql (default-mysql-client) / psql (postgresql-client) / redis-cli (redis-tools) / sqlite3
+
+PASSWORD & HASH RECOVERY
+  hashcat --example-hashes
+  hashcat -m 0 ./hashes.txt ./wordlist.txt --status --status-json
+
+OCR, CAPTCHA, MEDIA & STEGO
+  tesseract ./captcha.png stdout --psm 7
+  zbarimg --quiet --raw ./qr.png
+  qrencode -o ./artifacts/qr.png "payload"
+  exiftool -j -G1 -a ./artifact
+  identify -verbose ./image.png
+  pngcheck -cvt ./image.png / pngcrush -n -v ./image.png / optipng / gifsicle / webpmux
+  steghide info -sf ./carrier.jpg / outguess -r ./carrier.jpg ./artifacts/out.bin / stegsnow -C ./whitespace.txt
+  foremost -i ./artifact -o ./artifacts/foremost-out / ent ./artifact
+
+ARCHIVES, TEXT & GENERAL
+  file ./artifact / xxd ./artifact | head -n 40 / rg <pattern> / jq .
+  binwalk ./firmware.bin / unsquashfs -d ./artifacts/rootfs ./rootfs.squashfs
+  7z x ./archive.7z / unzip / tar / bsdtar / cabextract / lz4 / zstd / xz
+
+BINARY TRIAGE, DEBUGGING & COMPILING
+  readelf -hW ./chall / objdump -Mintel -d ./chall / strings -tx ./chall
+  checksec --output=json --file=./chall / patchelf / elfutils
+  gdb --batch -q -ex "set pagination off" -ex "info functions" ./chall
+  strace -f -s 512 -o ./artifacts/strace.log ./chall / ltrace -f -s 512 -o ./artifacts/ltrace.log ./chall
+  upx -t ./packed / upx -d ./packed -o ./unpacked / yara -r ./rules.yar ./target
+  gcc -shared -fPIC ./preload.c -o ./preload.so / g++ / nasm / make
+
+PYTHON AUTOMATION (/opt/ctf-venv on PATH)
+  python / python3 already point to `/opt/ctf-venv/bin/python` inside Docker:
+  - Web & Auth: requests, httpx, beautifulsoup4, lxml, pyjwt, flask-unsign
+  - Pivot & DB: pymysql, redis, paramiko, impacket, scapy
+  - Crypto & Solver: pycryptodome (Crypto), cryptography, sympy, gmpy2, z3-solver (z3), numpy, bitstring, construct
+  - OCR & Image: Pillow (PIL), pytesseract
+  - Binary & Pwn: pwntools (pwn), ROPgadget, ropper, capstone, lief, pefile

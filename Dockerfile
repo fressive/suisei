@@ -42,34 +42,170 @@ ENV DEBIAN_FRONTEND=noninteractive \
     SUISEI_HOST=0.0.0.0 \
     SUISEI_PORT=4317 \
     SUISEI_WEB_ROOT=/app/packages/web/dist \
-    SQLITE_TMPDIR=/var/tmp
+    SQLITE_TMPDIR=/var/tmp \
+    ONELISTFORALL=/usr/share/wordlists/onelistforall.txt \
+    PATH="/opt/ctf-venv/bin:${PATH}"
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
+# System, network, database, OCR/stego, archive, and binary-triage toolchains
+RUN apt-get -o Acquire::Retries=5 update \
+    && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+      bc \
+      binutils \
+      binwalk \
+      bubblewrap \
       ca-certificates \
+      cabextract \
+      checksec \
+      cpio \
       curl \
+      default-mysql-client \
       dnsutils \
+      elfutils \
+      ent \
       file \
+      foremost \
+      ftp \
+      g++ \
+      gcc \
+      gdb \
+      gdbserver \
+      gifsicle \
       git \
+      hashcat \
+      imagemagick \
+      iproute2 \
       iputils-ping \
       jq \
+      ldap-utils \
+      libarchive-tools \
       libatomic1 \
+      libffi-dev \
+      libgmp-dev \
+      libimage-exiftool-perl \
+      libmpc-dev \
+      libmpfr-dev \
+      libssl-dev \
       libstdc++6 \
+      ltrace \
+      lz4 \
+      make \
+      nasm \
       netcat-openbsd \
       nmap \
       openssh-client \
       openssl \
+      optipng \
+      outguess \
+      p7zip-full \
+      patchelf \
+      pngcheck \
+      pngcrush \
+      postgresql-client \
       procps \
       python3 \
+      python3-dev \
       python3-pip \
       python3-requests \
       python3-venv \
+      qrencode \
+      redis-tools \
       ripgrep \
+      smbclient \
+      socat \
       sqlite3 \
+      squashfs-tools \
+      sshpass \
+      steghide \
+      stegsnow \
+      strace \
+      tcpdump \
+      tesseract-ocr \
+      tesseract-ocr-eng \
       unzip \
+      webp \
       wget \
+      whois \
       xxd \
+      xz-utils \
+      yara \
+      zbar-tools \
+      zip \
+      zstd \
     && rm -rf /var/lib/apt/lists/*
+
+# Standalone Web fuzzer (ffuf) and UPX unpacker
+ARG FFUF_VERSION=2.1.0
+ARG FFUF_LINUX_AMD64_SHA256=fc2c82736c14dcbea4daf3d3cf3878c1c4773008ba45c2bc0fceba7d17b40bb5
+ARG UPX_VERSION=5.2.0
+ARG UPX_LINUX_AMD64_SHA256=3db5d3294707439db97866feab8d75d800f028f48481a40547411824da4288a1
+RUN arch="$(dpkg --print-architecture)" \
+    && case "$arch" in \
+      amd64) \
+        wget -q --tries=5 "https://github.com/ffuf/ffuf/releases/download/v${FFUF_VERSION}/ffuf_${FFUF_VERSION}_linux_amd64.tar.gz" -O /tmp/ffuf.tar.gz \
+        && echo "${FFUF_LINUX_AMD64_SHA256}  /tmp/ffuf.tar.gz" | sha256sum -c - \
+        && tar -xzf /tmp/ffuf.tar.gz -C /tmp ffuf \
+        && install -m 0755 /tmp/ffuf /usr/local/bin/ffuf \
+        && wget -q --tries=5 "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/upx-${UPX_VERSION}-amd64_linux.tar.xz" -O /tmp/upx.tar.xz \
+        && echo "${UPX_LINUX_AMD64_SHA256}  /tmp/upx.tar.xz" | sha256sum -c - \
+        && tar -xJf /tmp/upx.tar.xz -C /tmp \
+        && install -m 0755 "/tmp/upx-${UPX_VERSION}-amd64_linux/upx" /usr/local/bin/upx ;; \
+      arm64) \
+        wget -q --tries=5 "https://github.com/ffuf/ffuf/releases/download/v${FFUF_VERSION}/ffuf_${FFUF_VERSION}_linux_arm64.tar.gz" -O /tmp/ffuf.tar.gz \
+        && tar -xzf /tmp/ffuf.tar.gz -C /tmp ffuf \
+        && install -m 0755 /tmp/ffuf /usr/local/bin/ffuf \
+        && wget -q --tries=5 "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/upx-${UPX_VERSION}-arm64_linux.tar.xz" -O /tmp/upx.tar.xz \
+        && tar -xJf /tmp/upx.tar.xz -C /tmp \
+        && install -m 0755 "/tmp/upx-${UPX_VERSION}-arm64_linux/upx" /usr/local/bin/upx ;; \
+      *) echo "Unsupported arch: $arch" >&2 && exit 1 ;; \
+    esac \
+    && rm -rf /tmp/ffuf /tmp/ffuf.tar.gz "/tmp/upx-${UPX_VERSION}-"* /tmp/upx.tar.xz
+
+# Curated compact Web enumeration wordlists (OneListForAll micro & short)
+ARG ONELISTFORALL_COMMIT=32292ee62433c246826946824471d9b878b016c8
+ARG ONELISTFORALL_MICRO_SHA256=a1f0cc2e9ee61dc2d7ae2679cbe1a10915d92d8fd848a1102907506954693b7a
+ARG ONELISTFORALL_SHORT_SHA256=cabd3c58dc3de24ba3d18ac6ea5ff20e0bcdf352a915609f4f55bf46c9b0ebb1
+RUN mkdir -p /usr/share/wordlists \
+    && wget -q --tries=5 \
+      "https://raw.githubusercontent.com/six2dez/OneListForAll/${ONELISTFORALL_COMMIT}/onelistforallmicro.txt" \
+      -O /usr/share/wordlists/onelistforallmicro.txt \
+    && wget -q --tries=5 \
+      "https://raw.githubusercontent.com/six2dez/OneListForAll/${ONELISTFORALL_COMMIT}/onelistforallshort.txt" \
+      -O /usr/share/wordlists/onelistforallshort.txt \
+    && echo "${ONELISTFORALL_MICRO_SHA256}  /usr/share/wordlists/onelistforallmicro.txt" | sha256sum -c - \
+    && echo "${ONELISTFORALL_SHORT_SHA256}  /usr/share/wordlists/onelistforallshort.txt" | sha256sum -c - \
+    && ln -s onelistforallshort.txt /usr/share/wordlists/onelistforall.txt
+
+# Dedicated Python penetration/CTF venv (avoids Debian PEP 668 externally-managed conflicts)
+RUN python3 -m venv /opt/ctf-venv \
+    && /opt/ctf-venv/bin/python -m pip install --no-cache-dir --upgrade pip setuptools wheel \
+    && /opt/ctf-venv/bin/python -m pip install --no-cache-dir \
+      beautifulsoup4 \
+      bitstring \
+      capstone \
+      construct \
+      cryptography \
+      flask-unsign \
+      gmpy2 \
+      httpx \
+      impacket \
+      lief \
+      lxml \
+      numpy \
+      paramiko \
+      pefile \
+      Pillow \
+      pwntools \
+      pycryptodome \
+      pyjwt \
+      pymysql \
+      pytesseract \
+      redis \
+      requests \
+      ROPgadget \
+      ropper \
+      scapy \
+      sympy \
+      z3-solver
 
 COPY --from=build /tmp/node /usr/local/bin/node
 COPY --from=build /app/package.json /app/pnpm-workspace.yaml ./
@@ -82,6 +218,8 @@ COPY --from=build /app/packages/web/dist ./packages/web/dist
 COPY --from=deps /app/node_modules ./node_modules
 COPY --from=deps /app/packages/core/node_modules ./packages/core/node_modules
 COPY --from=deps /app/packages/cli/node_modules ./packages/cli/node_modules
+COPY tools.txt /tools.txt
+ENV SUISEI_TOOLS_FILE=/tools.txt
 
 RUN install -d -m 700 /data /root/.pi/agent \
     && node --version \

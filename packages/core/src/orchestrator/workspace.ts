@@ -7,13 +7,19 @@ import { join } from "node:path";
  *   <data_root>/
  *     tasks/
  *       <task-id>/
- *         workspace/    ← Pi's cwd, the Subagent's home
+ *         workspace/    ← Task workspace root (used by Planner / Judge)
+ *           <agent>/    ← isolated per-Subagent cwd so parallel agents never clobber scripts
  *         progress.log  ← progress file (appended in real time)
- *         artifacts/    ← large outputs: scan results, dumps
+ *         artifacts/    ← shared durable outputs: scan results, dumps
  *
  * Different Tasks' workspaces are mutually invisible. Shared assets are
  * referenced through the `assets` table, never through the filesystem.
  */
+
+function sanitizeSegment(segment: string): string {
+  const clean = segment.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^\.+/, "");
+  return clean || "agent";
+}
 
 export class WorkspaceManager {
   private readonly dataRoot: string;
@@ -22,14 +28,24 @@ export class WorkspaceManager {
     this.dataRoot = dataRoot;
   }
 
+  /** Base data root directory managed by this workspace manager. */
+  getDataRoot(): string {
+    return this.dataRoot;
+  }
+
   /** Root directory for a Task. */
   taskRoot(taskId: string): string {
     return join(this.dataRoot, "tasks", taskId);
   }
 
-  /** The directory a Subagent runs in. */
+  /** The shared workspace directory for a Task. */
   workspace(taskId: string): string {
     return join(this.taskRoot(taskId), "workspace");
+  }
+
+  /** Isolated working directory for a specific Subagent run inside a Task. */
+  agentWorkspace(taskId: string, agentKey: string): string {
+    return join(this.workspace(taskId), sanitizeSegment(agentKey));
   }
 
   /** Where large outputs go. */
@@ -48,6 +64,18 @@ export class WorkspaceManager {
     mkdirSync(workspace, { recursive: true });
     mkdirSync(this.artifacts(taskId), { recursive: true });
     return workspace;
+  }
+
+  /**
+   * Create an isolated workspace + local `artifacts/` directory for one Subagent
+   * so concurrent agents cannot overwrite each other's temporary scripts or PoCs.
+   */
+  ensureAgentWorkspace(taskId: string, agentKey: string): string {
+    this.ensure(taskId);
+    const agentDir = this.agentWorkspace(taskId, agentKey);
+    mkdirSync(agentDir, { recursive: true });
+    mkdirSync(join(agentDir, "artifacts"), { recursive: true });
+    return agentDir;
   }
 
   /** Create the artifacts subdirectory if it does not exist yet. */

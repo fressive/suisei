@@ -65,4 +65,22 @@ describe("agent working directories", () => {
       handle.dispose();
     }
   }, 30000);
+
+  it("injects custom systemPrompt into Pi session and isolates per-subagent directories", async () => {
+    const { app } = setup();
+    const { createSubagentSession } = await import("../agent/pi-runtime.ts");
+    const ws1 = app.workspaces.ensureAgentWorkspace("task_iso", "agent_a");
+    const ws2 = app.workspaces.ensureAgentWorkspace("task_iso", "agent_b");
+    expect(ws1).not.toBe(ws2);
+    expect(ws1.startsWith(app.workspaces.workspace("task_iso"))).toBe(true);
+
+    const marker = "SUISEI_DURABLE_SYSTEM_BOUNDARY_RULE";
+    const handle = await createSubagentSession({ cwd: ws1, systemPrompt: marker });
+    try {
+      const prompt = handle.session.systemPrompt ?? "";
+      expect(prompt).toContain(marker);
+    } finally {
+      handle.dispose();
+    }
+  }, 30000);
 });

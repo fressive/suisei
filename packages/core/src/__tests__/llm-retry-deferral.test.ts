@@ -3,8 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  classifyLlmErrorMessage,
   LlmApiError,
   isLlmApiError,
+  isLlmAuthError,
+  isLlmDeferrableError,
+  isLlmQuotaExhaustedError,
   isLlmRetryExhaustedError,
   runAbortablePrompt,
   runPrompt,
@@ -155,6 +159,53 @@ describe("runPrompt LLM retry-exhausted detection", () => {
       (err: unknown) => (err as { name?: unknown })?.name === "AbortError",
     );
   });
+
+  it("classifies quota exhaustion (including MiniMax Token Plan 2056) vs auth errors and cancels retry sleep", async () => {
+    const minimaxMsg =
+      '429 {"type":"error","error":{"type":"rate_limit_error","message":"已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)"}}';
+    expect(classifyLlmErrorMessage(minimaxMsg)).toBe("quota_exhausted");
+    expect(classifyLlmErrorMessage("insufficient_quota: billing limit")).toBe("quota_exhausted");
+    expect(classifyLlmErrorMessage('{"code":"1308","message":"usage limit"}')).toBe(
+      "quota_exhausted",
+    );
+    expect(classifyLlmErrorMessage("401 Unauthorized: invalid api key")).toBe("auth_error");
+
+    const quotaErr = new LlmApiError(minimaxMsg, { retryExhausted: false, retryAttempts: 0 });
+    expect(isLlmQuotaExhaustedError(quotaErr)).toBe(true);
+    expect(isLlmDeferrableError(quotaErr)).toBe(true);
+    expect(isLlmAuthError(quotaErr)).toBe(false);
+
+    const authErr = new LlmApiError("401 Unauthorized", { retryExhausted: false });
+    expect(isLlmAuthError(authErr)).toBe(true);
+    expect(isLlmQuotaExhaustedError(authErr)).toBe(false);
+    expect(isLlmDeferrableError(authErr)).toBe(false);
+
+    let abortRetryCalled = false;
+    const handle = createFakeSessionHandle(async ({ emit, messages }) => {
+      emit({
+        type: "auto_retry_start",
+        attempt: 1,
+        maxAttempts: 3,
+        delayMs: 2000,
+        errorMessage: minimaxMsg,
+      });
+      await Promise.resolve();
+      messages.push({
+        role: "assistant",
+        content: [],
+        stopReason: "error",
+        errorMessage: minimaxMsg,
+      });
+    });
+    (handle.session as unknown as { abortRetry?: () => void }).abortRetry = () => {
+      abortRetryCalled = true;
+    };
+
+    await expect(runPrompt(handle, "hello")).rejects.toSatisfy(
+      (err: unknown) => isLlmQuotaExhaustedError(err) && isLlmDeferrableError(err),
+    );
+    expect(abortRetryCalled).toBe(true);
+  });
 });
 
 describe("TaskScheduler requeueToBack and cooldown", () => {
@@ -258,6 +309,73 @@ describe("TaskScheduler requeueToBack and cooldown", () => {
       // After cooldown expires, solo t1 automatically re-dispatches cleanly.
       await new Promise((resolve) => setTimeout(resolve, 100));
       expect(started).toEqual([t1.id, t3.id, t2.id, t1.id]);
+
+      scheduler.dispose();
+    } finally {
+      db.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("pauses whole scheduler across tasks when provider quota is exhausted until cooldown or config change", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-sched-quota-"));
+    const db = new Database(join(tempDir, "test.db"));
+
+    try {
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const project = graph.createProject("proj");
+      const t1 = graph.createTask({ projectId: project.id, title: "t1", origin: "t1", goals: [] });
+      const t2 = graph.createTask({ projectId: project.id, title: "t2", origin: "t2", goals: [] });
+
+      const settings = {
+        ...loadRuntimeSettings(repos.settings),
+        autoScheduleEnabled: true,
+        maxConcurrentTasks: 1,
+        maxConcurrentLocalTasks: 1,
+      };
+      const started: string[] = [];
+      const running = new Set<string>();
+      const logs: Array<{ level: string; message: string }> = [];
+
+      const scheduler = new TaskScheduler({
+        graph,
+        repos,
+        getSettings: () => settings,
+        isTaskRunning: (id) => running.has(id),
+        listRunningTaskIds: () => Array.from(running),
+        llmRetryBackoffMs: 40,
+        llmQuotaCooldownMs: 250,
+        startTask: (taskId) => {
+          started.push(taskId);
+          running.add(taskId);
+          graph.setTaskStatus(taskId, "running");
+        },
+        onLog: (level, message) => {
+          logs.push({ level, message });
+        },
+      });
+
+      scheduler.enqueue([t1.id, t2.id]);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      expect(started).toEqual([t1.id]);
+
+      // t1 hits provider quota exhaustion -> t2 must NOT immediately spin into the same wall.
+      running.delete(t1.id);
+      graph.setTaskStatus(t1.id, "active");
+      scheduler.onTaskRunFinished(t1.id, {
+        deferToBack: true,
+        llmQuotaExhausted: true,
+        reason: "Token Plan 用量上限 (2056)",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(started).toEqual([t1.id]);
+      expect(logs.some((entry) => entry.message.includes("暂停自动调度"))).toBe(true);
+
+      // Updating configuration / calling notifyConfigChanged immediately clears the quota pause and dispatches t2.
+      scheduler.notifyConfigChanged();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(started).toEqual([t1.id, t2.id]);
 
       scheduler.dispose();
     } finally {

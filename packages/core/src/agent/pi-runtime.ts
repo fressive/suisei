@@ -1,5 +1,7 @@
 import {
   createAgentSession,
+  DefaultResourceLoader,
+  getAgentDir,
   ModelRuntime,
   resolveCliModel,
   SessionManager,
@@ -7,9 +9,26 @@ import {
   type CreateAgentSessionOptions,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { LlmApiError, isLlmApiError, isLlmRetryExhaustedError } from "./llm-errors.ts";
+import {
+  classifyLlmErrorMessage,
+  LlmApiError,
+  isLlmApiError,
+  isLlmAuthError,
+  isLlmDeferrableError,
+  isLlmQuotaExhaustedError,
+  isLlmRetryExhaustedError,
+} from "./llm-errors.ts";
+import { createSandboxedBuiltinTools, type SubagentSandboxOptions } from "./sandbox-tools.ts";
 
-export { LlmApiError, isLlmApiError, isLlmRetryExhaustedError };
+export {
+  classifyLlmErrorMessage,
+  LlmApiError,
+  isLlmApiError,
+  isLlmAuthError,
+  isLlmDeferrableError,
+  isLlmQuotaExhaustedError,
+  isLlmRetryExhaustedError,
+};
 
 /**
  * Pi session factory.
@@ -40,12 +59,16 @@ export interface PiSessionOptions {
   tools?: string[];
   /** Extra tools to register alongside the built-ins. */
   customTools?: ToolDefinition[];
+  /** Optional Subagent filesystem/bash sandbox policy overriding built-in file/shell tools. */
+  sandbox?: SubagentSandboxOptions;
   /** Whether to persist the session to disk. Defaults to false. */
   persist?: boolean;
 }
 
 export interface AgentSessionHandle {
   session: AgentSession;
+  /** Whether the resolved session model declares `"image"` input capability (`undefined` if unknown). */
+  supportsImages?: boolean;
   /** The last assistant text, used as the structured-output carrier. */
   lastText(): string | undefined;
   /** Abort the current run and wait for the session to go idle. */
@@ -86,18 +109,48 @@ export async function createSubagentSession(
     }
   }
 
+  let resourceLoader: DefaultResourceLoader | undefined;
+  const trimmedSystemPrompt = options.systemPrompt?.trim();
+  if (trimmedSystemPrompt) {
+    resourceLoader = new DefaultResourceLoader({
+      cwd: options.cwd,
+      agentDir: getAgentDir(),
+      appendSystemPromptOverride: (base) => [...base, trimmedSystemPrompt],
+    });
+    await resourceLoader.reload();
+  }
+
+  const useSandboxedBuiltins = Boolean(options.sandbox && options.tools === undefined);
+  const customTools = useSandboxedBuiltins
+    ? [
+        ...createSandboxedBuiltinTools(options.cwd, options.sandbox!),
+        ...(options.customTools ?? []),
+      ]
+    : options.customTools;
+
   const { session } = await createAgentSession({
     cwd: options.cwd,
     ...(modelRuntime ? { modelRuntime } : {}),
     ...(sessionManager ? { sessionManager } : {}),
+    ...(resourceLoader ? { resourceLoader } : {}),
     ...(resolvedModel ? { model: resolvedModel } : {}),
     ...(resolvedThinking ? { thinkingLevel: resolvedThinking as never } : {}),
-    ...(options.tools ? { tools: options.tools } : {}),
-    ...(options.customTools ? { customTools: options.customTools } : {}),
+    ...(useSandboxedBuiltins
+      ? { noTools: "builtin" as const }
+      : options.tools
+        ? { tools: options.tools }
+        : {}),
+    ...(customTools ? { customTools } : {}),
   });
+
+  const activeModel = resolvedModel ?? session.model;
+  const supportsImages = Array.isArray(activeModel?.input)
+    ? activeModel.input.includes("image")
+    : undefined;
 
   return {
     session,
+    ...(supportsImages !== undefined ? { supportsImages } : {}),
     lastText: () => session.getLastAssistantText(),
     abort: async () => {
       await session.abort();
@@ -238,6 +291,7 @@ export async function runPrompt(
       assistantMessageEvent?: { type?: unknown; delta?: unknown };
       attempt?: unknown;
       success?: unknown;
+      errorMessage?: unknown;
     };
     if (
       onText &&
@@ -253,6 +307,13 @@ export async function runPrompt(
       const attempt = Number(record.attempt);
       if (Number.isFinite(attempt) && attempt > retryAttempts) {
         retryAttempts = attempt;
+      }
+      // Do not waste 14s+ backing off on deterministic quota/plan exhaustion or auth failures.
+      const errorMsg = typeof record.errorMessage === "string" ? record.errorMessage : "";
+      if (errorMsg && classifyLlmErrorMessage(errorMsg) !== "other") {
+        queueMicrotask(() => {
+          (handle.session as { abortRetry?: () => void }).abortRetry?.();
+        });
       }
       return;
     }

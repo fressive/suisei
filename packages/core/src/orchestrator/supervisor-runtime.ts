@@ -55,6 +55,11 @@ export interface SupervisorInspectOptions {
   round?: number;
   parentAgentId?: string | null;
   preferredDispatch?: string[];
+  /**
+   * When true and `preferredDispatch` matches at least one open Possibility,
+   * Supervisor avoids forcefully backfilling other open directions Planner chose not to run.
+   */
+  respectPreferredDispatch?: boolean;
   maxDispatch?: number;
   enableLlm?: boolean;
   nowMs?: number;
@@ -188,6 +193,7 @@ export class SupervisorRuntime {
             options.maxDispatch,
             facts,
             liveAfterRule,
+            Boolean(options.respectPreferredDispatch),
           )
         : { selected: [] as PossibilityWithSources[], droppedDuplicates: [] as DroppedCandidate[] };
 
@@ -435,6 +441,7 @@ export class SupervisorRuntime {
     limit: number,
     facts: Fact[] | undefined,
     activeLines: PossibilityWithSources[],
+    respectPreferredDispatch = false,
   ): { selected: PossibilityWithSources[]; droppedDuplicates: DroppedCandidate[] } {
     const open = possibilities.filter((p) => !p.toFactId && !p.toGoalId && !p.owner);
     const suppressed = this.suppressedDuplicatesByTask.get(taskId);
@@ -442,6 +449,7 @@ export class SupervisorRuntime {
     const selected: PossibilityWithSources[] = [];
     const droppedDuplicates: DroppedCandidate[] = [];
     const used = new Set<string>();
+    let matchedPreferredCount = 0;
 
     const trySelect = (candidate: PossibilityWithSources): void => {
       if (used.has(candidate.id) || selected.length >= limit) return;
@@ -475,13 +483,17 @@ export class SupervisorRuntime {
     for (const id of preferred) {
       const match = open.find((p) => p.id === id || p.id.startsWith(id) || id.startsWith(p.id));
       if (match) {
+        matchedPreferredCount += 1;
         trySelect(match);
         if (selected.length >= limit) break;
       }
     }
-    for (const possibility of open) {
-      if (selected.length >= limit) break;
-      trySelect(possibility);
+    const shouldBackfillOpen = !respectPreferredDispatch || matchedPreferredCount === 0;
+    if (shouldBackfillOpen) {
+      for (const possibility of open) {
+        if (selected.length >= limit) break;
+        trySelect(possibility);
+      }
     }
     return { selected, droppedDuplicates };
   }

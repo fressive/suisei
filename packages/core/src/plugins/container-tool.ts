@@ -62,6 +62,10 @@ export interface ContainerToolOptions {
   resolveExternalId: (taskId: string) => string | undefined;
   /** Record an address as an Asset + Fact on the Task. */
   recordAddresses?: (taskId: string, addresses: string[]) => void;
+  /** Optional guard returning an error message when closing would disrupt concurrent work. */
+  canClose?: (taskId: string) => string | undefined;
+  /** Optional short-circuit message when all Goals are already covered and main agent is closing the container. */
+  shouldShortCircuitClose?: (taskId: string) => string | undefined;
   /** Optional hook invoked after a container closes cleanly. */
   onClosed?: (taskId: string) => void;
   /**
@@ -167,6 +171,20 @@ export function createContainerTool(
         }
 
         if (params.action === "close") {
+          const shortCircuitMsg = options.shouldShortCircuitClose?.(taskId);
+          if (shortCircuitMsg) {
+            return {
+              content: [{ type: "text", text: shortCircuitMsg }],
+              details: { ok: true, closed: true, shortCircuited: true },
+            };
+          }
+          const closeBlockedReason = options.canClose?.(taskId);
+          if (closeBlockedReason) {
+            return fail(
+              closeBlockedReason,
+              "container close blocked while concurrent agents active",
+            );
+          }
           if (!plugin.closeContainer) {
             return fail(`平台 "${provider.label}" 不支持关闭容器。`, "containers unsupported");
           }

@@ -5,14 +5,25 @@ import { GraphService } from "../graph/graph-service.ts";
 import { assembleContext, type AssembledContext } from "../context/context.ts";
 import { CheckerService } from "../checker/checker-service.ts";
 import { createSubagentSession, runPrompt, type AgentSessionHandle } from "../agent/pi-runtime.ts";
-import { isLlmRetryExhaustedError } from "../agent/llm-errors.ts";
+import {
+  isLlmApiError,
+  isLlmAuthError,
+  isLlmQuotaExhaustedError,
+  isLlmRetryExhaustedError,
+} from "../agent/llm-errors.ts";
 import {
   buildDiscoveryPrompt,
+  buildDiscoverySystemPrompt,
   buildInterruptedSummaryPrompt,
   hasInterruptedHistory,
+  loadAgentToolReference,
   type InterruptedStopReason,
   type PromptAsset,
 } from "../agent/prompts.ts";
+import {
+  detectCrossContainerViolation,
+  extractTaskContainerScope,
+} from "../agent/network-scope.ts";
 import { parseSubmission } from "../agent/parse-submission.ts";
 import { createFactTool, type AssetResolveDetails } from "../agent/fact-tool.ts";
 import { ProgressLog, type ProgressEntry } from "../agent/progress-log.ts";
@@ -27,6 +38,7 @@ import { applyChainRules } from "./chain-rules.ts";
 import { computeCoverage, renderCoverageDiscipline } from "./coverage.ts";
 import {
   extractAcceptedFlags,
+  extractFlagTokens,
   extractJudgedFlags,
   goalsToSealFromAcceptedFlags,
   selectCandidate,
@@ -80,7 +92,9 @@ export type TaskStopReason =
   | "task_paused"
   | "supervisor_terminated"
   | "supervisor_stalled"
-  | "llm_retry_exhausted";
+  | "llm_retry_exhausted"
+  | "llm_quota_exhausted"
+  | "llm_auth_error";
 
 interface PendingJudgment {
   goalId: string;
@@ -119,6 +133,8 @@ export interface OrchestratorOptions {
   timeoutMs?: number;
   /** Timeout budget (ms) for post-timeout/interruption Fact summarization. */
   summaryTimeoutMs?: number;
+  /** Optional model override specifically for post-interruption Fact summarization. */
+  summaryModel?: string;
   /**
    * How many times a Subagent turn is resumed after a transient provider fault
    * (truncated SSE stream, dropped socket, shared-pool 503 mid-turn).
@@ -133,6 +149,12 @@ export interface OrchestratorOptions {
    * after `submit_result` passes all remaining open Goals before aborting it.
    */
   goalWrapUpGraceMs?: number;
+  /** Optional path to a `tools.txt` tool reference file injected into Subagent prompts. */
+  toolsFile?: string;
+  /** Database path protected by Subagent file/bash sandboxes. */
+  databasePath?: string;
+  /** Repository root protected from Subagent inspection. */
+  repoRoot?: string;
   /** Shared Pi ModelRuntime resolver for custom providers and credentials. */
   getModelRuntime?: () => Promise<ModelRuntime>;
   /**
@@ -192,8 +214,10 @@ export interface DispatchResult {
   claimedGoalIds: string[];
   timedOut: boolean;
   error?: string;
-  /** True when the Subagent failed because an LLM API call exhausted consecutive retries. */
+  /** True when the Subagent failed because an LLM API call exhausted consecutive retries or quota. */
   llmRetryExhausted?: boolean;
+  /** Structured classification when the Subagent stopped due to an LLM API failure. */
+  llmErrorKind?: "retry_exhausted" | "quota_exhausted" | "auth_error";
 }
 
 export class Orchestrator {
@@ -253,9 +277,13 @@ export class Orchestrator {
           ? "任务已达成 Goal"
           : reason === "task_paused"
             ? "程序正在暂停任务"
-            : reason === "llm_retry_exhausted"
-              ? "同任务 Agent LLM API 重试均失败"
-              : "任务已停止";
+            : reason === "llm_quota_exhausted"
+              ? "同任务 Agent 触发 LLM 配额/用量上限"
+              : reason === "llm_auth_error"
+                ? "同任务 Agent 触发 LLM 鉴权失败"
+                : reason === "llm_retry_exhausted"
+                  ? "同任务 Agent LLM API 重试均失败"
+                  : "任务已停止";
       this.log("info", `${why}，正在终止 task ${taskId} 的 ${stopped} 个运行/等待中 Subagent`);
     }
     return stopped;
@@ -291,7 +319,9 @@ export class Orchestrator {
         if (
           reason === "goal_satisfied" ||
           reason === "task_paused" ||
-          reason === "llm_retry_exhausted"
+          reason === "llm_retry_exhausted" ||
+          reason === "llm_quota_exhausted" ||
+          reason === "llm_auth_error"
         ) {
           entry.summaryAbort?.();
         }
@@ -372,7 +402,7 @@ export class Orchestrator {
 
   private startWrapUpGraceTimer(entry: ActiveSubagent): void {
     if (entry.wrapUpTimer || entry.stopReason) return;
-    const graceMs = Math.max(0, this.options.goalWrapUpGraceMs ?? 10_000);
+    const graceMs = Math.max(0, this.options.goalWrapUpGraceMs ?? 25_000);
     entry.wrapUpTimer = setTimeout(() => {
       entry.wrapUpTimer = undefined;
       if (entry.stopReason) return;
@@ -425,16 +455,14 @@ export class Orchestrator {
     return this.options.graph.listGoals(taskId).filter((goal) => !goal.satisfied);
   }
 
+  /** Assets visible to a Task (both task-owned and shared project assets). */
+  readTaskAssets(taskId: string): Asset[] {
+    return this.taskAssets(taskId);
+  }
+
   /**
    * How an agent can reach its Goals' checkers, and how it can obtain the
    * target it needs.
-   *
-   * This is what makes a platform-driven workflow usable: on a platform whose
-   * target address only exists once a container is started, the agent has to
-   * be told which command starts it — otherwise it has no address to attack.
-   *
-   * The hints are per-Task because the commands are Task-scoped (they need
-   * the Task's `externalId`).
    */
   /**
    * Wall-clock budget for one Subagent, stated in its prompt.
@@ -470,9 +498,9 @@ export class Orchestrator {
     if (task?.externalId) {
       hints.push(
         "",
-        "本任务来自外部平台。入口地址需要先用工具启动容器才能获得：",
-        "- 调用 `container` 工具，action 传 `start`，它会返回入口地址",
-        "- 做完调用 `container` 工具，action 传 `close`，释放资源（平台同时最多开 3 个）",
+        "本任务来自外部平台，容器生命周期与资源释放由外层调度器统一托管：",
+        "- 若上下文已有 `alive` 入口地址，直接测试该地址即可，**无需也不应主动关闭容器**（并发期间关闭会中断同任务其他 Agent）",
+        "- 仅当上下文没有任何可用入口地址或确认入口失联时，才调用 `container` 工具（action 传 `start`）获取或拉起入口",
         "",
         "**不要用 shell 去跑平台 CLI** —— 平台能力都以工具形式提供。",
       );
@@ -485,9 +513,9 @@ export class Orchestrator {
    * The platform tools for a Task, when it is bound to a platform.
    *
    * `container` manages the target's lifecycle; `submit_flag` hands a flag to
-   * the platform to judge. Both replace what used to be shell commands.
+   * the platform only when `submit_result` does not already handle that checker.
    */
-  private platformTools(taskId: string): ToolDefinition[] {
+  private platformTools(taskId: string, goals: Goal[] = []): ToolDefinition[] {
     const plugins = this.options.plugins;
     if (!plugins) return [];
     const task = this.options.graph.getTask(taskId);
@@ -496,6 +524,14 @@ export class Orchestrator {
     const project = this.options.graph.getProject(task.projectId);
     const platform = project?.settings.platform;
     if (!platform) return [];
+
+    const provider = plugins.providers.get(platform.kind);
+    const hasProgrammaticPlatformGoal = Boolean(
+      provider?.checkerName &&
+      goals.some(
+        (goal) => goal.checkerKind === "programmatic" && goal.checkerName === provider.checkerName,
+      ),
+    );
 
     const resolveConfig = () => ({
       kind: platform.kind,
@@ -506,17 +542,33 @@ export class Orchestrator {
       },
     });
 
-    return [
+    const tools: ToolDefinition[] = [
       createContainerTool({
         graph: this.options.graph,
         providers: plugins.providers,
         taskId,
         resolveConfig,
         resolveExternalId: () => task.externalId ?? undefined,
+        canClose: (id) => {
+          const activeCount = this.activeByTask.get(id)?.size ?? 0;
+          if (activeCount > 1) {
+            return `当前仍有 ${activeCount} 个同任务 Subagent 正在并发运行，禁止提前关闭共享容器；任务结束或全部 Goal 满足后系统会自动回收。`;
+          }
+          return undefined;
+        },
+        shouldShortCircuitClose: (id) => {
+          if (this.areAllTaskGoalsCovered(id) || this.isTaskHalted(id)) {
+            return "全部 Goal 已达成，主控正在自动回收容器资源，无需重复关闭；请立即停止探测并直接输出最终 JSON 总结。";
+          }
+          return undefined;
+        },
         recordAddresses: (id, addresses) => {
           const targetTask = this.options.graph.getTask(id);
           if (!targetTask) return;
-          recordContainerAddresses(this.options.graph, this.options.repos, targetTask, addresses);
+          recordContainerAddresses(this.options.graph, this.options.repos, targetTask, addresses, {
+            workspaces: this.options.workspaces,
+            recordResetFact: true,
+          });
         },
         // The hint gate needs the run history to tell "barely started" from
         // "stuck". Without it the gate fails closed — safe, but it would
@@ -524,23 +576,33 @@ export class Orchestrator {
         repos: this.options.repos,
         // `hintsDisabled` is the operator's "measure the agent unaided"
         // switch; a `hintPolicy` override takes precedence when both are set.
-        ...(this.options.hintPolicy ?? this.options.hintsDisabled
+        ...((this.options.hintPolicy ?? this.options.hintsDisabled)
           ? {
               hintPolicy: {
                 ...(this.options.hintsDisabled ? { disabled: true } : {}),
-                ...(this.options.hintPolicy ?? {}),
+                ...this.options.hintPolicy,
               },
             }
           : {}),
       }),
-      createSubmitFlagTool({
-        graph: this.options.graph,
-        providers: plugins.providers,
-        taskId,
-        resolveConfig,
-        resolveExternalId: () => task.externalId ?? undefined,
-      }),
     ];
+
+    // Avoid mounting redundant `submit_flag` when `submit_result` already routes
+    // directly to this platform's checker (`tsec-submit`), preventing duplicate
+    // validation calls and split submission caches across tools.
+    if (!hasProgrammaticPlatformGoal) {
+      tools.push(
+        createSubmitFlagTool({
+          graph: this.options.graph,
+          providers: plugins.providers,
+          taskId,
+          resolveConfig,
+          resolveExternalId: () => task.externalId ?? undefined,
+        }),
+      );
+    }
+
+    return tools;
   }
 
   /**
@@ -561,9 +623,7 @@ export class Orchestrator {
       taskId,
       cwd: workspace,
       ...(this.options.nucleiBinPath ? { binPath: this.options.nucleiBinPath } : {}),
-      ...(this.options.nucleiTemplateDir
-        ? { templateDir: this.options.nucleiTemplateDir }
-        : {}),
+      ...(this.options.nucleiTemplateDir ? { templateDir: this.options.nucleiTemplateDir } : {}),
       recordFindings: (findings, context) => {
         const task = this.options.graph.getTask(context.taskId);
         if (!task) return;
@@ -750,13 +810,15 @@ export class Orchestrator {
         emitAgentUpdate();
       }
 
-      workspace = workspaces.ensure(possibility.taskId);
+      workspace = workspaces.ensureAgentWorkspace(possibility.taskId, agentKey);
       // The progress log lives at the Task root, beside `workspace/`
       // and `artifacts/` (spec §3.4).
       const progressDir = workspaces.taskRoot(possibility.taskId);
+      const sharedArtifactsDir = workspaces.artifacts(possibility.taskId);
       const progress = new ProgressLog(progressDir);
+      const taskRecord = graph.getTask(possibility.taskId);
 
-      // Build the prompt: scope + delta + directive.
+      // Build scoped context and durable guardrails before launching session.
       context = assembleContext({
         repos,
         taskId: possibility.taskId,
@@ -766,38 +828,59 @@ export class Orchestrator {
       goals = this.openGoals(possibility.taskId);
       assets = this.taskAssets(possibility.taskId);
       const category = this.taskCategory(possibility.taskId);
-      const prompt = buildDiscoveryPrompt({
-        possibility,
-        taskId: possibility.taskId,
-        context,
-        goals,
-        assets,
-        workspace,
-        progressLogPath: progress.path,
-        checkerHints: this.checkerHints(possibility.taskId),
-        ...(category ? { category } : {}),
-        coverageDiscipline: this.coverageDiscipline(possibility.taskId),
-        budgetHint: this.budgetHint(),
-      });
+      const containerScope = taskRecord ? extractTaskContainerScope(taskRecord, assets) : undefined;
+      const validateFact = taskRecord
+        ? (candidate: { content: string; path: string; asset?: string | null }) =>
+            detectCrossContainerViolation({
+              task: taskRecord,
+              assets: this.taskAssets(taskRecord.id),
+              reference: candidate.asset ?? null,
+              content: candidate.content,
+            })?.reason ?? null
+        : undefined;
 
       modelRuntime = this.options.getModelRuntime
         ? await this.options.getModelRuntime()
         : undefined;
+      const toolReference = loadAgentToolReference(this.options.toolsFile);
+      const systemPrompt = buildDiscoverySystemPrompt({
+        taskId: possibility.taskId,
+        ...(containerScope?.entrypoints.length
+          ? { containerEntrypoints: containerScope.entrypoints }
+          : {}),
+        sharedArtifactsDir,
+        ...(toolReference ? { toolReference } : {}),
+      });
+      const agentTimeoutMs = this.options.timeoutMs ?? 15 * 60 * 1000;
+      const deadlineMs = Date.now() + agentTimeoutMs;
       handle = await createSubagentSession({
         cwd: workspace,
+        systemPrompt,
+        sandbox: {
+          dataRoot: workspaces.getDataRoot(),
+          taskRoot: progressDir,
+          sharedArtifactsDir,
+          ...(this.options.databasePath ? { databasePath: this.options.databasePath } : {}),
+          ...(this.options.repoRoot ? { repoRoot: this.options.repoRoot } : {}),
+          deadlineMs,
+          shouldStopExploring: () =>
+            Boolean(entry.stopReason) ||
+            this.areAllTaskGoalsCovered(possibility.taskId) ||
+            this.isTaskHalted(possibility.taskId),
+        },
         ...(model ? { model } : {}),
         ...(modelRuntime ? { modelRuntime } : {}),
         ...(thinkingLevel ? { thinkingLevel } : {}),
         customTools: [
           // The progress tool makes the "write progress in real time"
           // requirement mechanical rather than aspirational, and acts as a
-          // live heartbeat for the supervisor.
+          // live heartbeat for the supervisor when substantive progress advances.
           createProgressTool({
             dir: progressDir,
             agentKey,
-            onRecord: (progressEntry) => {
+            onRecord: (progressEntry, meta) => {
               ownProgressEntries.push(progressEntry);
-              if (!entry.stopReason && !entry.controller.signal.aborted) {
+              if (meta.changed && !entry.stopReason && !entry.controller.signal.aborted) {
                 graph.touchPossibility(possibility.id);
               }
             },
@@ -809,6 +892,7 @@ export class Orchestrator {
             taskId: possibility.taskId,
             agentKey,
             signal: entry.controller.signal,
+            ...(validateFact ? { validateFact } : {}),
             resolveAsset: (reference, details) => {
               const currentTask = graph.getTask(possibility.taskId);
               if (!currentTask) {
@@ -817,10 +901,10 @@ export class Orchestrator {
               return this.resolveAsset(currentTask, reference, details);
             },
             onRecord: (fact, meta) => {
-              if (!entry.stopReason && !entry.controller.signal.aborted) {
-                graph.touchPossibility(possibility.id);
-              }
               if (meta.created) {
+                if (!entry.stopReason && !entry.controller.signal.aborted) {
+                  graph.touchPossibility(possibility.id);
+                }
                 appendCommittedFact(fact, true);
               } else if (!fact.path.startsWith("__") && !sourceFactIds.has(fact.id)) {
                 fallbackConfirmedFactIds.add(fact.id);
@@ -834,6 +918,9 @@ export class Orchestrator {
             signal: entry.controller.signal,
             onVerdict: (verdict) => {
               pendingJudgments.push(verdict);
+              if (!entry.stopReason && !entry.controller.signal.aborted) {
+                graph.touchPossibility(possibility.id);
+              }
               if (!verdict.passed) return;
               const allPassed = this.markGoalPassedInFlight(possibility.taskId, verdict.goalId);
               if (!allPassed) return;
@@ -851,7 +938,7 @@ export class Orchestrator {
           // told it to run `suisei tsec start`, which does not exist on the
           // agent's PATH, and the agent went off reading the framework's
           // own source and database to find it.
-          ...this.platformTools(possibility.taskId),
+          ...this.platformTools(possibility.taskId, goals),
           // A real "product → CVE → PoC" step, instead of the model recalling
           // a CVE from memory and hand-writing a request that may not match
           // the target. Findings are reported back so the main agent (the
@@ -860,6 +947,33 @@ export class Orchestrator {
         ],
       });
       entry.handle = handle;
+
+      const validationFacts = graph
+        .listFacts(possibility.taskId)
+        .filter((fact) => fact.path.startsWith("validation/"));
+      const prompt = buildDiscoveryPrompt({
+        possibility,
+        taskId: possibility.taskId,
+        context,
+        goals,
+        assets,
+        workspace,
+        sharedArtifactsDir,
+        progressLogPath: progress.path,
+        checkerHints: this.checkerHints(possibility.taskId),
+        ...(category ? { category } : {}),
+        coverageDiscipline: this.coverageDiscipline(possibility.taskId),
+        budgetHint: this.budgetHint(),
+        ...(taskRecord?.externalId ? { externalId: taskRecord.externalId } : {}),
+        ...(containerScope?.entrypoints.length
+          ? { containerEntrypoints: containerScope.entrypoints }
+          : {}),
+        ...(taskRecord?.meta?.containerEpoch !== undefined
+          ? { containerEpoch: taskRecord.meta.containerEpoch }
+          : {}),
+        ...(handle.supportsImages !== undefined ? { supportsImages: handle.supportsImages } : {}),
+        ...(validationFacts.length > 0 ? { validationFacts } : {}),
+      });
 
       if (
         entry.stopReason ||
@@ -890,23 +1004,8 @@ export class Orchestrator {
 
       if (shouldPersistRun) {
         untrack = trackSessionTranscript(handle, (messages) => {
-          if (!entry.stopReason && !entry.controller.signal.aborted) {
-            graph.touchPossibility(possibility.id);
-          }
           repos.agentRuns.update(agentKey, { messages });
           emitAgentUpdate();
-        });
-      } else {
-        untrack = handle.session.subscribe((event) => {
-          if (
-            (event.type === "message_end" ||
-              event.type === "tool_execution_end" ||
-              event.type === "agent_end") &&
-            !entry.stopReason &&
-            !entry.controller.signal.aborted
-          ) {
-            graph.touchPossibility(possibility.id);
-          }
         });
       }
 
@@ -925,48 +1024,92 @@ export class Orchestrator {
       // lost, and the remaining exploration is usually far more valuable than
       // a clean restart.
       runStarted = true;
-      const turnTimeoutMs = this.options.timeoutMs ?? 15 * 60 * 1000;
-      const turnDeadline = Date.now() + turnTimeoutMs;
+      const turnDeadline = Date.now() + agentTimeoutMs;
       const transientRetries = Math.max(0, this.options.transientRetries ?? 3);
       let transientAttempt = 0;
       let turnPrompt = prompt;
-      let text: string;
-      for (;;) {
-        try {
-          text = await this.awaitPrompt(
-            runPrompt(handle, turnPrompt),
-            Math.max(1_000, turnDeadline - Date.now()),
-            handle,
-            entry,
-            result,
-          );
-          break;
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          const interrupted =
-            result.timedOut || entry.stopReason !== undefined || entry.controller.signal.aborted;
-          if (
-            interrupted ||
-            transientAttempt >= transientRetries ||
-            !isTransientProviderError(message)
-          ) {
-            throw error;
-          }
-          transientAttempt += 1;
-          const delayMs = transientRetryDelayMs(transientAttempt);
-          if (turnDeadline - Date.now() <= delayMs) {
-            // Not enough budget left to back off and still produce a turn.
-            throw error;
-          }
-          this.log(
-            "warn",
-            `agent ${agentKey}: 模型服务端中断（第 ${transientAttempt}/${transientRetries} 次，${message.slice(0, 120)}），${Math.round(delayMs / 1000)}s 后在同一会话续跑`,
-          );
-          if (!(await sleepUnlessAborted(delayMs, entry.controller.signal))) {
-            throw error;
-          }
-          turnPrompt = TRANSIENT_RESUME_PROMPT;
+      let steeredForFact = false;
+      let toolExecutionCount = 0;
+      const maybeSteerFactReminder = (): void => {
+        if (
+          steeredForFact ||
+          result.committed.length > 0 ||
+          entry.stopReason ||
+          entry.controller.signal.aborted ||
+          this.areAllTaskGoalsCovered(possibility.taskId) ||
+          this.isTaskHalted(possibility.taskId)
+        ) {
+          return;
         }
+        const steerFn = (handle?.session as { steer?: (text: string) => Promise<void> } | undefined)
+          ?.steer;
+        if (typeof steerFn !== "function") return;
+        steeredForFact = true;
+        void Promise.resolve(
+          steerFn.call(
+            handle!.session,
+            "阶段提醒：你已推进多步操作但尚未沉淀 Fact。请立即把目前已验证确认的客观发现（开放端口、有效路由、凭据、版本或已排除方向）调用 `record_fact` 与 `record_progress` 实时记录，避免后续超时造成中间结果丢失。",
+          ),
+        ).catch(() => undefined);
+      };
+      const steerUnsub =
+        typeof handle.session.subscribe === "function"
+          ? handle.session.subscribe((event) => {
+              if ((event as { type?: unknown }).type === "tool_execution_end") {
+                toolExecutionCount += 1;
+                if (toolExecutionCount >= 15) {
+                  maybeSteerFactReminder();
+                }
+              }
+            })
+          : undefined;
+      const steerDelayMs = Math.floor(agentTimeoutMs * 0.65);
+      const steerTimer =
+        agentTimeoutMs >= 30_000 && steerDelayMs > 0
+          ? setTimeout(() => maybeSteerFactReminder(), steerDelayMs)
+          : undefined;
+      let text: string;
+      try {
+        for (;;) {
+          try {
+            text = await this.awaitPrompt(
+              runPrompt(handle, turnPrompt),
+              Math.max(1_000, turnDeadline - Date.now()),
+              handle,
+              entry,
+              result,
+            );
+            break;
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            const interrupted =
+              result.timedOut || entry.stopReason !== undefined || entry.controller.signal.aborted;
+            if (
+              interrupted ||
+              transientAttempt >= transientRetries ||
+              !isTransientProviderError(message)
+            ) {
+              throw error;
+            }
+            transientAttempt += 1;
+            const delayMs = transientRetryDelayMs(transientAttempt);
+            if (turnDeadline - Date.now() <= delayMs) {
+              // Not enough budget left to back off and still produce a turn.
+              throw error;
+            }
+            this.log(
+              "warn",
+              `agent ${agentKey}: 模型服务端中断（第 ${transientAttempt}/${transientRetries} 次，${message.slice(0, 120)}），${Math.round(delayMs / 1000)}s 后在同一会话续跑`,
+            );
+            if (!(await sleepUnlessAborted(delayMs, entry.controller.signal))) {
+              throw error;
+            }
+            turnPrompt = TRANSIENT_RESUME_PROMPT;
+          }
+        }
+      } finally {
+        steerUnsub?.();
+        if (steerTimer) clearTimeout(steerTimer);
       }
       lastText = text;
       this.clearWrapUpTimer(entry);
@@ -1033,7 +1176,9 @@ export class Orchestrator {
           entry.stopReason === "task_paused" ||
           entry.stopReason === "supervisor_terminated" ||
           entry.stopReason === "supervisor_stalled" ||
-          entry.stopReason === "llm_retry_exhausted") &&
+          entry.stopReason === "llm_retry_exhausted" ||
+          entry.stopReason === "llm_quota_exhausted" ||
+          entry.stopReason === "llm_auth_error") &&
         !hasPassedVerdict
       ) {
         return await this.finalizeInterruptedRun({
@@ -1156,8 +1301,14 @@ export class Orchestrator {
         });
       }
       result.error = error instanceof Error ? error.message : String(error);
-      if (isLlmRetryExhaustedError(error)) {
+      if (isLlmQuotaExhaustedError(error)) {
         result.llmRetryExhausted = true;
+        result.llmErrorKind = "quota_exhausted";
+      } else if (isLlmAuthError(error)) {
+        result.llmErrorKind = "auth_error";
+      } else if (isLlmRetryExhaustedError(error)) {
+        result.llmRetryExhausted = true;
+        result.llmErrorKind = "retry_exhausted";
       }
       this.log("error", `agent ${agentKey} failed: ${result.error}`);
       // Conclude if `record_fact` already wrote Facts, otherwise release the claim.
@@ -1290,6 +1441,13 @@ export class Orchestrator {
       agentKey: result.agentKey,
       text,
       resolveAsset: (reference, details) => this.resolveAsset(task, reference, details),
+      validateFact: (candidate) =>
+        detectCrossContainerViolation({
+          task,
+          assets: this.taskAssets(task.id),
+          reference: candidate.asset ?? null,
+          content: candidate.content,
+        })?.reason ?? null,
     });
 
     const existingIds = new Set(result.committed.map((fact) => fact.id));
@@ -1379,7 +1537,10 @@ export class Orchestrator {
       if (outcome.passed) claimed.push(goalId);
     }
     if (claimed.length > 0) {
-      this.log("info", `平台已接受的 flag 已对账封口 ${claimed.length} 个 Goal: ${claimed.join(", ")}`);
+      this.log(
+        "info",
+        `平台已接受的 flag 已对账封口 ${claimed.length} 个 Goal: ${claimed.join(", ")}`,
+      );
     }
     return claimed;
   }
@@ -1397,18 +1558,29 @@ export class Orchestrator {
     possibility: Possibility,
     alreadyJudged: Set<string>,
   ): Promise<void> {
-    const { checker } = this.options;
+    const { graph, checker } = this.options;
     const taskId = possibility.taskId;
+    if (result.committed.length === 0) return;
 
-    // The candidate the Subagent produced, if any.
-    const candidateAnswer = this.extractCandidate(result.committed, taskId);
-    if (!candidateAnswer) return;
+    const judgedFlags = extractJudgedFlags(graph.listFacts(taskId));
+    let loggedSkip = false;
 
     for (const goal of goals) {
       if (goal.satisfied) continue;
       if (alreadyJudged.has(goal.id)) continue;
       // A manual Goal has no automated referee — an external marker seals it.
       if (goal.checkerKind === "manual") continue;
+
+      const candidateAnswer = this.extractCandidate(result.committed, {
+        judgedFlags,
+        goal,
+        onSkip: (skipped) => {
+          if (loggedSkip) return;
+          loggedSkip = true;
+          this.log("info", `跳过重复提交：${skipped.reason}（${skipped.candidate}）`);
+        },
+      });
+      if (!candidateAnswer) continue;
 
       const evidenceFactIds = this.selectEvidenceFactIds(
         result.committed,
@@ -1423,6 +1595,9 @@ export class Orchestrator {
         evidenceFactIds,
         checkedBy: result.agentKey,
       });
+      for (const token of extractFlagTokens(candidateAnswer)) {
+        judgedFlags.add(token);
+      }
       if (outcome.passed) {
         this.log("info", `goal ${goal.id} 已封口: ${outcome.reason}`);
         result.claimedGoalIds.push(goal.id);
@@ -1456,31 +1631,61 @@ export class Orchestrator {
   /**
    * Pull a candidate answer out of the produced Facts.
    *
-   * Flags are conventionally wrapped in `flag{...}`; prefer such a Fact.
-   *
    * Flags the platform has already judged are skipped: on a multi-Goal Task
    * this fallback runs once per Goal, so without the filter one flag Fact
    * could be submitted three times in a single turn, and again next round.
    * The `validation/*` Facts hold the record of what was already answered.
+   *
+   * For flag-submission checkers (`tsec-submit`, `ctf-submit`, etc.), never
+   * fall back to sending an arbitrary recon Fact sentence to the submission API.
    */
-  private extractCandidate(facts: Fact[], taskId?: string): string | null {
-    if (!taskId) {
+  private extractCandidate(
+    facts: Fact[],
+    options?: {
+      taskId?: string;
+      goal?: Goal;
+      judgedFlags?: ReadonlySet<string>;
+      onSkip?: (skipped: { candidate: string; reason: string }) => void;
+    },
+  ): string | null {
+    const judged =
+      options?.judgedFlags ??
+      (options?.taskId
+        ? extractJudgedFlags(this.options.graph.listFacts(options.taskId))
+        : undefined);
+    let candidate: string | null = null;
+    if (judged) {
+      const selected = selectCandidate(facts, judged);
+      if (selected.skipped) {
+        options?.onSkip?.(selected.skipped);
+      }
+      candidate = selected.candidate;
+    } else {
       for (const fact of facts) {
         const match = /flag\{[^}]+\}/i.exec(fact.content);
-        if (match) return match[0];
+        if (match) {
+          candidate = match[0];
+          break;
+        }
       }
-      return facts.length > 0 ? facts[facts.length - 1]!.content : null;
+      if (candidate === null) {
+        candidate = facts.length > 0 ? facts[facts.length - 1]!.content : null;
+      }
     }
 
-    const judged = extractJudgedFlags(this.options.graph.listFacts(taskId));
-    const selected = selectCandidate(facts, judged);
-    if (selected.skipped) {
-      this.log(
-        "info",
-        `跳过重复提交：${selected.skipped.reason}（${selected.skipped.candidate}）`,
-      );
+    if (candidate === null) return null;
+
+    const checkerName = options?.goal?.checkerName?.toLowerCase() ?? "";
+    const flagOnlyChecker =
+      options?.goal?.checkerKind === "programmatic" &&
+      (checkerName === "tsec-submit" ||
+        checkerName.includes("flag") ||
+        checkerName.includes("submit"));
+    if (flagOnlyChecker && extractFlagTokens(candidate).length === 0) {
+      return null;
     }
-    return selected.candidate;
+
+    return candidate;
   }
 
   // -------------------------------------------------------------------------
@@ -1597,6 +1802,10 @@ export class Orchestrator {
         return "被 Supervisor 回收：探索长时间停滞";
       case "llm_retry_exhausted":
         return "同任务 Agent LLM API 重试均失败，已中止本轮执行";
+      case "llm_quota_exhausted":
+        return "同任务 Agent 触发 LLM 配额/用量上限，已中止本轮执行";
+      case "llm_auth_error":
+        return "同任务 Agent 触发 LLM 鉴权失败，已中止本轮执行";
       case "goal_satisfied":
         return undefined;
     }
@@ -1638,6 +1847,8 @@ export class Orchestrator {
       options.reason !== "goal_satisfied" &&
       options.reason !== "task_paused" &&
       options.reason !== "llm_retry_exhausted" &&
+      options.reason !== "llm_quota_exhausted" &&
+      options.reason !== "llm_auth_error" &&
       options.runStarted &&
       options.workspace !== undefined &&
       !this.areAllTaskGoalsCovered(options.possibility.taskId) &&
@@ -1803,7 +2014,8 @@ export class Orchestrator {
     let summaryHandle: AgentSessionHandle | undefined;
     let timer: NodeJS.Timeout | undefined;
     let abortedForGoal = false;
-    const summaryTimeoutMs = Math.max(10, this.options.summaryTimeoutMs ?? 60_000);
+    const summaryTimeoutMs = Math.max(10, this.options.summaryTimeoutMs ?? 120_000);
+    const summaryModel = this.options.summaryModel || options.model;
     const fallbackSubmission = (): string => {
       const parsed = parseSubmission(options.lastText ?? "");
       return parsed && (parsed.facts.length > 0 || parsed.possibilities.length > 0)
@@ -1815,9 +2027,10 @@ export class Orchestrator {
       summaryHandle = await createSubagentSession({
         cwd: options.workspace,
         tools: [],
-        ...(options.model ? { model: options.model } : {}),
+        ...(summaryModel ? { model: summaryModel } : {}),
         ...(options.modelRuntime ? { modelRuntime: options.modelRuntime } : {}),
-        ...(options.thinkingLevel ? { thinkingLevel: options.thinkingLevel } : {}),
+        // Disable deep reasoning tokens during JSON summary extraction so it completes well within timeout.
+        thinkingLevel: "off",
       });
 
       const abortPromise = new Promise<string>((resolve) => {
@@ -1852,7 +2065,8 @@ export class Orchestrator {
       };
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      this.log("warn", `agent ${options.entry.agentKey} 中断总结失败 (${msg})`);
+      const prefix = isLlmApiError(error) ? "LLM API 异常" : msg;
+      this.log("warn", `agent ${options.entry.agentKey} 中断总结失败 (${prefix})`);
       const summaryMessages = summaryHandle
         ? serializeAgentMessages(summaryHandle.session.messages)
         : [];

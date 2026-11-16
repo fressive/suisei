@@ -929,7 +929,10 @@ export class ApiServer {
       try {
         const status = await plugin.getChallengeStatus(task.externalId);
         if (status.containerStatus === "available" && status.addresses?.length) {
-          recordContainerAddresses(this.options.graph, this.options.repos, task, status.addresses);
+          recordContainerAddresses(this.options.graph, this.options.repos, task, status.addresses, {
+            ...(this.options.workspaces ? { workspaces: this.options.workspaces } : {}),
+            recordResetFact: true,
+          });
         } else if (status.containerStatus === "stopped") {
           markContainerAssetsStopped(this.options.graph, task);
         }
@@ -974,6 +977,10 @@ export class ApiServer {
                   this.options.repos,
                   task,
                   result.addresses,
+                  {
+                    ...(this.options.workspaces ? { workspaces: this.options.workspaces } : {}),
+                    recordResetFact: true,
+                  },
                 )
               : { assetsAdded: 0, factsAdded: 0 };
 

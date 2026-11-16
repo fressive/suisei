@@ -58,6 +58,8 @@ export interface RecordFactInput {
   product?: string | null;
   version?: string | null;
   resolveAsset: (reference: string, details?: AssetResolveDetails) => Asset;
+  /** Optional guardrail returning an error message when the target/fact is out of scope. */
+  validateFact?: (input: { content: string; path: string; asset?: string | null }) => string | null;
 }
 
 export type RecordFactOutcome =
@@ -80,8 +82,19 @@ export async function recordAgentFact(input: RecordFactInput): Promise<RecordFac
     return { ok: false, reason: "缺少 path" };
   }
 
-  let assetId: string | null = null;
   const assetRef = input.asset?.trim();
+  if (input.validateFact) {
+    const scopeError = input.validateFact({
+      content,
+      path,
+      ...(assetRef ? { asset: assetRef } : {}),
+    });
+    if (scopeError) {
+      return { ok: false, reason: scopeError };
+    }
+  }
+
+  let assetId: string | null = null;
   if (assetRef) {
     const product = input.product?.trim();
     const version = input.version?.trim();
@@ -124,6 +137,8 @@ export interface FactToolOptions {
   taskId: string;
   agentKey: string;
   resolveAsset: (reference: string, details?: AssetResolveDetails) => Asset;
+  /** Optional guardrail returning an error message when the target/fact is out of scope. */
+  validateFact?: (input: { content: string; path: string; asset?: string | null }) => string | null;
   /** Optional signal aborted when the enclosing Task stops or halts. */
   signal?: AbortSignal;
   /** Called right after resolving/recording the Fact (e.g. heartbeat + agent run tracking). */
@@ -168,6 +183,7 @@ export function createFactTool(options: FactToolOptions): ToolDefinition<typeof 
         ...(params.product !== undefined ? { product: params.product } : {}),
         ...(params.version !== undefined ? { version: params.version } : {}),
         resolveAsset: options.resolveAsset,
+        ...(options.validateFact ? { validateFact: options.validateFact } : {}),
       });
 
       if (!outcome.ok) {

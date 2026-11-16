@@ -1,6 +1,6 @@
 import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { ProgressLog, type ProgressEntry } from "./progress-log.ts";
+import { isSameProgressEntry, ProgressLog, type ProgressEntry } from "./progress-log.ts";
 
 /**
  * The `record_progress` tool.
@@ -42,8 +42,8 @@ export interface ProgressToolOptions {
   dir: string;
   /** Agent identifier, recorded in the log for auditing. */
   agentKey?: string;
-  /** Called right after appending an entry (e.g. to refresh a heartbeat timestamp). */
-  onRecord?: (entry: ProgressEntry) => void;
+  /** Called right after appending an entry (`meta.changed` is false for duplicate consecutive records). */
+  onRecord?: (entry: ProgressEntry, meta: { changed: boolean }) => void;
 }
 
 /**
@@ -53,11 +53,12 @@ export function createProgressTool(
   options: ProgressToolOptions,
 ): ToolDefinition<typeof progressSchema> {
   const log = new ProgressLog(options.dir);
+  let lastEntry: ProgressEntry | undefined;
   return {
     name: "record_progress",
     label: "Record Progress",
     description:
-      "把当前探索进度追加写入进度文件。必须在每轮探索后调用一次，让 supervisor 能判断是否停滞，也让后续接手的 agent 不必从零开始。",
+      "把当前探索进度追加写入进度文件。必须在每轮实质探索后调用一次，让 supervisor 能判断是否停滞，也让后续接手的 agent 不必从零开始。",
     promptSnippet: "record_progress(phase, goal, excluded?, evidence?, next?)",
     parameters: progressSchema,
     async execute(_toolCallId, params) {
@@ -68,16 +69,22 @@ export function createProgressTool(
         ...(params.evidence ? { evidence: params.evidence } : {}),
         ...(params.next ? { next: params.next } : {}),
       };
-      log.append(entry);
-      options.onRecord?.(entry);
+      const changed = !isSameProgressEntry(lastEntry, entry);
+      if (changed) {
+        log.append(entry);
+        lastEntry = entry;
+      }
+      options.onRecord?.(entry, { changed });
       return {
         content: [
           {
             type: "text",
-            text: `已记录进度到 ${log.path}`,
+            text: changed
+              ? `已记录进度到 ${log.path}`
+              : `与上一条进度内容相同，未重复写入 ${log.path}；请在取得新观察或切换方向后再更新进度。`,
           },
         ],
-        details: { path: log.path },
+        details: { path: log.path, changed },
       };
     },
   };

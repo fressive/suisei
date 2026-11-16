@@ -1,6 +1,12 @@
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createSubagentSession, isAbortError, runAbortablePrompt } from "../agent/pi-runtime.ts";
 import { extractJsonObject } from "../agent/parse-submission.ts";
+import {
+  renderAsset,
+  sortPromptAssets,
+  summarizeValidationProgress,
+  type PromptAsset,
+} from "../agent/prompts.ts";
 import { serializeAgentMessages, trackSessionTranscript } from "../agent/transcript.ts";
 import { newId, now } from "../ids.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
@@ -24,6 +30,12 @@ export interface PlanInput {
   goals: Goal[];
   facts: Fact[];
   possibilities: Possibility[];
+  /** Task-scoped and shared Assets (with product/version & container_status). */
+  assets?: PromptAsset[];
+  /** Container restart epoch (> 1 means prior dynamic state invalidated). */
+  containerEpoch?: number;
+  /** Tail of the Task's `progress.log` (shows excluded directions and recent progress). */
+  progressTail?: string;
   /** Number of facts already visible. Used to keep the prompt bounded. */
   maxFacts?: number;
   /** Optional model override for this planning step (e.g. from project settings). */
@@ -232,6 +244,7 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
   );
 
   if (input.goals.length > 0) {
+    const validationSummary = summarizeValidationProgress(input.facts);
     lines.push(
       [
         "## 目标 (Goal)",
@@ -239,6 +252,27 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
         ...input.goals.map(
           (goal) => `- \`${goal.id}\` ${goal.description}${goal.satisfied ? " ✓已满足" : ""}`,
         ),
+        ...(validationSummary.acceptedFlags.length > 0
+          ? [
+              `- 已通过平台验收的 flag（避免重复定位同源 flag）: ${validationSummary.acceptedFlags.join(", ")}`,
+            ]
+          : []),
+      ].join("\n"),
+    );
+  }
+
+  if (input.assets && input.assets.length > 0) {
+    lines.push(
+      [
+        "## 已知资产与指纹",
+        ...(input.containerEpoch && input.containerEpoch > 1
+          ? [
+              "",
+              `> 容器实例变更提醒: 当前为第 ${input.containerEpoch} 个容器实例，请优先基于 \`alive\` 入口规划探索，不要沿用已停用旧容器的动态内网 IP 或临时 webshell。`,
+            ]
+          : []),
+        "",
+        ...sortPromptAssets(input.assets).map(renderAsset),
       ].join("\n"),
     );
   }
@@ -250,6 +284,14 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
       ...facts.map((fact) => `- \`${fact.id.slice(0, 8)}\` (${fact.path}): ${fact.content}`),
     ].join("\n"),
   );
+
+  if (input.progressTail && input.progressTail.trim().length > 0) {
+    const trimmed =
+      input.progressTail.length > 2_500
+        ? `…（已截断前部）\n${input.progressTail.slice(-2_500)}`
+        : input.progressTail;
+    lines.push(["## 最近探索进展与已排除方向 (progress.log)", "", trimmed].join("\n"));
+  }
 
   const open = input.possibilities.filter((p) => !p.toFactId && !p.toGoalId);
   lines.push(
@@ -294,7 +336,10 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
       "## 你的任务",
       "",
       "1. 声明需要的新探索方向（每个方向必须引用已存在的 fact id 作为依据）。",
-      "2. 选择要立即派发的 Possibility id（按优先级，最多 3 个）。",
+      "2. 选择要立即派发的探索方向（按优先级，最多 3 个）：",
+      "   - 既可填写上方已存在的 `possibility_id`（前 8 位或完整 ID）；",
+      "   - 也可直接引用本轮 `declare` 数组中刚声明的方向，格式为 `@new:0`、`@new:1`、`@new:2`（对应 `declare` 数组下标），首轮即可按你指定的优先级直接派发。",
+      "   - 若你刻意决定本轮暂缓某些方向，只在 `dispatch` 中列出要立即派发的方向，系统会尊重你的选择，不再强行补满剩余槽位。",
       "3. 如果所有 Goal 已满足，`dispatch` 返回空数组。",
       "",
       "注意：Planner 阶段无任何可用工具（禁止输出 DSML/XML 工具调用标签或 bash 命令），请严格只输出 JSON:",
@@ -304,7 +349,7 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
       '  "declare": [',
       '    { "description": "尝试 SSH 弱口令登录 host-B", "from": ["fact_id"], "path": "cred/ssh" }',
       "  ],",
-      '  "dispatch": ["possibility_id"],',
+      '  "dispatch": ["@new:0"],',
       '  "reasoning": "为什么这样规划"',
       "}",
       "```",
@@ -359,4 +404,71 @@ export function parsePlan(text: string): Plan | undefined {
   const reasoning = typeof obj["reasoning"] === "string" ? obj["reasoning"].trim() : "";
 
   return { declare, dispatch, reasoning };
+}
+
+/**
+ * Resolve `plan.dispatch` references (including `@new:<index>` / `declare[index]`
+ * or exact declared path/description matches) against the newly created Possibility ids.
+ */
+export function resolvePlanDispatchIds(
+  plan: Plan,
+  declaredIdByIndex: ReadonlyArray<string | undefined>,
+): string[] {
+  const resolved: string[] = [];
+  const seen = new Set<string>();
+  const push = (id: string | undefined): void => {
+    const trimmed = id?.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    resolved.push(trimmed);
+  };
+
+  const uniqueIndexByKey = (
+    extractor: (item: Plan["declare"][number]) => string,
+  ): Map<string, number> => {
+    const counts = new Map<string, number>();
+    const indices = new Map<string, number>();
+    plan.declare.forEach((item, index) => {
+      const key = extractor(item).trim();
+      if (!key) return;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+      indices.set(key, index);
+    });
+    const unique = new Map<string, number>();
+    for (const [key, count] of counts) {
+      if (count === 1) {
+        unique.set(key, indices.get(key)!);
+      }
+    }
+    return unique;
+  };
+
+  const byUniquePath = uniqueIndexByKey((item) => item.path);
+  const byUniqueDescription = uniqueIndexByKey((item) => item.description);
+
+  for (const rawEntry of plan.dispatch) {
+    const token = rawEntry.trim();
+    if (!token) continue;
+    const indexMatch = token.match(/^(?:@?new[:._-]?|declare\[)(\d+)\]?$/i);
+    if (indexMatch) {
+      const idx = Number(indexMatch[1]);
+      if (Number.isInteger(idx) && idx >= 0 && idx < declaredIdByIndex.length) {
+        push(declaredIdByIndex[idx]);
+      }
+      continue;
+    }
+    const pathIdx = byUniquePath.get(token);
+    if (pathIdx !== undefined && declaredIdByIndex[pathIdx]) {
+      push(declaredIdByIndex[pathIdx]);
+      continue;
+    }
+    const descIdx = byUniqueDescription.get(token);
+    if (descIdx !== undefined && declaredIdByIndex[descIdx]) {
+      push(declaredIdByIndex[descIdx]);
+      continue;
+    }
+    push(token);
+  }
+
+  return resolved;
 }

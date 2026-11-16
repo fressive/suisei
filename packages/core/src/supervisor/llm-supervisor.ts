@@ -177,8 +177,21 @@ export class LlmSupervisor {
       // that looks like a real "no action" conclusion — while still honoring
       // the abort signal.
       const text = await runAbortablePrompt(handle, prompt, input.signal);
-      const serialized = serializeAgentMessages(handle.session.messages);
-      const parsed = parseSupervisorOutput(text, input);
+      let serialized = serializeAgentMessages(handle.session.messages);
+      let parsed = parseSupervisorOutput(text, input);
+      const rawFirst = extractJsonObject(text);
+      if ((!rawFirst || typeof rawFirst !== "object") && !input.signal?.aborted) {
+        const repaired = await runAbortablePrompt(
+          handle,
+          buildSupervisorRepairPrompt(),
+          input.signal,
+        );
+        serialized = serializeAgentMessages(handle.session.messages);
+        const rawRepaired = extractJsonObject(repaired);
+        if (rawRepaired && typeof rawRepaired === "object") {
+          parsed = parseSupervisorOutput(repaired, input);
+        }
+      }
 
       if (repos && shouldPersist) {
         repos.agentRuns.update(agentId, {
@@ -330,6 +343,23 @@ export function buildSupervisorPrompt(
   );
 
   return parts.join("\n\n");
+}
+
+function buildSupervisorRepairPrompt(): string {
+  return [
+    "你上一条回复没有输出有效 JSON。",
+    "Supervisor 阶段没有任何可执行工具，请勿输出工具调用标签或冗余解释，请直接输出唯一一段符合格式要求的 JSON：",
+    "",
+    "```json",
+    "{",
+    '  "terminate": [],',
+    '  "stalled": [],',
+    '  "unaddressedGoals": [],',
+    '  "replan": false,',
+    '  "reasoning": "简明说明判断依据"',
+    "}",
+    "```",
+  ].join("\n");
 }
 
 function resolveKnownId(candidate: string, allowedIds: readonly string[]): string | undefined {

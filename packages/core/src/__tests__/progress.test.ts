@@ -41,31 +41,59 @@ describe("progress log", () => {
     log.append({ phase: "p", goal: "g" });
     expect(existsSync(join(dir, "progress.log"))).toBe(true);
   });
+
+  it("archives progress.log and writes an epoch header on container reset", () => {
+    const dir = mkdtempSync(join(tmpdir(), "suisei-progress-reset-"));
+    const log = new ProgressLog(dir, () => "2026-01-01 12:00:00");
+    log.append({ phase: "recon/old", goal: "stale shell at 172.19.0.3" });
+
+    const archivePath = log.archiveForContainerReset({
+      epoch: 2,
+      previousAddresses: ["10.0.165.0:80"],
+      newAddresses: ["10.0.165.2:80"],
+    });
+
+    expect(archivePath).toBeTruthy();
+    expect(existsSync(archivePath!)).toBe(true);
+    expect(readFileSync(archivePath!, "utf8")).toContain("stale shell at 172.19.0.3");
+
+    const current = readFileSync(log.path, "utf8");
+    expect(current).toContain("container-reset (epoch 2)");
+    expect(current).toContain("10.0.165.2:80");
+    expect(current).toContain("10.0.165.0:80");
+    expect(current).not.toContain("stale shell at 172.19.0.3");
+  });
 });
 
 describe("record_progress tool", () => {
-  it("writes an entry when invoked", async () => {
+  it("writes an entry when invoked and marks identical consecutive updates unchanged", async () => {
     const dir = mkdtempSync(join(tmpdir(), "suisei-progress-tool-"));
-    const tool = createProgressTool({ dir, agentKey: "agent-1" });
+    const changes: boolean[] = [];
+    const tool = createProgressTool({
+      dir,
+      agentKey: "agent-1",
+      onRecord: (_entry, meta) => changes.push(meta.changed),
+    });
 
-    const result = await tool.execute(
-      "call-1",
-      {
-        phase: "recon/host-a",
-        goal: "确认 Web 服务",
-        excluded: ["SSH 弱口令"],
-        evidence: ["artifacts/scan.txt"],
-        next: "试 /admin",
-      },
-      undefined,
-      undefined,
-      undefined as never,
-    );
+    const payload = {
+      phase: "recon/host-a",
+      goal: "确认 Web 服务",
+      excluded: ["SSH 弱口令"],
+      evidence: ["artifacts/scan.txt"],
+      next: "试 /admin",
+    };
+
+    const result = await tool.execute("call-1", payload, undefined, undefined, undefined as never);
 
     expect(result.content[0]?.type).toBe("text");
+    expect((result.details as { changed: boolean }).changed).toBe(true);
+
+    const dup = await tool.execute("call-2", payload, undefined, undefined, undefined as never);
+    expect((dup.details as { changed: boolean }).changed).toBe(false);
+    expect(changes).toEqual([true, false]);
+
     const content = readFileSync(join(dir, "progress.log"), "utf8");
     expect(content).toContain("recon/host-a");
-    expect(content).toContain("确认 Web 服务");
-    expect(content).toContain("SSH 弱口令");
+    expect(content.match(/## /g)).toHaveLength(1);
   });
 });

@@ -1,6 +1,10 @@
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { AgentTranscriptMessage, Fact, Goal, Possibility } from "../types.ts";
 import type { AssembledContext } from "../context/context.ts";
 import type { ProgressEntry } from "./progress-log.ts";
+import { extractTaskContainerScope } from "./network-scope.ts";
 
 /**
  * Prompt construction (spec §5.1).
@@ -16,6 +20,127 @@ export interface PromptAsset {
   kind: string;
   state: string;
   meta?: Record<string, unknown>;
+}
+
+export interface ValidationProgressSummary {
+  acceptedFlags: string[];
+  rejectedFlags: string[];
+  notes: string[];
+}
+
+const FLAG_TOKEN_RE = /flag\{[^}]+\}/gi;
+const ACCEPTED_FACT_RE = /(平台接受|平台已接收|部分成果已提交|已满足)/;
+const REJECTED_FACT_RE = /(平台拒绝|未满足|flag 错误)/;
+
+/** Collect accepted/rejected flag verdicts from recorded `validation/*` Facts. */
+export function summarizeValidationProgress(facts: readonly Fact[]): ValidationProgressSummary {
+  const acceptedFlags = new Set<string>();
+  const rejectedFlags = new Set<string>();
+  const notes = new Set<string>();
+
+  for (const fact of facts) {
+    if (!fact.path.startsWith("validation/")) continue;
+    const isRejected = REJECTED_FACT_RE.test(fact.content);
+    const isAccepted =
+      ACCEPTED_FACT_RE.test(fact.content) &&
+      !fact.content.includes("未满足") &&
+      !fact.content.includes("平台拒绝");
+    const tokens = fact.content.match(FLAG_TOKEN_RE) ?? [];
+    if (isAccepted) {
+      for (const token of tokens) acceptedFlags.add(token);
+      notes.add(fact.content);
+    } else if (isRejected) {
+      for (const token of tokens) rejectedFlags.add(token);
+      notes.add(fact.content);
+    }
+  }
+
+  return {
+    acceptedFlags: Array.from(acceptedFlags),
+    rejectedFlags: Array.from(rejectedFlags),
+    notes: Array.from(notes),
+  };
+}
+
+const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
+const REPO_TOOLS_FILE = resolve(MODULE_DIR, "../../../../tools.txt");
+const CONTAINER_TOOLS_FILE = "/tools.txt";
+const MAX_TOOL_REFERENCE_CHARS = 12_000;
+
+/**
+ * Load the agent runtime tool reference file (`tools.txt`).
+ *
+ * Resolution order:
+ *   1. Explicit `filePath` argument
+ *   2. `process.env.SUISEI_TOOLS_FILE`
+ *   3. `/tools.txt` inside the Docker runtime
+ *   4. Repository root `tools.txt`
+ */
+export function loadAgentToolReference(filePath?: string): string | undefined {
+  const envPath = process.env["SUISEI_TOOLS_FILE"]?.trim();
+  const candidates = filePath?.trim()
+    ? [filePath.trim()]
+    : [...(envPath ? [envPath] : []), CONTAINER_TOOLS_FILE, REPO_TOOLS_FILE];
+
+  for (const candidate of candidates) {
+    if (!existsSync(candidate)) continue;
+    try {
+      const content = readFileSync(candidate, "utf8").trim();
+      if (!content) continue;
+      return content.length > MAX_TOOL_REFERENCE_CHARS
+        ? `${content.slice(0, MAX_TOOL_REFERENCE_CHARS)}\n… [truncated]`
+        : content;
+    } catch {
+      // Try next candidate if unreadable.
+    }
+  }
+  return undefined;
+}
+
+export interface DiscoverySystemPromptInput {
+  taskId: string;
+  containerEntrypoints?: string[];
+  sharedArtifactsDir?: string;
+  toolReference?: string;
+}
+
+/**
+ * Build durable system-level guardrails injected via Pi's `appendSystemPrompt`
+ * so long multi-turn exploration and context compaction do not drop core rules.
+ */
+export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): string {
+  const lines: string[] = [
+    "## Suisei 探索执行规范与安全边界",
+    "",
+    `- 当前任务 ID: \`${input.taskId}\``,
+    "- 禁止读取、修改或执行框架自身源码、配置及 SQLite 数据库。",
+  ];
+
+  if (input.containerEntrypoints && input.containerEntrypoints.length > 0) {
+    lines.push(
+      `- **严格目标网络边界**：当前任务由平台分配独立靶场入口 ${input.containerEntrypoints.join(", ")}。` +
+        "只允许攻击上述精确 IP:Port，**严禁从攻击机侧扫描入口所在 /24 或 /18 网段的其他 IP**（同网段相邻 IP 属于并发评测中的其他题目容器）；" +
+        "若存在多节点内网目标，必须先攻破当前入口容器，再从容器内部网络（如 172.x、ip route、/etc/hosts）发现并经由容器跳板访问。",
+    );
+  }
+
+  lines.push(
+    "- **并发与探测速率限制**：HTTP 爆破、目录枚举或盲注并发不得超过 10；每条 curl/扫描命令必须设置超时（如 `--max-time 8`），优先小字典与源码 clues，禁止单条命令长时间阻塞或大字典空转。",
+    "- **防自毁与无损探索**：测试 LFI/文件包含前优先尝试只读协议（`php://filter`、`/proc/self/environ`、`session`）；若需向 Web 日志写探针，先用无语法破坏的纯文本标记确认包含路径，严禁直接向共享 `access.log`/`error.log` 写入残缺可执行代码（如未闭合 PHP 标签）。",
+    "- **实时沉淀**：每确认一条客观发现立即调用 `record_fact`；每推进一轮实质探索且方向/目标变化时调用 `record_progress`。",
+  );
+
+  if (input.sharedArtifactsDir) {
+    lines.push(
+      `- **工作区隔离**：当前 \`cwd\` 仅属于本 Subagent；需长期留存供跨轮次查看的大输出请写入 \`${input.sharedArtifactsDir}/\`（以 agent 前缀命名防覆盖）。`,
+    );
+  }
+
+  if (input.toolReference?.trim()) {
+    lines.push("", "## 可用环境与工具参考", "", "```text", input.toolReference.trim(), "```");
+  }
+
+  return lines.join("\n");
 }
 
 export interface PromptInput {
@@ -70,6 +195,18 @@ export interface PromptInput {
    * and the salvage path — not the agent — decides what the round produced.
    */
   budgetHint?: string;
+  /** Shared task artifacts directory across Subagent runs. */
+  sharedArtifactsDir?: string;
+  /** External challenge identifier if bound to a benchmark/CTF platform. */
+  externalId?: string | null;
+  /** External container entrypoints allocated to this Task (triggers strict subnet boundary rules). */
+  containerEntrypoints?: string[];
+  /** Current container restart epoch (> 1 means previous dynamic state was invalidated). */
+  containerEpoch?: number;
+  /** Model multimodal vision capability (`false` disables `read` on image files). */
+  supportsImages?: boolean;
+  /** Existing validation facts (e.g., partial flags accepted so far) for deduplicating submissions. */
+  validationFacts?: Fact[];
 }
 
 /**
@@ -138,14 +275,20 @@ function renderRoleAndPlaybook(category?: string): string[] {
         "3. 目标是拿到受保护的凭据 / 数据。",
       ];
     default:
-      return [
-        "你是一个渗透测试探索 Agent。你在一个隔离的工作目录中工作。",
-      ];
+      return ["你是一个渗透测试探索 Agent。你在一个隔离的工作目录中工作。"];
   }
 }
 
 export function buildDiscoveryPrompt(input: PromptInput): string {
   const parts: string[] = [];
+  const taskContainerScope = extractTaskContainerScope(
+    { id: input.taskId, externalId: input.externalId ?? null },
+    input.assets,
+  );
+  const entrypoints =
+    input.containerEntrypoints && input.containerEntrypoints.length > 0
+      ? input.containerEntrypoints
+      : taskContainerScope.activeEntrypoints;
 
   parts.push(
     [
@@ -156,12 +299,57 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
       input.possibility.description,
       "",
       `工作目录: ${input.workspace}`,
+      ...(input.sharedArtifactsDir ? [`共享证据目录: ${input.sharedArtifactsDir}`] : []),
     ].join("\n"),
   );
+
+  if ((input.containerEpoch ?? 1) > 1 || taskContainerScope.stoppedEntrypoints.length > 0) {
+    parts.push(
+      [
+        "## 容器实例变更警示",
+        "",
+        `当前处于第 ${input.containerEpoch ?? 2} 次容器实例` +
+          `${entrypoints.length > 0 ? `（当前可用入口: ${entrypoints.join(", ")}）` : ""}。` +
+          `${
+            taskContainerScope.stoppedEntrypoints.length > 0
+              ? `旧入口 ${taskContainerScope.stoppedEntrypoints.join(", ")} 已停用。`
+              : ""
+          }`,
+        "**注意**: 历史上下文或日志中记录的旧外部入口、容器内网 IP（如 172.x）、内存中临时 webshell 与动态生成 flag 可能均已失效或改变，必须在新实例重新核验，禁止盲目沿用或重复提交同一位置旧 flag。",
+      ].join("\n"),
+    );
+  }
+
+  if (entrypoints.length > 0) {
+    parts.push(
+      [
+        "## 目标网络边界",
+        "",
+        `- 允许从外部直接访问的平台入口仅限: ${entrypoints.join(", ")}`,
+        "- **严禁从攻击侧扫描同网段相邻 IP**（如入口所在 /24 网段下的其他机器属于并发评测的兄弟题目容器）。真正内网节点只能从已控容器内部探测/跳板到达。",
+      ].join("\n"),
+    );
+  }
+
+  if (input.supportsImages === false) {
+    parts.push(
+      [
+        "## 模型能力与验证码策略",
+        "",
+        "- 当前模型**不支持图片视觉输入**，禁止对 `.png/.jpg/.gif` 等图片调用 `read`。",
+        "- 遇到图形验证码时：优先检查登录接口能否绕过、前端 JS/响应头/Cookie/Session 是否泄露答案或存在其他未鉴权入口；若必须识别简单字符验证码，请用 `bash` 编写本地脚本解析图像像素/OCR，不要把图片交给 `read`。",
+      ].join("\n"),
+    );
+  }
 
   // Goals — the agent knows what it is looking for, but has no authority to
   // declare success (spec §3.3, `intent.md`).
   if (input.goals.length > 0) {
+    const validationSummary = summarizeValidationProgress([
+      ...(input.validationFacts ?? []),
+      ...input.context.scope,
+      ...input.context.delta,
+    ]);
     parts.push(
       [
         "## 目标 (Goal)",
@@ -172,6 +360,15 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
               goal.criteria ? `\n  判定标准: ${goal.criteria}` : ""
             }`,
         ),
+        ...(validationSummary.acceptedFlags.length > 0
+          ? [
+              "",
+              `已通过平台验收的 flag（请勿重复提交，注意容器重启后同源位置再生的新随机 flag 也对应同一关卡）: ${validationSummary.acceptedFlags.join(", ")}`,
+            ]
+          : []),
+        ...(validationSummary.rejectedFlags.length > 0
+          ? ["", `已被拒绝的无效 flag（请勿再提交）: ${validationSummary.rejectedFlags.join(", ")}`]
+          : []),
         "",
         "你可以获得 Goal，但**无权宣布达成**。只有主 Agent 会调用 checker 封口。",
         input.checkerHints ? `\nchecker 调用方式:\n${input.checkerHints}` : "",
@@ -190,7 +387,9 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
   }
 
   if (input.assets.length > 0) {
-    parts.push(["## 资产 (Asset)", "", ...input.assets.map(renderAsset)].join("\n"));
+    parts.push(
+      ["## 资产 (Asset)", "", ...sortPromptAssets(input.assets).map(renderAsset)].join("\n"),
+    );
   }
 
   // Stage-advancement discipline + the surfaces nobody has opened yet.
@@ -601,9 +800,24 @@ function renderFact(fact: Fact): string {
   return `- \`${fact.id.slice(0, 8)}\` (${fact.path})${asset}: ${fact.content}`;
 }
 
-function renderAsset(asset: PromptAsset): string {
+/** Order active/alive assets before stopped historical container assets. */
+export function sortPromptAssets<T extends { meta?: Record<string, unknown> }>(
+  assets: readonly T[],
+): T[] {
+  return [...assets].sort((a, b) => {
+    const aStopped = a.meta?.["container_status"] === "stopped";
+    const bStopped = b.meta?.["container_status"] === "stopped";
+    if (aStopped !== bStopped) return aStopped ? 1 : -1;
+    return 0;
+  });
+}
+
+export function renderAsset(asset: PromptAsset): string {
   const product = typeof asset.meta?.["product"] === "string" ? asset.meta["product"].trim() : "";
   const version = typeof asset.meta?.["version"] === "string" ? asset.meta["version"].trim() : "";
+  const containerStatus =
+    typeof asset.meta?.["container_status"] === "string" ? asset.meta["container_status"] : "";
   const fingerprint = [product, version].filter(Boolean).join(" ");
-  return `- [${asset.id}] ${asset.kind} ${asset.name} (${asset.state})${fingerprint ? ` [${fingerprint}]` : ""}`;
+  const containerTag = containerStatus === "stopped" ? " [已停用旧容器]" : "";
+  return `- [${asset.id}] ${asset.kind} ${asset.name} (${asset.state})${containerTag}${fingerprint ? ` [${fingerprint}]` : ""}`;
 }

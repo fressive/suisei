@@ -27,6 +27,10 @@ interface MockPromptCtx {
   isAborted: () => boolean;
   messages: unknown[];
   sessionTools: string[] | undefined;
+  emitEvent?: (event: unknown) => void;
+  steeredMessages?: string[];
+  model?: string;
+  thinkingLevel?: string;
 }
 
 let runPromptHook:
@@ -58,9 +62,16 @@ vi.mock("../agent/pi-runtime.ts", () => {
 
   return {
     createSubagentSession: vi.fn(
-      async (options: { customTools?: ToolDefinition[]; tools?: string[] }) => {
+      async (options: {
+        customTools?: ToolDefinition[];
+        tools?: string[];
+        model?: string;
+        thinkingLevel?: string;
+      }) => {
         const customTools = options.customTools ?? [];
         const sessionMessages: unknown[] = [];
+        const listeners = new Set<(event: unknown) => void>();
+        const steeredMessages: string[] = [];
         let text = "";
         let abortedFlag = false;
         let resolveAbort: (() => void) | undefined;
@@ -70,7 +81,13 @@ vi.mock("../agent/pi-runtime.ts", () => {
         const handle: AgentSessionHandle = {
           session: {
             messages: sessionMessages,
-            subscribe: () => () => {},
+            subscribe: (fn: (event: unknown) => void) => {
+              listeners.add(fn);
+              return () => listeners.delete(fn);
+            },
+            steer: async (msg: string) => {
+              steeredMessages.push(msg);
+            },
             prompt: async () => {},
             dispose: () => {},
             abort: async () => {
@@ -103,6 +120,14 @@ vi.mock("../agent/pi-runtime.ts", () => {
           isAborted: () => abortedFlag,
           messages: sessionMessages,
           sessionTools: options.tools,
+          emitEvent: (event: unknown) => {
+            for (const listener of listeners) {
+              listener(event);
+            }
+          },
+          steeredMessages,
+          model: options.model,
+          thinkingLevel: options.thinkingLevel,
         };
         return handle;
       },
@@ -1947,6 +1972,245 @@ describe("causal graph connectivity & multi-target integration", () => {
       for (const fact of nonReservedFacts(graph.getGraph(task.id).facts)) {
         expect(connected.has(fact.id)).toBe(true);
       }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("short-circuits redundant container close calls after all task goals are satisfied", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-orch-short-close-"));
+    try {
+      const db = new Database(":memory:");
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const registry = new CheckerRegistry();
+      registry.register({
+        name: "tsec-submit",
+        async verify({ candidate }) {
+          return candidate === "flag{ok}"
+            ? { passed: true, reason: "flag ok" }
+            : { passed: false, reason: "bad flag" };
+        },
+      });
+      const checker = new CheckerService(graph, repos, registry);
+      const workspaces = new WorkspaceManager(tempDir);
+      const plugins = createPluginRegistry();
+      const closeCalls: string[] = [];
+
+      plugins.providers.set("tsec-benchmark", {
+        kind: "tsec-benchmark",
+        label: "TSec",
+        checkerName: "tsec-submit",
+        supportsContainer: true,
+        supportsHint: false,
+        createPlugin: () => ({
+          name: "tsec",
+          fetchTasks: async () => [],
+          submit: async () => ({ submitted: true, correct: true }),
+          startContainer: async (externalId) => ({
+            externalId,
+            addresses: ["10.88.0.5:8000"],
+          }),
+          closeContainer: async (externalId) => {
+            closeCalls.push(externalId);
+            return { closed: true };
+          },
+          asChecker: () => ({
+            name: "tsec-submit",
+            verify: async ({ candidate }) =>
+              candidate === "flag{ok}"
+                ? { passed: true, reason: "ok" }
+                : { passed: false, reason: "nope" },
+          }),
+        }),
+      });
+
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        plugins,
+        timeoutMs: 10_000,
+        log: () => undefined,
+      });
+
+      const project = graph.createProject("ShortCircuitClose", {
+        settings: {
+          platform: { kind: "tsec-benchmark", baseUrl: "https://tsec.test", token: "tok" },
+        },
+      });
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "b-01",
+        origin: "ctf",
+        externalId: "b-01",
+        goals: [
+          { description: "拿到 flag", checkerKind: "programmatic", checkerName: "tsec-submit" },
+        ],
+      });
+      const goal = graph.listGoals(task.id)[0]!;
+      const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+      const p =
+        graph.listPossibilities(task.id)[0] ??
+        graph.declarePossibility({
+          taskId: task.id,
+          description: "提交 flag 后尝试关闭容器",
+          from: [origin.id],
+          path: "exploit/submit",
+        });
+
+      let closeResultDetails: Record<string, unknown> | undefined;
+      runPromptHook = async (tools) => {
+        const submitTool = tools.find((t) => t.name === "submit_result")!;
+        await (
+          submitTool.execute as unknown as (
+            id: string,
+            args: { goal_id: string; result: string; detail?: string },
+          ) => Promise<unknown>
+        )("call-submit", {
+          goal_id: goal.id,
+          result: "flag{ok}",
+          detail: "found flag",
+        });
+
+        const containerTool = tools.find((t) => t.name === "container")!;
+        const closeRes = await (
+          containerTool.execute as unknown as (
+            id: string,
+            args: { action: string },
+          ) => Promise<{ details?: Record<string, unknown> }>
+        )("call-close", { action: "close" });
+        closeResultDetails = closeRes.details;
+
+        return JSON.stringify({ facts: [], possibilities: [] });
+      };
+
+      await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: { ...p, sources: [origin.id], targets: [] },
+        agentKey: "agent-short-close",
+      });
+
+      expect(closeCalls).toEqual([]);
+      expect(closeResultDetails?.closed).toBe(true);
+      expect(closeResultDetails?.shortCircuited).toBe(true);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("steers once after 15 tool calls without facts and disables thinking during summary extraction", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-orch-steer-summary-"));
+    try {
+      const db = new Database(":memory:");
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const checker = new CheckerService(graph, repos, new CheckerRegistry());
+      const workspaces = new WorkspaceManager(tempDir);
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        agentModel: "main/reasoning-model",
+        summaryModel: "fast/summary-mini",
+        timeoutMs: 80,
+        summaryTimeoutMs: 1_000,
+        log: () => undefined,
+      });
+
+      const project = graph.createProject("SteerAndSummary");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "Steer & Summary Thinking",
+        origin: "ctf",
+        goals: [{ description: "get flag", checkerKind: "manual" }],
+      });
+      const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+      const p1 = graph.declarePossibility({
+        taskId: task.id,
+        description: "run 16 tool calls then timeout",
+        from: [origin.id],
+        path: "recon/steer",
+      });
+
+      let steeredCountAfter15 = 0;
+      let steeredCountAfter18 = 0;
+      let summarySessionCtx: MockPromptCtx | undefined;
+
+      runPromptHook = async (_tools, _prompt, ctx) => {
+        if (ctx.sessionTools === undefined) {
+          for (let i = 0; i < 15; i += 1) {
+            ctx.emitEvent?.({ type: "tool_execution_end" });
+          }
+          steeredCountAfter15 = ctx.steeredMessages?.length ?? 0;
+          for (let i = 0; i < 3; i += 1) {
+            ctx.emitEvent?.({ type: "tool_execution_end" });
+          }
+          steeredCountAfter18 = ctx.steeredMessages?.length ?? 0;
+          expect(ctx.steeredMessages?.[0]).toContain("record_fact");
+          ctx.messages.push({
+            role: "toolResult",
+            timestamp: 1,
+            toolName: "bash",
+            content: [{ type: "text", text: "port 8080 open" }],
+          });
+          await ctx.aborted;
+          return "";
+        }
+        summarySessionCtx = ctx;
+        return JSON.stringify({
+          facts: [{ content: "8080 端口开放", path: "recon/steer" }],
+          possibilities: [],
+        });
+      };
+
+      const res = await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: p1,
+        agentKey: "agent-steer-summary",
+      });
+
+      expect(res.timedOut).toBe(true);
+      expect(steeredCountAfter15).toBe(1);
+      expect(steeredCountAfter18).toBe(1);
+      expect(summarySessionCtx?.thinkingLevel).toBe("off");
+      expect(summarySessionCtx?.model).toBe("fast/summary-mini");
+
+      // Also verify steer does NOT fire once record_fact has already committed a Fact.
+      const p2 = graph.declarePossibility({
+        taskId: task.id,
+        description: "record_fact early avoids steer",
+        from: [origin.id],
+        path: "recon/early-fact",
+      });
+      let earlySteeredCount = -1;
+      runPromptHook = async (tools, _prompt, ctx) => {
+        if (ctx.sessionTools === undefined) {
+          const factTool = tools.find((t) => t.name === "record_fact")!;
+          await factTool.execute(
+            "ft-early",
+            { content: "已记录有效端点 /login", path: "recon/early-fact" },
+            undefined,
+            undefined,
+            undefined as never,
+          );
+          for (let i = 0; i < 16; i += 1) {
+            ctx.emitEvent?.({ type: "tool_execution_end" });
+          }
+          earlySteeredCount = ctx.steeredMessages?.length ?? -1;
+          return JSON.stringify({ facts: [], possibilities: [] });
+        }
+        return JSON.stringify({ facts: [], possibilities: [] });
+      };
+
+      await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: p2,
+        agentKey: "agent-early-fact",
+      });
+      expect(earlySteeredCount).toBe(0);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

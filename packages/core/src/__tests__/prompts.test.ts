@@ -1,8 +1,13 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   buildDiscoveryPrompt,
+  buildDiscoverySystemPrompt,
   buildInterruptedSummaryPrompt,
   hasInterruptedHistory,
+  loadAgentToolReference,
 } from "../agent/prompts.ts";
 import type { AssembledContext } from "../context/context.ts";
 import type { AgentTranscriptMessage, Fact, Goal, Possibility } from "../types.ts";
@@ -109,6 +114,105 @@ describe("discovery prompt", () => {
     expect(prompt).toContain('"possibilities"');
     expect(prompt).toContain("只包含 JSON");
     expect(prompt).toContain("当前任务 `task_id`: `task_1`");
+  });
+
+  it("renders network scope, container epoch warning, vision guidance, validation progress, and active-first assets", () => {
+    const acceptedValidationFact: Fact = {
+      id: "fact_val_1",
+      taskId: "task_1",
+      content:
+        "checker 确认 goal goal_1 部分成果已提交（Goal 尚未全部满足）：平台接受提交的 flag: flag{first-half}",
+      path: "validation/goal_1",
+      assetId: null,
+      origin: "system",
+      discoveredBy: "checker",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      seq: 2,
+    };
+    const rejectedValidationFact: Fact = {
+      id: "fact_val_2",
+      taskId: "task_1",
+      content: "平台拒绝提交的 flag: flag{stale-one}（flag 错误）",
+      path: "validation/chal_1",
+      assetId: null,
+      origin: "system",
+      discoveredBy: "platform",
+      createdAt: "2026-01-01T00:01:00.000Z",
+      seq: 3,
+    };
+
+    const prompt = buildDiscoveryPrompt({
+      possibility,
+      taskId: "task_1",
+      externalId: "chal_1",
+      context: emptyContext,
+      goals: [goal],
+      assets: [
+        {
+          id: "asset_old",
+          name: "10.0.165.0:80",
+          kind: "host",
+          state: "unknown",
+          meta: { unique_code: "chal_1", container_status: "stopped" },
+        },
+        {
+          id: "asset_new",
+          name: "10.0.165.2:80",
+          kind: "host",
+          state: "alive",
+          meta: {
+            unique_code: "chal_1",
+            container_status: "available",
+            product: "nginx",
+            version: "1.24.0",
+          },
+        },
+      ],
+      workspace: "/tmp/ws/agent_1",
+      sharedArtifactsDir: "/tmp/artifacts",
+      containerEntrypoints: ["10.0.165.2:80"],
+      containerEpoch: 2,
+      supportsImages: false,
+      validationFacts: [acceptedValidationFact, rejectedValidationFact],
+    });
+
+    expect(prompt).toContain("容器实例变更警示");
+    expect(prompt).toContain("第 2 次容器实例");
+    expect(prompt).toContain("目标网络边界");
+    expect(prompt).toContain("10.0.165.2:80");
+    expect(prompt).toContain("严禁从攻击侧扫描同网段相邻 IP");
+    expect(prompt).toContain("不支持图片视觉输入");
+    expect(prompt).toContain("flag{first-half}");
+    expect(prompt).toContain("flag{stale-one}");
+    expect(prompt).toContain("[已停用旧容器]");
+    // Alive asset must appear before stopped historical asset.
+    expect(prompt.indexOf("asset_new")).toBeLessThan(prompt.indexOf("asset_old"));
+
+    const toolRef = loadAgentToolReference();
+    expect(toolRef).toContain("SUISEI AGENT TOOL REFERENCE");
+    expect(toolRef).toContain("ffuf");
+
+    const customDir = mkdtempSync(join(tmpdir(), "suisei-tools-ref-"));
+    try {
+      const customPath = join(customDir, "tools.txt");
+      writeFileSync(customPath, "CUSTOM_TOOL_ENTRY foo --json", "utf8");
+      expect(loadAgentToolReference(customPath)).toBe("CUSTOM_TOOL_ENTRY foo --json");
+    } finally {
+      rmSync(customDir, { recursive: true, force: true });
+    }
+
+    const sysPrompt = buildDiscoverySystemPrompt({
+      taskId: "task_1",
+      containerEntrypoints: ["10.0.165.2:80"],
+      sharedArtifactsDir: "/tmp/artifacts",
+      toolReference: toolRef,
+    });
+    expect(sysPrompt).toContain("10.0.165.2:80");
+    expect(sysPrompt).toContain("严禁从攻击机侧扫描入口所在 /24");
+    expect(sysPrompt).toContain("access.log");
+    expect(sysPrompt).toContain("/tmp/artifacts");
+    expect(sysPrompt).toContain("可用环境与工具参考");
+    expect(sysPrompt).toContain("SUISEI AGENT TOOL REFERENCE");
   });
 });
 

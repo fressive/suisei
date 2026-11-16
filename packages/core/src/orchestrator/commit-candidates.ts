@@ -41,6 +41,8 @@ export interface CommitOptions {
   text: string;
   /** Resolve an asset reference to an id, registering or enriching it if needed. */
   resolveAsset: (reference: string, details?: AssetResolveDetails) => Asset;
+  /** Optional guardrail returning an error message when the target/fact is out of scope. */
+  validateFact?: (input: { content: string; path: string; asset?: string | null }) => string | null;
 }
 
 export async function commitCandidates(options: CommitOptions): Promise<CommitResult> {
@@ -64,6 +66,7 @@ export async function commitCandidates(options: CommitOptions): Promise<CommitRe
       product: candidate.product ?? null,
       version: candidate.version ?? null,
       resolveAsset: options.resolveAsset,
+      ...(options.validateFact ? { validateFact: options.validateFact } : {}),
     });
     if (!outcome.ok) {
       result.rejections.push({ content: candidate.content, reason: outcome.reason });

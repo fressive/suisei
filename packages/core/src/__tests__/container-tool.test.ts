@@ -156,6 +156,35 @@ describe("container tool", () => {
     expect((result.content[0] as { text: string }).text).toContain("已关闭");
   });
 
+  it("short-circuits close without calling provider when shouldShortCircuitClose returns true", async () => {
+    const { project, task } = setup();
+    const shortCircuitTool = createContainerTool({
+      graph,
+      providers: registry.providers,
+      taskId: task.id,
+      resolveConfig: () => ({
+        kind: "tsec-benchmark",
+        config: { baseUrl: "https://x", token: "t" },
+      }),
+      resolveExternalId: () => graph.getTask(task.id)?.externalId ?? undefined,
+      recordAddresses: () => undefined,
+      markAssetsStopped: () => undefined,
+      projectId: project.id,
+      shouldShortCircuitClose: () => true,
+    });
+    const result = await shortCircuitTool.execute(
+      "c1",
+      { action: "close" },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect(result.isError).toBeUndefined();
+    expect(closed).toEqual([]);
+    expect((result.details as { closed?: boolean; shortCircuited?: boolean }).closed).toBe(true);
+    expect((result.details as { shortCircuited?: boolean }).shortCircuited).toBe(true);
+  });
+
   it("explains itself when the platform does not support containers", async () => {
     const { project, task } = setup();
     registry.providers.set("tsec-benchmark", {

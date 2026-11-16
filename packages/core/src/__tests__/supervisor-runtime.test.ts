@@ -916,4 +916,357 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("aborts TaskRunner immediately on quota_exhausted / auth_error (even with open possibilities) and pauses Suisei scheduler until config changes", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-quota-auth-"));
+    try {
+      const env = setupEnv(tempDir);
+      const originFact = env.graph.listFacts(env.task.id)[0]!;
+      const pOpen = env.graph.declarePossibility({
+        taskId: env.task.id,
+        description: "已存在尚未认领的 open 方向",
+        from: [originFact.id],
+        path: "recon/open",
+      });
+
+      let quotaPlannerCalls = 0;
+      let quotaSubagentCalls = 0;
+      const quotaPlanner: Planner = {
+        async plan(): Promise<Plan> {
+          quotaPlannerCalls += 1;
+          throw new LlmApiError("MiniMax API Error: 已达到 Token Plan 用量上限 (2056)", {
+            retryExhausted: false,
+            retryAttempts: 0,
+          });
+        },
+      };
+      runPromptHook = async () => {
+        quotaSubagentCalls += 1;
+        return "{}";
+      };
+
+      const quotaRunner = new TaskRunner({
+        graph: env.graph,
+        repos: env.repos,
+        checker: env.checker,
+        orchestrator: env.orchestrator,
+        planner: quotaPlanner,
+        supervisor: new SupervisorRuntime({
+          graph: env.graph,
+          orchestrator: env.orchestrator,
+          repos: env.repos,
+          workspaces: env.workspaces,
+        }),
+        maxRounds: 5,
+        maxDispatchPerRound: 2,
+        watchdogIntervalMs: 0,
+      });
+
+      const quotaSummary = await quotaRunner.run(env.task.id);
+      expect(quotaSummary.rounds).toBe(1);
+      expect(quotaSummary.deferredReason).toContain("2056");
+      expect(quotaSummary.deferredErrorKind).toBe("quota_exhausted");
+      expect(quotaPlannerCalls).toBe(1);
+      expect(quotaSubagentCalls).toBe(0);
+      expect(env.graph.getPossibility(pOpen.id)?.owner).toBeNull();
+
+      // Now verify auth_error fails fast in Round 1 when Subagent hits 401 without running round 2.
+      let authPlannerCalls = 0;
+      const authPlanner: Planner = {
+        async plan(): Promise<Plan> {
+          authPlannerCalls += 1;
+          return { declare: [], dispatch: [pOpen.id], reasoning: "try open line" };
+        },
+      };
+      runPromptHook = async () => {
+        throw new LlmApiError("401 Unauthorized: invalid_api_key", {
+          retryExhausted: false,
+          retryAttempts: 0,
+        });
+      };
+
+      const authRunner = new TaskRunner({
+        graph: env.graph,
+        repos: env.repos,
+        checker: env.checker,
+        orchestrator: env.orchestrator,
+        planner: authPlanner,
+        supervisor: new SupervisorRuntime({
+          graph: env.graph,
+          orchestrator: env.orchestrator,
+          repos: env.repos,
+          workspaces: env.workspaces,
+        }),
+        maxRounds: 5,
+        maxDispatchPerRound: 2,
+        watchdogIntervalMs: 0,
+      });
+
+      const authSummary = await authRunner.run(env.task.id);
+      expect(authSummary.rounds).toBe(1);
+      expect(authSummary.deferredReason).toBeUndefined();
+      expect(authSummary.deferredErrorKind).toBeUndefined();
+      expect(authPlannerCalls).toBe(1);
+
+      // End-to-end Suisei scheduler pause on quota_exhausted + recovery after notifyConfigChanged().
+      const dbPath = join(tempDir, "suisei-quota.db");
+      const app = new Suisei({
+        databasePath: dbPath,
+        dataRoot: tempDir,
+        log: () => undefined,
+      });
+      try {
+        const proj = app.graph.createProject("QuotaPause");
+        const task1 = app.graph.createTask({
+          projectId: proj.id,
+          title: "task-quota-pause-1",
+          origin: "origin-1",
+          goals: [{ description: "flag 1", checkerKind: "llm" }],
+        });
+        const task2 = app.graph.createTask({
+          projectId: proj.id,
+          title: "task-quota-resume-2",
+          origin: "origin-2",
+          goals: [{ description: "flag 2", checkerKind: "manual" }],
+        });
+
+        let failQuota = true;
+        let task1Calls = 0;
+        let task2Calls = 0;
+        runPromptHook = async (_tools, prompt) => {
+          if (prompt.includes("task-quota-pause-1")) {
+            task1Calls += 1;
+            if (failQuota) {
+              throw new LlmApiError("MiniMax API Error: 已达到 Token Plan 用量上限 (2056)", {
+                retryExhausted: false,
+                retryAttempts: 0,
+              });
+            }
+          }
+          if (prompt.includes("task-quota-resume-2")) {
+            task2Calls += 1;
+          }
+          return JSON.stringify({ declare: [], dispatch: [], reasoning: "done" });
+        };
+
+        app.updateRuntimeSettings({
+          maxConcurrentTasks: 1,
+          maxConcurrentRemoteTasks: 1,
+          maxConcurrentLocalTasks: 1,
+          autoScheduleEnabled: true,
+        });
+        app.scheduler.enqueue([task1.id, task2.id]);
+
+        for (let i = 0; i < 40; i += 1) {
+          if (task1Calls > 0 && !app.isTaskRunning(task1.id)) break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        await new Promise((resolve) => setTimeout(resolve, 60));
+
+        // task1 returned to queue bottom behind task2, and scheduler paused globally so task2 has not run yet!
+        expect(task1Calls).toBe(1);
+        expect(task2Calls).toBe(0);
+        expect(
+          app.repos.schedulerQueue.list().map((e) => ({ id: e.taskId, status: e.status })),
+        ).toEqual([
+          { id: task2.id, status: "queued" },
+          { id: task1.id, status: "queued" },
+        ]);
+
+        // Clearing quota pause via notifyConfigChanged lets queued tasks run immediately.
+        failQuota = false;
+        app.scheduler.notifyConfigChanged();
+        for (let i = 0; i < 50; i += 1) {
+          if (task2Calls > 0 && !app.isTaskRunning(task2.id)) break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        expect(task2Calls).toBeGreaterThanOrEqual(1);
+      } finally {
+        await app.close().catch(() => undefined);
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves planner @new:<index> dispatch references and skips backfilling excluded open lines", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-plan-new-idx-"));
+    try {
+      const { repos, graph, checker, workspaces, task, orchestrator } = setupEnv(tempDir);
+      const originFact = graph.listFacts(task.id)[0]!;
+
+      const planner: Planner = {
+        async plan(): Promise<Plan> {
+          return {
+            declare: [
+              { description: "探索路径 A", from: [originFact.id], path: "recon/a" },
+              { description: "探索路径 B", from: [originFact.id], path: "recon/b" },
+              { description: "暂时保留的路径 C", from: [originFact.id], path: "recon/c" },
+            ],
+            dispatch: ["@new:1", "@new:0"],
+            reasoning: "只并行 B 与 A，暂不派发 C",
+          };
+        },
+      };
+
+      const dispatchedPaths: string[] = [];
+      runPromptHook = async (_tools, prompt) => {
+        if (prompt.includes("探索路径 B")) dispatchedPaths.push("recon/b");
+        else if (prompt.includes("探索路径 A")) dispatchedPaths.push("recon/a");
+        else if (prompt.includes("暂时保留的路径 C")) dispatchedPaths.push("recon/c");
+        return JSON.stringify({ facts: [], possibilities: [] });
+      };
+
+      const runner = new TaskRunner({
+        graph,
+        repos,
+        checker,
+        orchestrator,
+        planner,
+        supervisor: new SupervisorRuntime({
+          graph,
+          orchestrator,
+          repos,
+          workspaces,
+        }),
+        maxRounds: 1,
+        maxDispatchPerRound: 3,
+        watchdogIntervalMs: 0,
+      });
+
+      await runner.run(task.id);
+
+      expect(dispatchedPaths).toEqual(["recon/b", "recon/a"]);
+      const pC = graph.listPossibilities(task.id).find((p) => p.path === "recon/c");
+      expect(pC).toBeDefined();
+      expect(pC?.owner).toBeNull();
+      const subRuns = repos.agentRuns.listByTask(task.id).filter((r) => r.kind === "subagent");
+      expect(subRuns.map((r) => r.possibilityPath)).toEqual(["recon/b", "recon/a"]);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("retries LLM supervisor once with repair prompt when initial response lacks valid JSON", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-llm-sup-repair-"));
+    try {
+      const { repos, graph, workspaces, task } = setupEnv(tempDir);
+      const originFact = graph.listFacts(task.id)[0]!;
+      const p1 = graph.declarePossibility({
+        taskId: task.id,
+        description: "主 Web SQL 注入探测",
+        from: [originFact.id],
+        path: "vuln/sqli",
+      });
+      const p2 = graph.declarePossibility({
+        taskId: task.id,
+        description: "重复 Web SQL 注入探测",
+        from: [originFact.id],
+        path: "vuln/sqli-dup",
+      });
+      graph.claimPossibility(p1.id, "agent-1");
+      graph.claimPossibility(p2.id, "agent-2");
+
+      const allPoss = graph.getGraph(task.id).possibilities;
+      const prompts: string[] = [];
+      runPromptHook = async (_tools, prompt) => {
+        prompts.push(prompt);
+        if (prompts.length === 1) {
+          return "我认为第二条探索线和第一条存在语义重复，请终止第二条。";
+        }
+        return JSON.stringify({
+          terminate: [p2.id],
+          stalled: [],
+          unaddressedGoals: [],
+          replan: false,
+          reasoning: "repaired supervisor JSON output",
+        });
+      };
+
+      const llmSupervisor = new LlmSupervisor({
+        model: "openai/gpt-5-mini",
+        repos,
+        resolveCwd: (tid) => workspaces.workspace(tid),
+      });
+
+      const verdict = await llmSupervisor.review({
+        taskId: task.id,
+        taskTitle: task.title,
+        goals: graph.listGoals(task.id),
+        active: allPoss,
+        openPossibilities: [],
+        facts: [originFact],
+        ruleDecision: {
+          terminate: [],
+          stalled: [],
+          replan: false,
+          unaddressedGoals: [],
+          reasoning: "gray zone",
+        },
+        round: 1,
+      });
+
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1]).toContain("没有输出有效 JSON");
+      expect(verdict.terminate).toEqual([p2.id]);
+      expect(verdict.reasoning).toBe("repaired supervisor JSON output");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("releases orphaned claimed possibilities across interrupted active tasks in Suisei.recoverStaleState()", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-recover-orphans-"));
+    const dbPath = join(tempDir, "suisei.db");
+    try {
+      const db = new Database(dbPath);
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const project = graph.createProject("RecoverOrphans");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "orphan-task",
+        origin: "ctf",
+        goals: [{ description: "flag", checkerKind: "manual" }],
+      });
+      graph.setTaskStatus(task.id, "active");
+      const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+      const pOrphan = graph.declarePossibility({
+        taskId: task.id,
+        description: "crashed subagent claim",
+        from: [origin.id],
+        path: "recon/orphan",
+      });
+      const pConcluded = graph.declarePossibility({
+        taskId: task.id,
+        description: "already concluded claim",
+        from: [origin.id],
+        path: "recon/done",
+      });
+      const fDone = graph.addFact({
+        taskId: task.id,
+        content: "verified port 80",
+        path: "recon/done",
+        origin: "agent",
+      })!;
+      graph.claimPossibility(pOrphan.id, "dead-subagent-1");
+      graph.claimPossibility(pConcluded.id, "done-subagent-2");
+      graph.concludePossibility({ possibilityId: pConcluded.id, factId: fDone.id });
+      db.close();
+
+      const app = new Suisei({
+        databasePath: dbPath,
+        dataRoot: tempDir,
+        log: () => undefined,
+      });
+      try {
+        expect(app.graph.getPossibility(pOrphan.id)?.owner).toBeNull();
+        expect(app.graph.getPossibility(pConcluded.id)?.owner).toBe("done-subagent-2");
+      } finally {
+        await app.close().catch(() => undefined);
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

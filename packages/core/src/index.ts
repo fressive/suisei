@@ -70,9 +70,48 @@ export {
   type PiSessionOptions,
   type AgentSessionHandle,
 } from "./agent/pi-runtime.ts";
-export { LlmApiError, isLlmApiError, isLlmRetryExhaustedError } from "./agent/llm-errors.ts";
+export {
+  classifyLlmErrorMessage,
+  LlmApiError,
+  isLlmApiError,
+  isLlmAuthError,
+  isLlmDeferrableError,
+  isLlmQuotaExhaustedError,
+  isLlmRetryExhaustedError,
+  type LlmErrorKind,
+} from "./agent/llm-errors.ts";
+export {
+  assertSandboxPathAllowed,
+  createSandboxedBuiltinTools,
+  DEFAULT_BASH_TIMEOUT_SEC,
+  detectRepoRoot,
+  detectUnsafeBashCommand,
+  MAX_BASH_TIMEOUT_SEC,
+  resolveCanonicalPath,
+  scrubSandboxEnv,
+  supportsBwrap,
+  type SubagentSandboxOptions,
+} from "./agent/sandbox-tools.ts";
 
-export { buildDiscoveryPrompt, type PromptAsset, type PromptInput } from "./agent/prompts.ts";
+export {
+  buildDiscoveryPrompt,
+  buildDiscoverySystemPrompt,
+  loadAgentToolReference,
+  summarizeValidationProgress,
+  type DiscoverySystemPromptInput,
+  type PromptAsset,
+  type PromptInput,
+  type ValidationProgressSummary,
+} from "./agent/prompts.ts";
+export {
+  detectCrossContainerViolation,
+  extractIpv4Host,
+  extractTaskContainerScope,
+  sameIpv4Slash24,
+  type CrossContainerViolation,
+  type ScopeAssetLike,
+  type TaskContainerScope,
+} from "./agent/network-scope.ts";
 export { serializeAgentMessages, trackSessionTranscript } from "./agent/transcript.ts";
 export {
   createEmptyTokenUsageCounters,
@@ -115,7 +154,13 @@ export {
   type DispatchOptions,
 } from "./orchestrator/orchestrator.ts";
 export { TaskRunner, type RunSummary, type TaskRunCallbacks } from "./orchestrator/task-runner.ts";
-export { LlmPlanner, parsePlan, type Plan, type Planner } from "./orchestrator/planner.ts";
+export {
+  LlmPlanner,
+  parsePlan,
+  resolvePlanDispatchIds,
+  type Plan,
+  type Planner,
+} from "./orchestrator/planner.ts";
 export { inferAssetKind } from "./orchestrator/orchestrator.ts";
 export {
   ConcurrencyLimiter,

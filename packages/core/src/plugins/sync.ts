@@ -1,6 +1,9 @@
 import { GraphService } from "../graph/graph-service.ts";
+import { ProgressLog } from "../agent/progress-log.ts";
+import { now } from "../ids.ts";
+import type { WorkspaceManager } from "../orchestrator/workspace.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
-import type { Project, Task } from "../types.ts";
+import type { Asset, Project, Task } from "../types.ts";
 import type {
   InputPlugin,
   PlatformContainerPlugin,
@@ -22,6 +25,16 @@ export interface PlatformSyncSummary {
 export interface ContainerRecordSummary {
   assetsAdded: number;
   factsAdded: number;
+  restarted: boolean;
+  previousAddresses: string[];
+  containerEpoch?: number;
+  archivedProgressPath?: string;
+}
+
+export interface RecordContainerAddressOptions {
+  workspaces?: WorkspaceManager;
+  /** When true, emit an anchored Fact noting container restart when epoch increments. */
+  recordResetFact?: boolean;
 }
 
 /**
@@ -169,15 +182,23 @@ export async function syncPlatformTasks(
   };
 }
 
+function sameAddressSet(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  const setA = new Set(a);
+  return b.every((item) => setA.has(item));
+}
+
 /**
- * Record live container addresses returned by a platform into Project Assets
- * and the Task's Fact graph.
+ * Record live container addresses returned by a platform into Task-owned Assets
+ * and the Task's Fact graph, retiring stale container assets and rotating
+ * `progress.log` when a container instance restarts or swaps addresses.
  */
 export function recordContainerAddresses(
   graph: GraphService,
   repos: Repositories,
   task: Task,
   addresses: string[],
+  options?: RecordContainerAddressOptions,
 ): ContainerRecordSummary {
   let assetsAdded = 0;
   let factsAdded = 0;
@@ -185,13 +206,52 @@ export function recordContainerAddresses(
   const path = code ? `recon/${code}` : "recon/container";
 
   const seenAddresses = new Set<string>();
-  const taskHostAssets = repos.assets.listByTask(task.id).filter((asset) => asset.kind === "host");
-
+  const cleanAddresses: string[] = [];
   for (const address of addresses) {
     const clean = address.trim();
     if (!clean || seenAddresses.has(clean)) continue;
     seenAddresses.add(clean);
+    cleanAddresses.push(clean);
+  }
 
+  const taskHostAssets = repos.assets.listByTask(task.id).filter((asset) => asset.kind === "host");
+  const isContainerAsset = (asset: Asset): boolean =>
+    typeof asset.meta["container_status"] === "string" ||
+    Boolean(code && asset.meta["unique_code"] === code);
+  const priorContainerAssets = taskHostAssets.filter(isContainerAsset);
+  const priorAvailable = priorContainerAssets.filter(
+    (asset) => asset.meta["container_status"] === "available",
+  );
+  const priorStopped = priorContainerAssets.filter(
+    (asset) => asset.meta["container_status"] === "stopped",
+  );
+
+  const priorAvailableNames = priorAvailable.map((asset) => asset.name);
+  const priorStoppedNames = priorStopped.map((asset) => asset.name);
+  const switchedWhileActive =
+    priorAvailableNames.length > 0 &&
+    cleanAddresses.length > 0 &&
+    !sameAddressSet(priorAvailableNames, cleanAddresses);
+  const restartedFromStopped =
+    priorAvailableNames.length === 0 && priorStoppedNames.length > 0 && cleanAddresses.length > 0;
+  const restarted = switchedWhileActive || restartedFromStopped;
+  const previousAddresses = switchedWhileActive
+    ? priorAvailableNames
+    : restartedFromStopped
+      ? priorStoppedNames
+      : [];
+
+  // Retire previously `available` container assets no longer returned by the platform.
+  for (const stale of priorAvailable) {
+    if (!seenAddresses.has(stale.name)) {
+      graph.updateAsset(stale.id, {
+        state: "unknown",
+        meta: { ...stale.meta, container_status: "stopped" },
+      });
+    }
+  }
+
+  for (const clean of cleanAddresses) {
     const existing = taskHostAssets.find((asset) => asset.name === clean);
     let primaryAsset;
     if (existing) {
@@ -232,7 +292,63 @@ export function recordContainerAddresses(
     if (added) factsAdded += 1;
   }
 
-  return { assetsAdded, factsAdded };
+  let containerEpoch = task.meta?.containerEpoch;
+  let archivedProgressPath: string | undefined;
+
+  if (cleanAddresses.length > 0) {
+    const currentTask = graph.getTask(task.id) ?? task;
+    const baseEpoch = currentTask.meta?.containerEpoch ?? 1;
+    const nextEpoch = restarted ? baseEpoch + 1 : baseEpoch;
+    containerEpoch = nextEpoch;
+
+    if (restarted || currentTask.meta?.containerEpoch === undefined) {
+      graph.updateTaskMeta(task.id, {
+        containerEpoch: nextEpoch,
+        lastContainerAddresses: cleanAddresses,
+        ...(restarted ? { containerRestartedAt: now() } : {}),
+      });
+    }
+
+    if (restarted) {
+      if (options?.workspaces) {
+        archivedProgressPath = new ProgressLog(
+          options.workspaces.taskRoot(task.id),
+        ).archiveForContainerReset({
+          epoch: nextEpoch,
+          previousAddresses,
+          newAddresses: cleanAddresses,
+        });
+      }
+      if (options?.recordResetFact) {
+        const primary = cleanAddresses[0]!;
+        const primaryAsset = repos.assets
+          .listByTask(task.id)
+          .find((asset) => asset.kind === "host" && asset.name === primary);
+        const resetAdded = graph.addAnchoredFact({
+          taskId: task.id,
+          content:
+            `靶场容器已重启进入第 ${nextEpoch} 个实例（新入口: ${cleanAddresses.join(", ")}` +
+            `${previousAddresses.length > 0 ? `；原入口 ${previousAddresses.join(", ")} 已失效` : ""}）。` +
+            "此前动态内网 IP、内存中临时 webshell 与动态生成 flag 可能已变更，需在新实例重新验证。",
+          path,
+          ...(primaryAsset ? { assetId: primaryAsset.id } : {}),
+          origin: "external",
+          edgeDescription: "容器实例变更重置",
+          edgeCreator: "sync",
+        });
+        if (resetAdded) factsAdded += 1;
+      }
+    }
+  }
+
+  return {
+    assetsAdded,
+    factsAdded,
+    restarted,
+    previousAddresses,
+    ...(containerEpoch !== undefined ? { containerEpoch } : {}),
+    ...(archivedProgressPath ? { archivedProgressPath } : {}),
+  };
 }
 
 export interface ResolvedPlatform {
@@ -304,6 +420,7 @@ export async function prepareTaskContainer(
   repos: Repositories,
   task: Task,
   plugins?: PluginRegistry,
+  workspaces?: WorkspaceManager,
 ): Promise<{ started: boolean; addresses: string[]; containerStatus?: string }> {
   if (!task.externalId) {
     return { started: false, addresses: [] };
@@ -314,11 +431,16 @@ export async function prepareTaskContainer(
     return { started: false, addresses: [] };
   }
 
+  const recordOptions: RecordContainerAddressOptions = {
+    ...(workspaces ? { workspaces } : {}),
+    recordResetFact: true,
+  };
+
   if (plugin.getChallengeStatus) {
     try {
       const existing = await plugin.getChallengeStatus(task.externalId);
       if (existing.containerStatus === "available" && existing.addresses?.length) {
-        recordContainerAddresses(graph, repos, task, existing.addresses);
+        recordContainerAddresses(graph, repos, task, existing.addresses, recordOptions);
         return {
           started: false,
           addresses: existing.addresses,
@@ -335,7 +457,7 @@ export async function prepareTaskContainer(
   }
   const res = await plugin.startContainer(task.externalId);
   if (res.addresses.length > 0) {
-    recordContainerAddresses(graph, repos, task, res.addresses);
+    recordContainerAddresses(graph, repos, task, res.addresses, recordOptions);
   }
   return {
     started: true,

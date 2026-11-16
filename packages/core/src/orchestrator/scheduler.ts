@@ -35,6 +35,8 @@ export interface TaskSchedulerOptions {
   remoteCapacityRetryMs?: number;
   /** Cooldown (ms) before re-dispatching a task deferred due to LLM retry exhaustion (default 30s). */
   llmRetryBackoffMs?: number;
+  /** Global scheduler cooldown (ms) when provider quota/billing limit is exhausted (default 5m). */
+  llmQuotaCooldownMs?: number;
 }
 
 export interface EnqueueTasksResult {
@@ -209,6 +211,8 @@ export class TaskScheduler {
   private readonly inFlightLaunches = new Set<Promise<void>>();
   private readonly llmDeferredUntil = new Map<string, number>();
   private readonly llmDeferredTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private llmQuotaPausedUntil: number | null = null;
+  private llmQuotaTimer: ReturnType<typeof setTimeout> | null = null;
   private remoteCapacityPaused = false;
   private remoteRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
@@ -224,6 +228,7 @@ export class TaskScheduler {
     this.disposed = true;
     this.clearRemoteRetryTimer();
     this.clearAllLlmDeferrals();
+    this.clearLlmQuotaPause();
   }
 
   /** Wait for any in-flight `prepareTask` launches to finish cleanly. */
@@ -289,6 +294,36 @@ export class TaskScheduler {
       clearTimeout(timer);
     }
     this.llmDeferredTimers.clear();
+  }
+
+  private clearLlmQuotaPause(): void {
+    this.llmQuotaPausedUntil = null;
+    if (this.llmQuotaTimer !== null) {
+      clearTimeout(this.llmQuotaTimer);
+      this.llmQuotaTimer = null;
+    }
+  }
+
+  private pauseLlmForQuota(reason?: string): number {
+    this.clearLlmQuotaPause();
+    const cooldownMs = Math.max(0, this.options.llmQuotaCooldownMs ?? 5 * 60_000);
+    if (this.disposed || cooldownMs <= 0) return 0;
+    this.llmQuotaPausedUntil = Date.now() + cooldownMs;
+    const timer = setTimeout(() => {
+      this.llmQuotaTimer = null;
+      this.llmQuotaPausedUntil = null;
+      if (!this.disposed) {
+        this.pump();
+      }
+    }, cooldownMs);
+    timer.unref?.();
+    this.llmQuotaTimer = timer;
+    const reasonHint = reason ? `: ${reason}` : "";
+    this.options.onLog?.(
+      "warn",
+      `检测到 LLM API 配额/用量上限，已暂停自动调度 ${Math.round(cooldownMs / 1000)}s（队列已保留，更新模型/配置可立即恢复）${reasonHint}`,
+    );
+    return cooldownMs;
   }
 
   private scheduleLlmDeferral(taskId: string, delayMs: number): void {
@@ -449,6 +484,7 @@ export class TaskScheduler {
     }
     this.options.repos.schedulerQueue.reorder(orderedTaskIds, projectId);
     this.clearRemoteCapacityPause();
+    this.clearLlmQuotaPause();
     this.pump();
     const state = this.getState();
     this.options.onStateChange?.(state);
@@ -468,6 +504,7 @@ export class TaskScheduler {
     const removedCount = this.options.repos.schedulerQueue.clear(projectId);
     if (!projectId) {
       this.clearRemoteCapacityPause();
+      this.clearLlmQuotaPause();
     }
     if (removedCount > 0) {
       this.emitState();
@@ -492,7 +529,12 @@ export class TaskScheduler {
 
   onTaskRunFinished(
     taskId: string,
-    options?: { deferToBack?: boolean; preserveOnShutdown?: boolean; reason?: string },
+    options?: {
+      deferToBack?: boolean;
+      llmQuotaExhausted?: boolean;
+      preserveOnShutdown?: boolean;
+      reason?: string;
+    },
   ): void {
     if (options?.preserveOnShutdown || this.disposed) {
       const task = this.options.graph.getTask(taskId);
@@ -528,6 +570,9 @@ export class TaskScheduler {
           `LLM API 连续重试均失败，已将任务 "${task.title}" 移至调度队列末尾${cooldownHint}${reasonHint}`,
           { taskId: task.id, projectId: task.projectId },
         );
+        if (options.llmQuotaExhausted) {
+          this.pauseLlmForQuota(options.reason);
+        }
         this.emitState();
         this.pump();
         return;
@@ -542,6 +587,7 @@ export class TaskScheduler {
 
   notifyConfigChanged(): void {
     this.clearRemoteCapacityPause();
+    this.clearLlmQuotaPause();
     this.clearAllLlmDeferrals();
     this.pump();
     this.emitState();
@@ -578,6 +624,12 @@ export class TaskScheduler {
       (this.options.canDispatch && !this.options.canDispatch())
     ) {
       return 0;
+    }
+    if (this.llmQuotaPausedUntil !== null) {
+      if (this.llmQuotaPausedUntil > Date.now()) {
+        return 0;
+      }
+      this.clearLlmQuotaPause();
     }
 
     const totalLimit = Math.max(1, settings.maxConcurrentTasks);

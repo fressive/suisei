@@ -1,3 +1,58 @@
+export type LlmErrorKind = "retry_exhausted" | "quota_exhausted" | "auth_error" | "other";
+
+const QUOTA_EXHAUSTED_PATTERN = new RegExp(
+  [
+    "已达到\\s*Token\\s*Plan\\s*用量上限",
+    "Token\\s*Plan.*(?:上限|耗尽|用尽)",
+    "套餐用量已用尽",
+    "积分(?:不足|用尽)",
+    "(?:购买|补充)积分",
+    "请升级.*套餐",
+    "\\(2056\\)",
+    '"code"\\s*:\\s*"?(?:2056|1308)(?![0-9])',
+    "GoUsageLimitError",
+    "FreeUsageLimitError",
+    "Monthly usage limit reached",
+    "insufficient_quota",
+    "quota[ _-]?exceeded",
+    "out of budget",
+    "credit balance is too low",
+    "exceeded your current quota",
+    "usage limit reached",
+    "billing(?:_not_active|.{0,30}(?:limit|exhausted|disabled))",
+  ].join("|"),
+  "i",
+);
+
+const AUTH_ERROR_PATTERN = new RegExp(
+  [
+    "(?<![a-z0-9])(?:401|403)(?![a-z0-9])",
+    "unauthorized",
+    "invalid[ _-]?api[ _-]?key",
+    "authentication[ _-]?(?:error|failed)",
+    "invalid[ _-]?token",
+    "permission_error",
+  ].join("|"),
+  "i",
+);
+
+/**
+ * Classify deterministic provider error messages that should fail fast or
+ * pause scheduling instead of burning all round budgets.
+ */
+export function classifyLlmErrorMessage(
+  message: string,
+): "quota_exhausted" | "auth_error" | "other" {
+  if (!message) return "other";
+  if (QUOTA_EXHAUSTED_PATTERN.test(message)) {
+    return "quota_exhausted";
+  }
+  if (AUTH_ERROR_PATTERN.test(message)) {
+    return "auth_error";
+  }
+  return "other";
+}
+
 /**
  * Structured error for LLM API failures surfaced out of Pi agent sessions.
  *
@@ -7,18 +62,38 @@
 export class LlmApiError extends Error {
   readonly retryExhausted: boolean;
   readonly retryAttempts: number;
+  readonly kind: LlmErrorKind;
+  readonly quotaExhausted: boolean;
+  readonly authError: boolean;
 
   constructor(
     message: string,
     options?: {
       retryExhausted?: boolean;
       retryAttempts?: number;
+      kind?: LlmErrorKind;
+      quotaExhausted?: boolean;
+      authError?: boolean;
     },
   ) {
     super(message);
     this.name = "LlmApiError";
     this.retryExhausted = Boolean(options?.retryExhausted);
     this.retryAttempts = options?.retryAttempts ?? 0;
+    const classified = classifyLlmErrorMessage(message);
+    this.quotaExhausted = Boolean(options?.quotaExhausted ?? classified === "quota_exhausted");
+    this.authError = Boolean(
+      options?.authError ?? (!this.quotaExhausted && classified === "auth_error"),
+    );
+    this.kind =
+      options?.kind ??
+      (this.quotaExhausted
+        ? "quota_exhausted"
+        : this.authError
+          ? "auth_error"
+          : this.retryExhausted
+            ? "retry_exhausted"
+            : "other");
   }
 }
 
@@ -33,4 +108,24 @@ export function isLlmApiError(error: unknown): error is LlmApiError {
 export function isLlmRetryExhaustedError(error: unknown): boolean {
   if (!isLlmApiError(error)) return false;
   return Boolean(error.retryExhausted);
+}
+
+/** Check whether an LLM call failed due to provider quota/plan/billing exhaustion. */
+export function isLlmQuotaExhaustedError(error: unknown): boolean {
+  if (!isLlmApiError(error)) return false;
+  return Boolean(error.quotaExhausted || error.kind === "quota_exhausted");
+}
+
+/** Check whether an LLM call failed due to non-retryable API authentication/permission rejection. */
+export function isLlmAuthError(error: unknown): boolean {
+  if (!isLlmApiError(error)) return false;
+  return Boolean(error.authError || error.kind === "auth_error");
+}
+
+/**
+ * Check whether an LLM failure warrants aborting the current round and
+ * deferring the task cleanly instead of spinning through remaining rounds.
+ */
+export function isLlmDeferrableError(error: unknown): boolean {
+  return isLlmRetryExhaustedError(error) || isLlmQuotaExhaustedError(error);
 }

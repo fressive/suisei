@@ -4,10 +4,16 @@ import { CheckerService } from "../checker/checker-service.ts";
 import { newId } from "../ids.ts";
 import type { AgentRunRecord, TaskRunPhase } from "../types.ts";
 import type { SupervisorDecision } from "../supervisor/supervisor.ts";
-import { isLlmRetryExhaustedError } from "../agent/llm-errors.ts";
+import {
+  isLlmAuthError,
+  isLlmDeferrableError,
+  isLlmQuotaExhaustedError,
+} from "../agent/llm-errors.ts";
+import { ProgressLog } from "../agent/progress-log.ts";
 import { Orchestrator } from "./orchestrator.ts";
-import { LlmPlanner, type Planner } from "./planner.ts";
+import { LlmPlanner, resolvePlanDispatchIds, type Planner } from "./planner.ts";
 import { SupervisorRuntime } from "./supervisor-runtime.ts";
+import type { WorkspaceManager } from "./workspace.ts";
 
 /**
  * TaskRunner — drives the main agent loop for one Task (spec §4.1).
@@ -29,6 +35,8 @@ export interface TaskRunnerOptions {
   planner?: Planner;
   /** Runs the supervisor between rounds and as an in-round watchdog. */
   supervisor?: SupervisorRuntime;
+  /** Task workspaces, used to surface recent `progress.log` context into the Planner. */
+  workspaces?: WorkspaceManager;
   /** Interval (ms) for periodic supervisor watchdog checks while Subagents run. Set `<= 0` to disable. */
   watchdogIntervalMs?: number;
   /** Maximum number of rounds. */
@@ -55,8 +63,10 @@ export interface RunSummary {
   factsAdded: number;
   possibilitiesDeclared: number;
   goalsSatisfied: string[];
-  /** Set when aborted/ended early due to exhausted consecutive LLM API retries. */
+  /** Set when aborted/ended early due to exhausted consecutive LLM API retries or quota. */
   deferredReason?: string;
+  /** Distinguishes provider quota exhaustion from generic transient retries. */
+  deferredErrorKind?: "retry_exhausted" | "quota_exhausted";
 }
 
 export class TaskRunner {
@@ -173,6 +183,8 @@ export class TaskRunner {
     const goalsSatisfied: string[] = [];
     let lastSupervisorDecision: SupervisorDecision | undefined;
     let deferredReason: string | undefined;
+    let deferredErrorKind: "retry_exhausted" | "quota_exhausted" | undefined;
+    let fatalLlmError = false;
     let consecutivePlannerErrors = 0;
 
     while (rounds < maxRounds) {
@@ -220,12 +232,21 @@ export class TaskRunner {
       };
       let plannerFailedThisRound = false;
       try {
+        const assets = orchestrator.readTaskAssets(taskId);
+        const progressTail = this.options.workspaces
+          ? new ProgressLog(this.options.workspaces.taskRoot(taskId)).read()
+          : "";
         plan = await activePlanner.plan({
           taskId,
           taskTitle: task.title,
           goals: state.goals,
           facts: state.facts,
           possibilities: state.possibilities,
+          assets,
+          ...(task.meta?.containerEpoch !== undefined
+            ? { containerEpoch: task.meta.containerEpoch }
+            : {}),
+          ...(progressTail.trim().length > 0 ? { progressTail } : {}),
           round: rounds,
           agentId: plannerAgentId,
           signal,
@@ -235,12 +256,25 @@ export class TaskRunner {
         consecutivePlannerErrors = 0;
         if (plan.reasoning) this.log("info", `plan: ${plan.reasoning}`);
       } catch (error) {
-        if (isLlmRetryExhaustedError(error) && !signal.aborted) {
+        if (isLlmDeferrableError(error) && !signal.aborted) {
           deferredReason = error instanceof Error ? error.message : String(error);
+          deferredErrorKind = isLlmQuotaExhaustedError(error)
+            ? "quota_exhausted"
+            : "retry_exhausted";
+          const label =
+            deferredErrorKind === "quota_exhausted"
+              ? "Planner 触发 LLM 配额/用量上限，中止本轮并将任务移至调度队列末尾"
+              : "Planner LLM API 连续重试失败，中止本轮并将任务移至调度队列末尾";
+          this.log("error", `task ${taskId}: ${label}: ${deferredReason}`);
+          break;
+        }
+        if (isLlmAuthError(error) && !signal.aborted) {
+          const msg = error instanceof Error ? error.message : String(error);
           this.log(
             "error",
-            `task ${taskId}: Planner LLM API 连续重试失败，中止本轮并将任务移至调度队列末尾: ${deferredReason}`,
+            `task ${taskId}: Planner 遭遇 LLM 鉴权/权限错误，立即中止任务运行: ${msg}`,
           );
+          fatalLlmError = true;
           break;
         }
         plannerFailedThisRound = true;
@@ -268,6 +302,7 @@ export class TaskRunner {
       // usable. A direction with imperfect provenance still beats no
       // direction; the warning keeps the anomaly visible.
       const declaredIds: string[] = [];
+      const declareIndexToId: Array<string | undefined> = [];
       const taskFacts = this.options.repos.facts.listByTask(taskId);
       for (const declaration of plan.declare) {
         try {
@@ -276,7 +311,10 @@ export class TaskRunner {
           if (sources.length === 0) {
             const latest = taskFacts[taskFacts.length - 1];
             if (!latest) {
-              this.log("warn", `failed to declare "${declaration.description}": task has no Facts to anchor to`);
+              this.log(
+                "warn",
+                `failed to declare "${declaration.description}": task has no Facts to anchor to`,
+              );
               continue;
             }
             sources = [latest.id];
@@ -298,8 +336,10 @@ export class TaskRunner {
             creator: "main-agent",
           });
           declaredIds.push(created.id);
+          declareIndexToId.push(created.id);
           possibilitiesDeclared++;
         } catch (error) {
+          declareIndexToId.push(undefined);
           this.log("warn", `failed to declare "${declaration.description}": ${String(error)}`);
         }
       }
@@ -314,13 +354,16 @@ export class TaskRunner {
         }
       }
 
+      const preferredDispatch = resolvePlanDispatchIds(plan, declareIndexToId);
+
       // --- 3. Supervise, deduplicate, and pick what to dispatch --------------
       emitPhase("supervising", rounds, `Supervisor 巡检第 ${rounds} 轮探索线`);
       const inspection = await supervisor.inspect(taskId, {
         trigger: "round",
         round: rounds,
         parentAgentId: plannerAgentId,
-        preferredDispatch: plan.dispatch,
+        preferredDispatch,
+        respectPreferredDispatch: plan.dispatch.length > 0,
         maxDispatch,
         signal,
       });
@@ -406,14 +449,40 @@ export class TaskRunner {
                   : {}),
               })
               .then((res) => {
-                if (res.llmRetryExhausted && !signal.aborted && !deferredReason) {
-                  deferredReason = res.error ?? "Subagent LLM API 连续重试失败";
+                if (res.llmErrorKind === "auth_error" && !signal.aborted && !fatalLlmError) {
+                  fatalLlmError = true;
                   stopWatchdog();
                   this.log(
                     "error",
-                    `task ${taskId}: Subagent ${res.agentKey} LLM API 连续重试失败，中止同任务其余 Subagent 并将任务移至调度队列末尾: ${deferredReason}`,
+                    `task ${taskId}: Subagent ${res.agentKey} 触发 LLM 鉴权失败，立即中止任务运行: ${
+                      res.error ?? "auth error"
+                    }`,
                   );
-                  orchestrator.stopTaskAgents(taskId, "llm_retry_exhausted");
+                  orchestrator.stopTaskAgents(taskId, "llm_auth_error");
+                } else if (
+                  (res.llmRetryExhausted || res.llmErrorKind === "quota_exhausted") &&
+                  !signal.aborted &&
+                  !deferredReason &&
+                  !fatalLlmError
+                ) {
+                  deferredReason = res.error ?? "Subagent LLM API 连续重试失败";
+                  deferredErrorKind =
+                    res.llmErrorKind === "quota_exhausted" ? "quota_exhausted" : "retry_exhausted";
+                  stopWatchdog();
+                  const label =
+                    deferredErrorKind === "quota_exhausted"
+                      ? "触发 LLM 配额/用量上限"
+                      : "LLM API 连续重试失败";
+                  this.log(
+                    "error",
+                    `task ${taskId}: Subagent ${res.agentKey} ${label}，中止同任务其余 Subagent 并将任务移至调度队列末尾: ${deferredReason}`,
+                  );
+                  orchestrator.stopTaskAgents(
+                    taskId,
+                    deferredErrorKind === "quota_exhausted"
+                      ? "llm_quota_exhausted"
+                      : "llm_retry_exhausted",
+                  );
                 }
                 return res;
               }),
@@ -457,11 +526,13 @@ export class TaskRunner {
       const updated = graph.getTask(taskId);
       if (updated?.status === "completed" || updated?.status === "finished") {
         deferredReason = undefined;
+        deferredErrorKind = undefined;
+        fatalLlmError = false;
         this.log("info", `task ${taskId} 全部 Goal 已满足`);
         break;
       }
 
-      if (deferredReason) {
+      if (deferredReason || fatalLlmError) {
         break;
       }
     }
@@ -475,7 +546,9 @@ export class TaskRunner {
       factsAdded,
       possibilitiesDeclared,
       goalsSatisfied,
-      ...(!completed && !signal.aborted && deferredReason ? { deferredReason } : {}),
+      ...(!completed && !signal.aborted && !fatalLlmError && deferredReason
+        ? { deferredReason, ...(deferredErrorKind ? { deferredErrorKind } : {}) }
+        : {}),
     };
   }
 

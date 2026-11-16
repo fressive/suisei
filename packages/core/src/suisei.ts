@@ -15,6 +15,7 @@ import { LlmPlanner } from "./orchestrator/planner.ts";
 import { SupervisorRuntime } from "./orchestrator/supervisor-runtime.ts";
 import { WorkspaceManager } from "./orchestrator/workspace.ts";
 import { LlmSupervisor } from "./supervisor/llm-supervisor.ts";
+import { detectRepoRoot } from "./agent/sandbox-tools.ts";
 import { ApiServer } from "./api/server.ts";
 import { ModelService } from "./models/model-service.ts";
 import { closeTaskContainerIfActive, prepareTaskContainer } from "./plugins/sync.ts";
@@ -208,11 +209,14 @@ export class Suisei {
       }),
     );
 
+    const detectedRepoRoot = detectRepoRoot();
     this.orchestrator = new Orchestrator({
       graph: this.graph,
       repos: this.repos,
       checker: this.checker,
       workspaces: this.workspaces,
+      databasePath: options.databasePath,
+      ...(detectedRepoRoot ? { repoRoot: detectedRepoRoot } : {}),
       // Platform capabilities reach agents as tools, never as shell commands.
       plugins: this.plugins,
       concurrency: {
@@ -292,6 +296,7 @@ export class Suisei {
       orchestrator: this.orchestrator,
       planner: this.planner,
       supervisor: this.supervisor,
+      workspaces: this.workspaces,
       maxRounds: this.runtimeSettings.maxRounds,
       maxDispatchPerRound: this.runtimeSettings.maxDispatchPerRound,
       onAgentUpdate: emitAgentUpdate,
@@ -309,7 +314,13 @@ export class Suisei {
         if (!requiresRemote || this.shuttingDown) return;
         const task = this.graph.getTask(taskId);
         if (!task) return;
-        const prep = await prepareTaskContainer(this.graph, this.repos, task, this.plugins);
+        const prep = await prepareTaskContainer(
+          this.graph,
+          this.repos,
+          task,
+          this.plugins,
+          this.workspaces,
+        );
         if (prep.started) {
           this.api?.emit({
             type: "log",
@@ -514,6 +525,7 @@ export class Suisei {
     const runController = new AbortController();
     this.runControllers.set(taskId, runController);
     let deferredReason: string | undefined;
+    let deferredErrorKind: "retry_exhausted" | "quota_exhausted" | undefined;
 
     const runPromise = this.taskRunner
       .run(taskId, {
@@ -529,6 +541,7 @@ export class Suisei {
       .then(async (summary) => {
         if (summary.deferredReason) {
           deferredReason = summary.deferredReason;
+          deferredErrorKind = summary.deferredErrorKind;
         }
         this.api?.emit({
           type: "log",
@@ -587,7 +600,11 @@ export class Suisei {
         this.scheduler.onTaskRunFinished(
           taskId,
           shouldDefer
-            ? { deferToBack: true, reason: deferredReason }
+            ? {
+                deferToBack: true,
+                llmQuotaExhausted: deferredErrorKind === "quota_exhausted",
+                reason: deferredReason,
+              }
             : this.shuttingDown
               ? { preserveOnShutdown: true }
               : {},
@@ -677,6 +694,17 @@ export class Suisei {
     for (const staleTask of this.graph.listTasks()) {
       if (staleTask.status === "running") {
         this.graph.setTaskStatus(staleTask.id, "active");
+      }
+      if (
+        staleTask.status === "running" ||
+        staleTask.status === "active" ||
+        staleTask.status === "pending"
+      ) {
+        for (const possibility of this.graph.listPossibilities(staleTask.id)) {
+          if (possibility.owner && !possibility.toFactId && !possibility.toGoalId) {
+            this.graph.releasePossibility(possibility.id);
+          }
+        }
       }
     }
     for (const staleRun of this.repos.agentRuns.listAll()) {

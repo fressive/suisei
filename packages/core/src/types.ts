@@ -209,6 +209,12 @@ export interface TaskMeta {
    * with an unsealable lump Goal.
    */
   flagCount?: number;
+  /** Incremented whenever the task's remote container restarts or changes entrypoint. */
+  containerEpoch?: number;
+  /** Entry addresses assigned during the active/most recent container epoch. */
+  lastContainerAddresses?: string[];
+  /** ISO timestamp of the latest container restart/reset. */
+  containerRestartedAt?: string;
 }
 
 export type QueueEntryStatus = "queued" | "dispatched";

@@ -64,6 +64,12 @@ export interface PromptInput {
    * circular, and the discipline is caller policy, not prompt vocabulary.
    */
   coverageDiscipline?: string;
+  /**
+   * Remaining wall-clock budget for this one Subagent, pre-rendered by the
+   * caller. Without it an agent keeps enumerating until the hard timeout,
+   * and the salvage path — not the agent — decides what the round produced.
+   */
+  budgetHint?: string;
 }
 
 /**
@@ -190,6 +196,18 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
   // Stage-advancement discipline + the surfaces nobody has opened yet.
   if (input.coverageDiscipline && input.coverageDiscipline.trim().length > 0) {
     parts.push(input.coverageDiscipline.trim());
+  }
+
+  if (input.budgetHint && input.budgetHint.trim().length > 0) {
+    parts.push(
+      [
+        "## 时间预算",
+        "",
+        input.budgetHint.trim(),
+        "",
+        "拿到 flag 后立刻提交，不要为了做完整报告而拖到超时；多 flag 题每拿到一个就提交，然后继续找下一个。",
+      ].join("\n"),
+    );
   }
 
   parts.push(

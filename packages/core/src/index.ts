@@ -209,6 +209,66 @@ export {
   type PlatformProvider,
 } from "./plugins/types.ts";
 export {
+  createContainerTool,
+  createSubmitFlagTool,
+  type ContainerToolOptions,
+  type SubmitFlagToolOptions,
+} from "./plugins/container-tool.ts";
+export {
+  decideHint,
+  evaluateHintGate,
+  DEFAULT_HINT_POLICY,
+  type HintDecision,
+  type HintGateInput,
+  type HintPolicy,
+} from "./plugins/hint-policy.ts";
+export {
+  applyChainRules,
+  classifyFact,
+  openDirectionsByKind,
+  pathToKind,
+  CHAIN_RULES,
+  type ChainRule,
+  type ChainRuleKind,
+  type DerivedDirection,
+} from "./orchestrator/chain-rules.ts";
+export {
+  computeCoverage,
+  renderCoverageSection,
+  renderCoverageDiscipline,
+  SURFACE_FAMILIES,
+  type CoverageReport,
+  type CoverageState,
+  type FamilyCoverage,
+  type SurfaceFamily,
+} from "./orchestrator/coverage.ts";
+export {
+  extractJudgedFlags,
+  extractAcceptedFlags,
+  extractFlagTokens,
+  isAlreadyJudged,
+  selectCandidate,
+  goalsToSealFromAcceptedFlags,
+  type CandidateFilterResult,
+} from "./orchestrator/flag-candidates.ts";
+export {
+  createNucleiTool,
+  buildNucleiArgs,
+  parseNucleiOutput,
+  searchTemplates,
+  formatFindings,
+  normalizeCve,
+  isCveId,
+  resolveNucleiBin,
+  resolveTemplateDir,
+  candidateNucleiPaths,
+  candidateTemplateDirs,
+  type NucleiRequest,
+  type NucleiFinding,
+  type NucleiToolOptions,
+  type NucleiExecutor,
+} from "./plugins/nuclei-tool.ts";
+export {
   syncPlatformTasks,
   recordContainerAddresses,
   type PlatformSyncSummary,

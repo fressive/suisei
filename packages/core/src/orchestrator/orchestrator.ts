@@ -25,7 +25,12 @@ import { createNucleiTool } from "../plugins/nuclei-tool.ts";
 import { commitCandidates } from "./commit-candidates.ts";
 import { applyChainRules } from "./chain-rules.ts";
 import { computeCoverage, renderCoverageDiscipline } from "./coverage.ts";
-import { extractJudgedFlags, selectCandidate } from "./flag-candidates.ts";
+import {
+  extractAcceptedFlags,
+  extractJudgedFlags,
+  goalsToSealFromAcceptedFlags,
+  selectCandidate,
+} from "./flag-candidates.ts";
 import {
   mergeAgentTranscripts,
   serializeAgentMessages,
@@ -45,6 +50,12 @@ import type {
   ThinkingLevel,
 } from "../types.ts";
 import { ConcurrencyLimiter, type ConcurrencyConfig } from "./concurrency.ts";
+import {
+  TRANSIENT_RESUME_PROMPT,
+  isTransientProviderError,
+  sleepUnlessAborted,
+  transientRetryDelayMs,
+} from "./transient-errors.ts";
 import { WorkspaceManager } from "./workspace.ts";
 
 /**
@@ -108,6 +119,15 @@ export interface OrchestratorOptions {
   timeoutMs?: number;
   /** Timeout budget (ms) for post-timeout/interruption Fact summarization. */
   summaryTimeoutMs?: number;
+  /**
+   * How many times a Subagent turn is resumed after a transient provider fault
+   * (truncated SSE stream, dropped socket, shared-pool 503 mid-turn).
+   *
+   * These failures never reach Pi's status-code retry, so without this they
+   * fail the run outright and everything gathered so far is lost. Retries are
+   * drawn from the same `timeoutMs` budget. Defaults to 3.
+   */
+  transientRetries?: number;
   /**
    * Grace window (ms) given to the winning Subagent to emit its final summary
    * after `submit_result` passes all remaining open Goals before aborting it.
@@ -416,6 +436,24 @@ export class Orchestrator {
    * The hints are per-Task because the commands are Task-scoped (they need
    * the Task's `externalId`).
    */
+  /**
+   * Wall-clock budget for one Subagent, stated in its prompt.
+   *
+   * Measured on b-01: 32 Subagents, 15 hard timeouts, 0 voluntary finishes.
+   * The agents were never told they had a deadline, so every round burned the
+   * full 15-minute ceiling and the salvage path — not the agent — produced
+   * the Findings. Stating the budget and demanding an early first Fact gives
+   * the agent a chance to finish, submit, and let the Goal seal stop siblings.
+   */
+  private budgetHint(): string {
+    const minutes = Math.max(1, Math.round((this.options.timeoutMs ?? 15 * 60 * 1000) / 60_000));
+    return [
+      `本轮只有约 ${minutes} 分钟，到点会被强制中断并由总结路径抢救已落地的 Fact。`,
+      `请在 ${Math.max(1, Math.round(minutes / 3))} 分钟内落地第一条 Fact；发现可直接提交的 flag 时立即调用 \`submit_flag\` 或 \`submit_result\`，不要先写完整报告。`,
+      "同一条路连续两次没有新证据就换方向，不要把剩余时间耗在重复尝试上。",
+    ].join("\n");
+  }
+
   private checkerHints(taskId: string): string | undefined {
     const hints: string[] = [];
 
@@ -739,6 +777,7 @@ export class Orchestrator {
         checkerHints: this.checkerHints(possibility.taskId),
         ...(category ? { category } : {}),
         coverageDiscipline: this.coverageDiscipline(possibility.taskId),
+        budgetHint: this.budgetHint(),
       });
 
       modelRuntime = this.options.getModelRuntime
@@ -879,14 +918,56 @@ export class Orchestrator {
       // answer. Without this the run falls through to the success path and is
       // recorded `completed` with zero tokens — a hard failure wearing a
       // success label, and the Possibility is left claimed.
+      //
+      // A provider fault that never reaches Pi's status-code retry (truncated
+      // SSE stream, dropped socket) is resumed on the same session instead of
+      // failing the run: the transcript survives, only the in-flight reply was
+      // lost, and the remaining exploration is usually far more valuable than
+      // a clean restart.
       runStarted = true;
-      const text = await this.awaitPrompt(
-        runPrompt(handle, prompt),
-        this.options.timeoutMs ?? 15 * 60 * 1000,
-        handle,
-        entry,
-        result,
-      );
+      const turnTimeoutMs = this.options.timeoutMs ?? 15 * 60 * 1000;
+      const turnDeadline = Date.now() + turnTimeoutMs;
+      const transientRetries = Math.max(0, this.options.transientRetries ?? 3);
+      let transientAttempt = 0;
+      let turnPrompt = prompt;
+      let text: string;
+      for (;;) {
+        try {
+          text = await this.awaitPrompt(
+            runPrompt(handle, turnPrompt),
+            Math.max(1_000, turnDeadline - Date.now()),
+            handle,
+            entry,
+            result,
+          );
+          break;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          const interrupted =
+            result.timedOut || entry.stopReason !== undefined || entry.controller.signal.aborted;
+          if (
+            interrupted ||
+            transientAttempt >= transientRetries ||
+            !isTransientProviderError(message)
+          ) {
+            throw error;
+          }
+          transientAttempt += 1;
+          const delayMs = transientRetryDelayMs(transientAttempt);
+          if (turnDeadline - Date.now() <= delayMs) {
+            // Not enough budget left to back off and still produce a turn.
+            throw error;
+          }
+          this.log(
+            "warn",
+            `agent ${agentKey}: 模型服务端中断（第 ${transientAttempt}/${transientRetries} 次，${message.slice(0, 120)}），${Math.round(delayMs / 1000)}s 后在同一会话续跑`,
+          );
+          if (!(await sleepUnlessAborted(delayMs, entry.controller.signal))) {
+            throw error;
+          }
+          turnPrompt = TRANSIENT_RESUME_PROMPT;
+        }
+      }
       lastText = text;
       this.clearWrapUpTimer(entry);
 
@@ -1011,6 +1092,14 @@ export class Orchestrator {
       if (!entry.stopReason && !result.timedOut && !this.isTaskHalted(possibility.taskId)) {
         await this.judgeOpenGoals(result, goals, possibility, judged);
       }
+
+      // `submit_flag` talks to the platform directly and lands a
+      // `validation/*` Fact, so it never reaches CheckerService.check() and
+      // would leave a scored Goal open. Reconcile accepted flags against open
+      // Goals here; one accepted flag seals one Goal, never more.
+      result.claimedGoalIds.push(
+        ...(await this.reconcilePlatformFlags(possibility.taskId, possibility)),
+      );
 
       // Cover the fallback `judgeOpenGoals` win path too: if all Goals are now
       // satisfied, stop sibling Subagents and notify resource reclamation hooks.
@@ -1254,6 +1343,45 @@ export class Orchestrator {
           .join("; ")})`,
       );
     }
+  }
+
+  /**
+   * Seal Goals that the platform already scored through `submit_flag`.
+   *
+   * The tool records a verdict Fact but has no access to CheckerService, so
+   * without this pass the graph never learns that a Goal was won: no sealing
+   * edge, no `goal_satisfied`, no wrap-up, and every remaining Subagent runs
+   * to the full timeout. Reconciliation is idempotent — `commitVerdict`
+   * refuses to re-seal a satisfied Goal — and is bounded by the number of
+   * distinct flags the platform accepted.
+   */
+  private async reconcilePlatformFlags(
+    taskId: string,
+    possibility: Possibility,
+  ): Promise<string[]> {
+    const allGoals = this.options.repos.goals.listByTask(taskId);
+    const toSeal = goalsToSealFromAcceptedFlags(
+      extractAcceptedFlags(this.options.graph.listFacts(taskId)),
+      allGoals,
+    );
+    if (toSeal.length === 0) return [];
+
+    const claimed: string[] = [];
+    for (const goalId of toSeal) {
+      const outcome = await this.options.checker.commitVerdict({
+        taskId,
+        goalId,
+        passed: true,
+        reason: "平台已接受该 flag（submit_flag 工具路径对账封口）",
+        possibilityId: possibility.id,
+        checkedBy: "platform-reconcile",
+      });
+      if (outcome.passed) claimed.push(goalId);
+    }
+    if (claimed.length > 0) {
+      this.log("info", `平台已接受的 flag 已对账封口 ${claimed.length} 个 Goal: ${claimed.join(", ")}`);
+    }
+    return claimed;
   }
 
   /**

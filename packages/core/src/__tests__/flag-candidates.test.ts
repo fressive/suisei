@@ -3,10 +3,11 @@ import {
   extractAcceptedFlags,
   extractFlagTokens,
   extractJudgedFlags,
+  goalsToSealFromAcceptedFlags,
   isAlreadyJudged,
   selectCandidate,
 } from "../orchestrator/flag-candidates.ts";
-import type { Fact } from "../types.ts";
+import type { Fact, Goal } from "../types.ts";
 
 /**
  * Flag candidates.
@@ -132,5 +133,66 @@ describe("candidate selection", () => {
     );
     expect(verdict.candidate).toBeNull();
     expect(verdict.skipped?.candidate).toBe("flag{aaa}");
+  });
+});
+
+/** A Goal scored through `submit_flag` must be sealed exactly once. */
+describe("goalsToSealFromAcceptedFlags", () => {
+  const goal = (id: string, satisfied = false): Goal => ({
+    id,
+    taskId: "t",
+    description: `flag ${id}`,
+    checkerKind: "programmatic",
+    checkerName: "tsec-submit",
+    criteria: "",
+    satisfied,
+    satisfiedAt: satisfied ? "2026-01-01T00:00:00.000Z" : null,
+    satisfiedByFactId: null,
+    createdAt: "2026-01-01T00:00:00.000Z",
+  });
+
+  it("seals one open Goal per accepted flag, not all Goals", () => {
+    const goals = [goal("g1"), goal("g2"), goal("g3"), goal("g4")];
+    expect(goalsToSealFromAcceptedFlags(new Set(["flag{aaa}"]), goals)).toEqual(["g1"]);
+    expect(goalsToSealFromAcceptedFlags(new Set(["flag{aaa}", "flag{bbb}"]), goals)).toEqual([
+      "g1",
+      "g2",
+    ]);
+  });
+
+  it("counts Goals already sealed through the checker path", () => {
+    const goals = [goal("g1", true), goal("g2"), goal("g3")];
+    // One flag won one Goal already; without a second accepted flag there is
+    // nothing left to seal, even though two Goals are still open.
+    expect(goalsToSealFromAcceptedFlags(new Set(["flag{aaa}"]), goals)).toEqual([]);
+    expect(goalsToSealFromAcceptedFlags(new Set(["flag{aaa}", "flag{bbb}"]), goals)).toEqual([
+      "g2",
+    ]);
+  });
+
+  it("does not mint extra seals for duplicate submissions", () => {
+    const goals = [goal("g1"), goal("g2")];
+    const facts = [
+      fact("validation/b-01", "平台接受提交的 flag: flag{aaa}（获得 300 分）", 1),
+      fact("validation/b-01", "平台接受提交的 flag: flag{aaa}（该 flag 已提交过）", 2),
+    ];
+    expect(
+      goalsToSealFromAcceptedFlags(extractAcceptedFlags(facts), goals),
+    ).toEqual(["g1"]);
+  });
+
+  it("leaves no seal when there is no accepted flag", () => {
+    const facts = [fact("validation/b-01", "平台拒绝提交的 flag: flag{bbb}（flag 错误）")];
+    expect(
+      goalsToSealFromAcceptedFlags(extractAcceptedFlags(facts), [goal("g1")]),
+    ).toEqual([]);
+  });
+
+  it("ignores Goals from other checkers and manual Goals", () => {
+    const manual = { ...goal("m1"), checkerKind: "manual" as const };
+    const other = { ...goal("o1"), checkerName: "external-marker" };
+    expect(
+      goalsToSealFromAcceptedFlags(new Set(["flag{aaa}"]), [manual, other, goal("g1")]),
+    ).toEqual(["g1"]);
   });
 });

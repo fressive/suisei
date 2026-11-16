@@ -258,13 +258,42 @@ export class TaskRunner {
       }
 
       // Declare the planned Possibilities.
+      //
+      // The planner names Facts by the 8-character prefix shown in prompts,
+      // and occasionally invents one. `declarePossibility` rejects the whole
+      // declaration on a single bad reference — b-01 lost two high-value
+      // directions that way (jump-host lateral movement, session upload
+      // progress). Resolve references first, drop only the ones that do not
+      // resolve, and anchor to the newest Fact when the planner cited nothing
+      // usable. A direction with imperfect provenance still beats no
+      // direction; the warning keeps the anomaly visible.
       const declaredIds: string[] = [];
+      const taskFacts = this.options.repos.facts.listByTask(taskId);
       for (const declaration of plan.declare) {
         try {
+          const { resolved, unresolved } = graph.resolveFactReferences(taskId, declaration.from);
+          let sources = resolved;
+          if (sources.length === 0) {
+            const latest = taskFacts[taskFacts.length - 1];
+            if (!latest) {
+              this.log("warn", `failed to declare "${declaration.description}": task has no Facts to anchor to`);
+              continue;
+            }
+            sources = [latest.id];
+            this.log(
+              "warn",
+              `方向 "${declaration.description}" 的来源 Fact 引用无效 (${unresolved.join(", ")})，已锚定到最新 Fact ${latest.id.slice(0, 8)}`,
+            );
+          } else if (unresolved.length > 0) {
+            this.log(
+              "warn",
+              `方向 "${declaration.description}" 有 ${unresolved.length} 个来源 Fact 引用无效，已忽略: ${unresolved.join(", ")}`,
+            );
+          }
           const created = graph.declarePossibility({
             taskId,
             description: declaration.description,
-            from: declaration.from,
+            from: sources,
             path: declaration.path,
             creator: "main-agent",
           });

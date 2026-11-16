@@ -39,6 +39,16 @@ export interface Config {
    * its behalf. See `plugins/hint-policy.ts`.
    */
   hintsDisabled: boolean;
+  /**
+   * Timeout budget (ms) for the post-timeout Fact summarization.
+   *
+   * Must outlast the provider retry window. The stock 60s covers only the Pi
+   * default retry policy (3 tries / 2s base ≈ 14s). A run configured with a
+   * longer backoff — as `.data/pi-agent/settings.json` does — needs a wider
+   * budget, otherwise the salvage call aborts itself and the whole run's
+   * findings are lost.
+   */
+  summaryTimeoutMs?: number;
 }
 
 export const DEFAULT_CONFIG: Config = {
@@ -75,6 +85,16 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
       process.env["BENCH_NO_HINTS"]?.toLowerCase() === "true" ||
       process.argv.includes("--no-hints"),
   };
+
+  // Only set when the operator explicitly widened it; leaving it undefined
+  // keeps the Orchestrator default (60s) in force.
+  const summaryTimeoutRaw = process.env["SUISEI_SUMMARY_TIMEOUT_MS"];
+  if (summaryTimeoutRaw) {
+    const parsed = Number(summaryTimeoutRaw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      config.summaryTimeoutMs = Math.floor(parsed);
+    }
+  }
 
   // A built web app in the workspace is served automatically. The CLI lives
   // in `packages/cli`, so the sibling web package is one level up.

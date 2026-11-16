@@ -83,6 +83,16 @@ export interface SuiseiOptions {
    * unaided. See `OrchestratorOptions.hintsDisabled`.
    */
   hintsDisabled?: boolean;
+  /**
+   * Timeout budget (ms) for the post-timeout/interruption Fact summarization.
+   *
+   * This window has to outlast the provider retry budget, or the salvage call
+   * gets aborted by its own retries and every finding a Subagent gathered in
+   * its 15-minute run is thrown away. Defaults to `Orchestrator`'s 60s, which
+   * only covers the stock 3-retry/2s backoff; a run configured with a longer
+   * retry policy must widen this too.
+   */
+  summaryTimeoutMs?: number;
   log?: (level: "info" | "warn" | "error", message: string) => void;
 }
 
@@ -217,6 +227,9 @@ export class Suisei {
         : {}),
       ...(this.runtimeSettings.provider ? { provider: this.runtimeSettings.provider } : {}),
       ...(this.options.hintsDisabled ? { hintsDisabled: true } : {}),
+      ...(this.options.summaryTimeoutMs !== undefined
+        ? { summaryTimeoutMs: this.options.summaryTimeoutMs }
+        : {}),
       getModelRuntime: () => this.models.getRuntime(),
       onAgentUpdate: emitAgentUpdate,
       onAllGoalsPassed: (taskId) => {

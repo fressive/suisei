@@ -126,6 +126,9 @@ async function main(): Promise<number> {
     // BENCH_NO_HINTS=1) seals the `container` tool's hint action for the whole
     // process; the operator can still buy a hint by hand with `tsec hint --yes`.
     ...(config.hintsDisabled ? { hintsDisabled: true } : {}),
+    ...(config.summaryTimeoutMs !== undefined
+      ? { summaryTimeoutMs: config.summaryTimeoutMs }
+      : {}),
   });
 
   // Provider API keys now live in a `0600` credential file instead of the

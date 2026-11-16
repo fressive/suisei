@@ -1,4 +1,4 @@
-import type { Fact } from "../types.ts";
+import type { Fact, Goal } from "../types.ts";
 
 /**
  * Flag-candidate bookkeeping.
@@ -122,4 +122,32 @@ export function selectCandidate(
     };
   }
   return { candidate: last.content };
+}
+
+/**
+ * Which Goals a directly-submitted flag should seal.
+ *
+ * `submit_flag` talks to the platform itself and records a `validation/*`
+ * Fact, but it never goes through `CheckerService.check()`, so the Goal it
+ * won stays open in the graph. On a 4-flag Task that means the board still
+ * reads 0/4 after the platform scored flag #1, no `goal_satisfied` edge is
+ * ever emitted, the wrap-up timer never starts, and every Subagent burns the
+ * full 15-minute ceiling for the remaining 7 rounds.
+ *
+ * One accepted flag seals exactly one Goal. Counting distinct accepted
+ * `flag{...}` tokens against already-sealed flag Goals keeps that invariant
+ * even when the same flag was submitted several times (the platform answers
+ * "already submitted" on repeats, which must not mint extra seals).
+ */
+export function goalsToSealFromAcceptedFlags(
+  acceptedFlags: ReadonlySet<string>,
+  goals: readonly Goal[],
+): string[] {
+  const flagGoals = goals.filter((goal) => goal.checkerName === "tsec-submit");
+  const sealed = flagGoals.filter((goal) => goal.satisfied).length;
+  const open = flagGoals.filter(
+    (goal) => !goal.satisfied && goal.checkerKind !== "manual",
+  );
+  const budget = Math.max(0, acceptedFlags.size - sealed);
+  return open.slice(0, budget).map((goal) => goal.id);
 }

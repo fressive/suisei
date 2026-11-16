@@ -1,0 +1,17 @@
+.git
+.vp
+.vite
+.suisei
+.env
+.env.*
+node_modules
+packages/*/node_modules
+packages/*/dist
+dist
+build
+coverage
+*.db
+*.db-shm
+*.db-wal
+*.log
+docs

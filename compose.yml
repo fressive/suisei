@@ -1,0 +1,27 @@
+services:
+  suisei:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: suisei:latest
+    container_name: suisei
+    init: true
+    stop_grace_period: 60s
+    environment:
+      SUISEI_HOME: /data
+      SUISEI_HOST: 0.0.0.0
+      SUISEI_PORT: "4317"
+      SUISEI_WEB_ROOT: /app/packages/web/dist
+      SQLITE_TMPDIR: /var/tmp
+    ports:
+      - "${SUISEI_BIND_HOST:-127.0.0.1}:${SUISEI_PORT:-4317}:4317"
+    volumes:
+      - suisei-data:/data
+      - suisei-pi:/root/.pi
+    restart: unless-stopped
+
+volumes:
+  suisei-data:
+    name: suisei-data
+  suisei-pi:
+    name: suisei-pi

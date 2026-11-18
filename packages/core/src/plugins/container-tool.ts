@@ -344,11 +344,19 @@ export function createSubmitFlagTool(
       }
       try {
         const result = await plugin.submit(task, params.flag);
+        const completionSuffix = !result.correct
+          ? ""
+          : result.completed === true && !/全部通关/.test(result.message ?? "")
+            ? "；本题已全部通关"
+            : result.completed === false &&
+                !/还剩\s*\d+\s*个\s*flag|尚未全部/.test(result.message ?? "")
+              ? "；仍有未提交的 flag"
+              : "";
         // The verdict is a Fact: it rules the direction in or out.
         graph.addFact({
           taskId,
           content: result.correct
-            ? `平台接受提交的 flag: ${params.flag}（${result.message ?? ""}）`.trim()
+            ? `平台接受提交的 flag: ${params.flag}（${result.message ?? ""}${completionSuffix}）`.trim()
             : `平台拒绝提交的 flag: ${params.flag}（${result.message ?? ""}）`.trim(),
           path: `validation/${options.resolveExternalId(taskId) ?? "flag"}`,
           origin: "system",

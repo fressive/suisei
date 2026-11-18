@@ -195,7 +195,7 @@ export class GraphService {
       title: input.title,
       status: initialStatus,
       createdAt,
-      externalId: input.externalId ?? null,
+      externalId: input.externalId?.trim() || null,
       meta: input.meta ?? {},
     };
     this.repos.tasks.create(task);

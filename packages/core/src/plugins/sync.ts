@@ -37,11 +37,35 @@ export interface RecordContainerAddressOptions {
   recordResetFact?: boolean;
 }
 
+const projectSyncLocks = new WeakMap<object, Map<string, Promise<unknown>>>();
+
+async function withProjectSyncLock<T>(
+  repos: object,
+  projectId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  let perRepo = projectSyncLocks.get(repos);
+  if (!perRepo) {
+    perRepo = new Map();
+    projectSyncLocks.set(repos, perRepo);
+  }
+  const previous = perRepo.get(projectId) ?? Promise.resolve();
+  const current = previous.catch(() => undefined).then(fn);
+  perRepo.set(projectId, current);
+  try {
+    return await current;
+  } finally {
+    if (perRepo.get(projectId) === current) {
+      perRepo.delete(projectId);
+    }
+  }
+}
+
 /**
  * Pull tasks, assets, and initial external facts from an InputPlugin into a project.
  *
- * Existing tasks matched by `externalId` are preserved rather than duplicated,
- * while newly discovered assets and facts are appended idempotently.
+ * Existing tasks matched by `externalId` within the target project are preserved
+ * rather than duplicated, while newly discovered assets and facts are appended idempotently.
  */
 export async function syncPlatformTasks(
   graph: GraphService,
@@ -49,137 +73,142 @@ export async function syncPlatformTasks(
   projectId: string,
   plugin: InputPlugin,
 ): Promise<PlatformSyncSummary> {
-  const project = graph.getProject(projectId);
-  if (!project) {
-    throw new Error(`project ${projectId} does not exist`);
-  }
-
-  const specs = await plugin.fetchTasks();
-  const existingTasks = graph.listTasks(projectId);
-  const taskByExternalId = new Map<string, Task>();
-  for (const task of existingTasks) {
-    if (task.externalId) {
-      taskByExternalId.set(task.externalId, task);
+  return withProjectSyncLock(repos, projectId, async () => {
+    const project = graph.getProject(projectId);
+    if (!project) {
+      throw new Error(`project ${projectId} does not exist`);
     }
-  }
 
-  let created = 0;
-  let existing = 0;
-  let assetsAdded = 0;
-  let factsAdded = 0;
-  let goalsReconciled = 0;
-  const taskIds: string[] = [];
-
-  for (const spec of specs) {
-    let task = spec.externalId ? taskByExternalId.get(spec.externalId) : undefined;
-    if (!task) {
-      task = graph.createTask({
-        projectId,
-        title: spec.title,
-        origin: spec.origin,
-        externalId: spec.externalId,
-        status: "pending",
-        ...(spec.meta ? { meta: spec.meta } : {}),
-        goals: spec.goals.map((goal) => ({
-          description: goal.description,
-          checkerKind: goal.checkerKind,
-          checkerName: goal.checkerName ?? null,
-          criteria: goal.criteria ?? "",
-        })),
-      });
-      if (spec.externalId) {
-        taskByExternalId.set(spec.externalId, task);
-      }
-      created += 1;
-    } else {
-      existing += 1;
-      // Goals are reconciled rather than frozen: a challenge re-synced with a
-      // different `flag_count` must gain the Goals it is actually judged by.
-      // Without this, a Task created before a multi-flag challenge was split
-      // into per-flag Goals keeps its unsealable lump Goal forever, so the
-      // per-submission checker can never complete it.
-      const reconciled = graph.reconcileTaskGoals(
-        task.id,
-        spec.goals.map((goal) => ({
-          description: goal.description,
-          checkerKind: goal.checkerKind,
-          checkerName: goal.checkerName ?? null,
-          criteria: goal.criteria ?? "",
-        })),
-      );
-      if (reconciled.added > 0 || reconciled.removed > 0) {
-        goalsReconciled += 1;
-      }
-      if (spec.meta) {
-        const merged = {
-          ...spec.meta,
-          ...task.meta,
-          ...(task.meta?.requiresContainer !== undefined
-            ? { requiresContainer: task.meta.requiresContainer }
-            : {}),
-        };
-        task = graph.updateTaskMeta(task.id, merged);
+    const specs = await plugin.fetchTasks();
+    const existingTasks = graph.listTasks(projectId);
+    const taskByExternalId = new Map<string, Task>();
+    for (const task of existingTasks) {
+      const extId = task.externalId?.trim();
+      if (extId) {
+        taskByExternalId.set(extId, task);
       }
     }
-    taskIds.push(task.id);
 
-    const discovered = (await plugin.discoverAssets?.(spec)) ?? {
-      assets: spec.assets,
-      facts: [],
-    };
+    let created = 0;
+    let existing = 0;
+    let assetsAdded = 0;
+    let factsAdded = 0;
+    let goalsReconciled = 0;
+    const taskIds: string[] = [];
 
-    const assetIdByName = new Map<string, string>();
-    for (const assetSpec of discovered.assets) {
-      const existingAsset = repos.assets.findByName(
-        projectId,
-        assetSpec.kind,
-        assetSpec.name,
-        task.id,
-      );
-      if (existingAsset) {
-        assetIdByName.set(assetSpec.name, existingAsset.id);
-        if (assetSpec.meta) {
-          graph.updateAsset(existingAsset.id, {
-            meta: { ...existingAsset.meta, ...assetSpec.meta },
-          });
-        }
-      } else {
-        const createdAsset = graph.createAsset({
+    for (const spec of specs) {
+      const specExtId = spec.externalId?.trim() || null;
+      let task = specExtId ? taskByExternalId.get(specExtId) : undefined;
+      if (!task) {
+        task = graph.createTask({
           projectId,
-          taskId: task.id,
-          kind: assetSpec.kind,
-          name: assetSpec.name,
-          ...(assetSpec.meta ? { meta: assetSpec.meta } : {}),
+          title: spec.title,
+          origin: spec.origin,
+          externalId: specExtId,
+          status: "pending",
+          ...(spec.meta ? { meta: spec.meta } : {}),
+          goals: spec.goals.map((goal) => ({
+            description: goal.description,
+            checkerKind: goal.checkerKind,
+            checkerName: goal.checkerName ?? null,
+            criteria: goal.criteria ?? "",
+          })),
         });
-        assetIdByName.set(assetSpec.name, createdAsset.id);
-        assetsAdded += 1;
+        if (specExtId) {
+          taskByExternalId.set(specExtId, task);
+        }
+        created += 1;
+      } else {
+        existing += 1;
+        // Goals are reconciled rather than frozen: a challenge re-synced with a
+        // different `flag_count` must gain the Goals it is actually judged by.
+        // Without this, a Task created before a multi-flag challenge was split
+        // into per-flag Goals keeps its unsealable lump Goal forever, so the
+        // per-submission checker can never complete it.
+        const reconciled = graph.reconcileTaskGoals(
+          task.id,
+          spec.goals.map((goal) => ({
+            description: goal.description,
+            checkerKind: goal.checkerKind,
+            checkerName: goal.checkerName ?? null,
+            criteria: goal.criteria ?? "",
+          })),
+        );
+        if (reconciled.added > 0 || reconciled.removed > 0) {
+          goalsReconciled += 1;
+        }
+        if (spec.meta) {
+          const merged = {
+            ...spec.meta,
+            ...task.meta,
+            ...(spec.meta.flagCount !== undefined ? { flagCount: spec.meta.flagCount } : {}),
+            ...(task.meta?.requiresContainer !== undefined
+              ? { requiresContainer: task.meta.requiresContainer }
+              : {}),
+          };
+          task = graph.updateTaskMeta(task.id, merged);
+        }
+      }
+      taskIds.push(task.id);
+
+      const discovered = (await plugin.discoverAssets?.(spec)) ?? {
+        assets: spec.assets,
+        facts: [],
+      };
+
+      const assetIdByName = new Map<string, string>();
+      for (const assetSpec of discovered.assets) {
+        const existingAsset = repos.assets.findByName(
+          projectId,
+          assetSpec.kind,
+          assetSpec.name,
+          task.id,
+        );
+        if (existingAsset) {
+          assetIdByName.set(assetSpec.name, existingAsset.id);
+          if (assetSpec.meta) {
+            graph.updateAsset(existingAsset.id, {
+              meta: { ...existingAsset.meta, ...assetSpec.meta },
+            });
+          }
+        } else {
+          const createdAsset = graph.createAsset({
+            projectId,
+            taskId: task.id,
+            kind: assetSpec.kind,
+            name: assetSpec.name,
+            ...(assetSpec.meta ? { meta: assetSpec.meta } : {}),
+          });
+          assetIdByName.set(assetSpec.name, createdAsset.id);
+          assetsAdded += 1;
+        }
+      }
+
+      for (const factSpec of discovered.facts) {
+        const linkedAssetId = factSpec.asset ? (assetIdByName.get(factSpec.asset) ?? null) : null;
+        const added = await graph.addAnchoredFactAsync({
+          taskId: task.id,
+          content: factSpec.content,
+          path: factSpec.path,
+          ...(linkedAssetId ? { assetId: linkedAssetId } : {}),
+          origin: factSpec.origin ?? "external",
+          edgeDescription: "同步平台题目信息",
+          edgeCreator: "sync",
+        });
+        if (added) factsAdded += 1;
       }
     }
 
-    for (const factSpec of discovered.facts) {
-      const linkedAssetId = factSpec.asset ? (assetIdByName.get(factSpec.asset) ?? null) : null;
-      const added = await graph.addAnchoredFactAsync({
-        taskId: task.id,
-        content: factSpec.content,
-        path: factSpec.path,
-        ...(linkedAssetId ? { assetId: linkedAssetId } : {}),
-        origin: factSpec.origin ?? "external",
-        edgeDescription: "同步平台题目信息",
-        edgeCreator: "sync",
-      });
-      if (added) factsAdded += 1;
-    }
-  }
-
-  return {
-    fetched: specs.length,
-    created,
-    existing,
-    assetsAdded,
-    factsAdded,
-    goalsReconciled,
-    taskIds,
-  };
+    return {
+      fetched: specs.length,
+      created,
+      existing,
+      assetsAdded,
+      factsAdded,
+      goalsReconciled,
+      taskIds,
+    };
+  });
 }
 
 function sameAddressSet(a: readonly string[], b: readonly string[]): boolean {

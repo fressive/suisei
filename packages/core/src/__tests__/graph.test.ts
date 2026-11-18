@@ -1,7 +1,13 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { beforeEach, describe, expect, it } from "vitest";
 import { Database } from "../db/database.ts";
+import { MIGRATIONS, SCHEMA_VERSION } from "../db/schema.ts";
 import { createSqliteRepositories } from "../repositories/sqlite/index.ts";
 import { GraphService, resolveReferences } from "../graph/graph-service.ts";
+import { syncPlatformTasks } from "../plugins/sync.ts";
 
 /**
  * Graph invariants (spec §3.3).
@@ -394,5 +400,139 @@ describe("graph invariants", () => {
     expect(
       possibilities.find((p) => p.targets?.includes(f2.id) || p.toFactId === f2.id)?.sources,
     ).toEqual([f1.id]);
+  });
+
+  it("scopes task external_id uniqueness per project and serializes concurrent project syncs", async () => {
+    const p1 = graph.createProject("TSec v1 1116");
+    const p2 = graph.createProject("TSec v1 1117");
+
+    // Two distinct Projects can both hold Tasks bound to the same platform externalId.
+    const t1 = graph.createTask({
+      projectId: p1.id,
+      title: "a-01",
+      origin: "challenge a-01",
+      externalId: "a-01",
+      goals: [{ description: "flag", checkerKind: "manual" }],
+    });
+    const t2 = graph.createTask({
+      projectId: p2.id,
+      title: "a-01",
+      origin: "challenge a-01",
+      externalId: "a-01",
+      goals: [{ description: "flag", checkerKind: "manual" }],
+    });
+    expect(t1.externalId).toBe("a-01");
+    expect(t2.externalId).toBe("a-01");
+    expect(t1.id).not.toBe(t2.id);
+
+    // Within the SAME Project, duplicate external_id is still rejected cleanly.
+    expect(() =>
+      graph.createTask({
+        projectId: p1.id,
+        title: "a-01-dup",
+        origin: "dup",
+        externalId: "a-01",
+        goals: [{ description: "flag", checkerKind: "manual" }],
+      }),
+    ).toThrow(/UNIQUE constraint failed/);
+
+    // Whitespace-only externalId normalizes to null and does not collide.
+    const blankA = graph.createTask({
+      projectId: p1.id,
+      title: "manual-1",
+      origin: "m1",
+      externalId: "   ",
+      goals: [],
+    });
+    const blankB = graph.createTask({
+      projectId: p1.id,
+      title: "manual-2",
+      origin: "m2",
+      externalId: "",
+      goals: [],
+    });
+    expect(blankA.externalId).toBeNull();
+    expect(blankB.externalId).toBeNull();
+
+    // Concurrent syncPlatformTasks on the same new Project serialize cleanly without racing.
+    const p3 = graph.createProject("TSec v1 Concurrent");
+    const repos = createSqliteRepositories(db);
+    const plugin = {
+      name: "tsec-mock",
+      fetchTasks: async () => {
+        await new Promise((r) => setTimeout(r, 10));
+        return [
+          {
+            externalId: "a-01",
+            title: "a-01",
+            origin: "challenge a-01",
+            goals: [{ description: "flag", checkerKind: "manual" as const }],
+            assets: [],
+          },
+        ];
+      },
+    };
+    const [syncA, syncB] = await Promise.all([
+      syncPlatformTasks(graph, repos, p3.id, plugin),
+      syncPlatformTasks(graph, repos, p3.id, plugin),
+    ]);
+    expect(syncA.created + syncB.created).toBe(1);
+    expect(graph.listTasks(p3.id)).toHaveLength(1);
+  });
+
+  it("upgrades legacy v10 global idx_tasks_external_id databases to per-project v11", () => {
+    const dir = mkdtempSync(join(tmpdir(), "suisei-mig-v11-"));
+    const dbPath = join(dir, "legacy.db");
+    try {
+      const legacy = new DatabaseSync(dbPath);
+      legacy.exec("CREATE TABLE _meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+      for (let i = 0; i < 10; i++) {
+        legacy.exec(MIGRATIONS[i]!);
+      }
+      legacy.prepare("INSERT INTO _meta (key, value) VALUES ('schema_version', '10')").run();
+      legacy
+        .prepare("INSERT INTO projects (id, title, created_at) VALUES (?, ?, ?)")
+        .run("prj_old", "Old", "2026-11-16T00:00:00Z");
+      legacy
+        .prepare("INSERT INTO projects (id, title, created_at) VALUES (?, ?, ?)")
+        .run("prj_new", "New", "2026-11-17T00:00:00Z");
+      legacy
+        .prepare(
+          "INSERT INTO tasks (id, project_id, title, status, created_at, external_id, meta) VALUES (?, ?, ?, 'active', ?, ?, '{}')",
+        )
+        .run("task_1", "prj_old", "b-01", "2026-11-16T00:00:00Z", "b-01");
+      // Confirm legacy v10 index blocks inserting same external_id in prj_new.
+      expect(() =>
+        legacy
+          .prepare(
+            "INSERT INTO tasks (id, project_id, title, status, created_at, external_id, meta) VALUES (?, ?, ?, 'active', ?, ?, '{}')",
+          )
+          .run("task_fail", "prj_new", "b-01", "2026-11-17T00:00:00Z", "b-01"),
+      ).toThrow(/UNIQUE constraint failed: tasks\.external_id/);
+      legacy.close();
+
+      // Opening with Database applies v11 migration automatically.
+      const upgradedDb = new Database(dbPath);
+      try {
+        const versionRow = upgradedDb.get<{ value: string }>(
+          "SELECT value FROM _meta WHERE key = 'schema_version'",
+        );
+        expect(Number(versionRow?.value)).toBe(SCHEMA_VERSION);
+
+        const upgradedGraph = new GraphService(createSqliteRepositories(upgradedDb));
+        const tNew = upgradedGraph.createTask({
+          projectId: "prj_new",
+          title: "b-01",
+          origin: "challenge b-01",
+          externalId: "b-01",
+          goals: [],
+        });
+        expect(tNew.externalId).toBe("b-01");
+      } finally {
+        upgradedDb.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

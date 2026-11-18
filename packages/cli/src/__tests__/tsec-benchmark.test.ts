@@ -102,6 +102,8 @@ describe("tsec benchmark plugin", () => {
     expect(specs[0]?.origin).toContain("SQL 注入");
     expect(specs[0]?.goals[0]?.checkerKind).toBe("programmatic");
     expect(specs[0]?.goals[0]?.checkerName).toBe("tsec-submit");
+    expect(specs[0]?.meta?.flagCount).toBe(2);
+    expect(specs[1]?.meta?.flagCount).toBe(1);
   });
 
   it("describes a multi-flag challenge as needing all its flags", async () => {

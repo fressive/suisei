@@ -8,7 +8,7 @@
  * Never edit an applied migration in place.
  */
 
-export const SCHEMA_VERSION = 10;
+export const SCHEMA_VERSION = 11;
 
 export const MIGRATIONS: string[] = [
   // --- v1: initial schema -------------------------------------------------
@@ -304,5 +304,16 @@ CREATE UNIQUE INDEX idx_assets_unique_project
 CREATE UNIQUE INDEX idx_assets_unique_task
   ON assets(task_id, kind, name)
   WHERE task_id IS NOT NULL;
+`,
+  // --- v11: scope task external_id uniqueness to project_id -----------------
+  // Multiple Projects connected to the same platform (e.g. repeated benchmark
+  // runs) legitimately create separate Tasks with the same external_id. Keep
+  // external_id unique per Project rather than globally across the database.
+  `
+DROP INDEX IF EXISTS idx_tasks_external_id;
+
+CREATE UNIQUE INDEX idx_tasks_external_id
+  ON tasks(project_id, external_id)
+  WHERE external_id IS NOT NULL;
 `,
 ];

@@ -2215,4 +2215,154 @@ describe("causal graph connectivity & multi-target integration", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("never seals a single lumped multi-flag Goal early on partial flags and completes only on final flag", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-orch-lump-flag-"));
+    try {
+      const db = new Database(":memory:");
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const acceptedSet = new Set<string>();
+      const validFlags = ["flag{p1}", "flag{p2}", "flag{p3}", "flag{p4}"];
+      const registry = new CheckerRegistry();
+      registry.register({
+        name: "tsec-submit",
+        async verify({ candidate }) {
+          const val = (candidate ?? "").trim();
+          if (!validFlags.includes(val)) {
+            return { passed: false, reason: "flag 错误" };
+          }
+          acceptedSet.add(val);
+          const remaining = validFlags.length - acceptedSet.size;
+          if (remaining > 0) {
+            return {
+              passed: false,
+              accepted: true,
+              reason: `flag 正确，获得 300 分，累计 ${acceptedSet.size * 300} 分，还剩 ${remaining} 个 flag`,
+              factContent: `平台接受提交的 flag: ${val}`,
+            };
+          }
+          return {
+            passed: true,
+            reason: `flag 正确，获得 300 分，累计 1200 分，本题已全部通关`,
+            factContent: `平台接受提交的 flag: ${val}`,
+          };
+        },
+      });
+      const checker = new CheckerService(graph, repos, registry);
+      const workspaces = new WorkspaceManager(tempDir);
+      const plugins = createPluginRegistry();
+      let closedCount = 0;
+
+      plugins.providers.set("tsec-benchmark", {
+        kind: "tsec-benchmark",
+        label: "TSec",
+        checkerName: "tsec-submit",
+        supportsContainer: true,
+        createPlugin: () => ({
+          name: "tsec",
+          fetchTasks: async () => [],
+          submit: async () => ({ submitted: true, correct: true }),
+          closeContainer: async () => {
+            closedCount += 1;
+            return { closed: true };
+          },
+          asChecker: () => registry.get("tsec-submit")!,
+        }),
+      });
+
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        plugins,
+        timeoutMs: 10_000,
+        log: () => undefined,
+      });
+
+      const project = graph.createProject("LumpGoal", {
+        settings: {
+          platform: { kind: "tsec-benchmark", baseUrl: "https://tsec.test", token: "tok" },
+        },
+      });
+      // Simulate a 4-flag lumped Goal (even without meta.flagCount, Goal/Fact text states 4 flags).
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "b-03",
+        origin: "ctf b-03",
+        externalId: "b-03",
+        goals: [
+          {
+            description: "取得 b-03 的全部 4 个 flag",
+            checkerKind: "programmatic",
+            checkerName: "tsec-submit",
+            criteria: "平台接受全部 4 个 flag",
+          },
+        ],
+      });
+      const goal = graph.listGoals(task.id)[0]!;
+      const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+
+      // Round 1: Subagent finds & submits 2 of 4 flags via submit_result and finishes normally.
+      const p1 = graph.declarePossibility({
+        taskId: task.id,
+        description: "获取前 2 个 flag",
+        from: [origin.id],
+        path: "exploit/r1",
+      });
+      runPromptHook = async (tools) => {
+        const submitTool = tools.find((t) => t.name === "submit_result")!;
+        const submit = submitTool.execute as unknown as (
+          id: string,
+          args: { goal_id: string; result: string },
+        ) => Promise<unknown>;
+        await submit("c-1", { goal_id: goal.id, result: "flag{p1}" });
+        await submit("c-2", { goal_id: goal.id, result: "flag{p2}" });
+        return JSON.stringify({ facts: [], possibilities: [] });
+      };
+
+      const res1 = await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: { ...p1, sources: [origin.id], targets: [] },
+        agentKey: "agent-r1",
+      });
+      expect(res1.claimedGoalIds).toEqual([]);
+      expect(graph.getGoal(goal.id)?.satisfied).toBe(false);
+      expect(graph.getTask(task.id)?.status).toBe("active");
+      expect(closedCount).toBe(0);
+      expect(graph.listFacts(task.id).some((f) => f.discoveredBy === "platform-reconcile")).toBe(
+        false,
+      );
+
+      // Round 2: Subagent submits remaining flags #3 and #4 -> 4/4 completes & seals Goal cleanly.
+      const p2 = graph.declarePossibility({
+        taskId: task.id,
+        description: "获取剩余 2 个 flag",
+        from: [origin.id],
+        path: "exploit/r2",
+      });
+      runPromptHook = async (tools) => {
+        const submitTool = tools.find((t) => t.name === "submit_result")!;
+        const submit = submitTool.execute as unknown as (
+          id: string,
+          args: { goal_id: string; result: string },
+        ) => Promise<unknown>;
+        await submit("c-3", { goal_id: goal.id, result: "flag{p3}" });
+        await submit("c-4", { goal_id: goal.id, result: "flag{p4}" });
+        return JSON.stringify({ facts: [], possibilities: [] });
+      };
+
+      const res2 = await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: { ...p2, sources: [origin.id], targets: [] },
+        agentKey: "agent-r2",
+      });
+      expect(res2.claimedGoalIds).toEqual([goal.id]);
+      expect(graph.getGoal(goal.id)?.satisfied).toBe(true);
+      expect(graph.getTask(task.id)?.status).toBe("finished");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

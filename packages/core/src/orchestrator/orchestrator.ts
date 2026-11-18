@@ -1517,11 +1517,13 @@ export class Orchestrator {
     taskId: string,
     possibility: Possibility,
   ): Promise<string[]> {
+    const task = this.options.graph.getTask(taskId);
+    const facts = this.options.graph.listFacts(taskId);
     const allGoals = this.options.repos.goals.listByTask(taskId);
-    const toSeal = goalsToSealFromAcceptedFlags(
-      extractAcceptedFlags(this.options.graph.listFacts(taskId)),
-      allGoals,
-    );
+    const toSeal = goalsToSealFromAcceptedFlags(extractAcceptedFlags(facts), allGoals, {
+      facts,
+      ...(task?.meta?.flagCount !== undefined ? { taskFlagCount: task.meta.flagCount } : {}),
+    });
     if (toSeal.length === 0) return [];
 
     const claimed: string[] = [];

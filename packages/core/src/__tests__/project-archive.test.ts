@@ -382,14 +382,14 @@ describe("project export and import", () => {
       expect(copyResult.replacedExisting).toBe(false);
       expect(copyResult.project.id).not.toBe(seeded.project.id);
       expect(copyResult.project.title).toBe("TSec Archive Demo (导入)");
-      expect(copyResult.warnings.length).toBeGreaterThan(0);
+      expect(copyResult.warnings).toEqual([]);
 
-      // Cloned tasks got new IDs and cleared conflicting externalIds
+      // Cloned tasks got new IDs while keeping per-project externalIds intact
       const clonedTasks = app.graph.listTasks(copyResult.project.id);
       expect(clonedTasks).toHaveLength(2);
       const clonedTask1 = clonedTasks.find((t) => t.title === "web-01")!;
       expect(clonedTask1.id).not.toBe(seeded.task1.id);
-      expect(clonedTask1.externalId).toBeNull();
+      expect(clonedTask1.externalId).toBe("ext-web-01");
 
       // Recomputed content-addressed Fact IDs match computeFactId(newTaskId, content)
       const clonedGraph1 = app.graph.getGraph(clonedTask1.id);

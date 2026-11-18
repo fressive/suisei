@@ -124,30 +124,162 @@ export function selectCandidate(
   return { candidate: last.content };
 }
 
+export interface PlatformFlagGoalReconcileOptions {
+  /** Expected total number of flags required by this Task (overrides inference). */
+  expectedFlagCount?: number;
+  /** True only when the platform explicitly confirmed all flags are solved. */
+  platformCompleted?: boolean;
+  /** Optional Task Facts (`validation/*`, `challenge/*`, `__goal__`) used to infer progress & completion. */
+  facts?: readonly Fact[];
+  /** Optional explicit `TaskMeta.flagCount`. */
+  taskFlagCount?: number;
+}
+
+const GOAL_FLAG_COUNT_RE = /(?:全部|共)\s*(\d+)\s*个\s*flag/gi;
+const ACCEPTED_PROGRESS_COUNT_RE = /当前已解\s*\d+\s*\/\s*(\d+)/gi;
+const LUMPED_MULTI_FLAG_TEXT_RE = /全部\s*\d*\s*个?\s*flag|全部\s*flag/i;
+const PLATFORM_COMPLETED_TEXT_RE = /本题已全部通关/;
+const PLATFORM_INCOMPLETE_TEXT_RE =
+  /Goal 尚未全部满足|还剩\s*[1-9]\d*\s*个\s*flag|仍有未提交的 flag|无法从平台确认剩余 flag 数量/;
+
+/**
+ * Infer how many flags a Task requires from `TaskMeta.flagCount`, Goal wording
+ * (`全部 N 个 flag`), challenge metadata Facts (`共 N 个 flag`), and platform
+ * progress responses (`当前已解 X/N`).
+ */
+export function inferExpectedFlagCount(
+  goals: readonly Goal[],
+  facts: readonly Fact[] = [],
+  taskFlagCount?: number,
+): number | undefined {
+  let maxCount =
+    typeof taskFlagCount === "number" && Number.isInteger(taskFlagCount) && taskFlagCount > 0
+      ? taskFlagCount
+      : 0;
+
+  const scanText = (text: string, pattern: RegExp): void => {
+    pattern.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(text)) !== null) {
+      const n = Number(match[1]);
+      if (Number.isInteger(n) && n > maxCount) {
+        maxCount = n;
+      }
+    }
+  };
+
+  for (const goal of goals) {
+    scanText(`${goal.description}\n${goal.criteria}`, GOAL_FLAG_COUNT_RE);
+  }
+  for (const fact of facts) {
+    if (
+      fact.path === "__goal__" ||
+      fact.path.startsWith("challenge/") ||
+      VALIDATION_PATH.test(fact.path)
+    ) {
+      scanText(fact.content, GOAL_FLAG_COUNT_RE);
+      if (VALIDATION_PATH.test(fact.path)) {
+        scanText(fact.content, ACCEPTED_PROGRESS_COUNT_RE);
+      }
+    }
+  }
+
+  return maxCount > 0 ? maxCount : undefined;
+}
+
+/**
+ * Determine whether chronological `validation/*` Facts end with an explicit
+ * platform confirmation that all flags for the challenge are completed.
+ */
+export function hasPlatformCompletionConfirmation(facts: readonly Fact[]): boolean {
+  const ordered = facts
+    .filter((fact) => VALIDATION_PATH.test(fact.path))
+    .slice()
+    .sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+
+  let completed = false;
+  for (const fact of ordered) {
+    if (!/接受|已接收/.test(fact.content)) continue;
+    if (/平台拒绝|flag 错误/.test(fact.content)) continue;
+    if (PLATFORM_INCOMPLETE_TEXT_RE.test(fact.content)) {
+      completed = false;
+      continue;
+    }
+    if (PLATFORM_COMPLETED_TEXT_RE.test(fact.content)) {
+      completed = true;
+    }
+  }
+  return completed;
+}
+
+function hasActiveIncompleteValidation(facts: readonly Fact[]): boolean {
+  const ordered = facts
+    .filter((fact) => VALIDATION_PATH.test(fact.path))
+    .slice()
+    .sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+
+  let incomplete = false;
+  for (const fact of ordered) {
+    if (!/接受|已接收/.test(fact.content)) continue;
+    if (/平台拒绝|flag 错误/.test(fact.content)) continue;
+    if (PLATFORM_INCOMPLETE_TEXT_RE.test(fact.content)) {
+      incomplete = true;
+    } else if (PLATFORM_COMPLETED_TEXT_RE.test(fact.content)) {
+      incomplete = false;
+    }
+  }
+  return incomplete;
+}
+
 /**
  * Which Goals a directly-submitted flag should seal.
  *
- * `submit_flag` talks to the platform itself and records a `validation/*`
- * Fact, but it never goes through `CheckerService.check()`, so the Goal it
- * won stays open in the graph. On a 4-flag Task that means the board still
- * reads 0/4 after the platform scored flag #1, no `goal_satisfied` edge is
- * ever emitted, the wrap-up timer never starts, and every Subagent burns the
- * full 15-minute ceiling for the remaining 7 rounds.
- *
- * One accepted flag seals exactly one Goal. Counting distinct accepted
- * `flag{...}` tokens against already-sealed flag Goals keeps that invariant
- * even when the same flag was submitted several times (the platform answers
- * "already submitted" on repeats, which must not mint extra seals).
+ * Supports two Goal layouts safely:
+ * - Split per-flag Goals (`flagCount <= flagGoals.length`): one accepted flag
+ *   seals one open Goal, capped by distinct accepted flags.
+ * - Single lumped multi-flag Goal (`取得 X 的全部 N 个 flag`, where
+ *   `flagGoals.length < N` or the Goal explicitly requests all flags): NEVER
+ *   seals on partial flags; seals only once all `expectedFlagCount` flags are
+ *   accepted or the platform explicitly confirms `本题已全部通关`.
  */
 export function goalsToSealFromAcceptedFlags(
   acceptedFlags: ReadonlySet<string>,
   goals: readonly Goal[],
+  options?: PlatformFlagGoalReconcileOptions,
 ): string[] {
   const flagGoals = goals.filter((goal) => goal.checkerName === "tsec-submit");
   const sealed = flagGoals.filter((goal) => goal.satisfied).length;
-  const open = flagGoals.filter(
-    (goal) => !goal.satisfied && goal.checkerKind !== "manual",
+  const open = flagGoals.filter((goal) => !goal.satisfied && goal.checkerKind !== "manual");
+  if (open.length === 0) return [];
+
+  const expectedFlagCount =
+    options?.expectedFlagCount ??
+    inferExpectedFlagCount(goals, options?.facts, options?.taskFlagCount);
+  const explicitMultiFlagLump = open.some((goal) =>
+    LUMPED_MULTI_FLAG_TEXT_RE.test(`${goal.description}\n${goal.criteria}`),
   );
+  const isLumpedMultiFlag =
+    (expectedFlagCount !== undefined && expectedFlagCount > flagGoals.length) ||
+    explicitMultiFlagLump;
+
+  const platformCompleted =
+    options?.platformCompleted ??
+    (options?.facts ? hasPlatformCompletionConfirmation(options.facts) : false);
+  const incompleteActive = options?.facts ? hasActiveIncompleteValidation(options.facts) : false;
+
+  if (isLumpedMultiFlag || (flagGoals.length === 1 && incompleteActive)) {
+    const reachedExpectedCount =
+      expectedFlagCount !== undefined &&
+      expectedFlagCount > 0 &&
+      acceptedFlags.size >= expectedFlagCount &&
+      !incompleteActive;
+
+    if (!platformCompleted && !reachedExpectedCount) {
+      return [];
+    }
+    return [open[0]!.id];
+  }
+
   const budget = Math.max(0, acceptedFlags.size - sealed);
   return open.slice(0, budget).map((goal) => goal.id);
 }

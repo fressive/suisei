@@ -261,12 +261,6 @@ export function importProjectBundle(input: {
   const warnings: string[] = [];
 
   const existingProject = input.repos.projects.get(bundle.project.id);
-  const existingTasksByExternalId = new Map<string, Task>();
-  for (const existingTask of input.repos.tasks.list()) {
-    if (existingTask.externalId) {
-      existingTasksByExternalId.set(existingTask.externalId, existingTask);
-    }
-  }
 
   let replacedExisting = false;
   let oldReplacedTaskIds: string[] = [];
@@ -286,14 +280,9 @@ export function importProjectBundle(input: {
       replacedExisting = true;
     }
 
-    assertNoForeignProjectCollisions(
-      bundle,
-      input.repos,
-      existingTasksByExternalId,
-      includeAgentRuns,
-    );
+    assertNoForeignProjectCollisions(bundle, input.repos, includeAgentRuns);
   } else if (strategy === "fail") {
-    assertNoCollisionsForFail(bundle, input.repos, existingTasksByExternalId, includeAgentRuns);
+    assertNoCollisionsForFail(bundle, input.repos, includeAgentRuns);
   } else if (strategy === "clone") {
     remapIds = true;
   } else {
@@ -456,20 +445,24 @@ export function importProjectBundle(input: {
     progressLog?: string;
   }
 
+  const existingExternalIdsInTargetProject = replacedExisting
+    ? new Set<string>()
+    : new Set(
+        input.repos.tasks
+          .listByProject(projectId)
+          .map((t) => t.externalId?.trim())
+          .filter((v): v is string => Boolean(v)),
+      );
+
   const preparedTasks: PreparedTaskWrite[] = bundle.tasks.map((entry) => {
     const newTaskId = taskIdMap.get(entry.task.id) as string;
 
-    let externalId = entry.task.externalId ?? null;
-    if (externalId) {
-      const conflictTask = existingTasksByExternalId.get(externalId);
-      const belongsToReplacedProject =
-        replacedExisting && conflictTask && conflictTask.projectId === bundle.project.id;
-      if (conflictTask && !belongsToReplacedProject) {
-        warnings.push(
-          `任务 "${entry.task.title}" 的外部 ID (${externalId}) 与现有任务冲突，导入副本已清除该绑定`,
-        );
-        externalId = null;
-      }
+    let externalId = entry.task.externalId?.trim() || null;
+    if (externalId && existingExternalIdsInTargetProject.has(externalId)) {
+      warnings.push(
+        `任务 "${entry.task.title}" 的外部 ID (${externalId}) 与同项目现有任务冲突，导入副本已清除该绑定`,
+      );
+      externalId = null;
     }
 
     let status = entry.task.status;
@@ -872,7 +865,6 @@ function hasAnyPrimaryKeyCollision(
 function assertNoCollisionsForFail(
   bundle: ProjectExportBundle,
   repos: Repositories,
-  externalIdOwners: Map<string, Task>,
   includeAgentRuns: boolean,
 ): void {
   if (repos.projects.get(bundle.project.id)) {
@@ -886,11 +878,6 @@ function assertNoCollisionsForFail(
   for (const entry of bundle.tasks) {
     if (repos.tasks.get(entry.task.id)) {
       throw new ProjectImportConflictError(`任务 ID "${entry.task.id}" 已存在`);
-    }
-    if (entry.task.externalId && externalIdOwners.has(entry.task.externalId)) {
-      throw new ProjectImportConflictError(
-        `任务 "${entry.task.title}" 的 externalId "${entry.task.externalId}" 已被现有任务占用`,
-      );
     }
     for (const goal of entry.goals) {
       if (repos.goals.get(goal.id)) {
@@ -925,7 +912,6 @@ function assertNoCollisionsForFail(
 function assertNoForeignProjectCollisions(
   bundle: ProjectExportBundle,
   repos: Repositories,
-  externalIdOwners: Map<string, Task>,
   includeAgentRuns: boolean,
 ): void {
   const targetProjectId = bundle.project.id;
@@ -952,14 +938,6 @@ function assertNoForeignProjectCollisions(
       throw new ProjectImportConflictError(
         `任务 ID "${entry.task.id}" 已被其他项目 (${existingTask.projectId}) 占用`,
       );
-    }
-    if (entry.task.externalId) {
-      const extOwner = externalIdOwners.get(entry.task.externalId);
-      if (extOwner && extOwner.projectId !== targetProjectId) {
-        throw new ProjectImportConflictError(
-          `externalId "${entry.task.externalId}" 已被其他项目 (${extOwner.projectId}) 的任务占用`,
-        );
-      }
     }
     for (const goal of entry.goals) {
       const existing = repos.goals.get(goal.id);

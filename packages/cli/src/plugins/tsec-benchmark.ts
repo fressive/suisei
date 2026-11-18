@@ -476,6 +476,7 @@ export class TsecBenchmarkPlugin implements InputPlugin, OutputPlugin, PlatformC
         difficulty: challenge.difficulty,
         level: challenge.level,
         score: challenge.total_score,
+        flagCount: challenge.flag_count,
       },
     };
   }

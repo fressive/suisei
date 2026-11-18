@@ -293,8 +293,11 @@ export {
   extractFlagTokens,
   isAlreadyJudged,
   selectCandidate,
+  inferExpectedFlagCount,
+  hasPlatformCompletionConfirmation,
   goalsToSealFromAcceptedFlags,
   type CandidateFilterResult,
+  type PlatformFlagGoalReconcileOptions,
 } from "./orchestrator/flag-candidates.ts";
 export {
   createNucleiTool,

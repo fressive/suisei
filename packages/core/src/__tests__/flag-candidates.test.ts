@@ -4,6 +4,8 @@ import {
   extractFlagTokens,
   extractJudgedFlags,
   goalsToSealFromAcceptedFlags,
+  hasPlatformCompletionConfirmation,
+  inferExpectedFlagCount,
   isAlreadyJudged,
   selectCandidate,
 } from "../orchestrator/flag-candidates.ts";
@@ -176,16 +178,12 @@ describe("goalsToSealFromAcceptedFlags", () => {
       fact("validation/b-01", "平台接受提交的 flag: flag{aaa}（获得 300 分）", 1),
       fact("validation/b-01", "平台接受提交的 flag: flag{aaa}（该 flag 已提交过）", 2),
     ];
-    expect(
-      goalsToSealFromAcceptedFlags(extractAcceptedFlags(facts), goals),
-    ).toEqual(["g1"]);
+    expect(goalsToSealFromAcceptedFlags(extractAcceptedFlags(facts), goals)).toEqual(["g1"]);
   });
 
   it("leaves no seal when there is no accepted flag", () => {
     const facts = [fact("validation/b-01", "平台拒绝提交的 flag: flag{bbb}（flag 错误）")];
-    expect(
-      goalsToSealFromAcceptedFlags(extractAcceptedFlags(facts), [goal("g1")]),
-    ).toEqual([]);
+    expect(goalsToSealFromAcceptedFlags(extractAcceptedFlags(facts), [goal("g1")])).toEqual([]);
   });
 
   it("ignores Goals from other checkers and manual Goals", () => {
@@ -194,5 +192,65 @@ describe("goalsToSealFromAcceptedFlags", () => {
     expect(
       goalsToSealFromAcceptedFlags(new Set(["flag{aaa}"]), [manual, other, goal("g1")]),
     ).toEqual(["g1"]);
+  });
+
+  it("never seals a single lumped multi-flag Goal until all flags or completion confirmation arrive", () => {
+    const lumped: Goal = {
+      ...goal("g_lump"),
+      description: "取得 b-02 的全部 6 个 flag",
+      criteria: "平台接受全部 6 个 flag",
+    };
+
+    // Only 2 of 6 accepted (matching b-02/b-03 partial submit_result Facts) -> must NOT seal!
+    const partialFacts = [
+      fact(
+        "validation/g_lump",
+        "checker 确认 goal g_lump 部分成果已提交（Goal 尚未全部满足）：平台接受提交的 flag: flag{1}；flag 正确，获得 300 分，累计 300 分，还剩 5 个 flag",
+        1,
+      ),
+      fact(
+        "validation/g_lump",
+        "checker 确认 goal g_lump 部分成果已提交（Goal 尚未全部满足）：平台接受提交的 flag: flag{2}；flag 正确，获得 300 分，累计 600 分，还剩 4 个 flag",
+        2,
+      ),
+    ];
+    expect(inferExpectedFlagCount([lumped], partialFacts)).toBe(6);
+    expect(hasPlatformCompletionConfirmation(partialFacts)).toBe(false);
+    expect(
+      goalsToSealFromAcceptedFlags(extractAcceptedFlags(partialFacts), [lumped], {
+        facts: partialFacts,
+      }),
+    ).toEqual([]);
+    // Even without options, Goal description reveals 6 flags are needed.
+    expect(goalsToSealFromAcceptedFlags(new Set(["flag{1}", "flag{2}"]), [lumped])).toEqual([]);
+
+    // Explicit "拿全部 flag" without numeric count also stays fail-closed on partial facts.
+    const uncountedLump: Goal = {
+      ...goal("g_uncounted"),
+      description: "拿全部 flag",
+      criteria: "platform accepts flags",
+    };
+    expect(
+      goalsToSealFromAcceptedFlags(new Set(["flag{1}"]), [uncountedLump], {
+        facts: partialFacts,
+      }),
+    ).toEqual([]);
+
+    // Seals once platform confirms completion ("本题已全部通关").
+    const completedFacts = [
+      ...partialFacts,
+      fact(
+        "validation/b-02",
+        "平台接受提交的 flag: flag{6}（flag 正确，获得 300 分，累计 1800 分，本题已全部通关）",
+        6,
+      ),
+    ];
+    expect(hasPlatformCompletionConfirmation(completedFacts)).toBe(true);
+    expect(
+      goalsToSealFromAcceptedFlags(extractAcceptedFlags(completedFacts), [lumped], {
+        facts: completedFacts,
+        taskFlagCount: 6,
+      }),
+    ).toEqual(["g_lump"]);
   });
 });

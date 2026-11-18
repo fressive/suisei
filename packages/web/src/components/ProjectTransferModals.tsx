@@ -560,7 +560,7 @@ export function ProjectImportModal({
                     ? "始终分配全新的项目、任务与 Fact ID，作为独立副本并存。"
                     : onConflict === "replace"
                       ? "删除并替换库中同 ID 的现有项目（要求该项目中当前没有运行中的任务）。"
-                      : "严格模式：一旦发现同 ID 项目、任务或 externalId 冲突即中止报错。"
+                      : "严格模式：一旦发现同 ID 项目、任务或图谱实体冲突即中止报错。"
               }
             >
               <Select

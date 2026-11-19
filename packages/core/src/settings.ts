@@ -28,6 +28,8 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   maxDispatchPerRound: 3,
   autoScheduleEnabled: true,
   factDedupEnabled: true,
+  webAccessEnabled: true,
+  dynamicSubagentBudget: false,
   schedulePolicy: "fifo",
   platformMaxContainers: 5,
   maxConcurrentTasks: 4,
@@ -143,6 +145,14 @@ export function loadRuntimeSettings(
       base.autoScheduleEnabled,
     ),
     factDedupEnabled: readBoolean(stored[keyFor("factDedupEnabled")], base.factDedupEnabled),
+    webAccessEnabled: readBoolean(
+      stored[keyFor("webAccessEnabled")],
+      base.webAccessEnabled ?? true,
+    ),
+    dynamicSubagentBudget: readBoolean(
+      stored[keyFor("dynamicSubagentBudget")],
+      base.dynamicSubagentBudget ?? false,
+    ),
     schedulePolicy,
     platformMaxContainers: readPositiveInt(
       stored[keyFor("platformMaxContainers")],
@@ -232,7 +242,11 @@ export function saveRuntimeSettings(
   }
 
   const checkBoolean = (
-    field: "autoScheduleEnabled" | "factDedupEnabled",
+    field:
+      | "autoScheduleEnabled"
+      | "factDedupEnabled"
+      | "webAccessEnabled"
+      | "dynamicSubagentBudget",
     value: unknown,
   ): void => {
     if (value === undefined) return;
@@ -245,6 +259,8 @@ export function saveRuntimeSettings(
 
   checkBoolean("autoScheduleEnabled", patch.autoScheduleEnabled);
   checkBoolean("factDedupEnabled", patch.factDedupEnabled);
+  checkBoolean("webAccessEnabled", patch.webAccessEnabled);
+  checkBoolean("dynamicSubagentBudget", patch.dynamicSubagentBudget);
 
   if (patch.schedulePolicy !== undefined) {
     if (

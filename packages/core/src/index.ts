@@ -72,6 +72,16 @@ export {
   type AgentSessionHandle,
 } from "./agent/pi-runtime.ts";
 export {
+  WEB_ACCESS_SECRET_CATALOG,
+  loadWebAccessConfigView,
+  resolveWebSearchConfigPath,
+  saveWebAccessConfig,
+  type WebAccessConfigUpdateInput,
+  type WebAccessConfigView,
+  type WebAccessSecretKeyMeta,
+  type WebAccessSecretKeyStatus,
+} from "./agent/web-access-config.ts";
+export {
   classifyLlmErrorMessage,
   LlmApiError,
   isLlmApiError,

@@ -451,6 +451,8 @@ export interface RuntimeSettings {
   maxDispatchPerRound: number;
   autoScheduleEnabled: boolean;
   factDedupEnabled: boolean;
+  webAccessEnabled?: boolean;
+  dynamicSubagentBudget?: boolean;
   schedulePolicy: SchedulePolicy;
   platformMaxContainers: number;
   maxConcurrentTasks: number;
@@ -616,6 +618,47 @@ export interface SettingsResponse {
     webRoot?: string;
     listen?: { host: string; port: number };
   };
+}
+
+export interface WebAccessSecretKeyStatus {
+  key: string;
+  label: string;
+  envVar: string;
+  placeholder: string;
+  hasSavedKey: boolean;
+  maskedKey?: string;
+  hasEnvKey: boolean;
+}
+
+export interface WebAccessConfigView {
+  configPath: string;
+  exists: boolean;
+  webAccessEnabled: boolean;
+  provider: string;
+  searxngBaseUrl: string;
+  degoogUrl: string;
+  crawl4aiBaseUrl: string;
+  firecrawlBaseUrl: string;
+  proxy: string;
+  allowHttpBaseUrls: boolean;
+  trustEnvProxy: boolean;
+  apiKeys: WebAccessSecretKeyStatus[];
+  extraConfig: Record<string, unknown>;
+}
+
+export interface WebAccessConfigUpdateInput {
+  webAccessEnabled?: boolean;
+  provider?: string;
+  searxngBaseUrl?: string;
+  degoogUrl?: string;
+  crawl4aiBaseUrl?: string;
+  firecrawlBaseUrl?: string;
+  proxy?: string;
+  allowHttpBaseUrls?: boolean;
+  trustEnvProxy?: boolean;
+  apiKeys?: Record<string, string>;
+  clearApiKeys?: string[];
+  extraConfig?: Record<string, unknown>;
 }
 
 export interface CheckOutcome {
@@ -1340,6 +1383,14 @@ export const api = {
     request<{ runtime: RuntimeSettings }>("/api/settings", {
       method: "PATCH",
       body: JSON.stringify(patch),
+    }),
+
+  getWebAccessConfig: () => request<WebAccessConfigView>("/api/settings/web-access"),
+
+  saveWebAccessConfig: (input: WebAccessConfigUpdateInput) =>
+    request<WebAccessConfigView>("/api/settings/web-access", {
+      method: "PUT",
+      body: JSON.stringify(input),
     }),
 
   // Models & Providers

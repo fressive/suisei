@@ -267,10 +267,13 @@ export class Orchestrator {
     return this.limiter;
   }
 
-  /** Update mutable runtime options (models, provider, timeout, concurrency). */
+  /** Update mutable runtime options (models, provider, timeout, concurrency, webAccessEnabled). */
   updateOptions(
     patch: Partial<
-      Pick<OrchestratorOptions, "agentModel" | "thinkingLevel" | "provider" | "timeoutMs">
+      Pick<
+        OrchestratorOptions,
+        "agentModel" | "thinkingLevel" | "provider" | "timeoutMs" | "webAccessEnabled"
+      >
     > & { concurrency?: Partial<ConcurrencyConfig> },
   ): void {
     const { concurrency, ...rest } = patch;

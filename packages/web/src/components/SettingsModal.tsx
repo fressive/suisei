@@ -9,6 +9,7 @@ import {
 } from "../api.ts";
 import type { GraphLayoutName, UiPreferences } from "../state.ts";
 import { extractProviderFromModelRef, ModelInput } from "./ModelPicker.tsx";
+import { WebAccessSettingsTab } from "./WebAccessSettingsTab.tsx";
 import { Button, Field, Modal, Select, TextInput } from "./ui.tsx";
 
 interface SettingsModalProps {
@@ -23,7 +24,7 @@ interface SettingsModalProps {
   onClose: () => void;
 }
 
-type SettingsTab = "runtime" | "ui" | "checkers" | "env";
+type SettingsTab = "runtime" | "web-access" | "ui" | "checkers" | "env";
 
 export function SettingsModal({
   open,
@@ -136,6 +137,7 @@ export function SettingsModal({
 
   const tabs: Array<{ id: SettingsTab; label: string }> = [
     { id: "runtime", label: "模型与调度" },
+    { id: "web-access", label: "联网搜索 (pi-web-access)" },
     { id: "ui", label: "图谱与界面" },
     { id: "checkers", label: "Checker 与插件" },
     { id: "env", label: "运行环境" },
@@ -423,6 +425,22 @@ export function SettingsModal({
                     onChange={(checked) => setForm({ ...form, factDedupEnabled: checked })}
                   />
                 </div>
+                <div className="border-t border-[var(--color-border)]/50 pt-1.5">
+                  <ToggleRow
+                    label="启用公网情报检索扩展 (pi-web-access)"
+                    description="开启后，DiscoverAgent 可使用 web_search / fetch_content 检索公开 CVE、PoC 与文档（详细搜索源与 API Key 可在「联网搜索」标签页配置）"
+                    checked={form.webAccessEnabled ?? true}
+                    onChange={(checked) => setForm({ ...form, webAccessEnabled: checked })}
+                  />
+                </div>
+                <div className="border-t border-[var(--color-border)]/50 pt-1.5">
+                  <ToggleRow
+                    label="启用基于实际因果复杂度的动态 Subagent 并发配额"
+                    description="默认关闭；开启后，第 1 轮保守单线探路，后续轮次按实时分支数、剩余 Flag 数与有效产出率在 1..每轮最大派发数 之间自动扩缩容"
+                    checked={form.dynamicSubagentBudget ?? false}
+                    onChange={(checked) => setForm({ ...form, dynamicSubagentBudget: checked })}
+                  />
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">
@@ -530,6 +548,20 @@ export function SettingsModal({
                 )}
             </div>
           </div>
+        )}
+
+        {tab === "web-access" && (
+          <WebAccessSettingsTab
+            onWebAccessEnabledChanged={(enabled) => {
+              setForm((prev) => (prev ? { ...prev, webAccessEnabled: enabled } : prev));
+              if (settingsMeta) {
+                onSettingsSaved({
+                  ...settingsMeta,
+                  runtime: { ...settingsMeta.runtime, webAccessEnabled: enabled },
+                });
+              }
+            }}
+          />
         )}
 
         {tab === "ui" && (

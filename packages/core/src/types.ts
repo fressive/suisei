@@ -284,6 +284,10 @@ export interface RuntimeSettings {
   autoScheduleEnabled: boolean;
   /** Enable pure-LLM semantic deduplication for non-reserved Facts. */
   factDedupEnabled: boolean;
+  /** Enable the bundled `pi-web-access` Pi extension (`web_search`, `fetch_content`, etc.) on DiscoverAgents. */
+  webAccessEnabled?: boolean;
+  /** Enable runtime causal-complexity-driven dynamic Subagent concurrency allocation. */
+  dynamicSubagentBudget?: boolean;
   /** Task selection policy for queued Tasks ("fifo" initially; extensible for solves/difficulty). */
   schedulePolicy: SchedulePolicy;
   /** Maximum simultaneous containers permitted by the platform environment. */

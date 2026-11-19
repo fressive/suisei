@@ -50,6 +50,11 @@ import {
   compareProjectMetrics,
   type BroadcastStatsSnapshot,
 } from "../metrics/index.ts";
+import {
+  loadWebAccessConfigView,
+  saveWebAccessConfig,
+  type WebAccessConfigUpdateInput,
+} from "../agent/web-access-config.ts";
 import type {
   AssetKind,
   AssetState,
@@ -114,6 +119,8 @@ export interface ApiOptions {
   runtime?: ApiRuntimeHooks;
   /** Static file serving for the built web app. */
   webRoot?: string;
+  /** Optional override for the `web-search.json` path edited via `/api/settings/web-access`. */
+  webAccessConfigPath?: string;
   port?: number;
   host?: string;
   log?: (level: "info" | "warn" | "error", message: string) => void;
@@ -1643,6 +1650,49 @@ export class ApiServer {
           this.fallbackScheduler?.notifyConfigChanged();
         }
         return { runtime };
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    this.route("GET", "/api/settings/web-access", () => {
+      const runtime = this.options.runtime
+        ? this.options.runtime.getSettings()
+        : loadRuntimeSettings(this.options.repos.settings);
+      try {
+        return loadWebAccessConfigView({
+          ...(this.options.webAccessConfigPath
+            ? { configPath: this.options.webAccessConfigPath }
+            : {}),
+          webAccessEnabled: runtime.webAccessEnabled ?? true,
+        });
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    this.route("PUT", "/api/settings/web-access", (ctx) => {
+      const body = ctx.body as WebAccessConfigUpdateInput | undefined;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        throw new HttpError(400, "web-access config payload is required");
+      }
+      try {
+        let runtime = this.options.runtime
+          ? this.options.runtime.getSettings()
+          : loadRuntimeSettings(this.options.repos.settings);
+        if (typeof body.webAccessEnabled === "boolean") {
+          runtime = this.options.runtime
+            ? this.options.runtime.updateSettings({ webAccessEnabled: body.webAccessEnabled })
+            : saveRuntimeSettings(this.options.repos.settings, {
+                webAccessEnabled: body.webAccessEnabled,
+              });
+        }
+        return saveWebAccessConfig(body, {
+          ...(this.options.webAccessConfigPath
+            ? { configPath: this.options.webAccessConfigPath }
+            : {}),
+          webAccessEnabled: runtime.webAccessEnabled ?? true,
+        });
       } catch (error) {
         throw new HttpError(400, error instanceof Error ? error.message : String(error));
       }

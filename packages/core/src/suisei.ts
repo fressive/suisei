@@ -101,6 +101,8 @@ export interface SuiseiOptions {
   dynamicSubagentBudget?: boolean;
   /** Enable the bundled `pi-web-access` Pi extension on exploring Subagents (default: `true`). */
   webAccessEnabled?: boolean;
+  /** Optional override for the `web-search.json` file path managed via WebUI/API. */
+  webAccessConfigPath?: string;
   log?: (level: "info" | "warn" | "error", message: string) => void;
 }
 
@@ -148,6 +150,12 @@ export class Suisei {
       ...(options.supervisorModel ? { supervisorModel: options.supervisorModel } : {}),
       ...(options.judgeModel ? { judgeModel: options.judgeModel } : {}),
       ...(options.provider ? { provider: options.provider } : {}),
+      ...(options.webAccessEnabled !== undefined
+        ? { webAccessEnabled: options.webAccessEnabled }
+        : {}),
+      ...(options.dynamicSubagentBudget !== undefined
+        ? { dynamicSubagentBudget: options.dynamicSubagentBudget }
+        : {}),
     };
     this.runtimeSettings = loadRuntimeSettings(this.repos.settings, this.initialSettings);
     // The credential file lives under the data root, so `SUISEI_HOME`
@@ -241,9 +249,7 @@ export class Suisei {
       ...(this.options.summaryTimeoutMs !== undefined
         ? { summaryTimeoutMs: this.options.summaryTimeoutMs }
         : {}),
-      ...(this.options.webAccessEnabled !== undefined
-        ? { webAccessEnabled: this.options.webAccessEnabled }
-        : {}),
+      webAccessEnabled: this.runtimeSettings.webAccessEnabled ?? true,
       getModelRuntime: () => this.models.getRuntime(),
       onAgentUpdate: emitAgentUpdate,
       onAllGoalsPassed: (taskId) => {
@@ -309,7 +315,7 @@ export class Suisei {
       workspaces: this.workspaces,
       maxRounds: this.runtimeSettings.maxRounds,
       maxDispatchPerRound: this.runtimeSettings.maxDispatchPerRound,
-      ...(options.dynamicSubagentBudget ? { dynamicSubagentBudget: true } : {}),
+      dynamicSubagentBudget: this.runtimeSettings.dynamicSubagentBudget ?? false,
       onAgentUpdate: emitAgentUpdate,
       log: emitLog,
     });
@@ -417,6 +423,7 @@ export class Suisei {
         getBroadcastStats: (taskId) => this.orchestrator.getBroadcastStats(taskId),
       },
       ...(options.webRoot ? { webRoot: options.webRoot } : {}),
+      ...(options.webAccessConfigPath ? { webAccessConfigPath: options.webAccessConfigPath } : {}),
       ...(options.log ? { log: options.log } : {}),
     });
 
@@ -440,6 +447,7 @@ export class Suisei {
       provider: updated.provider || undefined,
       thinkingLevel: (updated.thinkingLevel || undefined) as ThinkingLevel | undefined,
       timeoutMs: updated.timeoutMs,
+      webAccessEnabled: updated.webAccessEnabled ?? true,
       concurrency: {
         maxConcurrentSubagents: updated.maxConcurrentSubagents,
         maxConcurrentPerTask: updated.maxConcurrentPerTask,
@@ -457,6 +465,7 @@ export class Suisei {
     this.taskRunner.updateOptions({
       maxRounds: updated.maxRounds,
       maxDispatchPerRound: updated.maxDispatchPerRound,
+      dynamicSubagentBudget: updated.dynamicSubagentBudget ?? false,
     });
     this.scheduler.notifyConfigChanged();
 

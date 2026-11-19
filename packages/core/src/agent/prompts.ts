@@ -102,6 +102,7 @@ export interface DiscoverySystemPromptInput {
   containerEntrypoints?: string[];
   sharedArtifactsDir?: string;
   toolReference?: string;
+  webAccessEnabled?: boolean;
 }
 
 /**
@@ -133,6 +134,12 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
   if (input.sharedArtifactsDir) {
     lines.push(
       `- **工作区隔离**：当前 \`cwd\` 仅属于本 Subagent；需长期留存供跨轮次查看的大输出请写入 \`${input.sharedArtifactsDir}/\`（以 agent 前缀命名防覆盖）。`,
+    );
+  }
+
+  if (input.webAccessEnabled) {
+    lines.push(
+      "- **公网情报检索（`pi-web-access`）**：已挂载 `web_search` / `fetch_content` / `get_search_content` 工具，可用于检索公开 CVE 公告、PoC/漏洞细节、组件官方文档或 GitHub 仓库；访问靶场私有 IP 入口仍须通过 `bash`/`curl`/`nuclei`（不要对靶场内网地址调用 `fetch_content`）。",
     );
   }
 

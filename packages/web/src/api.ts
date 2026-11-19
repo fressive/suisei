@@ -626,6 +626,235 @@ export interface CheckOutcome {
   sealingPossibilityId?: string;
 }
 
+export type DifficultyTier = "low" | "medium" | "high";
+
+export interface CausalDifficultyMetrics {
+  estimated: boolean;
+  criticalPathHops: number;
+  currentMaxCausalDepth: number;
+  winningFactCount: number;
+  winningFactIds: string[];
+  winningPossibilityIds: string[];
+  expectedFlagCount: number;
+  acceptedFlagCount: number;
+  independentOpenBranches: number;
+  difficultyScore: number;
+  tier: DifficultyTier;
+}
+
+export interface BroadcastStatsSnapshot {
+  batchesSent: number;
+  deliveriesSent: number;
+  factsBroadcasted: number;
+}
+
+export interface TaskCostBreakdown {
+  hasUsdCost: boolean;
+  totalCost: number;
+  totalTokens: number;
+  winningLineCost: number;
+  winningLineTokens: number;
+  productiveCost: number;
+  productiveTokens: number;
+  wasteCost: number;
+  wasteTokens: number;
+  overheadCost: number;
+  overheadTokens: number;
+  goodputCostRatio: number;
+  productiveCostRatio: number;
+  wasteRatio: number;
+  overheadRatio: number;
+  costPerHop: number;
+  costPerAcceptedFlag: number | null;
+  costPerDifficultyUnit: number;
+  tokensPerHop: number;
+  tokensPerAcceptedFlag: number | null;
+  tokensPerDifficultyUnit: number;
+  cacheHitRate: number;
+}
+
+export type TaskOutlierReason =
+  | "high_waste_cost"
+  | "duplicate_flag_submits"
+  | "repeated_timeouts"
+  | "container_restarts"
+  | "high_overhead"
+  | "low_goodput";
+
+export interface TaskMetrics {
+  taskId: string;
+  projectId: string;
+  title: string;
+  externalId: string | null;
+  category: string;
+  status: TaskStatus;
+  solved: boolean;
+  usedHint: boolean;
+  unaidedSolved: boolean;
+  totalGoals: number;
+  satisfiedGoals: number;
+  goalCompletionRate: number;
+  expectedFlagCount: number;
+  acceptedFlagCount: number;
+  flagYieldRate: number;
+  difficulty: CausalDifficultyMetrics;
+  tokenUsage: TokenUsageSummary;
+  costBreakdown: TaskCostBreakdown;
+  wallClockMs: number;
+  ttffMs: number | null;
+  rounds: number;
+  subagentRuns: number;
+  effectiveSubagentRuns: number;
+  effectiveSubagentRate: number;
+  liveFactCount: number;
+  salvagedFactCount: number;
+  flagSubmitAttempts: number;
+  flagSubmitAccepted: number;
+  flagSubmitRejected: number;
+  flagSubmitDuplicateCount: number;
+  flagSubmitPrecision: number | null;
+  possibilityTotal: number;
+  possibilityWasted: number;
+  possibilityWasteRate: number;
+  containerRestarts: number;
+  timeoutRuns: number;
+  llmErrorRuns: {
+    quotaExhausted: number;
+    retryExhausted: number;
+    authError: number;
+    other: number;
+  };
+  infraAffected: boolean;
+  broadcast?: BroadcastStatsSnapshot;
+}
+
+export interface MetricsBucketSummary {
+  key: string;
+  taskCount: number;
+  solvedCount: number;
+  unaidedSolvedCount: number;
+  passRate: number;
+  avgDifficultyScore: number;
+  totalCost: number;
+  avgCost: number;
+  avgCostPerDifficultyUnit: number;
+  totalTokens: number;
+  avgTokensPerDifficultyUnit: number;
+  goodputCostRatio: number;
+  avgWallClockMs: number;
+}
+
+export interface TaskOutlierAlert {
+  taskId: string;
+  title: string;
+  externalId: string | null;
+  category: string;
+  solved: boolean;
+  difficultyScore: number;
+  difficultyTier: DifficultyTier;
+  totalCost: number;
+  costPerDifficultyUnit: number;
+  totalTokens: number;
+  tokensPerDifficultyUnit: number;
+  goodputCostRatio: number;
+  wasteCost: number;
+  wasteTokens: number;
+  severity: "warn" | "high";
+  reasons: TaskOutlierReason[];
+}
+
+export interface ProjectMetricsSummary {
+  hasUsdCost: boolean;
+  totalTasks: number;
+  evaluatedTasks: number;
+  excludedInfraTasks: number;
+  solvedTasks: number;
+  unaidedSolvedTasks: number;
+  passRate: number;
+  unaidedPassRate: number;
+  totalExpectedFlags: number;
+  totalAcceptedFlags: number;
+  flagYieldRate: number;
+  totalCost: number;
+  totalTokens: number;
+  winningLineCost: number;
+  winningLineTokens: number;
+  productiveCost: number;
+  productiveTokens: number;
+  wasteCost: number;
+  wasteTokens: number;
+  overheadCost: number;
+  overheadTokens: number;
+  goodputCostRatio: number;
+  productiveCostRatio: number;
+  cacheHitRate: number;
+  medianCostPerSolvedTask: number | null;
+  medianTokensPerSolvedTask: number | null;
+  avgCostPerDifficultyUnit: number;
+  avgTokensPerDifficultyUnit: number;
+  avgWallClockMs: number;
+  avgTtffMs: number | null;
+  totalDuplicateFlagSubmits: number;
+  totalSubagentRuns: number;
+  effectiveSubagentRate: number;
+}
+
+export interface ProjectMetrics {
+  projectId: string;
+  projectTitle: string;
+  generatedAt: string;
+  excludeInfraFailures: boolean;
+  summary: ProjectMetricsSummary;
+  byDifficultyTier: MetricsBucketSummary[];
+  byCategory: MetricsBucketSummary[];
+  outliers: TaskOutlierAlert[];
+  tasks: TaskMetrics[];
+}
+
+export interface MatchedTaskComparison {
+  matchKey: string;
+  title: string;
+  externalId: string | null;
+  baseline: TaskMetrics;
+  candidate: TaskMetrics;
+  deltas: {
+    solvedChange: number;
+    flagYieldDelta: number;
+    totalCostDelta: number;
+    costPerDifficultyUnitDelta: number;
+    totalTokensDelta: number;
+    tokensPerDifficultyUnitDelta: number;
+    goodputCostRatioDelta: number;
+    wallClockMsDelta: number;
+    duplicateFlagSubmitsDelta: number;
+  };
+}
+
+export interface ProjectMetricsComparison {
+  baselineProjectId: string;
+  baselineTitle: string;
+  candidateProjectId: string;
+  candidateTitle: string;
+  generatedAt: string;
+  summaryDelta: {
+    passRateDelta: number;
+    unaidedPassRateDelta: number;
+    flagYieldRateDelta: number;
+    totalCostDelta: number;
+    totalCostChangePct: number | null;
+    totalTokensDelta: number;
+    totalTokensChangePct: number | null;
+    goodputCostRatioDelta: number;
+    avgCostPerDifficultyUnitDelta: number;
+    avgTokensPerDifficultyUnitDelta: number;
+    duplicateFlagSubmitsDelta: number;
+    avgWallClockMsDelta: number;
+  };
+  matchedTasks: MatchedTaskComparison[];
+  onlyInBaseline: Array<{ taskId: string; title: string; externalId: string | null }>;
+  onlyInCandidate: Array<{ taskId: string; title: string; externalId: string | null }>;
+}
+
 export type GraphEvent =
   | { type: "fact_added"; fact: Fact }
   | { type: "possibility_added"; possibility: Possibility }
@@ -725,6 +954,29 @@ export const api = {
   projectOverview: (projectId: string, options?: { includeContainers?: boolean }) => {
     const query = options?.includeContainers === false ? "?containers=0" : "";
     return request<ProjectOverview>(`/api/projects/${projectId}/overview${query}`);
+  },
+
+  projectMetrics: (projectId: string, options?: { excludeInfra?: boolean }) => {
+    const query = options?.excludeInfra ? "?excludeInfra=1" : "";
+    return request<ProjectMetrics>(
+      `/api/projects/${encodeURIComponent(projectId)}/metrics${query}`,
+    );
+  },
+
+  taskMetrics: (taskId: string) =>
+    request<TaskMetrics>(`/api/tasks/${encodeURIComponent(taskId)}/metrics`),
+
+  compareMetrics: (
+    baselineProjectId: string,
+    candidateProjectId: string,
+    options?: { excludeInfra?: boolean },
+  ) => {
+    const query = new URLSearchParams({
+      baseline: baselineProjectId,
+      candidate: candidateProjectId,
+    });
+    if (options?.excludeInfra) query.set("excludeInfra", "1");
+    return request<ProjectMetricsComparison>(`/api/metrics/compare?${query.toString()}`);
   },
 
   updateProject: (

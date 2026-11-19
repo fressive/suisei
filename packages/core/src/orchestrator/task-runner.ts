@@ -10,6 +10,8 @@ import {
   isLlmQuotaExhaustedError,
 } from "../agent/llm-errors.ts";
 import { ProgressLog } from "../agent/progress-log.ts";
+import { buildTaskMetrics } from "../metrics/project-metrics.ts";
+import { resolveRoundSubagentBudget } from "./dynamic-budget.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { LlmPlanner, resolvePlanDispatchIds, type Planner } from "./planner.ts";
 import { SupervisorRuntime } from "./supervisor-runtime.ts";
@@ -43,6 +45,11 @@ export interface TaskRunnerOptions {
   maxRounds?: number;
   /** Maximum concurrent dispatches per round. */
   maxDispatchPerRound?: number;
+  /**
+   * Dynamically scale per-round Subagent concurrency (`1..maxDispatchPerRound`)
+   * using live complexity & efficiency metrics. Defaults to `false` (fixed budget).
+   */
+  dynamicSubagentBudget?: boolean;
   log?: (level: "info" | "warn" | "error", message: string) => void;
   onRound?: (round: number) => void;
   onPhase?: (phase: TaskRunPhase, round: number, detail?: string) => void;
@@ -87,7 +94,9 @@ export class TaskRunner {
   }
 
   updateOptions(
-    patch: Partial<Pick<TaskRunnerOptions, "maxRounds" | "maxDispatchPerRound">>,
+    patch: Partial<
+      Pick<TaskRunnerOptions, "maxRounds" | "maxDispatchPerRound" | "dynamicSubagentBudget">
+    >,
   ): void {
     this.options = { ...this.options, ...patch };
   }
@@ -186,6 +195,8 @@ export class TaskRunner {
     let deferredErrorKind: "retry_exhausted" | "quota_exhausted" | undefined;
     let fatalLlmError = false;
     let consecutivePlannerErrors = 0;
+    let prevRoundRuns = 0;
+    let prevRoundEffectiveRuns = 0;
 
     while (rounds < maxRounds) {
       if (signal.aborted) {
@@ -356,6 +367,33 @@ export class TaskRunner {
 
       const preferredDispatch = resolvePlanDispatchIds(plan, declareIndexToId);
 
+      // Optional dynamic per-round Subagent concurrency based on live complexity/efficiency.
+      let roundMaxDispatch = maxDispatch;
+      if (this.options.dynamicSubagentBudget) {
+        const liveMetrics = buildTaskMetrics(this.options.repos, taskId);
+        if (liveMetrics) {
+          const openPossibilities = this.options.repos.possibilities.listUnclaimed(taskId);
+          const taskAssets = this.options.repos.assets.listForTask(task.projectId, taskId);
+          const budget = resolveRoundSubagentBudget({
+            round: rounds,
+            baseMaxDispatch: maxDispatch,
+            taskCategory: liveMetrics.category,
+            initialServiceAssetsCount: taskAssets.filter(
+              (a) => a.kind === "host" || a.kind === "service" || a.kind === "url",
+            ).length,
+            taskMetrics: liveMetrics,
+            previousRoundRuns: prevRoundRuns,
+            previousRoundEffectiveRuns: prevRoundEffectiveRuns,
+            openPossibilityCount: openPossibilities.length,
+          });
+          roundMaxDispatch = budget.maxDispatch;
+          this.log(
+            "info",
+            `task ${taskId} 第 ${rounds} 轮动态并发配额: ${roundMaxDispatch}/${maxDispatch}（${budget.reason}）`,
+          );
+        }
+      }
+
       // --- 3. Supervise, deduplicate, and pick what to dispatch --------------
       emitPhase("supervising", rounds, `Supervisor 巡检第 ${rounds} 轮探索线`);
       const inspection = await supervisor.inspect(taskId, {
@@ -364,7 +402,7 @@ export class TaskRunner {
         parentAgentId: plannerAgentId,
         preferredDispatch,
         respectPreferredDispatch: plan.dispatch.length > 0,
-        maxDispatch,
+        maxDispatch: roundMaxDispatch,
         signal,
       });
       lastSupervisorDecision = inspection.decision;
@@ -444,6 +482,9 @@ export class TaskRunner {
                 possibility,
                 round: rounds,
                 plannerAgentId,
+                ...(this.options.dynamicSubagentBudget
+                  ? { taskLimitOverride: roundMaxDispatch }
+                  : {}),
                 ...(project?.settings.agentModel
                   ? { agentModel: project.settings.agentModel }
                   : {}),
@@ -492,9 +533,14 @@ export class TaskRunner {
         signal.removeEventListener("abort", stopWatchdog);
         stopWatchdog();
       }
+      prevRoundRuns = results.length;
+      prevRoundEffectiveRuns = 0;
       for (const result of results) {
         factsAdded += result.committed.length;
         possibilitiesDeclared += result.newPossibilities.length;
+        if (result.committed.length > 0 || result.claimedGoalIds.length > 0) {
+          prevRoundEffectiveRuns += 1;
+        }
       }
 
       const collectSatisfiedGoals = (): void => {

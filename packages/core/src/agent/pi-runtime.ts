@@ -1,3 +1,6 @@
+import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
 import {
   createAgentSession,
   DefaultResourceLoader,
@@ -61,8 +64,36 @@ export interface PiSessionOptions {
   customTools?: ToolDefinition[];
   /** Optional Subagent filesystem/bash sandbox policy overriding built-in file/shell tools. */
   sandbox?: SubagentSandboxOptions;
+  /** Whether to load the bundled `pi-web-access` Pi extension (`web_search`, `fetch_content`, etc.). */
+  enableWebAccess?: boolean;
+  /** Additional Pi extension file/directory paths to load for this session. */
+  additionalExtensionPaths?: string[];
   /** Whether to persist the session to disk. Defaults to false. */
   persist?: boolean;
+}
+
+let cachedPiWebAccessPath: string | null | undefined;
+
+/**
+ * Resolve the installed `pi-web-access` Pi extension entrypoint (`dist` directory
+ * or package root), returning `undefined` if the optional package is unavailable.
+ */
+export function resolvePiWebAccessExtensionPath(): string | undefined {
+  if (cachedPiWebAccessPath !== undefined) {
+    return cachedPiWebAccessPath ?? undefined;
+  }
+  try {
+    const req = createRequire(import.meta.url);
+    const pkgJsonPath = req.resolve("pi-web-access/package.json");
+    const pkgRoot = dirname(pkgJsonPath);
+    const distDir = join(pkgRoot, "dist");
+    const resolved = existsSync(join(distDir, "index.js")) ? distDir : pkgRoot;
+    cachedPiWebAccessPath = resolved;
+    return resolved;
+  } catch {
+    cachedPiWebAccessPath = null;
+    return undefined;
+  }
 }
 
 export interface AgentSessionHandle {
@@ -111,11 +142,28 @@ export async function createSubagentSession(
 
   let resourceLoader: DefaultResourceLoader | undefined;
   const trimmedSystemPrompt = options.systemPrompt?.trim();
-  if (trimmedSystemPrompt) {
+  const disableTools = Array.isArray(options.tools) && options.tools.length === 0;
+  const extensionPaths: string[] = [];
+  if (!disableTools) {
+    if (options.enableWebAccess) {
+      const webAccessPath = resolvePiWebAccessExtensionPath();
+      if (webAccessPath) extensionPaths.push(webAccessPath);
+    }
+    for (const extPath of options.additionalExtensionPaths ?? []) {
+      if (extPath && !extensionPaths.includes(extPath)) {
+        extensionPaths.push(extPath);
+      }
+    }
+  }
+  if (trimmedSystemPrompt || disableTools || extensionPaths.length > 0) {
     resourceLoader = new DefaultResourceLoader({
       cwd: options.cwd,
       agentDir: getAgentDir(),
-      appendSystemPromptOverride: (base) => [...base, trimmedSystemPrompt],
+      ...(disableTools ? { noExtensions: true } : {}),
+      ...(extensionPaths.length > 0 ? { additionalExtensionPaths: extensionPaths } : {}),
+      ...(trimmedSystemPrompt
+        ? { appendSystemPromptOverride: (base) => [...base, trimmedSystemPrompt] }
+        : {}),
     });
     await resourceLoader.reload();
   }
@@ -234,9 +282,7 @@ export interface SessionFailure {
  * setting `stopReason`, so a non-empty error message on the final assistant
  * message is also a failure.
  */
-export function describeSessionFailure(session: {
-  messages: readonly unknown[];
-}): SessionFailure {
+export function describeSessionFailure(session: { messages: readonly unknown[] }): SessionFailure {
   const messages = session.messages ?? [];
   for (let i = messages.length - 1; i >= 0; i--) {
     const raw = messages[i];

@@ -22,6 +22,7 @@ import {
   TokenUsageCard,
   type TaskTokenRow,
 } from "./TokenUsagePanel.tsx";
+import { ProjectMetricsPanel } from "./ProjectMetricsPanel.tsx";
 import { Button, ContainerStatusBadge, SectionTitle, StatusBadge } from "./ui.tsx";
 
 interface ProjectViewProps {
@@ -189,7 +190,7 @@ function eventToActivity(
   }
 }
 
-type ProjectTab = "tasks" | "scheduler" | "containers" | "tokens" | "activity";
+type ProjectTab = "tasks" | "scheduler" | "containers" | "tokens" | "metrics" | "activity";
 
 export function ProjectView({
   project,
@@ -854,6 +855,11 @@ export function ProjectView({
           ? formatTokensCompact(projectTokenUsage.total.totalTokens)
           : undefined,
       tone: projectTokenUsage.total.totalTokens > 0 ? "accent" : "muted",
+    },
+    {
+      key: "metrics",
+      label: "评测指标",
+      tone: "muted",
     },
     {
       key: "activity",
@@ -1612,6 +1618,14 @@ export function ProjectView({
                   </ul>
                 )}
               </section>
+            )}
+
+            {activeTab === "metrics" && (
+              <ProjectMetricsPanel
+                projectId={project.id}
+                onSelectTask={onSelectTask}
+                onError={onError}
+              />
             )}
           </>
         )}

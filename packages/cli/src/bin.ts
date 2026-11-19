@@ -3,6 +3,10 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   buildProjectExportFilename,
+  buildProjectMetrics,
+  compareProjectMetrics,
+  formatComparisonMarkdown,
+  formatProjectMetricsMarkdown,
   recordContainerAddresses,
   serializeProjectBundle,
   Suisei,
@@ -78,6 +82,7 @@ function usage(): void {
   suisei project list
   suisei project export <project-id> [--out <file>] [--gzip] [--no-agents] [--no-progress] [--include-secrets]
   suisei project import <file> [--on-conflict copy|clone|replace|fail] [--title "<名称>"] [--no-agents] [--no-progress] [--strip-secrets]
+  suisei project metrics <project-id> [--compare <candidate-project-id>] [--exclude-infra] [--format md|json]
   suisei platform fetch [--kind ctf|tsec] [--url <平台API>] [--token <token>] [--project <project-id>]
                          [--only <题号> ...] [--skip-completed] [--hints [题号] ...]
                          # tsec 用 BENCHMARK_BASE_URL / BENCHMARK_TOKEN
@@ -126,9 +131,9 @@ async function main(): Promise<number> {
     // BENCH_NO_HINTS=1) seals the `container` tool's hint action for the whole
     // process; the operator can still buy a hint by hand with `tsec hint --yes`.
     ...(config.hintsDisabled ? { hintsDisabled: true } : {}),
-    ...(config.summaryTimeoutMs !== undefined
-      ? { summaryTimeoutMs: config.summaryTimeoutMs }
-      : {}),
+    ...(config.summaryTimeoutMs !== undefined ? { summaryTimeoutMs: config.summaryTimeoutMs } : {}),
+    ...(config.dynamicSubagentBudget ? { dynamicSubagentBudget: true } : {}),
+    webAccessEnabled: config.webAccessEnabled,
   });
 
   // Provider API keys now live in a `0600` credential file instead of the
@@ -273,6 +278,45 @@ async function main(): Promise<number> {
           for (const warning of result.warnings) {
             console.warn(`  ▲ ${warning}`);
           }
+          return 0;
+        }
+        if (sub === "metrics") {
+          const projectId = args[2];
+          if (!projectId) {
+            usage();
+            return 1;
+          }
+          const excludeInfraFailures = switchFlag("exclude-infra");
+          const formatArg = (flag("format") ?? "md").toLowerCase();
+          if (formatArg !== "md" && formatArg !== "json") {
+            console.error(`不支持的输出格式: ${formatArg}（可选 md | json）`);
+            return 1;
+          }
+          const metrics = buildProjectMetrics(app.repos, projectId, { excludeInfraFailures });
+          if (!metrics) {
+            console.error(`项目 ${projectId} 不存在`);
+            return 1;
+          }
+          const compareId = flag("compare");
+          if (compareId) {
+            const candidate = buildProjectMetrics(app.repos, compareId, { excludeInfraFailures });
+            if (!candidate) {
+              console.error(`对比项目 ${compareId} 不存在`);
+              return 1;
+            }
+            const comparison = compareProjectMetrics(metrics, candidate);
+            console.log(
+              formatArg === "json"
+                ? JSON.stringify(comparison, null, 2)
+                : formatComparisonMarkdown(comparison),
+            );
+            return 0;
+          }
+          console.log(
+            formatArg === "json"
+              ? JSON.stringify(metrics, null, 2)
+              : formatProjectMetricsMarkdown(metrics),
+          );
           return 0;
         }
         usage();

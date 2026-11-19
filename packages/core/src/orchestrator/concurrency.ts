@@ -52,9 +52,13 @@ export class ConcurrencyLimiter {
   }
 
   /** Can a new agent start right now without exceeding a limit? */
-  canAcquire(taskId: string, provider: string): boolean {
+  canAcquire(taskId: string, provider: string, taskLimitOverride?: number): boolean {
     if (this.globalCount >= this.config.maxConcurrentSubagents) return false;
-    if ((this.perTask.get(taskId) ?? 0) >= this.config.maxConcurrentPerTask) {
+    const effectiveTaskLimit =
+      taskLimitOverride !== undefined && Number.isFinite(taskLimitOverride)
+        ? Math.min(this.config.maxConcurrentPerTask, Math.max(1, Math.floor(taskLimitOverride)))
+        : this.config.maxConcurrentPerTask;
+    if ((this.perTask.get(taskId) ?? 0) >= effectiveTaskLimit) {
       return false;
     }
     if ((this.perProvider.get(provider) ?? 0) >= this.config.maxConcurrentPerProvider) {
@@ -64,18 +68,23 @@ export class ConcurrencyLimiter {
   }
 
   /** Try to acquire a slot without waiting. */
-  tryAcquire(taskId: string, provider: string): boolean {
-    if (!this.canAcquire(taskId, provider)) return false;
+  tryAcquire(taskId: string, provider: string, taskLimitOverride?: number): boolean {
+    if (!this.canAcquire(taskId, provider, taskLimitOverride)) return false;
     this.increment(taskId, provider);
     return true;
   }
 
   /** Wait until a slot is free, then take it (cancelling cleanly if `signal` aborts). */
-  async acquire(taskId: string, provider: string, signal?: AbortSignal): Promise<void> {
+  async acquire(
+    taskId: string,
+    provider: string,
+    signal?: AbortSignal,
+    taskLimitOverride?: number,
+  ): Promise<void> {
     if (signal?.aborted) {
       throw toAbortError(signal);
     }
-    while (!this.canAcquire(taskId, provider)) {
+    while (!this.canAcquire(taskId, provider, taskLimitOverride)) {
       await this.waitForSlot(signal);
     }
     if (signal?.aborted) {

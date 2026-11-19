@@ -94,6 +94,13 @@ export interface SuiseiOptions {
    * retry policy must widen this too.
    */
   summaryTimeoutMs?: number;
+  /**
+   * Dynamically adjust per-round Subagent concurrency (`1..maxDispatchPerRound`)
+   * based on live causal complexity and efficiency signals. Defaults to `false`.
+   */
+  dynamicSubagentBudget?: boolean;
+  /** Enable the bundled `pi-web-access` Pi extension on exploring Subagents (default: `true`). */
+  webAccessEnabled?: boolean;
   log?: (level: "info" | "warn" | "error", message: string) => void;
 }
 
@@ -234,6 +241,9 @@ export class Suisei {
       ...(this.options.summaryTimeoutMs !== undefined
         ? { summaryTimeoutMs: this.options.summaryTimeoutMs }
         : {}),
+      ...(this.options.webAccessEnabled !== undefined
+        ? { webAccessEnabled: this.options.webAccessEnabled }
+        : {}),
       getModelRuntime: () => this.models.getRuntime(),
       onAgentUpdate: emitAgentUpdate,
       onAllGoalsPassed: (taskId) => {
@@ -299,6 +309,7 @@ export class Suisei {
       workspaces: this.workspaces,
       maxRounds: this.runtimeSettings.maxRounds,
       maxDispatchPerRound: this.runtimeSettings.maxDispatchPerRound,
+      ...(options.dynamicSubagentBudget ? { dynamicSubagentBudget: true } : {}),
       onAgentUpdate: emitAgentUpdate,
       log: emitLog,
     });
@@ -403,6 +414,7 @@ export class Suisei {
         closeTaskContainer: (taskId, opts) => this.closeTaskContainer(taskId, opts),
         notifyContainerReleased: (taskId, released) =>
           this.scheduler.notifyContainerReleased(taskId, released),
+        getBroadcastStats: (taskId) => this.orchestrator.getBroadcastStats(taskId),
       },
       ...(options.webRoot ? { webRoot: options.webRoot } : {}),
       ...(options.log ? { log: options.log } : {}),

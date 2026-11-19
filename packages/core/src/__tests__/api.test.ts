@@ -2184,4 +2184,82 @@ describe("api server", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("serves /api/projects/:pid/metrics, /api/tasks/:tid/metrics, and /api/metrics/compare", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-api-metrics-"));
+    const app = new Suisei({
+      databasePath: join(tempDir, "test.db"),
+      dataRoot: join(tempDir, "data"),
+      log: () => undefined,
+    });
+    try {
+      const { port } = await app.serve(0, "127.0.0.1");
+      const base = `http://127.0.0.1:${port}`;
+
+      const p1 = app.graph.createProject("MetricsBase");
+      const p2 = app.graph.createProject("MetricsCand");
+      app.graph.createTask({
+        projectId: p1.id,
+        title: "chal-a",
+        origin: "chal-a",
+        externalId: "chal-a",
+        meta: { category: "web", flagCount: 1 },
+        goals: [{ description: "get flag", checkerKind: "manual" }],
+      });
+      const t2 = app.graph.createTask({
+        projectId: p2.id,
+        title: "chal-a",
+        origin: "chal-a",
+        externalId: "chal-a",
+        meta: { category: "web", flagCount: 1 },
+        goals: [{ description: "get flag", checkerKind: "manual" }],
+      });
+
+      const g2 = app.graph.listGoals(t2.id)[0]!;
+      const f2 = app.graph.addFact({
+        taskId: t2.id,
+        content: "平台接受提交的 flag: flag{ok}",
+        path: "validation/chal-a",
+        origin: "system",
+      })!;
+      app.repos.goals.markSatisfied(g2.id, f2.id, new Date().toISOString());
+      app.graph.syncTaskCompletion(t2.id);
+
+      const projRes = await fetch(`${base}/api/projects/${p2.id}/metrics`);
+      expect(projRes.status).toBe(200);
+      const projMetrics = (await projRes.json()) as {
+        projectId: string;
+        summary: { solvedTasks: number; passRate: number };
+      };
+      expect(projMetrics.projectId).toBe(p2.id);
+      expect(projMetrics.summary.solvedTasks).toBe(1);
+      expect(projMetrics.summary.passRate).toBe(1);
+
+      const taskRes = await fetch(`${base}/api/tasks/${t2.id}/metrics`);
+      expect(taskRes.status).toBe(200);
+      const taskMetrics = (await taskRes.json()) as { taskId: string; solved: boolean };
+      expect(taskMetrics.taskId).toBe(t2.id);
+      expect(taskMetrics.solved).toBe(true);
+
+      const cmpRes = await fetch(
+        `${base}/api/metrics/compare?baseline=${encodeURIComponent(p1.id)}&candidate=${encodeURIComponent(p2.id)}`,
+      );
+      expect(cmpRes.status).toBe(200);
+      const cmp = (await cmpRes.json()) as {
+        summaryDelta: { passRateDelta: number };
+        matchedTasks: Array<{ externalId: string | null }>;
+      };
+      expect(cmp.summaryDelta.passRateDelta).toBe(1);
+      expect(cmp.matchedTasks).toHaveLength(1);
+      expect(cmp.matchedTasks[0]?.externalId).toBe("chal-a");
+
+      const badCmp = await fetch(`${base}/api/metrics/compare?baseline=${p1.id}`);
+      expect(badCmp.status).toBe(400);
+      const missingTask = await fetch(`${base}/api/tasks/nonexistent/metrics`);
+      expect(missingTask.status).toBe(404);
+    } finally {
+      await app.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

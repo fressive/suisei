@@ -44,6 +44,12 @@ import {
   parseProgressEntries,
   type RuntimeLogEntry,
 } from "./project-overview.ts";
+import {
+  buildProjectMetrics,
+  buildTaskMetrics,
+  compareProjectMetrics,
+  type BroadcastStatsSnapshot,
+} from "../metrics/index.ts";
 import type {
   AssetKind,
   AssetState,
@@ -94,6 +100,7 @@ export interface ApiRuntimeHooks {
   notifySchedulerConfigChanged?: () => void;
   closeTaskContainer?: (taskId: string, options?: { force?: boolean }) => Promise<boolean>;
   notifyContainerReleased?: (taskId?: string, released?: boolean) => void;
+  getBroadcastStats?: (taskId: string) => BroadcastStatsSnapshot | undefined;
 }
 
 export interface ApiOptions {
@@ -607,6 +614,43 @@ export class ApiServer {
       };
     });
 
+    this.route("GET", "/api/projects/:pid/metrics", (ctx) => {
+      const projectId = ctx.params["pid"] as string;
+      const excludeInfraFailures =
+        ctx.query.get("excludeInfra") === "1" || ctx.query.get("excludeInfra") === "true";
+      const metrics = buildProjectMetrics(this.options.repos, projectId, {
+        excludeInfraFailures,
+        nowIso: now(),
+        ...(this.options.runtime?.getBroadcastStats
+          ? { getBroadcastStats: this.options.runtime.getBroadcastStats }
+          : {}),
+      });
+      if (!metrics) throw new HttpError(404, "project not found");
+      return metrics;
+    });
+
+    this.route("GET", "/api/metrics/compare", (ctx) => {
+      const baselineId = ctx.query.get("baseline")?.trim();
+      const candidateId = ctx.query.get("candidate")?.trim();
+      if (!baselineId || !candidateId) {
+        throw new HttpError(400, "baseline and candidate query params are required");
+      }
+      const excludeInfraFailures =
+        ctx.query.get("excludeInfra") === "1" || ctx.query.get("excludeInfra") === "true";
+      const opts = {
+        excludeInfraFailures,
+        nowIso: now(),
+        ...(this.options.runtime?.getBroadcastStats
+          ? { getBroadcastStats: this.options.runtime.getBroadcastStats }
+          : {}),
+      };
+      const baseline = buildProjectMetrics(this.options.repos, baselineId, opts);
+      if (!baseline) throw new HttpError(404, `baseline project "${baselineId}" not found`);
+      const candidate = buildProjectMetrics(this.options.repos, candidateId, opts);
+      if (!candidate) throw new HttpError(404, `candidate project "${candidateId}" not found`);
+      return compareProjectMetrics(baseline, candidate);
+    });
+
     this.route("GET", "/api/projects/:pid/events", (ctx) => {
       const projectId = ctx.params["pid"] as string;
       if (!this.options.graph.getProject(projectId)) {
@@ -915,6 +959,17 @@ export class ApiServer {
             }
           : null,
       };
+    });
+
+    this.route("GET", "/api/tasks/:tid/metrics", (ctx) => {
+      const taskId = ctx.params["tid"] as string;
+      const broadcast = this.options.runtime?.getBroadcastStats?.(taskId);
+      const metrics = buildTaskMetrics(this.options.repos, taskId, {
+        nowIso: now(),
+        ...(broadcast ? { broadcast } : {}),
+      });
+      if (!metrics) throw new HttpError(404, "task not found");
+      return metrics;
     });
 
     this.route("GET", "/api/tasks/:tid/platform/status", async (ctx) => {

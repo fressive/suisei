@@ -66,6 +66,7 @@ export {
 
 export {
   createSubagentSession,
+  resolvePiWebAccessExtensionPath,
   runPrompt,
   type PiSessionOptions,
   type AgentSessionHandle,
@@ -299,6 +300,37 @@ export {
   type CandidateFilterResult,
   type PlatformFlagGoalReconcileOptions,
 } from "./orchestrator/flag-candidates.ts";
+export {
+  resolveRoundSubagentBudget,
+  type DynamicSubagentBudgetDecision,
+  type DynamicSubagentBudgetInput,
+} from "./orchestrator/dynamic-budget.ts";
+export {
+  classifyDifficultyTier,
+  computeCausalDifficulty,
+  isAcceptedValidationFact,
+  computeTaskMetrics,
+  buildTaskMetrics,
+  buildProjectMetrics,
+  compareProjectMetrics,
+  formatProjectMetricsMarkdown,
+  formatComparisonMarkdown,
+  type BroadcastStatsSnapshot,
+  type BuildProjectMetricsOptions,
+  type CausalDifficultyMetrics,
+  type ComputeCausalDifficultyInput,
+  type ComputeTaskMetricsInput,
+  type DifficultyTier,
+  type MatchedTaskComparison,
+  type MetricsBucketSummary,
+  type ProjectMetrics,
+  type ProjectMetricsComparison,
+  type ProjectMetricsSummary,
+  type TaskCostBreakdown,
+  type TaskMetrics,
+  type TaskOutlierAlert,
+  type TaskOutlierReason,
+} from "./metrics/index.ts";
 export {
   createNucleiTool,
   buildNucleiArgs,

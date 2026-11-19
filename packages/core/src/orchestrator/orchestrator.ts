@@ -62,6 +62,7 @@ import type {
   ThinkingLevel,
 } from "../types.ts";
 import { ConcurrencyLimiter, type ConcurrencyConfig } from "./concurrency.ts";
+import type { BroadcastStatsSnapshot } from "../metrics/task-metrics.ts";
 import {
   TRANSIENT_RESUME_PROMPT,
   isTransientProviderError,
@@ -188,6 +189,8 @@ export interface OrchestratorOptions {
   hintsDisabled?: boolean;
   /** Explicit hint policy, overriding `hintsDisabled` where both are set. */
   hintPolicy?: Partial<HintPolicy>;
+  /** Enable the bundled `pi-web-access` Pi extension on exploring Subagents (default: `true`). */
+  webAccessEnabled?: boolean;
   /** Called for logging. */
   log?: (level: "info" | "warn" | "error", message: string) => void;
 }
@@ -205,6 +208,8 @@ export interface DispatchOptions {
   round?: number;
   /** Planner run id that triggered this round, used when Possibility creator is `main-agent`. */
   plannerAgentId?: string;
+  /** Optional dynamic per-Task concurrency cap override (`<= maxConcurrentPerTask`). */
+  taskLimitOverride?: number;
 }
 
 export interface DispatchResult {
@@ -233,6 +238,7 @@ export class Orchestrator {
   private readonly passedGoalsByTask = new Map<string, Set<string>>();
   private readonly notifiedAllGoalsPassed = new Set<string>();
   private readonly broadcastedFactIdsByTask = new Map<string, Set<string>>();
+  private readonly broadcastStatsByTask = new Map<string, BroadcastStatsSnapshot>();
   private readonly factOriginAgentById = new Map<string, string>();
   private readonly pendingBroadcastByTask = new Map<
     string,
@@ -397,6 +403,28 @@ export class Orchestrator {
     }
   }
 
+  /** Return runtime broadcast delivery counters recorded for `taskId` in this process. */
+  getBroadcastStats(taskId: string): BroadcastStatsSnapshot | undefined {
+    const stats = this.broadcastStatsByTask.get(taskId);
+    return stats ? { ...stats } : undefined;
+  }
+
+  private recordBroadcastDelivery(
+    taskId: string,
+    deliveries: number,
+    factsBroadcasted: number,
+  ): void {
+    if (deliveries <= 0) return;
+    let stats = this.broadcastStatsByTask.get(taskId);
+    if (!stats) {
+      stats = { batchesSent: 0, deliveriesSent: 0, factsBroadcasted: 0 };
+      this.broadcastStatsByTask.set(taskId, stats);
+    }
+    stats.batchesSent += 1;
+    stats.deliveriesSent += deliveries;
+    stats.factsBroadcasted += factsBroadcasted;
+  }
+
   /**
    * Broadcast a message via `session.steer` to every active DiscoverAgent
    * currently running on `taskId` (optionally excluding the sender).
@@ -418,6 +446,7 @@ export class Orchestrator {
       sent += 1;
       void Promise.resolve(entry.steer(message)).catch(() => undefined);
     }
+    this.recordBroadcastDelivery(taskId, sent, 0);
     return sent;
   }
 
@@ -499,6 +528,8 @@ export class Orchestrator {
         return;
       }
 
+      let deliveries = 0;
+      const deliveredFactIds = new Set<string>();
       for (const [recipientKey, entry] of taskAgents) {
         if (
           entry.stopReason ||
@@ -515,6 +546,10 @@ export class Orchestrator {
         });
         if (visible.length === 0) continue;
 
+        for (const item of visible) {
+          deliveredFactIds.add(item.fact.id);
+        }
+        deliveries += 1;
         const lines = visible.map(({ fact, sourceLabel }) => {
           const shortId = fact.id.slice(0, 8);
           const preview =
@@ -527,6 +562,7 @@ export class Orchestrator {
         ].join("\n");
         void Promise.resolve(entry.steer(message)).catch(() => undefined);
       }
+      this.recordBroadcastDelivery(taskId, deliveries, deliveredFactIds.size);
     } finally {
       for (const item of items) {
         this.factOriginAgentById.delete(item.fact.id);
@@ -909,7 +945,12 @@ export class Orchestrator {
       }
 
       try {
-        await this.limiter.acquire(possibility.taskId, provider, entry.controller.signal);
+        await this.limiter.acquire(
+          possibility.taskId,
+          provider,
+          entry.controller.signal,
+          options.taskLimitOverride,
+        );
         slotAcquired = true;
       } catch (error) {
         graph.releasePossibility(possibility.id);
@@ -1004,6 +1045,7 @@ export class Orchestrator {
       modelRuntime = this.options.getModelRuntime
         ? await this.options.getModelRuntime()
         : undefined;
+      const webAccessEnabled = this.options.webAccessEnabled !== false;
       const toolReference = loadAgentToolReference(this.options.toolsFile);
       const systemPrompt = buildDiscoverySystemPrompt({
         taskId: possibility.taskId,
@@ -1012,12 +1054,14 @@ export class Orchestrator {
           : {}),
         sharedArtifactsDir,
         ...(toolReference ? { toolReference } : {}),
+        webAccessEnabled,
       });
       const agentTimeoutMs = this.options.timeoutMs ?? 15 * 60 * 1000;
       const deadlineMs = Date.now() + agentTimeoutMs;
       handle = await createSubagentSession({
         cwd: workspace,
         systemPrompt,
+        enableWebAccess: webAccessEnabled,
         sandbox: {
           dataRoot: workspaces.getDataRoot(),
           taskRoot: progressDir,

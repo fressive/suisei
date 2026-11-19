@@ -3,7 +3,7 @@ import { ProgressLog } from "../agent/progress-log.ts";
 import { now } from "../ids.ts";
 import type { WorkspaceManager } from "../orchestrator/workspace.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
-import type { Asset, Project, Task } from "../types.ts";
+import type { Asset, Fact, Project, Task } from "../types.ts";
 import type {
   InputPlugin,
   PlatformContainerPlugin,
@@ -35,6 +35,8 @@ export interface RecordContainerAddressOptions {
   workspaces?: WorkspaceManager;
   /** When true, emit an anchored Fact noting container restart when epoch increments. */
   recordResetFact?: boolean;
+  /** Optional hook invoked when a new container Fact is written. */
+  onFact?: (fact: Fact) => void;
 }
 
 const projectSyncLocks = new WeakMap<object, Map<string, Promise<unknown>>>();
@@ -318,7 +320,10 @@ export function recordContainerAddresses(
       edgeDescription: "靶场容器就绪",
       edgeCreator: "sync",
     });
-    if (added) factsAdded += 1;
+    if (added) {
+      factsAdded += 1;
+      options?.onFact?.(added);
+    }
   }
 
   let containerEpoch = task.meta?.containerEpoch;
@@ -365,7 +370,10 @@ export function recordContainerAddresses(
           edgeDescription: "容器实例变更重置",
           edgeCreator: "sync",
         });
-        if (resetAdded) factsAdded += 1;
+        if (resetAdded) {
+          factsAdded += 1;
+          options?.onFact?.(resetAdded);
+        }
       }
     }
   }

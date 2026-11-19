@@ -111,6 +111,7 @@ interface ActiveSubagent {
   agentKey: string;
   controller: AbortController;
   handle?: { abort(): Promise<void> };
+  steer?: (text: string) => Promise<unknown>;
   stopReason?: TaskStopReason;
   wrapUpTimer?: NodeJS.Timeout;
   finalizing?: boolean;
@@ -149,6 +150,11 @@ export interface OrchestratorOptions {
    * after `submit_result` passes all remaining open Goals before aborting it.
    */
   goalWrapUpGraceMs?: number;
+  /**
+   * Debounce window (ms) for micro-batching new Fact broadcasts to active sibling
+   * Subagents within the same Task. Defaults to 200ms.
+   */
+  factBroadcastDebounceMs?: number;
   /** Optional path to a `tools.txt` tool reference file injected into Subagent prompts. */
   toolsFile?: string;
   /** Database path protected by Subagent file/bash sandboxes. */
@@ -226,6 +232,12 @@ export class Orchestrator {
   private readonly activeByTask = new Map<string, Map<string, ActiveSubagent>>();
   private readonly passedGoalsByTask = new Map<string, Set<string>>();
   private readonly notifiedAllGoalsPassed = new Set<string>();
+  private readonly broadcastedFactIdsByTask = new Map<string, Set<string>>();
+  private readonly factOriginAgentById = new Map<string, string>();
+  private readonly pendingBroadcastByTask = new Map<
+    string,
+    { timer?: NodeJS.Timeout; items: Array<{ fact: Fact; sourceLabel: string }> }
+  >();
 
   private options: OrchestratorOptions;
 
@@ -238,6 +250,11 @@ export class Orchestrator {
         const prefix = level === "error" ? "✖" : level === "warn" ? "▲" : "•";
         console.error(`${prefix} ${message}`);
       });
+    this.options.graph.onEvent((event) => {
+      if (event.type === "fact_added") {
+        this.queueFactBroadcast(event.fact);
+      }
+    });
   }
 
   get concurrency(): ConcurrencyLimiter {
@@ -375,6 +392,145 @@ export class Orchestrator {
       this.activeByTask.delete(entry.taskId);
       this.passedGoalsByTask.delete(entry.taskId);
       this.notifiedAllGoalsPassed.delete(entry.taskId);
+      this.clearPendingBroadcast(entry.taskId);
+      this.broadcastedFactIdsByTask.delete(entry.taskId);
+    }
+  }
+
+  /**
+   * Broadcast a message via `session.steer` to every active DiscoverAgent
+   * currently running on `taskId` (optionally excluding the sender).
+   */
+  broadcastToTaskAgents(
+    taskId: string,
+    message: string,
+    options?: { excludeAgentKey?: string },
+  ): number {
+    const taskAgents = this.activeByTask.get(taskId);
+    if (!taskAgents || taskAgents.size === 0) return 0;
+
+    let sent = 0;
+    for (const [agentKey, entry] of taskAgents) {
+      if (options?.excludeAgentKey && agentKey === options.excludeAgentKey) continue;
+      if (entry.stopReason || entry.finalizing || entry.controller.signal.aborted || !entry.steer) {
+        continue;
+      }
+      sent += 1;
+      void Promise.resolve(entry.steer(message)).catch(() => undefined);
+    }
+    return sent;
+  }
+
+  private markFactBroadcastOrigin(factId: string, agentKey: string): void {
+    this.factOriginAgentById.set(factId, agentKey);
+  }
+
+  private clearPendingBroadcast(taskId: string): void {
+    const pending = this.pendingBroadcastByTask.get(taskId);
+    if (!pending) return;
+    if (pending.timer) {
+      clearTimeout(pending.timer);
+    }
+    for (const item of pending.items) {
+      this.factOriginAgentById.delete(item.fact.id);
+    }
+    this.pendingBroadcastByTask.delete(taskId);
+  }
+
+  private formatBroadcastSource(fact: Fact): string {
+    if (fact.path.startsWith("validation/")) return "平台验证";
+    if (fact.path.startsWith("container/")) return "容器状态";
+    if (fact.discoveredBy === "nuclei") return "Nuclei 扫描";
+    if (fact.discoveredBy === "operator") return "人工补充";
+    if (fact.discoveredBy === "checker") return "Checker 判定";
+    if (fact.discoveredBy && fact.discoveredBy !== "platform") {
+      return `Agent ${fact.discoveredBy.slice(0, 8)}`;
+    }
+    return fact.origin === "external" ? "外部同步" : "系统通知";
+  }
+
+  private queueFactBroadcast(fact: Fact): void {
+    if (fact.path.startsWith("__")) return;
+    const taskAgents = this.activeByTask.get(fact.taskId);
+    if (!taskAgents || taskAgents.size === 0) return;
+    if (this.areAllTaskGoalsCovered(fact.taskId) || this.isTaskHalted(fact.taskId)) return;
+
+    let seen = this.broadcastedFactIdsByTask.get(fact.taskId);
+    if (!seen) {
+      seen = new Set();
+      this.broadcastedFactIdsByTask.set(fact.taskId, seen);
+    }
+    if (seen.has(fact.id)) return;
+    seen.add(fact.id);
+
+    let pending = this.pendingBroadcastByTask.get(fact.taskId);
+    if (!pending) {
+      pending = { items: [] };
+      this.pendingBroadcastByTask.set(fact.taskId, pending);
+    }
+    pending.items.push({ fact, sourceLabel: this.formatBroadcastSource(fact) });
+
+    if (!pending.timer) {
+      const debounceMs = Math.max(0, this.options.factBroadcastDebounceMs ?? 200);
+      pending.timer = setTimeout(() => {
+        this.flushFactBroadcast(fact.taskId);
+      }, debounceMs);
+      pending.timer.unref?.();
+    }
+  }
+
+  private flushFactBroadcast(taskId: string): void {
+    const pending = this.pendingBroadcastByTask.get(taskId);
+    if (!pending) return;
+    if (pending.timer) {
+      clearTimeout(pending.timer);
+    }
+    this.pendingBroadcastByTask.delete(taskId);
+
+    const items = pending.items;
+    try {
+      const taskAgents = this.activeByTask.get(taskId);
+      if (
+        !taskAgents ||
+        taskAgents.size === 0 ||
+        this.areAllTaskGoalsCovered(taskId) ||
+        this.isTaskHalted(taskId)
+      ) {
+        return;
+      }
+
+      for (const [recipientKey, entry] of taskAgents) {
+        if (
+          entry.stopReason ||
+          entry.finalizing ||
+          entry.controller.signal.aborted ||
+          !entry.steer
+        ) {
+          continue;
+        }
+        const visible = items.filter(({ fact }) => {
+          const originAgent =
+            this.factOriginAgentById.get(fact.id) ?? fact.discoveredBy ?? undefined;
+          return originAgent !== recipientKey;
+        });
+        if (visible.length === 0) continue;
+
+        const lines = visible.map(({ fact, sourceLabel }) => {
+          const shortId = fact.id.slice(0, 8);
+          const preview =
+            fact.content.length > 320 ? `${fact.content.slice(0, 317)}...` : fact.content;
+          return `- [${sourceLabel}] \`${shortId}\` (${fact.path}): ${preview}`;
+        });
+        const message = [
+          `[广播通知] 同任务并发探索新增 ${visible.length} 条事实（请结合新情报避免重复劳动或及时调整方向；若为已验收 flag 或容器地址变更请立即避重/切换目标）：`,
+          ...lines,
+        ].join("\n");
+        void Promise.resolve(entry.steer(message)).catch(() => undefined);
+      }
+    } finally {
+      for (const item of items) {
+        this.factOriginAgentById.delete(item.fact.id);
+      }
     }
   }
 
@@ -515,7 +671,7 @@ export class Orchestrator {
    * `container` manages the target's lifecycle; `submit_flag` hands a flag to
    * the platform only when `submit_result` does not already handle that checker.
    */
-  private platformTools(taskId: string, goals: Goal[] = []): ToolDefinition[] {
+  private platformTools(taskId: string, goals: Goal[] = [], agentKey?: string): ToolDefinition[] {
     const plugins = this.options.plugins;
     if (!plugins) return [];
     const task = this.options.graph.getTask(taskId);
@@ -568,6 +724,9 @@ export class Orchestrator {
           recordContainerAddresses(this.options.graph, this.options.repos, targetTask, addresses, {
             workspaces: this.options.workspaces,
             recordResetFact: true,
+            ...(agentKey
+              ? { onFact: (fact) => this.markFactBroadcastOrigin(fact.id, agentKey) }
+              : {}),
           });
         },
         // The hint gate needs the run history to tell "barely started" from
@@ -598,6 +757,9 @@ export class Orchestrator {
           taskId,
           resolveConfig,
           resolveExternalId: () => task.externalId ?? undefined,
+          ...(agentKey
+            ? { onFact: (fact) => this.markFactBroadcastOrigin(fact.id, agentKey) }
+            : {}),
         }),
       );
     }
@@ -938,7 +1100,7 @@ export class Orchestrator {
           // told it to run `suisei tsec start`, which does not exist on the
           // agent's PATH, and the agent went off reading the framework's
           // own source and database to find it.
-          ...this.platformTools(possibility.taskId, goals),
+          ...this.platformTools(possibility.taskId, goals, agentKey),
           // A real "product → CVE → PoC" step, instead of the model recalling
           // a CVE from memory and hand-writing a request that may not match
           // the target. Findings are reported back so the main agent (the
@@ -947,6 +1109,13 @@ export class Orchestrator {
         ],
       });
       entry.handle = handle;
+      const session = handle.session as unknown as
+        | { steer?: (text: string) => Promise<unknown> }
+        | undefined;
+      if (typeof session?.steer === "function") {
+        const steerFn = session.steer;
+        entry.steer = (text: string) => steerFn.call(session, text);
+      }
 
       const validationFacts = graph
         .listFacts(possibility.taskId)
@@ -1331,6 +1500,7 @@ export class Orchestrator {
       return result;
     } finally {
       untrack?.();
+      entry.steer = undefined;
       this.unregisterActiveAgent(entry);
       handle?.dispose();
       if (slotAcquired) {

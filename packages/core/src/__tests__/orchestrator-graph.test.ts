@@ -2365,4 +2365,193 @@ describe("causal graph connectivity & multi-target integration", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("broadcasts record_fact, submit_flag, and container Facts to active sibling DiscoverAgents in the same Task only", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-broadcast-"));
+    try {
+      const db = new Database(":memory:");
+      db.migrate(MIGRATIONS);
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const checker = new CheckerService(graph, repos, new CheckerRegistry());
+      const workspaces = new WorkspaceManager(tempDir);
+
+      let containerSeq = 0;
+      const plugins = createPluginRegistry();
+      plugins.providers.set("ctf-test", {
+        kind: "ctf-test",
+        label: "CTF Test",
+        supportsContainer: true,
+        createPlugin: () => ({
+          name: "ctf-test",
+          fetchTasks: async () => [],
+          startContainer: async () => {
+            containerSeq += 1;
+            return { addresses: [`10.0.0.${containerSeq}:8080`] };
+          },
+          submit: async (_task, flag) => ({
+            submitted: true,
+            correct: flag === "flag{real}",
+            completed: false,
+            message: flag === "flag{real}" ? "已接受，还剩 1 个 flag" : "错误 flag",
+          }),
+        }),
+      });
+
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        plugins,
+        concurrency: { total: 4 },
+        timeoutMs: 10_000,
+        factBroadcastDebounceMs: 0,
+        log: () => undefined,
+      });
+
+      const project = graph.createProject("BroadcastProj", {
+        settings: {
+          platform: { kind: "ctf-test", baseUrl: "https://ctf.test", token: "tok" },
+        },
+      });
+      const task1 = graph.createTask({
+        projectId: project.id,
+        title: "chal-1",
+        origin: "ctf chal-1",
+        externalId: "chal-1",
+        goals: [{ description: "get flags", checkerKind: "manual" }],
+      });
+      const task2 = graph.createTask({
+        projectId: project.id,
+        title: "chal-2",
+        origin: "ctf chal-2",
+        externalId: "chal-2",
+        goals: [{ description: "get flags", checkerKind: "manual" }],
+      });
+
+      const origin1 = graph.listFacts(task1.id).find((f) => f.path === "__origin__")!;
+      const origin2 = graph.listFacts(task2.id).find((f) => f.path === "__origin__")!;
+      const pA = graph.declarePossibility({
+        taskId: task1.id,
+        description: "agent-a web recon",
+        from: [origin1.id],
+        path: "recon/a",
+      });
+      const pB = graph.declarePossibility({
+        taskId: task1.id,
+        description: "agent-b api fuzz",
+        from: [origin1.id],
+        path: "recon/b",
+      });
+      const pOther = graph.declarePossibility({
+        taskId: task2.id,
+        description: "other task recon",
+        from: [origin2.id],
+        path: "recon/other",
+      });
+
+      let releaseSiblings!: () => void;
+      const siblingsGate = new Promise<void>((resolve) => {
+        releaseSiblings = resolve;
+      });
+      let notifySiblingsReady!: () => void;
+      let readyCount = 0;
+      const siblingsReady = new Promise<void>((resolve) => {
+        notifySiblingsReady = () => {
+          readyCount += 1;
+          if (readyCount >= 2) resolve();
+        };
+      });
+
+      const steeredByAgent = new Map<string, string[]>();
+
+      runPromptHook = async (tools, prompt, ctx) => {
+        if (prompt.includes("agent-a web recon")) {
+          steeredByAgent.set("agent-a", ctx.steeredMessages ?? []);
+          await siblingsReady;
+
+          const recordFact = tools.find((t) => t.name === "record_fact")!.execute as unknown as (
+            id: string,
+            args: { content: string; path: string },
+          ) => Promise<unknown>;
+          await recordFact("rf-1", {
+            content: "发现 /admin/debug 接口泄露 JWT 密钥",
+            path: "http/admin-debug",
+          });
+
+          const submitFlag = tools.find((t) => t.name === "submit_flag")!.execute as unknown as (
+            id: string,
+            args: { flag: string },
+          ) => Promise<unknown>;
+          await submitFlag("sf-1", { flag: "flag{real}" });
+
+          const containerTool = tools.find((t) => t.name === "container")!.execute as unknown as (
+            id: string,
+            args: { action: "start" },
+          ) => Promise<unknown>;
+          await containerTool("ct-1", { action: "start" });
+
+          const sent = orchestrator.broadcastToTaskAgents(
+            task1.id,
+            "[人工广播] 请优先验证 /admin",
+            {
+              excludeAgentKey: "agent-a",
+            },
+          );
+          expect(sent).toBe(1);
+
+          await new Promise((r) => setTimeout(r, 30));
+          releaseSiblings();
+          return JSON.stringify({ facts: [], possibilities: [] });
+        }
+
+        if (prompt.includes("agent-b api fuzz")) {
+          steeredByAgent.set("agent-b", ctx.steeredMessages ?? []);
+          notifySiblingsReady();
+          await siblingsGate;
+          return JSON.stringify({ facts: [], possibilities: [] });
+        }
+
+        steeredByAgent.set("agent-other", ctx.steeredMessages ?? []);
+        notifySiblingsReady();
+        await siblingsGate;
+        return JSON.stringify({ facts: [], possibilities: [] });
+      };
+
+      await Promise.all([
+        orchestrator.dispatch({
+          taskId: task1.id,
+          possibility: { ...pA, sources: [origin1.id], targets: [] },
+          agentKey: "agent-a",
+        }),
+        orchestrator.dispatch({
+          taskId: task1.id,
+          possibility: { ...pB, sources: [origin1.id], targets: [] },
+          agentKey: "agent-b",
+        }),
+        orchestrator.dispatch({
+          taskId: task2.id,
+          possibility: { ...pOther, sources: [origin2.id], targets: [] },
+          agentKey: "agent-other",
+        }),
+      ]);
+
+      const aMessages = steeredByAgent.get("agent-a") ?? [];
+      const bMessages = steeredByAgent.get("agent-b") ?? [];
+      const otherMessages = steeredByAgent.get("agent-other") ?? [];
+
+      expect(aMessages).toEqual([]);
+      expect(otherMessages).toEqual([]);
+
+      const joinedB = bMessages.join("\n");
+      expect(joinedB).toContain("[广播通知]");
+      expect(joinedB).toContain("发现 /admin/debug 接口泄露 JWT 密钥");
+      expect(joinedB).toContain("平台接受提交的 flag: flag{real}");
+      expect(joinedB).toContain("靶场容器已就绪，入口地址 10.0.0.1:8080");
+      expect(joinedB).toContain("[人工广播] 请优先验证 /admin");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1,6 +1,7 @@
 import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { GraphService } from "../graph/graph-service.ts";
+import type { Fact } from "../types.ts";
 import { markContainerAssetsStopped } from "./sync.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import { evaluateHintGate, type HintPolicy } from "./hint-policy.ts";
@@ -293,6 +294,7 @@ export interface SubmitFlagToolOptions {
   taskId: string;
   resolveConfig: (taskId: string) => { kind: string; config: PlatformConfigInput } | undefined;
   resolveExternalId: (taskId: string) => string | undefined;
+  onFact?: (fact: Fact) => void;
 }
 
 export function createSubmitFlagTool(
@@ -353,7 +355,7 @@ export function createSubmitFlagTool(
               ? "；仍有未提交的 flag"
               : "";
         // The verdict is a Fact: it rules the direction in or out.
-        graph.addFact({
+        const fact = graph.addFact({
           taskId,
           content: result.correct
             ? `平台接受提交的 flag: ${params.flag}（${result.message ?? ""}${completionSuffix}）`.trim()
@@ -362,6 +364,9 @@ export function createSubmitFlagTool(
           origin: "system",
           discoveredBy: "platform",
         });
+        if (fact) {
+          options.onFact?.(fact);
+        }
         const responseText = !result.correct
           ? `平台拒绝了这个 flag。${result.message ?? ""}`
           : result.completed === false

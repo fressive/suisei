@@ -860,6 +860,20 @@ export class Orchestrator {
     return [...intel.values()].filter((plugin) => plugin.isActive());
   }
 
+  /**
+   * Prompt summaries for all currently active vulnerability-intel plugins
+   * (such as Vollection), shared across Planner and DiscoverAgent prompts.
+   */
+  activeIntelHints(): string[] {
+    return this.collectIntelHints(this.activeIntelPlugins());
+  }
+
+  private collectIntelHints(plugins: readonly VulnerabilityIntelPlugin[]): string[] {
+    return plugins
+      .map((plugin) => plugin.getPromptSummary?.())
+      .filter((hint): hint is string => Boolean(hint && hint.trim().length > 0));
+  }
+
   // -------------------------------------------------------------------------
   // Dispatching
   // -------------------------------------------------------------------------
@@ -1061,9 +1075,7 @@ export class Orchestrator {
       const extraReadOnlyPaths = intelPlugins.flatMap(
         (plugin) => plugin.getReadOnlyPaths?.() ?? [],
       );
-      const intelHints = intelPlugins
-        .map((plugin) => plugin.getPromptSummary?.())
-        .filter((hint): hint is string => Boolean(hint));
+      const intelHints = this.collectIntelHints(intelPlugins);
       const agentWorkspace = workspace;
       const intelTools = intelPlugins
         .map((plugin) =>
@@ -1214,6 +1226,7 @@ export class Orchestrator {
           : {}),
         ...(handle.supportsImages !== undefined ? { supportsImages: handle.supportsImages } : {}),
         ...(validationFacts.length > 0 ? { validationFacts } : {}),
+        ...(intelHints.length > 0 ? { intelHints } : {}),
       });
 
       if (
@@ -1267,7 +1280,9 @@ export class Orchestrator {
       runStarted = true;
       const turnDeadline = Date.now() + agentTimeoutMs;
       const transientRetries = Math.max(0, this.options.transientRetries ?? 3);
+      const maxLengthResumes = 2;
       let transientAttempt = 0;
+      let lengthResumeAttempt = 0;
       let turnPrompt = prompt;
       let steeredForFact = false;
       let toolExecutionCount = 0;
@@ -1320,6 +1335,28 @@ export class Orchestrator {
               entry,
               result,
             );
+            const stopReason = lastAssistantStopReason(handle.session);
+            const canResumeLength =
+              !text.trim() &&
+              stopReason === "length" &&
+              lengthResumeAttempt < maxLengthResumes &&
+              !result.timedOut &&
+              !entry.stopReason &&
+              !entry.controller.signal.aborted &&
+              !pendingJudgments.some((v) => v.passed) &&
+              !this.isTaskHalted(possibility.taskId) &&
+              !this.areAllTaskGoalsCovered(possibility.taskId) &&
+              turnDeadline - Date.now() > 20_000;
+            if (canResumeLength) {
+              lengthResumeAttempt += 1;
+              this.log(
+                "warn",
+                `agent ${agentKey}: 单轮思考触发输出长度截断 (stopReason=length) 且未产出文本/结论，第 ${lengthResumeAttempt}/${maxLengthResumes} 次在同一会话精简续跑`,
+              );
+              turnPrompt =
+                "上一步在纯思考/推导阶段因单次输出长度上限（stopReason=length）提前截断，尚未输出结论或工具调用。请立即停止长篇纯文本推演：1）若有已通过命令确认的客观发现，马上调用 `record_fact` / `record_progress` 落盘；2）需要运行较大分析或枚举脚本时，先用 `write` 工具分文件落盘再通过 `bash` 执行（避免单次长 heredoc 截断）；3）否则直接收敛并在末尾严格输出最终 JSON（`facts` / `possibilities`）。";
+              continue;
+            }
             break;
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
@@ -2386,4 +2423,18 @@ export function inferAssetKind(name: string): AssetKind {
   }
   if (name.includes(":")) return "service";
   return "host";
+}
+
+function lastAssistantStopReason(
+  session: { messages?: readonly unknown[] } | undefined,
+): string | undefined {
+  const messages = session?.messages ?? [];
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const raw = messages[i];
+    if (!raw || typeof raw !== "object") continue;
+    const msg = raw as Record<string, unknown>;
+    if (msg["role"] !== "assistant") continue;
+    return typeof msg["stopReason"] === "string" ? msg["stopReason"] : undefined;
+  }
+  return undefined;
 }

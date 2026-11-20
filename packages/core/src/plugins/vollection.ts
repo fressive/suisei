@@ -217,6 +217,7 @@ export function versionRangeMatches(targetVer: string, entry: VollectionVersionR
       return cmpHigh !== null && cmpHigh < 0;
     }
     if (lte) {
+      if (new Set(["*", "latest", "all"]).has(lte.toLowerCase())) return true;
       const cmpHigh = compareVersions(targetVer, lte);
       return cmpHigh !== null && cmpHigh <= 0;
     }
@@ -244,6 +245,200 @@ function matchesProductVersion(
   const escaped = targetVer.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const verRe = new RegExp(`(?<![\\w.])${escaped}(?![\\w.])`, "i");
   return verRe.test(title) || verRe.test(description);
+}
+
+const GENERIC_QUERY_STOP_TOKENS = new Set([
+  "apache",
+  "gnu",
+  "eclipse",
+  "microsoft",
+  "oracle",
+  "google",
+  "ibm",
+  "adobe",
+  "linux",
+  "redhat",
+  "project",
+  "framework",
+  "server",
+  "platform",
+  "edition",
+  "community",
+  "enterprise",
+  "open",
+  "source",
+  "software",
+  "cms",
+  "web",
+  "app",
+  "api",
+  "plugin",
+  "module",
+  "sdk",
+  "cli",
+  "ai",
+  "v",
+  "ver",
+  "version",
+]);
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function extractQueryTokens(query: string): string[] {
+  const parts = query
+    .trim()
+    .toLowerCase()
+    .split(/[\s/\\,;:"'()[\]{}]+/)
+    .map((p) => p.replace(/^[._-]+|[._-]+$/g, ""))
+    .filter((p) => p.length > 0);
+  return [...new Set(parts)];
+}
+
+const VERSION_LIKE_TOKEN_RE = /^v?\d+(?:\.\d+)+(?:[-+._][a-z0-9]+)*$/i;
+
+/**
+ * When a multi-word Vollection query (e.g. `"langgenius dify"`, `"Apache OFBiz"`,
+ * `"Gradio 4.12.0"`) returns zero contiguous LIKE matches from upstream SQL/script
+ * search, pick up to 2 most specific non-version product tokens (preferring trailing
+ * non-vendor tokens) to broaden candidate retrieval.
+ */
+function pickFallbackSearchQueries(query: string): string[] {
+  const tokens = extractQueryTokens(query);
+  if (tokens.length < 2) return [];
+
+  const nonVersion = tokens.filter((t) => !VERSION_LIKE_TOKEN_RE.test(t) && !/^\d+$/.test(t));
+  const pool = nonVersion.length > 0 ? nonVersion : tokens;
+
+  const specificReversed = [...pool]
+    .reverse()
+    .filter((t) => t.length >= 3 && !GENERIC_QUERY_STOP_TOKENS.has(t));
+  const mediumReversed = [...pool]
+    .reverse()
+    .filter(
+      (t) => t.length >= 2 && !specificReversed.includes(t) && !GENERIC_QUERY_STOP_TOKENS.has(t),
+    );
+  const fallbackReversed = [...pool]
+    .reverse()
+    .filter((t) => t.length >= 2 && !specificReversed.includes(t) && !mediumReversed.includes(t));
+
+  return [...specificReversed, ...mediumReversed, ...fallbackReversed].slice(0, 2);
+}
+
+function mergeCandidatesByCve(
+  primary: readonly VollectionVulnerabilityItem[],
+  secondary: readonly VollectionVulnerabilityItem[],
+): VollectionVulnerabilityItem[] {
+  const merged = new Map<string, VollectionVulnerabilityItem>();
+  for (const item of primary) {
+    merged.set(item.cveId.toUpperCase(), item);
+  }
+  for (const item of secondary) {
+    const key = item.cveId.toUpperCase();
+    if (!merged.has(key)) {
+      merged.set(key, item);
+    }
+  }
+  return [...merged.values()];
+}
+
+/**
+ * Filter mid-word substring noise (e.g. `"dify"` matching `"modify"` in unrelated CVEs)
+ * and rank hits so structured product/title/word-boundary matches lead before CVSS sorting.
+ */
+export function rankAndFilterByQuery(
+  items: readonly VollectionVulnerabilityItem[],
+  query: string,
+): VollectionVulnerabilityItem[] {
+  if (items.length === 0) return [];
+  const fullQueryLower = query.trim().toLowerCase();
+  const tokens = extractQueryTokens(query);
+  if (tokens.length === 0) return [...items];
+
+  const matchers = tokens.map((tok) => {
+    const escaped = escapeRegExp(tok);
+    return {
+      tok,
+      wordRe: new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, "i"),
+      prefixRe: new RegExp(`(?<![a-z0-9])${escaped}`, "i"),
+    };
+  });
+
+  interface ScoredCandidate {
+    item: VollectionVulnerabilityItem;
+    tier: number;
+    matchedTokens: number;
+    exactProdBonus: number;
+  }
+
+  const scored: ScoredCandidate[] = [];
+  for (const item of items) {
+    const cveLower = item.cveId.toLowerCase();
+    const vendors = item.products.map((p) => p.vendor.toLowerCase());
+    const products = item.products.map((p) => p.product.toLowerCase());
+    const titleLower = item.title.toLowerCase();
+    const pocLower = `${item.pocRepo ?? ""} ${item.pocUrl ?? ""}`.toLowerCase();
+    const descLower = item.description.toLowerCase();
+
+    let bestTier = 0;
+    let matchedTokens = 0;
+    let exactProdBonus = 0;
+
+    if (cveLower === fullQueryLower) {
+      bestTier = 4;
+      matchedTokens = matchers.length;
+      exactProdBonus = 2;
+    }
+
+    for (const { tok, wordRe, prefixRe } of matchers) {
+      const exactCve = cveLower === tok;
+      const exactProd = products.some((p) => p === fullQueryLower || p === tok);
+      const wordProd = exactProd || products.some((p) => wordRe.test(p));
+      const wordTitle = wordRe.test(titleLower);
+      const wordPoc = wordRe.test(pocLower);
+      const wordVendor = vendors.some((v) => wordRe.test(v));
+      const wordDesc = wordRe.test(descLower);
+      const anyPrefix =
+        products.some((p) => prefixRe.test(p)) ||
+        vendors.some((v) => prefixRe.test(v)) ||
+        prefixRe.test(titleLower) ||
+        prefixRe.test(pocLower) ||
+        prefixRe.test(descLower) ||
+        prefixRe.test(cveLower);
+
+      if (exactCve) {
+        bestTier = Math.max(bestTier, 4);
+        matchedTokens += 1;
+      } else if (wordProd || wordTitle || wordPoc) {
+        bestTier = Math.max(bestTier, 3);
+        matchedTokens += 1;
+        if (exactProd) exactProdBonus += 1;
+      } else if (wordVendor || wordDesc) {
+        bestTier = Math.max(bestTier, 2);
+        matchedTokens += 1;
+      } else if (anyPrefix) {
+        bestTier = Math.max(bestTier, 1);
+        matchedTokens += 1;
+      }
+    }
+
+    // Drop pure mid-word substring noise (tier === 0, e.g. "dify" only inside "modify").
+    if (matchedTokens === 0 || bestTier === 0) continue;
+    scored.push({ item, tier: bestTier, matchedTokens, exactProdBonus });
+  }
+
+  scored.sort((a, b) => {
+    if (a.tier !== b.tier) return b.tier - a.tier;
+    if (a.matchedTokens !== b.matchedTokens) return b.matchedTokens - a.matchedTokens;
+    if (a.exactProdBonus !== b.exactProdBonus) return b.exactProdBonus - a.exactProdBonus;
+    const cvssA = a.item.cvssScore ?? -1;
+    const cvssB = b.item.cvssScore ?? -1;
+    if (cvssA !== cvssB) return cvssB - cvssA;
+    return (b.item.year ?? 0) - (a.item.year ?? 0);
+  });
+
+  return scored.map((entry) => entry.item);
 }
 
 function normalizeProducts(raw: unknown): VollectionProductInfo[] {
@@ -535,6 +730,7 @@ export class VollectionService {
       '- Search: `vollection(action="search", query="<product>", version="<ver>")`',
       '- Detail: `vollection(action="detail", cve_id="CVE-2024-1000")`',
       '- Extract PoC into your workspace: `vollection(action="extract_poc", cve_id="CVE-2024-1000")`',
+      "- Query tips: put the core short product name in `query` (e.g. `ofbiz`, `dify`, `hugegraph`, `langflow`) and the target version in `version`; extract matched PoC archives immediately with `extract_poc`.",
       "",
     ];
 
@@ -944,32 +1140,57 @@ export class VollectionService {
     throw new Error("Vollection 未配置 Base URL 且未安装离线包");
   }
 
+  private async runOfflineScriptSearch(
+    scriptPath: string,
+    query: string,
+    input: VollectionSearchInput & { limit: number },
+    fetchLimit: number,
+  ): Promise<VollectionVulnerabilityItem[]> {
+    const args = [
+      scriptPath,
+      query,
+      "--dir",
+      this.bundleDir,
+      "--json",
+      "--limit",
+      String(fetchLimit),
+    ];
+    if (input.version?.trim()) {
+      args.push("--version", input.version.trim());
+    }
+    if (input.minCvss !== undefined) {
+      args.push("--min-cvss", String(input.minCvss));
+    }
+    if (input.year !== undefined) {
+      args.push("--year", String(input.year));
+    }
+    const { stdout } = await execFileAsync(this.pythonBin, args, { timeoutMs: 30_000 });
+    const parsed = JSON.parse(stdout || "[]") as Array<Record<string, unknown>>;
+    return parsed.map(normalizeOfflineItem);
+  }
+
   private async searchOffline(
     input: VollectionSearchInput & { limit: number },
   ): Promise<VollectionVulnerabilityItem[]> {
+    const fetchLimit = Math.min(200, Math.max(60, input.limit * 5));
     const scriptPath = join(this.bundleDir, "search_vulns.py");
     if (existsSync(scriptPath)) {
-      const args = [
+      let candidates = await this.runOfflineScriptSearch(
         scriptPath,
         input.query,
-        "--dir",
-        this.bundleDir,
-        "--json",
-        "--limit",
-        String(input.limit),
-      ];
-      if (input.version?.trim()) {
-        args.push("--version", input.version.trim());
+        input,
+        fetchLimit,
+      );
+      let ranked = rankAndFilterByQuery(candidates, input.query);
+      if (ranked.length === 0) {
+        for (const fallbackQ of pickFallbackSearchQueries(input.query)) {
+          const extra = await this.runOfflineScriptSearch(scriptPath, fallbackQ, input, fetchLimit);
+          candidates = mergeCandidatesByCve(candidates, extra);
+          ranked = rankAndFilterByQuery(candidates, input.query);
+          if (ranked.length > 0) break;
+        }
       }
-      if (input.minCvss !== undefined) {
-        args.push("--min-cvss", String(input.minCvss));
-      }
-      if (input.year !== undefined) {
-        args.push("--year", String(input.year));
-      }
-      const { stdout } = await execFileAsync(this.pythonBin, args, { timeoutMs: 30_000 });
-      const parsed = JSON.parse(stdout || "[]") as Array<Record<string, unknown>>;
-      return parsed.map(normalizeOfflineItem);
+      return ranked.slice(0, input.limit);
     }
 
     // Native SQLite FTS5 fallback when `search_vulns.py` is absent.
@@ -1000,7 +1221,6 @@ export class VollectionService {
           clauses.push("v.year = ?");
           params.push(input.year);
         }
-        const fetchLimit = input.version?.trim() ? Math.min(200, input.limit * 5) : input.limit;
         const rows = db
           .prepare(
             `SELECT * FROM vulnerabilities v WHERE ${clauses.join(" AND ")} ORDER BY v.cvss_score DESC NULLS LAST, v.year DESC LIMIT ?`,
@@ -1016,12 +1236,13 @@ export class VollectionService {
           }
           return normalizeOfflineItem({ ...row, products });
         });
+        const ranked = rankAndFilterByQuery(items, input.query);
         const ver = input.version?.trim();
         const filtered = ver
-          ? items.filter((item) =>
+          ? ranked.filter((item) =>
               matchesProductVersion(ver, item.products, item.title, item.description),
             )
-          : items;
+          : ranked;
         return filtered.slice(0, input.limit);
       } finally {
         db.close();
@@ -1031,21 +1252,20 @@ export class VollectionService {
     throw new Error("离线包缺失 search_vulns.py 和 collected_vulnerabilities.db");
   }
 
-  private async searchOnline(
-    input: VollectionSearchInput & { limit: number },
-  ): Promise<VollectionSearchResult> {
-    const base = this.baseUrl;
-    if (!base) {
-      throw new Error("未配置 Vollection Base URL");
-    }
-    const ver = input.version?.trim();
-    const pageSize = ver ? Math.min(100, Math.max(50, input.limit * 3)) : input.limit;
+  private async fetchOnlineSearchPage(
+    base: string,
+    query: string,
+    page: number,
+    pageSize: number,
+    onlyCollected: boolean,
+    input: VollectionSearchInput,
+  ): Promise<{ items: VollectionVulnerabilityItem[]; total?: number }> {
     const qs = new URLSearchParams({
-      q: input.query,
-      page: "1",
+      q: query,
+      page: String(page),
       page_size: String(pageSize),
     });
-    if (input.onlyCollected !== false) {
+    if (onlyCollected) {
       qs.set("status", "collected");
     }
     if (input.minCvss !== undefined) {
@@ -1065,19 +1285,147 @@ export class VollectionService {
       total?: number;
       items?: Array<Record<string, unknown>>;
     };
-    const items = (data.items ?? []).map(normalizeOnlineItem);
-    const filtered = ver
-      ? items.filter((item) =>
+    return {
+      items: (data.items ?? []).map(normalizeOnlineItem),
+      ...(typeof data.total === "number" ? { total: data.total } : {}),
+    };
+  }
+
+  private filterCandidatesByQueryAndVersion(
+    candidates: readonly VollectionVulnerabilityItem[],
+    originalQuery: string,
+    version?: string,
+  ): VollectionVulnerabilityItem[] {
+    const ranked = rankAndFilterByQuery(candidates, originalQuery);
+    const ver = version?.trim();
+    return ver
+      ? ranked.filter((item) =>
           matchesProductVersion(ver, item.products, item.title, item.description),
         )
-      : items;
+      : ranked;
+  }
+
+  private async fetchOnlineQueryWithBoundedPages(
+    base: string,
+    originalQuery: string,
+    searchQuery: string,
+    pageSize: number,
+    onlyCollected: boolean,
+    input: VollectionSearchInput & { limit: number },
+  ): Promise<{
+    candidates: VollectionVulnerabilityItem[];
+    filtered: VollectionVulnerabilityItem[];
+    total?: number;
+  }> {
+    const page1 = await this.fetchOnlineSearchPage(
+      base,
+      searchQuery,
+      1,
+      pageSize,
+      onlyCollected,
+      input,
+    );
+    let candidates = page1.items;
+    let filtered = this.filterCandidatesByQueryAndVersion(candidates, originalQuery, input.version);
+    const total = page1.total;
+
+    // When noisy substring matches crowd page 1 (e.g. "modify" crowding "dify"),
+    // inspect up to 2 extra pages while upstream still has more rows.
+    const maxPages = 3;
+    for (
+      let page = 2;
+      page <= maxPages &&
+      filtered.length < input.limit &&
+      typeof total === "number" &&
+      candidates.length < total &&
+      page1.items.length >= pageSize;
+      page++
+    ) {
+      const next = await this.fetchOnlineSearchPage(
+        base,
+        searchQuery,
+        page,
+        pageSize,
+        onlyCollected,
+        input,
+      );
+      if (next.items.length === 0) break;
+      candidates = mergeCandidatesByCve(candidates, next.items);
+      filtered = this.filterCandidatesByQueryAndVersion(candidates, originalQuery, input.version);
+    }
+
+    return {
+      candidates,
+      filtered,
+      ...(typeof total === "number" ? { total } : {}),
+    };
+  }
+
+  private async searchOnlineByStatus(
+    base: string,
+    input: VollectionSearchInput & { limit: number },
+    onlyCollected: boolean,
+  ): Promise<VollectionSearchResult> {
+    const ver = input.version?.trim();
+    const pageSize = Math.min(100, Math.max(60, input.limit * 5));
+    const primary = await this.fetchOnlineQueryWithBoundedPages(
+      base,
+      input.query,
+      input.query,
+      pageSize,
+      onlyCollected,
+      input,
+    );
+    let candidates = primary.candidates;
+    let filtered = primary.filtered;
+    let totalHint = primary.total;
+
+    if (filtered.length === 0) {
+      for (const fallbackQ of pickFallbackSearchQueries(input.query)) {
+        const extra = await this.fetchOnlineQueryWithBoundedPages(
+          base,
+          input.query,
+          fallbackQ,
+          pageSize,
+          onlyCollected,
+          input,
+        );
+        candidates = mergeCandidatesByCve(candidates, extra.candidates);
+        if (typeof extra.total === "number") {
+          totalHint = extra.total;
+        }
+        filtered = this.filterCandidatesByQueryAndVersion(candidates, input.query, input.version);
+        if (filtered.length > 0) break;
+      }
+    }
+
     return {
       query: input.query,
       ...(ver ? { version: ver } : {}),
       modeUsed: "online",
       items: filtered.slice(0, input.limit),
-      ...(typeof data.total === "number" ? { totalHint: data.total } : {}),
+      ...(typeof totalHint === "number" ? { totalHint } : {}),
     };
+  }
+
+  private async searchOnline(
+    input: VollectionSearchInput & { limit: number },
+  ): Promise<VollectionSearchResult> {
+    const base = this.baseUrl;
+    if (!base) {
+      throw new Error("未配置 Vollection Base URL");
+    }
+    const wantCollectedOnly = input.onlyCollected !== false;
+    const result = await this.searchOnlineByStatus(base, input, wantCollectedOnly);
+    // When caller didn't force `onlyCollected: true` and `collected` returned no matching
+    // CVEs (or no version match), retry once across all indexed statuses (`maybe_in_ref` / `no_poc`).
+    if (input.onlyCollected === undefined && result.items.length === 0) {
+      const broadened = await this.searchOnlineByStatus(base, input, false);
+      if (broadened.items.length > 0) {
+        return broadened;
+      }
+    }
+    return result;
   }
 
   async getDetail(input: {
@@ -1289,9 +1637,9 @@ export function createVollectionPlugin(service: VollectionService): Vulnerabilit
             ? "离线包"
             : "在线 API";
       return (
-        `- **漏洞与 PoC 知识库（\`vollection\` 插件 · ${modeDesc}）**：识别到目标组件名称/版本号或疑似 CVE 时，` +
-        "优先使用 `vollection` 工具（`search` / `detail` / `extract_poc`）或读取 `vollection-vuln-search` Skill 查询精确 PoC，" +
-        "把验证过的可利用脚本解压至工作区后结合实测复现，再用 `record_fact` 沉淀确认结论。"
+        `- **首选漏洞与 PoC 知识库（\`vollection\` 插件 · ${modeDesc}）**：一旦识别到目标组件名称/框架/版本号或疑似 CVE 编号，` +
+        "**应优先调用 `vollection` 工具（`search` -> `detail` -> `extract_poc`）配合 `nuclei` 检索并提取现成 PoC，再考虑通用 `web_search` 或手工盲测**；" +
+        "`query` 请传核心产品短名（如 `ofbiz`、`dify`、`hugegraph`，版本号单传 `version`），也可读取 `vollection-vuln-search` Skill；把提取的 PoC 解压至工作区后结合实测复现，再用 `record_fact` 沉淀确认结论。"
       );
     },
     createAgentTool: ({ workspace }) => {

@@ -242,6 +242,11 @@ export class TaskRunner {
         reasoning: "",
       };
       let plannerFailedThisRound = false;
+      const intelHints =
+        typeof (orchestrator as { activeIntelHints?: () => string[] }).activeIntelHints ===
+        "function"
+          ? orchestrator.activeIntelHints()
+          : [];
       try {
         const assets = orchestrator.readTaskAssets(taskId);
         const progressTail = this.options.workspaces
@@ -254,6 +259,7 @@ export class TaskRunner {
           facts: state.facts,
           possibilities: state.possibilities,
           assets,
+          ...(intelHints.length > 0 ? { intelHints } : {}),
           ...(task.meta?.containerEpoch !== undefined
             ? { containerEpoch: task.meta.containerEpoch }
             : {}),

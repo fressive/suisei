@@ -1,6 +1,10 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { ModelRuntime, resolveCliModel } from "@earendil-works/pi-coding-agent";
+import {
+  isAdaptiveThinkingRequiredError,
+  withAdaptiveThinkingSupport,
+} from "../agent/llm-errors.ts";
 import { now } from "../ids.ts";
 import type { SettingsRepository } from "../repositories/interfaces.ts";
 import type { ThinkingLevel } from "../types.ts";
@@ -266,9 +270,6 @@ function normalizeCustomModel(raw: CustomModelConfig, providerApi: string): Cust
   };
 }
 
-const ADAPTIVE_THINKING_REQUIRED_RE =
-  /requires adaptive thinking|thinking\.type=["']?disabled["']?.*not allowed|reasoning\.effort=none/i;
-
 function pickMinimalReasoningLevel(model: PiModel): PiReasoningLevel | undefined {
   if (!model.reasoning) return undefined;
   const candidates: PiReasoningLevel[] = ["low", "minimal", "medium", "high", "xhigh", "max"];
@@ -412,21 +413,77 @@ export class ModelService {
     this.options.settings.set(MODEL_PROVIDERS_SETTING_KEY, JSON.stringify(providers), now());
   }
 
+  private findBuiltinModelTemplate(
+    providerId: string,
+    modelId: string,
+    api: string,
+  ): PiModel | undefined {
+    const targetLower = modelId.toLowerCase();
+    const sameProvider = this.builtinModelsByProvider.get(providerId) ?? [];
+    const exactSameProvider = sameProvider.find((m) => m.id === modelId);
+    if (exactSameProvider) return exactSameProvider;
+    const ciSameProvider = sameProvider.find((m) => m.id.toLowerCase() === targetLower);
+    if (ciSameProvider) return ciSameProvider;
+
+    const targetTail = targetLower.split("/").pop() ?? targetLower;
+    for (const models of this.builtinModelsByProvider.values()) {
+      const exactSameApi = models.find((m) => m.api === api && m.id.toLowerCase() === targetLower);
+      if (exactSameApi) return exactSameApi;
+    }
+    if (targetTail.length >= 4) {
+      for (const models of this.builtinModelsByProvider.values()) {
+        const tailMatch = models.find(
+          (m) => m.api === api && (m.id.toLowerCase().split("/").pop() ?? "") === targetTail,
+        );
+        if (tailMatch) return tailMatch;
+      }
+    }
+    return undefined;
+  }
+
   private applyProviderToRuntime(runtime: ModelRuntime, provider: CustomProviderConfig): void {
     const builtinModels = this.builtinModelsByProvider.get(provider.id) ?? [];
-    const customModelConfigs: PiProviderChatModelConfig[] = provider.models.map((m) => ({
-      type: "chat",
-      id: m.id,
-      name: m.name ?? m.id,
-      api: (m.api || provider.api) as PiProviderChatModelConfig["api"],
-      baseUrl: provider.baseUrl,
-      reasoning: Boolean(m.reasoning),
-      input: m.input && m.input.length > 0 ? m.input : ["text"],
-      contextWindow: m.contextWindow ?? 128_000,
-      maxTokens: m.maxTokens ?? 16_384,
-      cost: m.cost ?? { ...DEFAULT_COST },
-      ...(m.headers ? { headers: m.headers } : {}),
-    }));
+    const customModelConfigs: PiProviderChatModelConfig[] = provider.models.map((m) => {
+      const rawApi = m.api || provider.api;
+      const api = rawApi as PiProviderChatModelConfig["api"];
+      const template = this.findBuiltinModelTemplate(provider.id, m.id, rawApi);
+      // Inherit built-in thinking/compat capabilities when overriding a built-in provider's
+      // model or when the custom entry enables reasoning, so adaptive-thinking models preserve
+      // `thinkingLevelMap` (`off: null`) and `compat.forceAdaptiveThinking`.
+      const inheritCapabilities =
+        template && (Boolean(m.reasoning) || template.provider === provider.id)
+          ? template
+          : undefined;
+      return {
+        type: "chat",
+        id: m.id,
+        name: m.name ?? m.id,
+        api,
+        baseUrl: provider.baseUrl,
+        reasoning: Boolean(m.reasoning),
+        ...(inheritCapabilities?.thinkingLevelMap
+          ? { thinkingLevelMap: inheritCapabilities.thinkingLevelMap }
+          : {}),
+        ...(inheritCapabilities?.promptCache
+          ? { promptCache: inheritCapabilities.promptCache }
+          : {}),
+        input: m.input && m.input.length > 0 ? m.input : ["text"],
+        ...(inheritCapabilities?.inputLimits
+          ? { inputLimits: inheritCapabilities.inputLimits }
+          : {}),
+        contextWindow: m.contextWindow ?? 128_000,
+        maxTokens: m.maxTokens ?? 16_384,
+        cost: m.cost ?? { ...DEFAULT_COST },
+        ...(inheritCapabilities?.samplingParams
+          ? { samplingParams: inheritCapabilities.samplingParams }
+          : {}),
+        ...(inheritCapabilities?.samplingParamsByThinkingLevel
+          ? { samplingParamsByThinkingLevel: inheritCapabilities.samplingParamsByThinkingLevel }
+          : {}),
+        ...(inheritCapabilities?.compat ? { compat: inheritCapabilities.compat } : {}),
+        ...(m.headers ? { headers: m.headers } : {}),
+      };
+    });
 
     let mergedModels: PiProviderModelConfig[] | undefined;
     if (builtinModels.length > 0) {
@@ -806,23 +863,13 @@ export class ModelService {
     if (
       (response.stopReason === "error" || response.stopReason === "aborted") &&
       response.errorMessage &&
-      ADAPTIVE_THINKING_REQUIRED_RE.test(response.errorMessage) &&
+      isAdaptiveThinkingRequiredError(response.errorMessage) &&
       (!initialReasoning ||
         (model.api === "anthropic-messages" &&
           (model.compat as { forceAdaptiveThinking?: boolean } | undefined)
             ?.forceAdaptiveThinking !== true))
     ) {
-      const adaptiveModel =
-        model.api === "anthropic-messages"
-          ? ({
-              ...model,
-              reasoning: true,
-              compat: {
-                ...model.compat,
-                forceAdaptiveThinking: true,
-              },
-            } as PiModel)
-          : ({ ...model, reasoning: true } as PiModel);
+      const adaptiveModel = withAdaptiveThinkingSupport(model) as PiModel;
       return runAttempt(adaptiveModel, initialReasoning ?? "low");
     }
     return response;

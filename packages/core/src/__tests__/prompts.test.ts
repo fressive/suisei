@@ -211,8 +211,21 @@ describe("discovery prompt", () => {
     expect(sysPrompt).toContain("严禁从攻击机侧扫描入口所在 /24");
     expect(sysPrompt).toContain("access.log");
     expect(sysPrompt).toContain("/tmp/artifacts");
+    expect(sysPrompt).toContain("控制单步思考长度");
+    expect(sysPrompt).toContain("脚本落盘防截断");
     expect(sysPrompt).toContain("可用环境与工具参考");
     expect(sysPrompt).toContain("SUISEI AGENT TOOL REFERENCE");
+
+    const revPrompt = buildDiscoveryPrompt({
+      possibility,
+      taskId: "task_1",
+      context: emptyContext,
+      goals: [goal],
+      assets: [],
+      workspace: "/tmp/ws",
+      category: "reverse",
+    });
+    expect(revPrompt).toContain("rotl/rotr");
   });
 });
 
@@ -315,5 +328,62 @@ describe("interrupted summary prompt", () => {
     expect(prompt).toContain("[Apache httpd 2.4.54]");
     expect(prompt).toContain("宁可少一条，不可脏一条");
     expect(prompt).not.toContain("ORIGINAL_DIRECTIVE_SKIP");
+  });
+
+  it("prioritizes active intel plugins (vollection) ahead of web_search in discovery system and asset prompts", () => {
+    const intelHint =
+      "- **首选漏洞与 PoC 知识库（`vollection` 插件 · 在线 API）**：识别组件后优先用 `vollection` 查询与 `extract_poc` 提取 PoC。";
+
+    const sysPrompt = buildDiscoverySystemPrompt({
+      taskId: "task_vol",
+      webAccessEnabled: true,
+      intelHints: [intelHint],
+    });
+    const volIdx = sysPrompt.indexOf("vollection");
+    const webIdx = sysPrompt.indexOf("公网情报检索（`pi-web-access`）");
+    expect(volIdx).toBeGreaterThan(-1);
+    expect(webIdx).toBeGreaterThan(volIdx);
+    expect(sysPrompt).toContain("先查 `vollection` 与 `nuclei`");
+
+    const webAssetPrompt = buildDiscoveryPrompt({
+      possibility,
+      taskId: "task_vol",
+      context: { scope: [knownFact], delta: [], summary: [] },
+      goals: [goal],
+      assets: [
+        {
+          id: "asset_ofbiz",
+          name: "http://127.0.0.1:8080",
+          kind: "url",
+          state: "up",
+          meta: { product: "Apache OFBiz", version: "18.12" },
+        },
+      ],
+      workspace: "/tmp/ws",
+      intelHints: [intelHint],
+    });
+    expect(webAssetPrompt).toContain("[已知组件漏洞优先排查]");
+    expect(webAssetPrompt).toContain("Apache OFBiz 18.12");
+    expect(webAssetPrompt).toContain('vollection(action="search")');
+
+    const reverseAssetPrompt = buildDiscoveryPrompt({
+      possibility,
+      taskId: "task_vol",
+      category: "reverse",
+      context: { scope: [knownFact], delta: [], summary: [] },
+      goals: [goal],
+      assets: [
+        {
+          id: "asset_bin",
+          name: "chall",
+          kind: "file",
+          state: "up",
+          meta: { product: "ELF", version: "1.0" },
+        },
+      ],
+      workspace: "/tmp/ws",
+      intelHints: [intelHint],
+    });
+    expect(reverseAssetPrompt).not.toContain("[已知组件漏洞优先排查]");
   });
 });

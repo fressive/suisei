@@ -14,12 +14,14 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
   classifyLlmErrorMessage,
+  isAdaptiveThinkingRequiredError,
   LlmApiError,
   isLlmApiError,
   isLlmAuthError,
   isLlmDeferrableError,
   isLlmQuotaExhaustedError,
   isLlmRetryExhaustedError,
+  withAdaptiveThinkingSupport,
 } from "./llm-errors.ts";
 import { createSandboxedBuiltinTools, type SubagentSandboxOptions } from "./sandbox-tools.ts";
 
@@ -324,19 +326,73 @@ export function describeSessionFailure(session: { messages: readonly unknown[] }
   return { failed: false };
 }
 
-/**
- * Run a prompt to completion and return the final assistant text.
- *
- * `prompt()` resolves when the run finishes, including Pi's own retries.
- * When the session finishes with `stopReason === "error"`, throws
- * `LlmApiError` (carrying whether Pi's consecutive auto-retries were exhausted)
- * instead of silently returning an empty string.
- */
-export async function runPrompt(
+interface MutableRuntimeSession {
+  model?: Record<string, unknown>;
+  thinkingLevel?: string;
+  setModel?: (model: unknown) => Promise<void>;
+  setThinkingLevel?: (level: string) => void;
+  agent?: {
+    state?: {
+      model?: Record<string, unknown>;
+      thinkingLevel?: string;
+      messages?: Array<{ role?: unknown; stopReason?: unknown }>;
+    };
+    continue?: () => Promise<void>;
+  };
+}
+
+async function prepareAdaptiveThinkingRetry(
+  session: AgentSession,
+): Promise<"reprompt" | "continue" | false> {
+  const mutable = session as unknown as MutableRuntimeSession;
+  const activeModel = mutable.model ?? mutable.agent?.state?.model;
+  if (!activeModel) return false;
+
+  const patchedModel = withAdaptiveThinkingSupport(activeModel);
+  if (mutable.agent?.state) {
+    mutable.agent.state.model = patchedModel;
+  }
+  if (typeof mutable.setModel === "function") {
+    try {
+      await mutable.setModel(patchedModel);
+    } catch {
+      // Synthetic/mocked providers may lack auth check; state.model is already patched.
+    }
+  }
+  if (typeof mutable.setThinkingLevel === "function") {
+    mutable.setThinkingLevel("low");
+  } else if (mutable.agent?.state) {
+    mutable.agent.state.thinkingLevel = "low";
+  }
+
+  const msgs = mutable.agent?.state?.messages;
+  if (!Array.isArray(msgs) || msgs.length === 0) {
+    return typeof mutable.agent?.continue === "function" ? "reprompt" : "reprompt";
+  }
+
+  while (
+    msgs.length > 0 &&
+    msgs[msgs.length - 1]?.role === "assistant" &&
+    msgs[msgs.length - 1]?.stopReason === "error"
+  ) {
+    msgs.pop();
+  }
+  if (msgs.length > 0 && msgs[msgs.length - 1]?.role === "user") {
+    msgs.pop();
+    return "reprompt";
+  }
+  return typeof mutable.agent?.continue === "function" ? "continue" : "reprompt";
+}
+
+async function runSessionTurn(
   handle: AgentSessionHandle,
-  prompt: string,
+  runAction: () => Promise<void>,
   onText?: (delta: string) => void,
-): Promise<string> {
+): Promise<{
+  failure: SessionFailure;
+  autoRetryFailed: boolean;
+  retryAttempts: number;
+}> {
   let autoRetryFailed = false;
   let retryAttempts = 0;
 
@@ -363,9 +419,12 @@ export async function runPrompt(
       if (Number.isFinite(attempt) && attempt > retryAttempts) {
         retryAttempts = attempt;
       }
-      // Do not waste 14s+ backing off on deterministic quota/plan exhaustion or auth failures.
+      // Do not waste 14s+ backing off on deterministic quota/plan exhaustion, auth, or adaptive-thinking errors.
       const errorMsg = typeof record.errorMessage === "string" ? record.errorMessage : "";
-      if (errorMsg && classifyLlmErrorMessage(errorMsg) !== "other") {
+      if (
+        errorMsg &&
+        (classifyLlmErrorMessage(errorMsg) !== "other" || isAdaptiveThinkingRequiredError(errorMsg))
+      ) {
         queueMicrotask(() => {
           (handle.session as { abortRetry?: () => void }).abortRetry?.();
         });
@@ -387,17 +446,56 @@ export async function runPrompt(
     }
   });
   try {
-    await handle.session.prompt(prompt);
+    await runAction();
   } finally {
     unsubscribe();
   }
 
-  const failure = describeSessionFailure(handle.session);
-  if (failure.failed) {
-    const detail = failure.errorMessage?.trim() || "LLM API 调用失败";
+  return {
+    failure: describeSessionFailure(handle.session),
+    autoRetryFailed,
+    retryAttempts,
+  };
+}
+
+/**
+ * Run a prompt to completion and return the final assistant text.
+ *
+ * `prompt()` resolves when the run finishes, including Pi's own retries.
+ * When the session finishes with `stopReason === "error"`, retries once with
+ * adaptive thinking enabled if the provider rejected `disabled`/`none` thinking,
+ * otherwise throws `LlmApiError`.
+ */
+export async function runPrompt(
+  handle: AgentSessionHandle,
+  prompt: string,
+  onText?: (delta: string) => void,
+): Promise<string> {
+  let attempt = await runSessionTurn(handle, () => handle.session.prompt(prompt), onText);
+
+  if (
+    attempt.failure.failed &&
+    attempt.failure.errorMessage &&
+    isAdaptiveThinkingRequiredError(attempt.failure.errorMessage)
+  ) {
+    const recoveryMode = await prepareAdaptiveThinkingRetry(handle.session);
+    if (recoveryMode) {
+      const mutable = handle.session as unknown as MutableRuntimeSession;
+      attempt = await runSessionTurn(
+        handle,
+        recoveryMode === "continue" && mutable.agent?.continue
+          ? () => mutable.agent!.continue!()
+          : () => handle.session.prompt(prompt),
+        onText,
+      );
+    }
+  }
+
+  if (attempt.failure.failed) {
+    const detail = attempt.failure.errorMessage?.trim() || "LLM API 调用失败";
     throw new LlmApiError(detail, {
-      retryExhausted: autoRetryFailed,
-      retryAttempts,
+      retryExhausted: attempt.autoRetryFailed,
+      retryAttempts: attempt.retryAttempts,
     });
   }
 

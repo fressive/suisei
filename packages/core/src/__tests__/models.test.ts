@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { createSubagentSession } from "../agent/pi-runtime.ts";
+import { createSubagentSession, runPrompt } from "../agent/pi-runtime.ts";
 import { Database } from "../db/database.ts";
 import { maskApiKey, ModelService } from "../models/model-service.ts";
 import { createSqliteRepositories } from "../repositories/sqlite/index.ts";
@@ -330,6 +330,68 @@ describe("ModelService", () => {
       expect(fallbackRes.ok).toBe(true);
       expect(fallbackRes.reply).toBe("OK");
       expect(requests.at(-1)?.thinking?.type).toBe("adaptive");
+
+      // Overriding built-in minimax/MiniMax-M3.1-Flash explicitly in custom models inherits
+      // `thinkingLevelMap` (`off: null`) + `forceAdaptiveThinking` so AgentSession with
+      // `thinkingLevel: "off"` (e.g. summary extraction) clamps upward instead of 400.
+      await service.saveCustomProvider({
+        id: "minimax",
+        name: "MiniMax CN",
+        baseUrl,
+        api: "anthropic-messages",
+        apiKey: "sk-minimax-test",
+        models: [{ id: "MiniMax-M3.1-Flash", reasoning: true }],
+      });
+      const runtimeAfterOverride = await service.getRuntime();
+      const countBeforeOverrideSession = requests.length;
+      const overrideSession = await createSubagentSession({
+        cwd: tmpDir,
+        tools: [],
+        model: "minimax/MiniMax-M3.1-Flash",
+        modelRuntime: runtimeAfterOverride,
+        thinkingLevel: "off",
+      });
+      try {
+        expect(overrideSession.session.thinkingLevel).toBe("low");
+        const reply = await runPrompt(overrideSession, "Summarize briefly");
+        expect(reply).toBe("OK");
+        expect(requests.slice(countBeforeOverrideSession)).toHaveLength(1);
+        expect(requests.at(-1)?.thinking?.type).toBe("adaptive");
+      } finally {
+        overrideSession.dispose();
+      }
+
+      // Unknown custom model ID without built-in template recovers automatically in runPrompt()
+      // if the endpoint rejects `thinking.type="disabled"` even when `thinkingLevel="off"`.
+      await service.saveCustomProvider({
+        id: "minimax-unknown",
+        name: "MiniMax Unknown",
+        baseUrl,
+        api: "anthropic-messages",
+        apiKey: "sk-minimax-unknown",
+        models: [{ id: "Custom-Adaptive-Flash", reasoning: false }],
+      });
+      const runtimeUnknown = await service.getRuntime();
+      const countBeforeUnknown = requests.length;
+      const unknownSession = await createSubagentSession({
+        cwd: tmpDir,
+        tools: [],
+        model: "minimax-unknown/Custom-Adaptive-Flash",
+        modelRuntime: runtimeUnknown,
+        thinkingLevel: "off",
+      });
+      try {
+        const reply = await runPrompt(unknownSession, "Reply OK");
+        expect(reply).toBe("OK");
+        const newReqs = requests.slice(countBeforeUnknown);
+        expect(newReqs.length).toBe(2);
+        expect(newReqs[0]?.thinking?.type).not.toBe("adaptive");
+        expect(newReqs[1]?.thinking?.type).toBe("adaptive");
+        expect(unknownSession.session.thinkingLevel).toBe("low");
+        expect(unknownSession.session.messages.filter((m) => m.role === "user")).toHaveLength(1);
+      } finally {
+        unknownSession.dispose();
+      }
     } finally {
       server.close();
       db.close();

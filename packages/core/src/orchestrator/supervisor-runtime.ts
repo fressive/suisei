@@ -7,7 +7,7 @@ import { LlmSupervisor } from "../supervisor/llm-supervisor.ts";
 import {
   decide,
   originFactIds,
-  structuralOverlap,
+  shouldSkipDuplicateAtDispatch,
   type SupervisorDecision,
   type SupervisorInput,
 } from "../supervisor/supervisor.ts";
@@ -464,16 +464,20 @@ export class SupervisorRuntime {
         return;
       }
 
+      let conflictSignals: { score: number; signals: string[] } | undefined;
       const conflict = [...activeLines, ...selected].find((existing) => {
-        const { score } = structuralOverlap(candidate, existing, { ignoredSourceIds });
-        return score >= this.overlapThreshold;
+        const res = shouldSkipDuplicateAtDispatch(candidate, existing, this.overlapThreshold, {
+          ignoredSourceIds,
+        });
+        if (!res.skip) return false;
+        conflictSignals = { score: res.score, signals: res.signals };
+        return true;
       });
-      if (conflict) {
-        const { score, signals } = structuralOverlap(candidate, conflict, { ignoredSourceIds });
+      if (conflict && conflictSignals) {
         droppedDuplicates.push({
           id: candidate.id,
           description: candidate.description,
-          reason: `与 ${conflict.id.slice(0, 8)} 重复 (score=${score.toFixed(2)}: ${signals.join(", ")})`,
+          reason: `与 ${conflict.id.slice(0, 8)} 重复 (score=${conflictSignals.score.toFixed(2)}: ${conflictSignals.signals.join(", ")})`,
         });
         return;
       }

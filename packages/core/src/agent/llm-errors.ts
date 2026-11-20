@@ -97,6 +97,49 @@ export class LlmApiError extends Error {
   }
 }
 
+export const ADAPTIVE_THINKING_REQUIRED_RE =
+  /requires adaptive thinking|thinking\.type=["']?disabled["']?.*not allowed|reasoning\.effort=none/i;
+
+/**
+ * Check whether an LLM error indicates the endpoint rejected disabled/none thinking
+ * and requires adaptive thinking (`thinking.type="adaptive"` / non-`off` level).
+ */
+export function isAdaptiveThinkingRequiredError(message: string): boolean {
+  return Boolean(message) && ADAPTIVE_THINKING_REQUIRED_RE.test(message);
+}
+
+/**
+ * Patch a model descriptor so adaptive thinking is enabled and `off`/`minimal`
+ * clamp upward rather than emitting `thinking.type="disabled"` or `reasoning_effort=none`.
+ */
+export function withAdaptiveThinkingSupport<
+  T extends {
+    api?: string;
+    reasoning?: boolean;
+    thinkingLevelMap?: Record<string, unknown>;
+    compat?: Record<string, unknown>;
+  },
+>(model: T): T {
+  const nextMap = {
+    ...model.thinkingLevelMap,
+    off: null,
+    ...(model.thinkingLevelMap?.["minimal"] === undefined ? { minimal: null } : {}),
+  };
+  return {
+    ...model,
+    reasoning: true,
+    thinkingLevelMap: nextMap,
+    ...(model.api === "anthropic-messages"
+      ? {
+          compat: {
+            ...model.compat,
+            forceAdaptiveThinking: true,
+          },
+        }
+      : {}),
+  };
+}
+
 /** Check whether `error` is an `LlmApiError`. */
 export function isLlmApiError(error: unknown): error is LlmApiError {
   if (error instanceof LlmApiError) return true;

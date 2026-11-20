@@ -130,6 +130,8 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
     "- **并发与探测速率限制**：HTTP 爆破、目录枚举或盲注并发不得超过 10；每条 curl/扫描命令必须设置超时（如 `--max-time 8`），优先小字典与源码 clues，禁止单条命令长时间阻塞或大字典空转。",
     "- **防自毁与无损探索**：测试 LFI/文件包含前优先尝试只读协议（`php://filter`、`/proc/self/environ`、`session`）；若需向 Web 日志写探针，先用无语法破坏的纯文本标记确认包含路径，严禁直接向共享 `access.log`/`error.log` 写入残缺可执行代码（如未闭合 PHP 标签）。",
     "- **实时沉淀**：每确认一条客观发现立即调用 `record_fact`；每推进一轮实质探索且方向/目标变化时调用 `record_progress`。",
+    "- **脚本落盘防截断**：编写多行 Python/C 分析或验证脚本时优先使用 `write` 工具写入文件后再用 `bash` 执行，避免在 `bash` JSON 参数中内联超长 heredoc 导致参数截断失败。",
+    "- **控制单步思考长度**：避免在单次回复的纯推导中耗尽输出上限；每推导 1–2 个可检验假设就通过脚本实测验证，得出负结论及时 `record_fact`。",
   );
 
   if (input.sharedArtifactsDir) {
@@ -138,16 +140,16 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
     );
   }
 
-  if (input.webAccessEnabled) {
-    lines.push(
-      "- **公网情报检索（`pi-web-access`）**：已挂载 `web_search` / `fetch_content` / `get_search_content` 工具，可用于检索公开 CVE 公告、PoC/漏洞细节、组件官方文档或 GitHub 仓库；访问靶场私有 IP 入口仍须通过 `bash`/`curl`/`nuclei`（不要对靶场内网地址调用 `fetch_content`）。",
-    );
-  }
-
   for (const hint of input.intelHints ?? []) {
     if (hint.trim()) {
       lines.push(hint.trim());
     }
+  }
+
+  if (input.webAccessEnabled) {
+    lines.push(
+      "- **公网情报检索（`pi-web-access`）**：已挂载 `web_search` / `fetch_content` / `get_search_content` 工具，可用于检索公开 CVE 公告、PoC/漏洞细节、组件官方文档或 GitHub 仓库（若已激活 `vollection` 等漏洞库插件，识别到组件/版本/CVE 时应**先查 `vollection` 与 `nuclei`，未命中或需补充背景时再用 `web_search`**；外部题解/经验贴可能未解出或对应不同变体，关键算法与 flag 格式仍须以本地样本实测和多假设检验为准；访问靶场私有 IP 入口仍须通过 `bash`/`curl`/`nuclei`）。",
+    );
   }
 
   if (input.toolReference?.trim()) {
@@ -221,6 +223,8 @@ export interface PromptInput {
   supportsImages?: boolean;
   /** Existing validation facts (e.g., partial flags accepted so far) for deduplicating submissions. */
   validationFacts?: Fact[];
+  /** Prompt summaries of active vulnerability-intel plugins (e.g. Vollection) for prioritization. */
+  intelHints?: string[];
 }
 
 /**
@@ -245,7 +249,7 @@ function renderRoleAndPlaybook(category?: string): string[] {
         "1. 先把文件落下并确认它的真实类型：`xxd`/`od` 看 magic（ELF 是 `7f 45 4c 46`），`readelf -h/-S` 看架构与段表。",
         "2. `strings -n 6` 抽取可见字符串 —— 提示语、错误语、格式串、路径往往是突破口（例如 `Usage:`、`Access denied`、`complete`）。",
         "3. `objdump -d` 反汇编主逻辑；关注校验分支、常量表、跳转表。",
-        "4. 若是自定义字节码 / VM，先定位**字节码数据段**，再从解释器循环反推指令语义（常见 opcode：push/dup/add/cmp/jz/print）。",
+        "4. 若是自定义字节码 / VM，先定位**字节码数据段**，再从解释器循环反推指令语义（常见 opcode：push/dup/add/cmp/jz/print）；若发现指令仅把数据/密钥载入寄存器后未做实质计算或输出固定占位符，除常见标准密码外，应立即检验短自定义逐字节表达式变换（如 XOR、位旋转 `rotl/rotr`、加减常数、索引混洗组合），并兼容大小写前缀（如 `FLAG{` / `flag{`）。",
         "5. 可以自己写脚本或小程序**静态求解**（Python 解掉校验函数），也可以直接运行 `./binary <输入>` 观察反馈 —— 但要注意二进制可能是 Linux ELF，宿主是 Windows 时需在容器/子系统里跑。",
         "6. 目标是**被保护的凭据 / flag**，不是拿到 shell。",
       ];
@@ -400,10 +404,27 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
     parts.push(["## 新增事实 (增量)", "", ...input.context.delta.map(renderFact)].join("\n"));
   }
 
+  const activeIntelHints = (input.intelHints ?? []).map((h) => h.trim()).filter(Boolean);
+  const canUseWebVulnIntel = input.category !== "reverse" && input.category !== "pwn";
   if (input.assets.length > 0) {
-    parts.push(
-      ["## 资产 (Asset)", "", ...sortPromptAssets(input.assets).map(renderAsset)].join("\n"),
-    );
+    const assetLines = ["## 资产 (Asset)", "", ...sortPromptAssets(input.assets).map(renderAsset)];
+    if (activeIntelHints.length > 0 && canUseWebVulnIntel) {
+      const hasIdentifiedProduct = input.assets.some(
+        (a) =>
+          a.meta?.["container_status"] !== "stopped" &&
+          typeof a.meta?.["product"] === "string" &&
+          a.meta["product"].trim().length > 0,
+      );
+      assetLines.push(
+        "",
+        hasIdentifiedProduct
+          ? '**[已知组件漏洞优先排查]** 上述资产已包含明确产品/版本指纹：请**先用 `vollection(action="search")` 按核心产品短名与版本检索并 `extract_poc` 提取现成 PoC（配合 `nuclei`）**，未命中再调用 `web_search` 或手工深挖。'
+          : '**[漏洞知识库提示]** 一旦识别出目标产品名、框架或版本号，请**先用 `vollection(action="search")` + `extract_poc`（配合 `nuclei`）**检索已知 CVE 与现成 PoC，再考虑 `web_search`。',
+      );
+    }
+    parts.push(assetLines.join("\n"));
+  } else if (activeIntelHints.length > 0 && canUseWebVulnIntel) {
+    parts.push(["## 已知漏洞库优先原则", "", ...activeIntelHints].join("\n"));
   }
 
   // Stage-advancement discipline + the surfaces nobody has opened yet.

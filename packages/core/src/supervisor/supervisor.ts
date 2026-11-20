@@ -84,7 +84,11 @@ export function originFactIds(facts?: ReadonlyArray<{ id: string; path: string }
   const ids = new Set<string>();
   if (!facts) return ids;
   for (const fact of facts) {
-    if (fact.path === RESERVED_PATHS.origin) {
+    if (
+      fact.path === RESERVED_PATHS.origin ||
+      fact.path === RESERVED_PATHS.goal ||
+      fact.path.startsWith("challenge/")
+    ) {
       ids.add(fact.id);
     }
   }
@@ -189,8 +193,8 @@ export function detectOverlaps(
     for (let j = i + 1; j < possibilities.length; j++) {
       const a = possibilities[i]!;
       const b = possibilities[j]!;
-      const { score, signals } = structuralOverlap(a, b, options);
-      if (score >= threshold) {
+      const { skip, score, signals } = shouldSkipDuplicateAtDispatch(a, b, threshold, options);
+      if (skip) {
         union(a.id, b.id);
         detail.set(a.id, [...(detail.get(a.id) ?? []), ...signals]);
         detail.set(b.id, [...(detail.get(b.id) ?? []), ...signals]);
@@ -356,4 +360,148 @@ function firstSegment(path: string): string {
 export function extractAssetHint(description: string): string | null {
   const match = /\b(host[-_ ]?[\w-]+|domain[-_ ]?[\w-]+)\b/i.exec(description);
   return match?.[1]?.toLowerCase().replace(/[\s_]/g, "-") ?? null;
+}
+
+const ASCII_TERM_STOPWORDS = new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "via",
+  "from",
+  "flag",
+  "goal",
+  "task",
+  "fact",
+  "agent",
+  "target",
+  "check",
+  "test",
+  "line",
+]);
+
+const CJK_BIGRAM_STOPWORDS = new Set([
+  "进行",
+  "尝试",
+  "继续",
+  "确认",
+  "检查",
+  "是否",
+  "可能",
+  "相关",
+  "方向",
+  "提取",
+  "获取",
+  "发现",
+  "分析",
+  "验证",
+  "避免",
+  "重复",
+  "问题",
+  "工作",
+  "当前",
+  "所有",
+  "其他",
+  "利用",
+  "通过",
+  "基于",
+  "用于",
+  "直接",
+  "存在",
+  "重点",
+  "定位",
+  "排查",
+  "审计",
+  "还原",
+  "核对",
+]);
+
+export function extractDistinctiveTerms(text: string): Set<string> {
+  const terms = new Set<string>();
+  const lower = text.toLowerCase();
+  const asciiMatches = lower.match(/[a-z0-9][a-z0-9._:-]*/g) ?? [];
+  for (const raw of asciiMatches) {
+    const cleaned = raw.replace(/^[._:-]+|[._:-]+$/g, "");
+    if (cleaned.length >= 2 && !ASCII_TERM_STOPWORDS.has(cleaned)) {
+      terms.add(cleaned);
+    }
+  }
+  const cjkRuns = lower.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
+  for (const run of cjkRuns) {
+    for (let i = 0; i <= run.length - 2; i += 1) {
+      const bigram = run.slice(i, i + 2);
+      if (!CJK_BIGRAM_STOPWORDS.has(bigram)) {
+        terms.add(bigram);
+      }
+    }
+  }
+  return terms;
+}
+
+export function descriptionSimilarity(
+  aDesc: string,
+  bDesc: string,
+): { jaccard: number; sharedCount: number; minSize: number } {
+  const aTerms = extractDistinctiveTerms(aDesc);
+  const bTerms = extractDistinctiveTerms(bDesc);
+  const minSize = Math.min(aTerms.size, bTerms.size);
+  if (aTerms.size === 0 || bTerms.size === 0) {
+    return { jaccard: 0, sharedCount: 0, minSize };
+  }
+  let sharedCount = 0;
+  for (const term of aTerms) {
+    if (bTerms.has(term)) sharedCount += 1;
+  }
+  const union = aTerms.size + bTerms.size - sharedCount;
+  return {
+    jaccard: union > 0 ? sharedCount / union : 0,
+    sharedCount,
+    minSize,
+  };
+}
+
+/**
+ * Determine whether two pre-dispatch candidate lines are genuine structural
+ * duplicates worth dropping before execution.
+ *
+ * Unlike active-line watchdog termination (which can escalate ambiguous pairs to
+ * `llmSupervisor`), pre-dispatch filtering is synchronous and must avoid
+ * silently killing distinct hypotheses that merely share a broad `recon/*`
+ * prefix or one common setup Fact while targeting unrelated attack surfaces.
+ */
+export function shouldSkipDuplicateAtDispatch(
+  candidate: PossibilityWithSources,
+  existing: PossibilityWithSources,
+  overlapThreshold = 0.5,
+  options?: OverlapOptions,
+): { skip: boolean; score: number; signals: string[] } {
+  const { score, signals } = structuralOverlap(candidate, existing, options);
+  if (score < overlapThreshold) {
+    return { skip: false, score, signals };
+  }
+
+  const hasSameAsset = signals.some((s) => s.startsWith("same-asset:"));
+  if (hasSameAsset) {
+    return { skip: true, score, signals };
+  }
+
+  const sharedSignal = signals.find((s) => s.startsWith("shared-sources:"));
+  const sharedCount = sharedSignal ? Number(sharedSignal.split(":")[1]) || 0 : 0;
+  const candPath = candidate.path ?? "";
+  const existPath = existing.path ?? "";
+  const sameFullPath = Boolean(candPath && existPath && candPath === existPath);
+  const onlyPrefixMatch = Boolean(
+    candPath &&
+    existPath &&
+    candPath !== existPath &&
+    signals.some((s) => s.startsWith("same-path-prefix:")),
+  );
+  const sim = descriptionSimilarity(candidate.description, existing.description);
+  const clearlyDisjoint = sim.minSize >= 6 && sim.jaccard < 0.08;
+
+  if ((onlyPrefixMatch || sameFullPath) && sharedCount <= 1 && clearlyDisjoint) {
+    return { skip: false, score, signals };
+  }
+
+  return { skip: true, score, signals };
 }

@@ -32,6 +32,8 @@ export interface PlanInput {
   possibilities: Possibility[];
   /** Task-scoped and shared Assets (with product/version & container_status). */
   assets?: PromptAsset[];
+  /** Prompt summaries of active vulnerability-intel plugins available to Subagents (e.g. Vollection). */
+  intelHints?: string[];
   /** Container restart epoch (> 1 means prior dynamic state invalidated). */
   containerEpoch?: number;
   /** Tail of the Task's `progress.log` (shows excluded directions and recent progress). */
@@ -273,6 +275,19 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
           : []),
         "",
         ...sortPromptAssets(input.assets).map(renderAsset),
+      ].join("\n"),
+    );
+  }
+
+  const activeIntelHints = (input.intelHints ?? []).map((h) => h.trim()).filter(Boolean);
+  if (activeIntelHints.length > 0) {
+    lines.push(
+      [
+        "## 可用漏洞知识库插件（Subagent 工具）",
+        "",
+        ...activeIntelHints,
+        "",
+        "**规划优先级原则**：当已知事实或资产指纹中包含明确产品名/组件/版本号（如 Web 框架、AI 平台、CMS、中间件等）且尚未系统核查其历史漏洞时，应**优先声明并派发 `vuln/known-cve` 探索方向，要求 Subagent 先用 `vollection`（`search` -> `extract_poc`）配合 `nuclei` 检索并实测现成 PoC，再考虑通用 `web_search` 或盲测**。",
       ].join("\n"),
     );
   }

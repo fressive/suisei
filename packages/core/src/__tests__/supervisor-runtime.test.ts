@@ -31,6 +31,7 @@ let runPromptHook:
       prompt: string,
       ctx: MockPromptCtx,
       options: { tools?: string[]; model?: string },
+      session: { messages: unknown[] },
     ) => Promise<string>)
   | undefined;
 
@@ -48,6 +49,7 @@ vi.mock("../agent/pi-runtime.ts", () => {
           prompt,
           ext.__ctx ?? { aborted: new Promise(() => {}), isAborted: () => false },
           ext.__options ?? {},
+          handle.session as unknown as { messages: unknown[] },
         )
       : "{}";
     ext.__setText?.(out);
@@ -1265,6 +1267,119 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
       } finally {
         await app.close().catch(() => undefined);
       }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("dispatches lexically disjoint lines under same prefix/category and resumes subagents truncated on stopReason=length", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-sup-disjoint-length-"));
+    try {
+      const { repos, graph, checker, workspaces, task, orchestrator, logs } = setupEnv(tempDir);
+      const binFact = graph.addFact({
+        taskId: task.id,
+        content: "downloaded validator binary sha256=78233ae8",
+        path: "recon/validator",
+        origin: "agent",
+      })!;
+
+      const pInit = graph.declarePossibility({
+        taskId: task.id,
+        description:
+          "审计进入 main 前的初始化与内存改写链：检查 .init_array/.preinit_array、入口 PLT 与 mprotect/mmap",
+        from: [binFact.id],
+        path: "recon/binary-vm",
+      });
+      const pSibling = graph.declarePossibility({
+        taskId: task.id,
+        description:
+          "转向还原出题生成器：对比同系列兄弟题 A3-06 的 Go 版二进制以反推加密约定与包装格式",
+        from: [binFact.id],
+        path: "recon/binary-vm",
+      });
+      const pHttp = graph.declarePossibility({
+        taskId: task.id,
+        description:
+          "对 Python BaseHTTP 服务进行差分路由探索：测试查询参数、Host 变体、路径穿越与 traceback 泄露",
+        from: [binFact.id],
+        path: "recon/host-a",
+      });
+
+      const planner: Planner = {
+        async plan(): Promise<Plan> {
+          return {
+            declare: [],
+            dispatch: [pInit.id, pSibling.id, pHttp.id],
+            reasoning: "三个独立正交假设",
+          };
+        },
+      };
+
+      const callCounts = new Map<string, number>();
+      runPromptHook = async (_tools, prompt, _ctx, _opts, session) => {
+        const tagged = session as { messages: unknown[]; __isSibling?: boolean };
+        if (prompt.includes("## 你的任务\n\n转向还原出题生成器") || tagged.__isSibling) {
+          tagged.__isSibling = true;
+          const seen = (callCounts.get("sibling") ?? 0) + 1;
+          callCounts.set("sibling", seen);
+          if (seen === 1) {
+            // Simulate MiniMax/LLM hitting output token limit inside `thinking` block on first turn.
+            session.messages.push({
+              role: "assistant",
+              stopReason: "length",
+              blocks: [{ type: "thinking", thinking: "long reasoning truncated..." }],
+            });
+            return "";
+          }
+          expect(prompt).toContain("stopReason=length");
+          // Continuation turn rescues verified conclusion instead of finishing empty.
+          session.messages.push({
+            role: "assistant",
+            stopReason: "stop",
+            blocks: [{ type: "text", text: "ok" }],
+          });
+          return JSON.stringify({
+            facts: [{ content: "从 A3-06 恢复出 rotl+add 算法", path: "exploit/vm-credential" }],
+            possibilities: [],
+          });
+        }
+        return JSON.stringify({ facts: [], possibilities: [] });
+      };
+
+      const supervisor = new SupervisorRuntime({
+        graph,
+        orchestrator,
+        repos,
+        workspaces,
+        log: (level, message) => logs.push({ level, message }),
+      });
+
+      const runner = new TaskRunner({
+        graph,
+        repos,
+        checker,
+        orchestrator,
+        planner,
+        supervisor,
+        maxRounds: 1,
+        maxDispatchPerRound: 3,
+        watchdogIntervalMs: 0,
+        log: (level, message) => logs.push({ level, message }),
+      });
+
+      const summary = await runner.run(task.id);
+      const subRuns = repos.agentRuns.listByTask(task.id).filter((r) => r.kind === "subagent");
+
+      // All 3 orthogonal possibilities must be dispatched rather than falsely dropped.
+      expect(subRuns).toHaveLength(3);
+      expect(subRuns.map((r) => r.possibilityId)).toEqual(
+        expect.arrayContaining([pInit.id, pSibling.id, pHttp.id]),
+      );
+
+      // Length-truncated subagent was resumed and committed its recovered fact.
+      expect(callCounts.get("sibling")).toBe(2);
+      expect(summary.factsAdded).toBe(1);
+      expect(logs.some((l) => l.message.includes("stopReason=length"))).toBe(true);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

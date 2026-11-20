@@ -74,9 +74,9 @@ export function createVollectionTool(
     name: "vollection",
     label: "Vollection CVE & PoC Search",
     description:
-      "查询 Vollection 漏洞与 PoC 库（自动支持离线包与在线 API），按组件名+版本匹配历史 CVE 并把现成 PoC 解压到工作区。",
+      "【已知组件/CVE 优先调用】查询 Vollection 漏洞与 PoC 库（自动支持离线包与在线 API）。识别到产品名或版本号后应优先于 web_search 调用本工具匹配历史 CVE 并把现成 PoC 解压到工作区。",
     promptSnippet:
-      'vollection(action="search"|"detail"|"extract_poc", query?, version?, cve_id?, mode?)',
+      'vollection(action="search"|"detail"|"extract_poc", query?, version?, cve_id?, only_collected?, mode?) — 识别组件后优先于 web_search 调用',
     parameters: vollectionSchema,
     async execute(_toolCallId, params) {
       try {
@@ -102,11 +102,21 @@ export function createVollectionTool(
           });
 
           if (result.items.length === 0) {
+            const suggestions = [
+              "尝试只保留核心产品短名（如 `ofbiz`、`dify`、`hugegraph`，去掉厂商/版本号前缀）",
+              ...(params.only_collected !== false
+                ? ["设置 `only_collected=false` 查询尚未打包 PoC 的全量 CVE 索引"]
+                : []),
+              ...(result.version ? ["去掉 `version` 过滤以查看相邻受影响版本与 PoC 思路"] : []),
+              "若仍未命中，再辅以 `nuclei` 或 `web_search`",
+            ];
             return {
               content: [
                 {
                   type: "text",
-                  text: `Vollection (${result.modeUsed}) 未检索到匹配 "${query}"${result.version ? ` (version ${result.version})` : ""} 的漏洞。`,
+                  text:
+                    `Vollection (${result.modeUsed}) 未检索到匹配 "${query}"${result.version ? ` (version ${result.version})` : ""} 的漏洞。\n` +
+                    `建议：${suggestions.join("；")}。`,
                 },
               ],
               details: { ok: true, ...result },
@@ -142,8 +152,16 @@ export function createVollectionTool(
               `- **${item.cveId}** [CVSS ${cvss}${sev}] ${item.title}`,
               ...(prodSummary ? [`  受影响产品: ${prodSummary}`] : []),
               ...(item.pocUrl ? [`  PoC 仓库: ${item.pocUrl}`] : []),
-              ...(item.packagePath ? [`  离线/可提取包: ${item.packagePath}`] : []),
+              ...(item.packagePath
+                ? [`  离线/可提取包: ${item.packagePath}`]
+                : ["  状态: 仅 CVE 情报索引（无内置 PoC 包，可查 `detail` 或参考链接）"]),
               ...(descPreview ? [`  摘要: ${descPreview}`] : []),
+            );
+          }
+          if (result.items.some((item) => Boolean(item.packagePath))) {
+            lines.push(
+              "",
+              '下一步：对高度匹配的 CVE 可直接调用 `vollection(action="extract_poc", cve_id="<CVE-ID>")` 解压现成 PoC 至工作区并结合目标实测复现。',
             );
           }
 

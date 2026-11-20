@@ -16,7 +16,11 @@ import { Suisei } from "../suisei.ts";
 import { createSubagentSession } from "../agent/pi-runtime.ts";
 import { assertSandboxPathAllowed } from "../agent/sandbox-tools.ts";
 import { buildDiscoverySystemPrompt } from "../agent/prompts.ts";
-import { versionRangeMatches } from "../plugins/vollection.ts";
+import {
+  VollectionService,
+  rankAndFilterByQuery,
+  versionRangeMatches,
+} from "../plugins/vollection.ts";
 import { createVollectionTool } from "../plugins/vollection-tool.ts";
 
 interface MockVollectionServer {
@@ -323,6 +327,13 @@ describe("Vollection plugin (online API + offline bundle + Pi Skill + sandbox)",
         status: "unaffected",
       }),
     ).toBe(false);
+    expect(
+      versionRangeMatches("1.10.0", {
+        version: "unspecified",
+        lessThanOrEqual: "latest",
+        status: "affected",
+      }),
+    ).toBe(true);
   });
 
   it("supports online API config persistence, connection stats, version filtering, and PoC extraction via Suisei & REST API", async () => {
@@ -655,6 +666,181 @@ describe("Vollection plugin (online API + offline bundle + Pi Skill + sandbox)",
     } finally {
       await app.close();
       await mock.close();
+    }
+  });
+
+  it("ranks product/word-boundary matches over mid-word substring noise and falls back on multi-word/version queries", async () => {
+    const tmp = makeTmp("suisei-vol-rank-");
+
+    // 1) Pure relevance filtering: `"dify"` must reject `"modify"` mid-word hits even if CVSS is 10.
+    const rankedDify = rankAndFilterByQuery(
+      [
+        {
+          cveId: "CVE-2026-69085",
+          year: 2026,
+          title: "SiYuan RCE",
+          description: "SiYuan before 3.7.3 allows attackers to modify arbitrary templates.",
+          cvssScore: 10,
+          severity: "CRITICAL",
+          products: [{ vendor: "siyuan", product: "siyuan", versions: [] }],
+          pocRepo: "x/siyuan",
+          pocUrl: null,
+          packagePath: "2026/CVE-2026-69085.zip",
+          source: "online",
+        },
+        {
+          cveId: "CVE-2025-55555",
+          year: 2025,
+          title: "Dify SSRF",
+          description: "LangGenius Dify 1.10.0 allows SSRF.",
+          cvssScore: 8.8,
+          severity: "HIGH",
+          products: [{ vendor: "langgenius", product: "dify", versions: [] }],
+          pocRepo: "x/dify-ssrf",
+          pocUrl: null,
+          packagePath: "2025/CVE-2025-55555.zip",
+          source: "online",
+        },
+        {
+          cveId: "CVE-2025-55556",
+          year: 2025,
+          title: "Third-party connector bug",
+          description: "Works when connected to dify endpoints.",
+          cvssScore: 9.5,
+          severity: "CRITICAL",
+          products: [{ vendor: "other", product: "connector", versions: [] }],
+          pocRepo: null,
+          pocUrl: null,
+          packagePath: null,
+          source: "online",
+        },
+      ],
+      "dify",
+    );
+    expect(rankedDify.map((i) => i.cveId)).toEqual(["CVE-2025-55555", "CVE-2025-55556"]);
+
+    // 2) Online API: filters `"modify"` noise (`SiYuan`) under version filtering & recovers multi-word / versioned queries.
+    const seenQueries: string[] = [];
+    const customServer = createServer((req, res) => {
+      const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (reqUrl.pathname === "/api/vulnerabilities") {
+        const q = reqUrl.searchParams.get("q") ?? "";
+        seenQueries.push(q);
+        const qLower = q.toLowerCase();
+        const items: Array<Record<string, unknown>> = [];
+        if (qLower === "dify") {
+          items.push(
+            {
+              cve_id: "CVE-2026-69085",
+              year: 2026,
+              title: "SiYuan Note < 3.7.3 RCE",
+              description: "Allows unauthenticated attackers to modify arbitrary files.",
+              cvss_score: 10,
+              severity: "CRITICAL",
+              affected: [
+                {
+                  vendor: "siyuan",
+                  product: "siyuan",
+                  versions: [{ version: "0", less_than: "3.7.3", status: "affected" }],
+                },
+              ],
+            },
+            {
+              cve_id: "CVE-2025-55555",
+              year: 2025,
+              title: "Dify Workflow RCE",
+              description: "LangGenius Dify allows remote code execution.",
+              cvss_score: 9.1,
+              severity: "CRITICAL",
+              package_path: "2025/CVE-2025-55555.zip",
+              affected: [
+                {
+                  vendor: "langgenius",
+                  product: "dify",
+                  versions: [{ version: "1.0.0", less_than: "1.11.0", status: "affected" }],
+                },
+              ],
+            },
+          );
+        } else if (qLower === "gradio") {
+          items.push({
+            cve_id: "CVE-2024-43210",
+            year: 2024,
+            title: "Gradio Arbitrary File Read",
+            description: "Gradio 4.12.0 file upload traversal",
+            cvss_score: 8.6,
+            severity: "HIGH",
+            package_path: "2024/CVE-2024-43210.zip",
+            affected: [
+              {
+                vendor: "gradio-app",
+                product: "gradio",
+                versions: [{ version: "4.0.0", less_than: "4.20.0", status: "affected" }],
+              },
+            ],
+          });
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ total: items.length, items }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolveReady) => customServer.listen(0, "127.0.0.1", resolveReady));
+    const port = (customServer.address() as { port: number }).port;
+
+    const svc = new VollectionService({
+      dataRoot: join(tmp, "vol-rank"),
+      getConfig: () => ({ baseUrl: `http://127.0.0.1:${port}`, mode: "auto" }),
+    });
+
+    try {
+      const difyVer = await svc.search({ query: "dify", version: "1.10.0" });
+      expect(difyVer.items.map((i) => i.cveId)).toEqual(["CVE-2025-55555"]);
+
+      // Multi-word `"langgenius dify"` misses contiguous SQL LIKE -> retries `"dify"`.
+      const multiWord = await svc.search({ query: "langgenius dify", version: "1.10.0" });
+      expect(multiWord.items.map((i) => i.cveId)).toEqual(["CVE-2025-55555"]);
+
+      // Version embedded in query (`"Gradio 4.12.0"`) skips version token and retries `"gradio"`.
+      const embeddedVer = await svc.search({ query: "Gradio 4.12.0" });
+      expect(embeddedVer.items.map((i) => i.cveId)).toEqual(["CVE-2024-43210"]);
+      expect(seenQueries).not.toContain("4.12.0");
+
+      // Offline bundle multi-word `"Apache OFBiz"` falls back cleanly to `"ofbiz"` on `search_vulns.py`.
+      const bundleZipPath = join(tmp, "bundle.zip");
+      buildOfflineBundleZip(bundleZipPath);
+      const mock = await startMockVollectionServer({ bundleZipPath });
+      try {
+        await svc.downloadOfflineBundle({ baseUrl: mock.baseUrl, year: 2025 });
+        const offlineMulti = await svc.search({
+          query: "Apache OFBiz",
+          version: "18.12.10",
+          mode: "offline",
+        });
+        expect(offlineMulti.modeUsed).toBe("offline");
+        expect(offlineMulti.items.map((i) => i.cveId)).toEqual(["CVE-2025-11111"]);
+      } finally {
+        await mock.close();
+      }
+
+      // Tool zero-hit message guides short product keyword & only_collected=false before web_search.
+      const ws = join(tmp, "ws");
+      mkdirSync(ws, { recursive: true });
+      const tool = createVollectionTool({ service: svc, workspace: ws });
+      const emptyRes = await tool.execute(
+        "tc_miss",
+        { action: "search", query: "nonexistentprod", version: "1.0.0", mode: "online" },
+        undefined,
+        undefined,
+        {} as never,
+      );
+      const emptyText = (emptyRes.content[0] as { text: string }).text;
+      expect(emptyText).toContain("only_collected=false");
+      expect(emptyText).toContain("web_search");
+    } finally {
+      await new Promise<void>((resolveClose) => customServer.close(() => resolveClose()));
     }
   });
 });

@@ -616,4 +616,75 @@ describe("agent guardrails & lifecycle isolation", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("injects active intel plugin summaries into Planner prompt via Orchestrator and TaskRunner", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-planner-intel-"));
+    try {
+      const db = new Database(":memory:");
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const checker = new CheckerService(graph, repos, new CheckerRegistry());
+      const workspaces = new WorkspaceManager(tempDir);
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        plugins: {
+          intel: new Map([
+            [
+              "vollection",
+              {
+                name: "vollection",
+                label: "Vollection",
+                description: "CVE + PoC search",
+                isActive: () => true,
+                getPromptSummary: () =>
+                  "- **首选漏洞与 PoC 知识库（`vollection` 插件 · 在线 API）**：先用 `vollection` 查 PoC。",
+              },
+            ],
+          ]),
+        },
+        log: () => undefined,
+      });
+
+      const project = graph.createProject("Planner Intel");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "c-09",
+        origin: "ctf",
+        externalId: "c-09",
+        goals: [{ description: "get flag", checkerKind: "manual" }],
+      });
+      recordContainerAddresses(graph, repos, task, ["10.0.0.5:8443"], { workspaces });
+      const asset = graph.listTaskAssets(task.id)[0]!;
+      graph.updateAsset(asset.id, { product: "Apache OFBiz", version: "18.12" });
+
+      let capturedPrompt = "";
+      const planner: Planner = {
+        async plan(input: PlanInput): Promise<Plan> {
+          capturedPrompt = buildPlanPrompt(input, 80);
+          return { declare: [], dispatch: [], reasoning: "done" };
+        },
+      };
+
+      const runner = new TaskRunner({
+        graph,
+        repos,
+        checker,
+        orchestrator,
+        planner,
+        workspaces,
+        maxRounds: 1,
+      });
+      await runner.run(task.id);
+
+      expect(capturedPrompt).toContain("## 可用漏洞知识库插件（Subagent 工具）");
+      expect(capturedPrompt).toContain("`vollection` 插件");
+      expect(capturedPrompt).toContain("vuln/known-cve");
+      expect(capturedPrompt).toContain("[Apache OFBiz 18.12]");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

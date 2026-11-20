@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   decide,
+  descriptionSimilarity,
   detectOverlaps,
   originFactIds,
+  shouldSkipDuplicateAtDispatch,
   structuralOverlap,
 } from "../supervisor/supervisor.ts";
 import { parseSupervisorOutput } from "../supervisor/llm-supervisor.ts";
@@ -201,5 +203,81 @@ describe("supervisor decision", () => {
     expect(parsed.terminate).toHaveLength(1);
     expect(parsed.terminate).not.toContain("unknown");
     expect(parsed.reasoning).toBe("duplicate");
+  });
+
+  it("excludes scaffold challenge/goal facts from shared-source overlap and avoids dropping lexically disjoint hypotheses", () => {
+    const facts = [
+      { id: "f_origin", content: "challenge prompt", path: "__origin__", assetId: null },
+      { id: "f_goal", content: "get flag", path: "__goal__", assetId: null },
+      { id: "f_meta", content: "hard 500pts", path: "challenge/f2-05", assetId: null },
+      { id: "f_bin", content: "validator ELF downloaded", path: "recon/validator", assetId: null },
+    ];
+    const ignored = originFactIds(facts);
+    expect(ignored.has("f_origin")).toBe(true);
+    expect(ignored.has("f_goal")).toBe(true);
+    expect(ignored.has("f_meta")).toBe(true);
+    expect(ignored.has("f_bin")).toBe(false);
+
+    // Regression 1 (same broad `recon` prefix + 1 shared discovered fact, orthogonal targets):
+    const httpDiff = possibility("pos_http", {
+      path: "recon/host-a",
+      description:
+        "对 10.0.177.1:9105 的 Python BaseHTTP 服务进行差分路由与源码泄露探索：测试查询参数、路径穿越、Host 变体与 traceback",
+      sources: ["f_bin"],
+    });
+    const templateBuild = possibility("pos_build", {
+      path: "recon/build-source",
+      description:
+        "以 VM_KEY07、0x6d6a031f1105170c、Build ID 与页面标题为指纹在工作区与公开元数据定位同族生成器或 A3-05 源码映射",
+      sources: ["f_bin"],
+    });
+    expect(
+      descriptionSimilarity(httpDiff.description, templateBuild.description).jaccard,
+    ).toBeLessThan(0.08);
+    expect(
+      shouldSkipDuplicateAtDispatch(templateBuild, httpDiff, 0.5, { ignoredSourceIds: ignored })
+        .skip,
+    ).toBe(false);
+
+    // Regression 2 (same category path `recon/binary-vm` + 1 shared fact, completely disjoint mechanisms):
+    const initAudit = possibility("pos_init", {
+      path: "recon/binary-vm",
+      description:
+        "审计进入 main 前的初始化与内存改写链：检查 .init_array/.preinit_array、入口 PLT 及构造器，在 _start 前后对比 0x4010-0x404b 并监控 mprotect/mmap",
+      sources: ["f_bin"],
+    });
+    const siblingDiff = possibility("pos_sibling", {
+      path: "recon/binary-vm",
+      description:
+        "转向还原出题生成器：对比同系列兄弟题 A3-06 的 Go 版 validator 二进制以反推 f2-05 的加密算法与包装约定",
+      sources: ["f_bin"],
+    });
+    expect(
+      shouldSkipDuplicateAtDispatch(siblingDiff, initAudit, 0.5, { ignoredSourceIds: ignored })
+        .skip,
+    ).toBe(false);
+
+    // Watchdog decide() should route disjoint pairs to gray-zone semantic review instead of hard-killing.
+    const activeDecision = decide(
+      { taskId: "task-1", active: [httpDiff, templateBuild], facts },
+      0.5,
+    );
+    expect(activeDecision.terminate).toEqual([]);
+    expect(activeDecision.ambiguousPairs).toHaveLength(1);
+
+    // Genuine semantic duplicates on identical paths still get dropped pre-dispatch.
+    const webDupA = possibility("pos_w1", {
+      path: "recon/web",
+      description: "探测 Web 登录口与表单认证",
+      sources: ["f_bin"],
+    });
+    const webDupB = possibility("pos_w2", {
+      path: "recon/web",
+      description: "扫描 Web 目录与认证接口",
+      sources: ["f_bin"],
+    });
+    expect(
+      shouldSkipDuplicateAtDispatch(webDupB, webDupA, 0.5, { ignoredSourceIds: ignored }).skip,
+    ).toBe(true);
   });
 });

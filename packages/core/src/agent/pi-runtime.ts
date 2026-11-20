@@ -68,6 +68,8 @@ export interface PiSessionOptions {
   enableWebAccess?: boolean;
   /** Additional Pi extension file/directory paths to load for this session. */
   additionalExtensionPaths?: string[];
+  /** Additional Pi Skill file/directory paths (`SKILL.md`) to load for this session. */
+  additionalSkillPaths?: string[];
   /** Whether to persist the session to disk. Defaults to false. */
   persist?: boolean;
 }
@@ -144,6 +146,7 @@ export async function createSubagentSession(
   const trimmedSystemPrompt = options.systemPrompt?.trim();
   const disableTools = Array.isArray(options.tools) && options.tools.length === 0;
   const extensionPaths: string[] = [];
+  const skillPaths: string[] = [];
   if (!disableTools) {
     if (options.enableWebAccess) {
       const webAccessPath = resolvePiWebAccessExtensionPath();
@@ -154,13 +157,19 @@ export async function createSubagentSession(
         extensionPaths.push(extPath);
       }
     }
+    for (const skillPath of options.additionalSkillPaths ?? []) {
+      if (skillPath && !skillPaths.includes(skillPath)) {
+        skillPaths.push(skillPath);
+      }
+    }
   }
-  if (trimmedSystemPrompt || disableTools || extensionPaths.length > 0) {
+  if (trimmedSystemPrompt || disableTools || extensionPaths.length > 0 || skillPaths.length > 0) {
     resourceLoader = new DefaultResourceLoader({
       cwd: options.cwd,
       agentDir: getAgentDir(),
-      ...(disableTools ? { noExtensions: true } : {}),
+      ...(disableTools ? { noExtensions: true, noSkills: true } : {}),
       ...(extensionPaths.length > 0 ? { additionalExtensionPaths: extensionPaths } : {}),
+      ...(skillPaths.length > 0 ? { additionalSkillPaths: skillPaths } : {}),
       ...(trimmedSystemPrompt
         ? { appendSystemPromptOverride: (base) => [...base, trimmedSystemPrompt] }
         : {}),

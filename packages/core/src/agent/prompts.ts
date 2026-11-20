@@ -103,6 +103,7 @@ export interface DiscoverySystemPromptInput {
   sharedArtifactsDir?: string;
   toolReference?: string;
   webAccessEnabled?: boolean;
+  intelHints?: string[];
 }
 
 /**
@@ -141,6 +142,12 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
     lines.push(
       "- **公网情报检索（`pi-web-access`）**：已挂载 `web_search` / `fetch_content` / `get_search_content` 工具，可用于检索公开 CVE 公告、PoC/漏洞细节、组件官方文档或 GitHub 仓库；访问靶场私有 IP 入口仍须通过 `bash`/`curl`/`nuclei`（不要对靶场内网地址调用 `fetch_content`）。",
     );
+  }
+
+  for (const hint of input.intelHints ?? []) {
+    if (hint.trim()) {
+      lines.push(hint.trim());
+    }
   }
 
   if (input.toolReference?.trim()) {

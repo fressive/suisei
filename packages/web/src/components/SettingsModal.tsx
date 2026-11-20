@@ -9,6 +9,7 @@ import {
 } from "../api.ts";
 import type { GraphLayoutName, UiPreferences } from "../state.ts";
 import { extractProviderFromModelRef, ModelInput } from "./ModelPicker.tsx";
+import { VollectionSettingsTab } from "./VollectionSettingsTab.tsx";
 import { WebAccessSettingsTab } from "./WebAccessSettingsTab.tsx";
 import { Button, Field, Modal, Select, TextInput } from "./ui.tsx";
 
@@ -24,7 +25,7 @@ interface SettingsModalProps {
   onClose: () => void;
 }
 
-type SettingsTab = "runtime" | "web-access" | "ui" | "checkers" | "env";
+type SettingsTab = "runtime" | "web-access" | "vollection" | "ui" | "checkers" | "env";
 
 export function SettingsModal({
   open,
@@ -138,6 +139,7 @@ export function SettingsModal({
   const tabs: Array<{ id: SettingsTab; label: string }> = [
     { id: "runtime", label: "模型与调度" },
     { id: "web-access", label: "联网搜索 (pi-web-access)" },
+    { id: "vollection", label: "漏洞库 (Vollection)" },
     { id: "ui", label: "图谱与界面" },
     { id: "checkers", label: "Checker 与插件" },
     { id: "env", label: "运行环境" },
@@ -564,6 +566,51 @@ export function SettingsModal({
           />
         )}
 
+        {tab === "vollection" && (
+          <VollectionSettingsTab
+            onStatusSynced={(volStatus) => {
+              const currentIntelActive =
+                settingsMeta?.plugins.intel?.find((p) => p.name === "vollection")?.active ?? false;
+              const changed =
+                (settingsMeta?.runtime.vollectionBaseUrl ?? "") !== volStatus.baseUrl ||
+                (settingsMeta?.runtime.vollectionMode ?? "auto") !== volStatus.mode ||
+                currentIntelActive !== volStatus.effectiveActive;
+              if (!changed) return;
+              setForm((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      vollectionBaseUrl: volStatus.baseUrl,
+                      vollectionMode: volStatus.mode,
+                    }
+                  : prev,
+              );
+              if (settingsMeta) {
+                onSettingsSaved({
+                  ...settingsMeta,
+                  runtime: {
+                    ...settingsMeta.runtime,
+                    vollectionBaseUrl: volStatus.baseUrl,
+                    vollectionMode: volStatus.mode,
+                  },
+                  plugins: {
+                    ...settingsMeta.plugins,
+                    ...(settingsMeta.plugins.intel
+                      ? {
+                          intel: settingsMeta.plugins.intel.map((p) =>
+                            p.name === "vollection"
+                              ? { ...p, active: volStatus.effectiveActive }
+                              : p,
+                          ),
+                        }
+                      : {}),
+                  },
+                });
+              }
+            }}
+          />
+        )}
+
         {tab === "ui" && (
           <div className="space-y-3">
             <Field label="默认图谱布局算法">
@@ -690,6 +737,47 @@ export function SettingsModal({
                 </div>
                 <TagList items={settingsMeta?.plugins.outputs ?? []} emptyText="无" />
               </div>
+            </div>
+
+            <div className="rounded border border-[var(--color-border)] bg-[var(--color-bg)]/50 p-3">
+              <div className="mb-2 text-[11px] font-medium text-[var(--color-text)]">
+                漏洞知识库插件（Tool & Pi Skill）
+              </div>
+              {settingsMeta?.plugins.intel?.length ? (
+                <div className="space-y-1.5">
+                  {settingsMeta.plugins.intel.map((plugin) => (
+                    <div
+                      key={plugin.name}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--color-border)]/70 bg-[var(--color-panel)]/60 px-2.5 py-2"
+                    >
+                      <div>
+                        <div className="text-[11px] font-medium text-[var(--color-text)]">
+                          {plugin.label}{" "}
+                          <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                            ({plugin.name})
+                          </span>
+                        </div>
+                        {plugin.description && (
+                          <div className="mt-0.5 text-[10px] text-[var(--color-muted)]">
+                            {plugin.description}
+                          </div>
+                        )}
+                      </div>
+                      <span
+                        className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                          plugin.active
+                            ? "bg-[var(--color-ok)]/15 text-[var(--color-ok)]"
+                            : "bg-[var(--color-panel-2)] text-[var(--color-muted)]"
+                        }`}
+                      >
+                        {plugin.active ? "● 已激活" : "○ 未配置"}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-[11px] text-[var(--color-muted)]">暂无知识库插件</div>
+              )}
             </div>
 
             <div className="rounded border border-[var(--color-border)] bg-[var(--color-bg)]/50 p-3">

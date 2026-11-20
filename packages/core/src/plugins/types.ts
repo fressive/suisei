@@ -1,3 +1,4 @@
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { AssetKind, Fact, Task, TaskMeta } from "../types.ts";
 import type { GoalChecker } from "../checker/types.ts";
 
@@ -147,6 +148,27 @@ export interface PlatformProvider {
 }
 
 // ---------------------------------------------------------------------------
+// Vulnerability Intelligence / Knowledge Plugins
+// ---------------------------------------------------------------------------
+
+export interface VulnerabilityIntelPlugin {
+  /** Stable plugin identifier (e.g. `"vollection"`). */
+  name: string;
+  label: string;
+  description?: string;
+  /** Whether the plugin is currently configured or holds an offline corpus. */
+  isActive(): boolean;
+  /** Pi Skill directory / `SKILL.md` paths exposed to DiscoverAgents when active. */
+  getSkillPaths?(): string[];
+  /** Extra host directories mounted read-only inside Subagent sandboxes. */
+  getReadOnlyPaths?(): string[];
+  /** Optional system-prompt summary line describing how to query this plugin. */
+  getPromptSummary?(): string | undefined;
+  /** Create an exploration tool mounted on DiscoverAgent sessions. */
+  createAgentTool?(context: { taskId: string; workspace: string }): ToolDefinition | undefined;
+}
+
+// ---------------------------------------------------------------------------
 // Registry
 // ---------------------------------------------------------------------------
 
@@ -155,6 +177,7 @@ export interface PluginRegistry {
   outputs: Map<string, OutputPlugin>;
   checkers: Map<string, GoalChecker>;
   providers: Map<string, PlatformProvider>;
+  intel?: Map<string, VulnerabilityIntelPlugin>;
 }
 
 export function createPluginRegistry(): PluginRegistry {
@@ -163,6 +186,7 @@ export function createPluginRegistry(): PluginRegistry {
     outputs: new Map(),
     checkers: new Map(),
     providers: new Map(),
+    intel: new Map(),
   };
 }
 
@@ -183,6 +207,16 @@ export function registerPlatformProvider(
   provider: PlatformProvider,
 ): void {
   registry.providers.set(provider.kind, provider);
+}
+
+export function registerIntelPlugin(
+  registry: PluginRegistry,
+  plugin: VulnerabilityIntelPlugin,
+): void {
+  if (!registry.intel) {
+    registry.intel = new Map();
+  }
+  registry.intel.set(plugin.name, plugin);
 }
 
 /**

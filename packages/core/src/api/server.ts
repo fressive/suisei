@@ -19,6 +19,7 @@ import type {
   PlatformProvider,
   PluginRegistry,
 } from "../plugins/types.ts";
+import { VollectionService } from "../plugins/vollection.ts";
 import type { WorkspaceManager } from "../orchestrator/workspace.ts";
 import {
   TaskScheduler,
@@ -72,6 +73,7 @@ import type {
   TaskMeta,
   TaskRunInfo,
   TaskStatus,
+  VollectionLookupMode,
 } from "../types.ts";
 
 /**
@@ -114,6 +116,7 @@ export interface ApiOptions {
   checker: CheckerService;
   checkerRegistry?: CheckerRegistry;
   plugins?: PluginRegistry;
+  vollection?: VollectionService;
   workspaces?: WorkspaceManager;
   models?: ModelService;
   runtime?: ApiRuntimeHooks;
@@ -185,6 +188,7 @@ export class ApiServer {
   private readonly options: ApiOptions;
   private readonly models: ModelService;
   private readonly fallbackScheduler: TaskScheduler | undefined;
+  private fallbackVollection: VollectionService | undefined;
 
   constructor(options: ApiOptions) {
     this.options = options;
@@ -289,6 +293,7 @@ export class ApiServer {
 
   async close(): Promise<void> {
     this.fallbackScheduler?.dispose();
+    this.fallbackVollection?.cancelActiveDownload();
     for (const closeStream of Array.from(this.activeStreams)) {
       closeStream();
     }
@@ -1622,6 +1627,12 @@ export class ApiServer {
             supportsHint: Boolean(provider.supportsHint),
             supportsTeamId: Boolean(provider.supportsTeamId),
           })),
+          intel: [...(this.options.plugins?.intel?.values() ?? [])].map((plugin) => ({
+            name: plugin.name,
+            label: plugin.label,
+            description: plugin.description ?? "",
+            active: plugin.isActive(),
+          })),
         },
         concurrency: this.options.runtime?.getConcurrencyStats() ?? {
           global: 0,
@@ -1694,6 +1705,163 @@ export class ApiServer {
           webAccessEnabled: runtime.webAccessEnabled ?? true,
         });
       } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    // -----------------------------------------------------------------------
+    // Plugins — Vollection 漏洞与 PoC 知识库
+    // -----------------------------------------------------------------------
+
+    this.route("GET", "/api/plugins/vollection", async (ctx) => {
+      const svc = this.requireVollection();
+      const status = svc.getStatus();
+      if (ctx.query.get("checkOnline") === "1") {
+        const onlineStats = await svc.testConnection();
+        return { ...status, onlineStats };
+      }
+      return status;
+    });
+
+    this.route("PUT", "/api/plugins/vollection", (ctx) => {
+      const body = ctx.body as { baseUrl?: unknown; mode?: unknown } | undefined;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        throw new HttpError(400, "vollection config payload is required");
+      }
+      const patch: Partial<RuntimeSettings> = {};
+      if (body.baseUrl !== undefined) {
+        if (typeof body.baseUrl !== "string") {
+          throw new HttpError(400, "baseUrl must be a string");
+        }
+        patch.vollectionBaseUrl = body.baseUrl;
+      }
+      if (body.mode !== undefined) {
+        if (typeof body.mode !== "string") {
+          throw new HttpError(400, "mode must be a string");
+        }
+        patch.vollectionMode = body.mode as VollectionLookupMode;
+      }
+      try {
+        if (Object.keys(patch).length > 0) {
+          if (this.options.runtime) {
+            this.options.runtime.updateSettings(patch);
+          } else {
+            saveRuntimeSettings(this.options.repos.settings, patch);
+          }
+        }
+        const svc = this.requireVollection();
+        if (svc.isEffectiveActive()) {
+          svc.ensureSkillFile();
+        }
+        return svc.getStatus();
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    this.route("POST", "/api/plugins/vollection/test", async (ctx) => {
+      const body = ctx.body as { baseUrl?: unknown } | undefined;
+      if (body?.baseUrl !== undefined && typeof body.baseUrl !== "string") {
+        throw new HttpError(400, "baseUrl must be a string");
+      }
+      const svc = this.requireVollection();
+      try {
+        return await svc.testConnection(
+          typeof body?.baseUrl === "string" ? body.baseUrl : undefined,
+        );
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    this.route("POST", "/api/plugins/vollection/download", async (ctx) => {
+      const body = ctx.body as { year?: unknown; baseUrl?: unknown; wait?: unknown } | undefined;
+      if (body && (typeof body !== "object" || Array.isArray(body))) {
+        throw new HttpError(400, "download payload must be an object");
+      }
+      let year: number | undefined;
+      if (body?.year !== undefined && body.year !== null && body.year !== "") {
+        const parsed = typeof body.year === "number" ? body.year : Number(body.year);
+        if (!Number.isInteger(parsed) || parsed < 1999 || parsed > 2100) {
+          throw new HttpError(400, "year must be an integer between 1999 and 2100");
+        }
+        year = parsed;
+      }
+      if (body?.baseUrl !== undefined && typeof body.baseUrl !== "string") {
+        throw new HttpError(400, "baseUrl must be a string");
+      }
+      const svc = this.requireVollection();
+      const opts = {
+        ...(year !== undefined ? { year } : {}),
+        ...(typeof body?.baseUrl === "string" ? { baseUrl: body.baseUrl } : {}),
+      };
+      try {
+        if (body?.wait === true) {
+          await svc.downloadOfflineBundle(opts);
+          return { started: true, status: svc.getStatus() };
+        }
+        const result = svc.startDownloadOfflineBundle(opts);
+        return { started: result.started, status: svc.getStatus() };
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    this.route("DELETE", "/api/plugins/vollection/bundle", () => {
+      const svc = this.requireVollection();
+      svc.clearOfflineBundle();
+      return svc.getStatus();
+    });
+
+    this.route("GET", "/api/plugins/vollection/search", async (ctx) => {
+      const query = ctx.query.get("q")?.trim() ?? "";
+      if (!query) {
+        throw new HttpError(400, "query parameter q is required");
+      }
+      const version = ctx.query.get("version")?.trim() || undefined;
+      const modeParam = ctx.query.get("mode")?.trim();
+      const mode = parseVollectionModeParam(modeParam);
+      const year = parseOptionalIntParam(ctx.query.get("year"), "year");
+      const limit = parseOptionalIntParam(ctx.query.get("limit"), "limit");
+      const minCvssRaw = ctx.query.get("minCvss")?.trim();
+      let minCvss: number | undefined;
+      if (minCvssRaw) {
+        minCvss = Number(minCvssRaw);
+        if (!Number.isFinite(minCvss) || minCvss < 0 || minCvss > 10) {
+          throw new HttpError(400, "minCvss must be a number between 0 and 10");
+        }
+      }
+      const onlyCollectedRaw = ctx.query.get("onlyCollected")?.trim();
+      const onlyCollected = onlyCollectedRaw === "1" || onlyCollectedRaw === "true";
+
+      const svc = this.requireVollection();
+      try {
+        return await svc.search({
+          query,
+          ...(version ? { version } : {}),
+          ...(year !== undefined ? { year } : {}),
+          ...(minCvss !== undefined ? { minCvss } : {}),
+          ...(onlyCollectedRaw ? { onlyCollected } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+          ...(mode ? { mode } : {}),
+        });
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    this.route("GET", "/api/plugins/vollection/cve/:id", async (ctx) => {
+      const cveId = ctx.params["id"] as string;
+      const mode = parseVollectionModeParam(ctx.query.get("mode")?.trim());
+      const svc = this.requireVollection();
+      try {
+        return await svc.getDetail({
+          cveId,
+          ...(mode ? { mode } : {}),
+        });
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
         throw new HttpError(400, error instanceof Error ? error.message : String(error));
       }
     });
@@ -2171,6 +2339,44 @@ export class ApiServer {
       });
     }
   }
+
+  private requireVollection(): VollectionService {
+    if (this.options.vollection) return this.options.vollection;
+    if (this.fallbackVollection) return this.fallbackVollection;
+    if (this.options.workspaces) {
+      this.fallbackVollection = new VollectionService({
+        dataRoot: this.options.workspaces.getDataRoot(),
+        getConfig: () => {
+          const runtime = this.options.runtime
+            ? this.options.runtime.getSettings()
+            : loadRuntimeSettings(this.options.repos.settings);
+          return {
+            baseUrl: runtime.vollectionBaseUrl ?? "",
+            mode: runtime.vollectionMode ?? "auto",
+          };
+        },
+        log: this.log,
+      });
+      return this.fallbackVollection;
+    }
+    throw new HttpError(503, "Vollection service is not available");
+  }
+}
+
+function parseVollectionModeParam(raw: string | undefined): VollectionLookupMode | undefined {
+  if (!raw) return undefined;
+  if (raw === "auto" || raw === "online" || raw === "offline") return raw;
+  throw new HttpError(400, `Invalid vollection mode: ${raw}`);
+}
+
+function parseOptionalIntParam(raw: string | null, name: string): number | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  const parsed = Number(trimmed);
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    throw new HttpError(400, `${name} must be a positive integer`);
+  }
+  return parsed;
 }
 
 class HttpError extends Error {

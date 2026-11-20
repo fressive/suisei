@@ -266,6 +266,9 @@ export interface ProjectSettings {
   platform?: ProjectPlatformConfig;
 }
 
+/** Runtime mode for the Vollection vulnerability/PoC knowledge plugin. */
+export type VollectionLookupMode = "auto" | "online" | "offline";
+
 /** Global runtime and execution settings, editable via API/WebUI. */
 export interface RuntimeSettings {
   agentModel: string;
@@ -288,6 +291,10 @@ export interface RuntimeSettings {
   webAccessEnabled?: boolean;
   /** Enable runtime causal-complexity-driven dynamic Subagent concurrency allocation. */
   dynamicSubagentBudget?: boolean;
+  /** Base URL for the Vollection vulnerability/PoC service (e.g. `http://100.73.174.74:8090`). */
+  vollectionBaseUrl?: string;
+  /** Lookup mode for the Vollection plugin (`auto` | `online` | `offline`). */
+  vollectionMode?: VollectionLookupMode;
   /** Task selection policy for queued Tasks ("fifo" initially; extensible for solves/difficulty). */
   schedulePolicy: SchedulePolicy;
   /** Maximum simultaneous containers permitted by the platform environment. */

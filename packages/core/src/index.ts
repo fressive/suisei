@@ -251,6 +251,7 @@ export {
   registerOutputPlugin,
   registerChecker,
   registerPlatformProvider,
+  registerIntelPlugin,
   checkerFromSubmit,
   type InputPlugin,
   type OutputPlugin,
@@ -263,7 +264,25 @@ export {
   type PlatformContainerStatus,
   type PlatformContainerPlugin,
   type PlatformProvider,
+  type VulnerabilityIntelPlugin,
 } from "./plugins/types.ts";
+export {
+  VollectionService,
+  createVollectionPlugin,
+  versionRangeMatches,
+  type VollectionBundleMeta,
+  type VollectionDownloadStatus,
+  type VollectionOfflineBundleStatus,
+  type VollectionOnlineStats,
+  type VollectionProductInfo,
+  type VollectionSearchInput,
+  type VollectionSearchResult,
+  type VollectionServiceOptions,
+  type VollectionStatus,
+  type VollectionVersionRange,
+  type VollectionVulnerabilityItem,
+} from "./plugins/vollection.ts";
+export { createVollectionTool, type VollectionToolOptions } from "./plugins/vollection-tool.ts";
 export {
   createContainerTool,
   createSubmitFlagTool,

@@ -1,5 +1,5 @@
 import type { ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import type { PluginRegistry } from "../plugins/types.ts";
+import type { PluginRegistry, VulnerabilityIntelPlugin } from "../plugins/types.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import { GraphService } from "../graph/graph-service.ts";
 import { assembleContext, type AssembledContext } from "../context/context.ts";
@@ -854,6 +854,12 @@ export class Orchestrator {
     });
   }
 
+  private activeIntelPlugins(): VulnerabilityIntelPlugin[] {
+    const intel = this.options.plugins?.intel;
+    if (!intel) return [];
+    return [...intel.values()].filter((plugin) => plugin.isActive());
+  }
+
   // -------------------------------------------------------------------------
   // Dispatching
   // -------------------------------------------------------------------------
@@ -1050,6 +1056,21 @@ export class Orchestrator {
         : undefined;
       const webAccessEnabled = this.options.webAccessEnabled !== false;
       const toolReference = loadAgentToolReference(this.options.toolsFile);
+      const intelPlugins = this.activeIntelPlugins();
+      const additionalSkillPaths = intelPlugins.flatMap((plugin) => plugin.getSkillPaths?.() ?? []);
+      const extraReadOnlyPaths = intelPlugins.flatMap(
+        (plugin) => plugin.getReadOnlyPaths?.() ?? [],
+      );
+      const intelHints = intelPlugins
+        .map((plugin) => plugin.getPromptSummary?.())
+        .filter((hint): hint is string => Boolean(hint));
+      const agentWorkspace = workspace;
+      const intelTools = intelPlugins
+        .map((plugin) =>
+          plugin.createAgentTool?.({ taskId: possibility.taskId, workspace: agentWorkspace }),
+        )
+        .filter((tool): tool is ToolDefinition => Boolean(tool));
+
       const systemPrompt = buildDiscoverySystemPrompt({
         taskId: possibility.taskId,
         ...(containerScope?.entrypoints.length
@@ -1057,6 +1078,7 @@ export class Orchestrator {
           : {}),
         sharedArtifactsDir,
         ...(toolReference ? { toolReference } : {}),
+        ...(intelHints.length > 0 ? { intelHints } : {}),
         webAccessEnabled,
       });
       const agentTimeoutMs = this.options.timeoutMs ?? 15 * 60 * 1000;
@@ -1065,10 +1087,12 @@ export class Orchestrator {
         cwd: workspace,
         systemPrompt,
         enableWebAccess: webAccessEnabled,
+        ...(additionalSkillPaths.length > 0 ? { additionalSkillPaths } : {}),
         sandbox: {
           dataRoot: workspaces.getDataRoot(),
           taskRoot: progressDir,
           sharedArtifactsDir,
+          ...(extraReadOnlyPaths.length > 0 ? { extraReadOnlyPaths } : {}),
           ...(this.options.databasePath ? { databasePath: this.options.databasePath } : {}),
           ...(this.options.repoRoot ? { repoRoot: this.options.repoRoot } : {}),
           deadlineMs,
@@ -1153,6 +1177,7 @@ export class Orchestrator {
           // the target. Findings are reported back so the main agent (the
           // single writer) can land them as Facts.
           this.nucleiTool(possibility.taskId, workspace),
+          ...intelTools,
         ],
       });
       entry.handle = handle;

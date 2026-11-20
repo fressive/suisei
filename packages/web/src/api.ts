@@ -453,6 +453,8 @@ export interface RuntimeSettings {
   factDedupEnabled: boolean;
   webAccessEnabled?: boolean;
   dynamicSubagentBudget?: boolean;
+  vollectionBaseUrl?: string;
+  vollectionMode?: VollectionLookupMode;
   schedulePolicy: SchedulePolicy;
   platformMaxContainers: number;
   maxConcurrentTasks: number;
@@ -596,6 +598,13 @@ export interface ModelTestResult {
   error?: string;
 }
 
+export interface IntelPluginMeta {
+  name: string;
+  label: string;
+  description: string;
+  active: boolean;
+}
+
 export interface SettingsResponse {
   runtime: RuntimeSettings;
   checkers: {
@@ -606,6 +615,7 @@ export interface SettingsResponse {
     inputs: string[];
     outputs: string[];
     providers?: PlatformProviderMeta[];
+    intel?: IntelPluginMeta[];
   };
   concurrency: {
     global: number;
@@ -618,6 +628,99 @@ export interface SettingsResponse {
     webRoot?: string;
     listen?: { host: string; port: number };
   };
+}
+
+export type VollectionLookupMode = "auto" | "online" | "offline";
+
+export interface VollectionVersionRange {
+  version?: string | null;
+  lessThan?: string | null;
+  lessThanOrEqual?: string | null;
+  less_than?: string | null;
+  less_than_or_equal?: string | null;
+  status?: string | null;
+}
+
+export interface VollectionProductInfo {
+  vendor: string;
+  product: string;
+  versions: VollectionVersionRange[];
+}
+
+export interface VollectionVulnerabilityItem {
+  cveId: string;
+  year: number | null;
+  title: string;
+  description: string;
+  cvssScore: number | null;
+  severity: string | null;
+  products: VollectionProductInfo[];
+  pocRepo: string | null;
+  pocUrl: string | null;
+  packagePath: string | null;
+  status?: string;
+  source: "offline" | "online";
+  references?: string[];
+}
+
+export interface VollectionSearchResult {
+  query: string;
+  version?: string;
+  modeUsed: "offline" | "online";
+  fallbackAttempted?: boolean;
+  items: VollectionVulnerabilityItem[];
+  totalHint?: number;
+}
+
+export interface VollectionOfflineBundleStatus {
+  installed: boolean;
+  dir: string;
+  hasDb: boolean;
+  hasJson: boolean;
+  hasSearchScript: boolean;
+  hasUpstreamSkill: boolean;
+  totalVulnerabilities: number | null;
+  years: number[];
+  bundleBytes: number | null;
+  downloadedAt: string | null;
+  sourceBaseUrl: string | null;
+  yearFilter: number | null;
+}
+
+export interface VollectionDownloadStatus {
+  state: "idle" | "downloading" | "extracting" | "ready" | "error";
+  phaseLabel: string;
+  year: number | null;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  error: string | null;
+}
+
+export interface VollectionOnlineStats {
+  ok: boolean;
+  baseUrl: string;
+  running?: boolean;
+  totalIndexed?: number;
+  collected?: number;
+  extractedFromCollection?: number;
+  totalPackageBytes?: number;
+  error?: string;
+}
+
+export interface VollectionStatus {
+  baseUrl: string;
+  mode: VollectionLookupMode;
+  effectiveActive: boolean;
+  bundle: VollectionOfflineBundleStatus;
+  download: VollectionDownloadStatus;
+  skill: {
+    name: string;
+    path: string;
+    active: boolean;
+  };
+  onlineStats?: VollectionOnlineStats;
 }
 
 export interface WebAccessSecretKeyStatus {
@@ -1392,6 +1495,62 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(input),
     }),
+
+  // Vollection plugin
+  getVollectionStatus: (options?: { checkOnline?: boolean }) =>
+    request<VollectionStatus>(
+      `/api/plugins/vollection${options?.checkOnline ? "?checkOnline=1" : ""}`,
+    ),
+
+  saveVollectionConfig: (input: { baseUrl?: string; mode?: VollectionLookupMode }) =>
+    request<VollectionStatus>("/api/plugins/vollection", {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+
+  testVollectionConnection: (baseUrl?: string) =>
+    request<VollectionOnlineStats>("/api/plugins/vollection/test", {
+      method: "POST",
+      body: JSON.stringify(baseUrl !== undefined ? { baseUrl } : {}),
+    }),
+
+  startVollectionDownload: (options?: { year?: number; baseUrl?: string }) =>
+    request<{ started: boolean; status: VollectionStatus }>("/api/plugins/vollection/download", {
+      method: "POST",
+      body: JSON.stringify(options ?? {}),
+    }),
+
+  clearVollectionBundle: () =>
+    request<VollectionStatus>("/api/plugins/vollection/bundle", {
+      method: "DELETE",
+    }),
+
+  searchVollection: (options: {
+    q: string;
+    version?: string;
+    year?: number;
+    minCvss?: number;
+    onlyCollected?: boolean;
+    mode?: VollectionLookupMode;
+    limit?: number;
+  }) => {
+    const query = new URLSearchParams();
+    query.set("q", options.q);
+    if (options.version) query.set("version", options.version);
+    if (options.year !== undefined) query.set("year", String(options.year));
+    if (options.minCvss !== undefined) query.set("minCvss", String(options.minCvss));
+    if (options.onlyCollected) query.set("onlyCollected", "1");
+    if (options.mode) query.set("mode", options.mode);
+    if (options.limit !== undefined) query.set("limit", String(options.limit));
+    return request<VollectionSearchResult>(`/api/plugins/vollection/search?${query.toString()}`);
+  },
+
+  getVollectionCve: (cveId: string, mode?: VollectionLookupMode) => {
+    const query = mode ? `?mode=${encodeURIComponent(mode)}` : "";
+    return request<VollectionVulnerabilityItem>(
+      `/api/plugins/vollection/cve/${encodeURIComponent(cveId)}${query}`,
+    );
+  },
 
   // Models & Providers
   models: (options?: { provider?: string; configuredOnly?: boolean }) => {

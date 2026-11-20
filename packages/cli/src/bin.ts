@@ -14,6 +14,7 @@ import {
   type ImportConflictStrategy,
   type InputPlugin,
   type OutputPlugin,
+  type VollectionLookupMode,
 } from "@suisei/core";
 import { loadConfig } from "./config.ts";
 import { createMentionsChecker } from "./checkers.ts";
@@ -101,6 +102,9 @@ function usage(): void {
   suisei task show <task-id>
   suisei task run <task-id> [--rounds N]
   suisei goal check <task-id> <goal-id> [--result "<结果>"] [--detail "<复现细节>"]
+  suisei vollection status [--check]
+  suisei vollection download [--url <VollectionURL>] [--year YYYY]
+  suisei vollection search <keyword> [--version V] [--mode auto|online|offline] [--year YYYY] [--min-cvss N] [--collected] [--limit K] [--json]
   suisei serve [--port N] [--host H]
 
 环境变量:
@@ -108,6 +112,7 @@ function usage(): void {
   SUISEI_DB         数据库文件路径
   SUISEI_AGENT_MODEL / SUISEI_PLANNER_MODEL / SUISEI_SUPERVISOR_MODEL / SUISEI_JUDGE_MODEL
   SUISEI_PORT / SUISEI_HOST
+  SUISEI_VOLLECTION_BASE_URL / SUISEI_VOLLECTION_MODE  Vollection 漏洞与 PoC 库插件
   CTF_API_URL / CTF_API_TOKEN / CTF_TEAM_ID   平台插件
   BENCHMARK_BASE_URL / BENCHMARK_TOKEN           TSec Benchmark 插件
   BENCH_NO_HINTS=1                              全程封禁取提示（无提示能力测量用）`);
@@ -134,6 +139,10 @@ async function main(): Promise<number> {
     ...(config.summaryTimeoutMs !== undefined ? { summaryTimeoutMs: config.summaryTimeoutMs } : {}),
     ...(config.dynamicSubagentBudget ? { dynamicSubagentBudget: true } : {}),
     webAccessEnabled: config.webAccessEnabled,
+    ...(config.vollectionBaseUrl !== undefined
+      ? { vollectionBaseUrl: config.vollectionBaseUrl }
+      : {}),
+    ...(config.vollectionMode !== undefined ? { vollectionMode: config.vollectionMode } : {}),
   });
 
   // Provider API keys now live in a `0600` credential file instead of the
@@ -683,6 +692,114 @@ async function main(): Promise<number> {
           console.log(`已记录判定事实: ${outcome.fact.id}`);
           return outcome.passed ? 0 : 1;
         }
+        usage();
+        return 1;
+      }
+
+      case "vollection": {
+        const sub = args[1] ?? "status";
+        if (sub === "status") {
+          const status = app.vollection.getStatus();
+          console.log(
+            `Vollection 插件状态: ${status.effectiveActive ? "已启用" : "未配置"} (mode=${status.mode})`,
+          );
+          console.log(`  Base URL: ${status.baseUrl || "(未设置)"}`);
+          console.log(
+            `  离线包: ${
+              status.bundle.installed
+                ? `已安装 (${status.bundle.totalVulnerabilities ?? "?"} 条, dir=${status.bundle.dir})`
+                : `未安装 (dir=${status.bundle.dir})`
+            }`,
+          );
+          console.log(
+            `  Skill: ${status.skill.name} (${status.skill.active ? status.skill.path : "未激活"})`,
+          );
+          if (switchFlag("check") && status.baseUrl) {
+            const online = await app.vollection.testConnection();
+            console.log(
+              online.ok
+                ? `  在线联通: 正常 (indexed=${online.totalIndexed ?? "?"}, collected=${online.collected ?? "?"})`
+                : `  在线联通: 失败 (${online.error ?? "unknown error"})`,
+            );
+            return online.ok ? 0 : 1;
+          }
+          return 0;
+        }
+
+        if (sub === "download") {
+          const yearRaw = flag("year");
+          const year = yearRaw ? Number(yearRaw) : undefined;
+          if (year !== undefined && (!Number.isInteger(year) || year < 1999 || year > 2100)) {
+            console.error(`无效年份: ${yearRaw}`);
+            return 1;
+          }
+          const url = flag("url");
+          try {
+            const bundle = await app.vollection.downloadOfflineBundle({
+              ...(year !== undefined ? { year } : {}),
+              ...(url ? { baseUrl: url } : {}),
+            });
+            console.log(
+              `离线包下载并解压完成: ${bundle.dir} (共 ${bundle.totalVulnerabilities ?? "?"} 条, ${bundle.bundleBytes ?? 0} bytes)`,
+            );
+            return 0;
+          } catch (error) {
+            console.error(
+              `下载离线包失败: ${error instanceof Error ? error.message : String(error)}`,
+            );
+            return 1;
+          }
+        }
+
+        if (sub === "search") {
+          const query = args[2];
+          if (!query || query.startsWith("--")) {
+            usage();
+            return 1;
+          }
+          const version = flag("version");
+          const modeRaw = flag("mode");
+          const mode =
+            modeRaw === "auto" || modeRaw === "online" || modeRaw === "offline"
+              ? (modeRaw as VollectionLookupMode)
+              : undefined;
+          const yearRaw = flag("year");
+          const year = yearRaw ? Number(yearRaw) : undefined;
+          const minCvssRaw = flag("min-cvss");
+          const minCvss = minCvssRaw ? Number(minCvssRaw) : undefined;
+          const limitRaw = flag("limit");
+          const limit = limitRaw ? Number(limitRaw) : undefined;
+          try {
+            const result = await app.vollection.search({
+              query,
+              ...(version ? { version } : {}),
+              ...(mode ? { mode } : {}),
+              ...(year !== undefined && Number.isInteger(year) ? { year } : {}),
+              ...(minCvss !== undefined && Number.isFinite(minCvss) ? { minCvss } : {}),
+              ...(switchFlag("collected") ? { onlyCollected: true } : {}),
+              ...(limit !== undefined && Number.isInteger(limit) ? { limit } : {}),
+            });
+            if (switchFlag("json")) {
+              console.log(JSON.stringify(result, null, 2));
+              return 0;
+            }
+            console.log(
+              `[${result.modeUsed}] "${result.query}"${result.version ? ` v${result.version}` : ""} — 命中 ${result.items.length} 条${
+                result.totalHint !== undefined ? ` (总计约 ${result.totalHint})` : ""
+              }:`,
+            );
+            for (const item of result.items) {
+              const cvss = item.cvssScore !== null ? `CVSS ${item.cvssScore}` : "CVSS -";
+              const pocTag = item.packagePath ? " [PoC]" : "";
+              console.log(`  ${item.cveId}  [${cvss}]${pocTag}  ${item.title}`);
+            }
+            return 0;
+          } catch (error) {
+            console.error(`检索失败: ${error instanceof Error ? error.message : String(error)}`);
+            return 1;
+          }
+        }
+
         usage();
         return 1;
       }

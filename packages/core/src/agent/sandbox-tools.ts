@@ -51,6 +51,8 @@ export interface SubagentSandboxOptions {
   repoRoot?: string;
   /** Extra directories/files to keep inaccessible to Subagents. */
   extraBlockedPaths?: string[];
+  /** Extra shared read-only directories (e.g. Vollection offline bundle/skill) accessible inside the sandbox. */
+  extraReadOnlyPaths?: string[];
   /** Default bash command timeout (seconds) when omitted by the caller. */
   defaultBashTimeoutSec?: number;
   /** Hard ceiling on bash command timeout (seconds). */
@@ -188,6 +190,10 @@ function buildResolvedPolicy(cwd: string, sandbox: SubagentSandboxOptions) {
       !isPathInside(realCwd, blocked) && !(realTaskRoot && isPathInside(realTaskRoot, blocked)),
   );
 
+  const extraReadOnlyPaths = (sandbox.extraReadOnlyPaths ?? [])
+    .filter((p) => Boolean(p && p.trim()))
+    .map((p) => resolveCanonicalPath(p));
+
   return {
     realCwd,
     realTaskRoot,
@@ -199,6 +205,7 @@ function buildResolvedPolicy(cwd: string, sandbox: SubagentSandboxOptions) {
     realRepoRoot,
     realTmp,
     hostSensitiveDirs,
+    extraReadOnlyPaths,
   };
 }
 
@@ -230,7 +237,10 @@ export function assertSandboxPathAllowed(
     throw new Error(`安全策略拒绝访问平台运行日志: ${targetPath}`);
   }
 
-  if (policy.realDataRoot && isPathInside(target, policy.realDataRoot)) {
+  const insideAllowedReadOnly =
+    mode === "read" && policy.extraReadOnlyPaths.some((roPath) => isPathInside(target, roPath));
+
+  if (policy.realDataRoot && isPathInside(target, policy.realDataRoot) && !insideAllowedReadOnly) {
     if (!policy.realTaskRoot || !isPathInside(target, policy.realTaskRoot)) {
       throw new Error(`安全策略拒绝跨任务/越界访问平台数据目录: ${targetPath}`);
     }
@@ -361,8 +371,8 @@ function buildBwrapArgs(cwd: string, sandbox: SubagentSandboxOptions): string[] 
     "--die-with-parent",
   ];
 
-  // Mask platform data root first, then re-expose only this Task's own root
-  // (and isolate sibling Subagent workspaces when inside `<taskRoot>/workspace/`).
+  // Mask platform data root first, then re-expose this Task's own root
+  // (plus any explicitly permitted shared read-only directories like Vollection).
   if (policy.realDataRoot && existsSync(policy.realDataRoot)) {
     args.push("--tmpfs", policy.realDataRoot);
     if (policy.realTaskRoot && existsSync(policy.realTaskRoot)) {
@@ -374,6 +384,17 @@ function buildBwrapArgs(cwd: string, sandbox: SubagentSandboxOptions): string[] 
       ) {
         args.push("--tmpfs", policy.realWorkspaceParent);
         args.push("--bind", policy.realCwd, policy.realCwd);
+      }
+    }
+    for (const roPath of policy.extraReadOnlyPaths) {
+      if (isPathInside(roPath, policy.realDataRoot) && existsSync(roPath)) {
+        args.push("--ro-bind", roPath, roPath);
+      }
+    }
+  } else {
+    for (const roPath of policy.extraReadOnlyPaths) {
+      if (existsSync(roPath)) {
+        args.push("--ro-bind", roPath, roPath);
       }
     }
   }

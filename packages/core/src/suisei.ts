@@ -21,10 +21,12 @@ import { ModelService } from "./models/model-service.ts";
 import { closeTaskContainerIfActive, prepareTaskContainer } from "./plugins/sync.ts";
 import {
   createPluginRegistry,
+  registerIntelPlugin,
   registerPlatformProvider as registerProviderInRegistry,
   type PlatformProvider,
   type PluginRegistry,
 } from "./plugins/types.ts";
+import { createVollectionPlugin, VollectionService } from "./plugins/vollection.ts";
 import { exportProjectBundle, importProjectBundle } from "./export/project-archive.ts";
 import { loadRuntimeSettings, saveRuntimeSettings } from "./settings.ts";
 import { now } from "./ids.ts";
@@ -38,6 +40,7 @@ import type {
   TaskRunInfo,
   TaskRunPhase,
   ThinkingLevel,
+  VollectionLookupMode,
 } from "./types.ts";
 
 /**
@@ -103,6 +106,10 @@ export interface SuiseiOptions {
   webAccessEnabled?: boolean;
   /** Optional override for the `web-search.json` file path managed via WebUI/API. */
   webAccessConfigPath?: string;
+  /** Default Vollection HTTP API base URL (e.g. `http://100.73.174.74:8090`). */
+  vollectionBaseUrl?: string;
+  /** Default Vollection lookup mode (`"auto" | "online" | "offline"`). */
+  vollectionMode?: VollectionLookupMode;
   log?: (level: "info" | "warn" | "error", message: string) => void;
 }
 
@@ -117,6 +124,7 @@ export class Suisei {
   readonly taskRunner: TaskRunner;
   readonly workspaces: WorkspaceManager;
   readonly plugins: PluginRegistry = createPluginRegistry();
+  readonly vollection: VollectionService;
   readonly models: ModelService;
   readonly scheduler: TaskScheduler;
   private readonly planner: LlmPlanner;
@@ -156,6 +164,10 @@ export class Suisei {
       ...(options.dynamicSubagentBudget !== undefined
         ? { dynamicSubagentBudget: options.dynamicSubagentBudget }
         : {}),
+      ...(options.vollectionBaseUrl !== undefined
+        ? { vollectionBaseUrl: options.vollectionBaseUrl }
+        : {}),
+      ...(options.vollectionMode !== undefined ? { vollectionMode: options.vollectionMode } : {}),
     };
     this.runtimeSettings = loadRuntimeSettings(this.repos.settings, this.initialSettings);
     // The credential file lives under the data root, so `SUISEI_HOME`
@@ -174,6 +186,19 @@ export class Suisei {
       }
       this.api?.emit({ type: "log", level, message });
     };
+
+    this.vollection = new VollectionService({
+      dataRoot: options.dataRoot,
+      getConfig: () => ({
+        baseUrl: this.runtimeSettings.vollectionBaseUrl ?? "",
+        mode: this.runtimeSettings.vollectionMode ?? "auto",
+      }),
+      log: emitLog,
+    });
+    registerIntelPlugin(this.plugins, createVollectionPlugin(this.vollection));
+    if (this.vollection.isEffectiveActive()) {
+      this.vollection.ensureSkillFile();
+    }
 
     // The API server subscribes to the graph's events itself, so the SSE
     // stream works no matter how the GraphService was constructed.
@@ -395,6 +420,7 @@ export class Suisei {
       checker: this.checker,
       checkerRegistry: this.checkerRegistry,
       plugins: this.plugins,
+      vollection: this.vollection,
       workspaces: this.workspaces,
       models: this.models,
       runtime: {
@@ -468,6 +494,9 @@ export class Suisei {
       dynamicSubagentBudget: updated.dynamicSubagentBudget ?? false,
     });
     this.scheduler.notifyConfigChanged();
+    if (this.vollection.isEffectiveActive()) {
+      this.vollection.ensureSkillFile();
+    }
 
     return { ...updated };
   }
@@ -956,7 +985,9 @@ export class Suisei {
     if (this.closePromise) return this.closePromise;
     this.closePromise = (async () => {
       try {
+        this.vollection.cancelActiveDownload();
         await this.pauseAllTasks();
+        await this.vollection.waitForActiveDownload().catch(() => {});
         try {
           await this.api?.close();
         } catch {

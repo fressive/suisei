@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { existsSync } from "node:fs";
+import type { VollectionLookupMode } from "@suisei/core";
 
 /**
  * Configuration.
@@ -53,6 +54,10 @@ export interface Config {
   dynamicSubagentBudget: boolean;
   /** Enable bundled `pi-web-access` Pi extension (`web_search`, `fetch_content`, etc.) on DiscoverAgents. */
   webAccessEnabled: boolean;
+  /** Default Vollection HTTP API base URL (`SUISEI_VOLLECTION_BASE_URL` / `--vollection-url`). */
+  vollectionBaseUrl?: string;
+  /** Default Vollection lookup mode (`SUISEI_VOLLECTION_MODE` / `--vollection-mode`). */
+  vollectionMode?: VollectionLookupMode;
 }
 
 export const DEFAULT_CONFIG: Config = {
@@ -99,6 +104,21 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
       process.env["SUISEI_WEB_ACCESS"]?.toLowerCase() === "false" ||
       process.argv.includes("--no-web-access")
     ),
+    ...((resolveCliFlag("vollection-url") ?? process.env["SUISEI_VOLLECTION_BASE_URL"])
+      ? {
+          vollectionBaseUrl:
+            resolveCliFlag("vollection-url") ?? process.env["SUISEI_VOLLECTION_BASE_URL"],
+        }
+      : {}),
+    ...(parseVollectionMode(
+      resolveCliFlag("vollection-mode") ?? process.env["SUISEI_VOLLECTION_MODE"],
+    )
+      ? {
+          vollectionMode: parseVollectionMode(
+            resolveCliFlag("vollection-mode") ?? process.env["SUISEI_VOLLECTION_MODE"],
+          ),
+        }
+      : {}),
   };
 
   // Only set when the operator explicitly widened it; leaving it undefined
@@ -119,4 +139,18 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
   }
 
   return { ...config, ...overrides };
+}
+
+function resolveCliFlag(name: string): string | undefined {
+  const index = process.argv.indexOf(`--${name}`);
+  if (index === -1) return undefined;
+  const value = process.argv[index + 1];
+  return value && !value.startsWith("--") ? value : undefined;
+}
+
+function parseVollectionMode(raw: string | undefined): VollectionLookupMode | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  if (trimmed === "auto" || trimmed === "online" || trimmed === "offline") return trimmed;
+  return undefined;
 }

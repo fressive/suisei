@@ -1,10 +1,16 @@
 import { now } from "./ids.ts";
 import { DEFAULT_CONCURRENCY } from "./orchestrator/concurrency.ts";
 import type { SettingsRepository } from "./repositories/interfaces.ts";
-import type { RuntimeSettings, SchedulePolicy, ThinkingLevel } from "./types.ts";
+import type {
+  RuntimeSettings,
+  SchedulePolicy,
+  ThinkingLevel,
+  VollectionLookupMode,
+} from "./types.ts";
 
 const SETTINGS_PREFIX = "runtime.";
 const VALID_THINKING_LEVELS = new Set<string>(["", "off", "low", "medium", "high"]);
+const VALID_VOLLECTION_MODES = new Set<string>(["auto", "online", "offline"]);
 const VALID_SCHEDULE_POLICIES = new Set<string>([
   "fifo",
   "solves_desc",
@@ -30,6 +36,8 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   factDedupEnabled: true,
   webAccessEnabled: true,
   dynamicSubagentBudget: false,
+  vollectionBaseUrl: "",
+  vollectionMode: "auto",
   schedulePolicy: "fifo",
   platformMaxContainers: 5,
   maxConcurrentTasks: 4,
@@ -111,6 +119,18 @@ export function loadRuntimeSettings(
     ? ((policyRaw ?? "fifo") as SchedulePolicy)
     : base.schedulePolicy;
 
+  const vollectionUrlRaw =
+    keyFor("vollectionBaseUrl") in stored
+      ? (stored[keyFor("vollectionBaseUrl")] ?? "")
+      : (base.vollectionBaseUrl ?? "");
+  const vollectionModeRaw =
+    keyFor("vollectionMode") in stored
+      ? stored[keyFor("vollectionMode")]
+      : (base.vollectionMode ?? "auto");
+  const vollectionMode = VALID_VOLLECTION_MODES.has(vollectionModeRaw ?? "")
+    ? ((vollectionModeRaw ?? "auto") as VollectionLookupMode)
+    : "auto";
+
   return {
     agentModel: stringField("agentModel"),
     plannerModel: stringField("plannerModel"),
@@ -153,6 +173,8 @@ export function loadRuntimeSettings(
       stored[keyFor("dynamicSubagentBudget")],
       base.dynamicSubagentBudget ?? false,
     ),
+    vollectionBaseUrl: vollectionUrlRaw.trim().replace(/\/+$/, ""),
+    vollectionMode,
     schedulePolicy,
     platformMaxContainers: readPositiveInt(
       stored[keyFor("platformMaxContainers")],
@@ -261,6 +283,37 @@ export function saveRuntimeSettings(
   checkBoolean("factDedupEnabled", patch.factDedupEnabled);
   checkBoolean("webAccessEnabled", patch.webAccessEnabled);
   checkBoolean("dynamicSubagentBudget", patch.dynamicSubagentBudget);
+
+  if (patch.vollectionBaseUrl !== undefined) {
+    if (typeof patch.vollectionBaseUrl !== "string") {
+      throw new Error("vollectionBaseUrl must be a string");
+    }
+    const trimmed = patch.vollectionBaseUrl.trim().replace(/\/+$/, "");
+    if (trimmed) {
+      let parsed: URL;
+      try {
+        parsed = new URL(trimmed);
+      } catch {
+        throw new Error("vollectionBaseUrl 必须是合法的 HTTP/HTTPS URL");
+      }
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        throw new Error("vollectionBaseUrl 仅支持 http:// 或 https:// 协议");
+      }
+    }
+    candidate.vollectionBaseUrl = trimmed;
+    writes.push([keyFor("vollectionBaseUrl"), trimmed]);
+  }
+
+  if (patch.vollectionMode !== undefined) {
+    if (
+      typeof patch.vollectionMode !== "string" ||
+      !VALID_VOLLECTION_MODES.has(patch.vollectionMode)
+    ) {
+      throw new Error("vollectionMode must be one of 'auto', 'online', 'offline'");
+    }
+    candidate.vollectionMode = patch.vollectionMode;
+    writes.push([keyFor("vollectionMode"), patch.vollectionMode]);
+  }
 
   if (patch.schedulePolicy !== undefined) {
     if (

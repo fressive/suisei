@@ -6,8 +6,16 @@ import {
   type ProjectMetrics,
   type ProjectMetricsComparison,
   type TaskOutlierReason,
+  type TokenUsageCounters,
 } from "../api.ts";
 import { Button, SectionTitle } from "./ui.tsx";
+import { formatTokensExact } from "./TokenUsagePanel.tsx";
+import {
+  buildTokenComparisonRows,
+  sortTokenComparisonRows,
+  type TokenComparisonRow,
+  type TokenComparisonSortKey,
+} from "./metricsCompare.ts";
 
 interface ProjectMetricsPanelProps {
   projectId: string;
@@ -80,6 +88,25 @@ function fmtDuration(ms: number | null): string {
   return `${mins}m ${rem}s`;
 }
 
+/**
+ * Cache hit rate over the canonical metric denominator (`input + cacheRead`).
+ *
+ * Matches the single-project metrics so a task shows the same rate in both
+ * panels. `TokenUsagePanel.formatCacheHitRate` uses a different denominator
+ * (it also counts `cacheWrite`), so it is deliberately not used here.
+ */
+function cacheHitRate(counters: TokenUsageCounters): number {
+  const denominator = counters.input + counters.cacheRead;
+  return denominator > 0 ? counters.cacheRead / denominator : 0;
+}
+
+/** Colour a delta by direction: more tokens is not automatically "worse". */
+function deltaClass(delta: number): string {
+  if (delta > 0) return "text-amber-400";
+  if (delta < 0) return "text-emerald-400";
+  return "text-[var(--color-muted)]";
+}
+
 export function ProjectMetricsPanel({
   projectId,
   onSelectTask,
@@ -94,6 +121,7 @@ export function ProjectMetricsPanel({
   const [compareBaselineId, setCompareBaselineId] = useState<string>("");
   const [comparison, setComparison] = useState<ProjectMetricsComparison | null>(null);
   const [loadingCompare, setLoadingCompare] = useState(false);
+  const [tokenSortBy, setTokenSortBy] = useState<TokenComparisonSortKey>("totalDelta");
 
   const loadMetrics = useCallback(async () => {
     setLoading(true);
@@ -169,6 +197,16 @@ export function ProjectMetricsPanel({
       }
     });
   }, [metrics?.tasks, sortBy, useUsd]);
+
+  const tokenRows: TokenComparisonRow[] = useMemo(
+    () => (comparison ? buildTokenComparisonRows(comparison.matchedTasks) : []),
+    [comparison],
+  );
+
+  const sortedTokenRows = useMemo(
+    () => sortTokenComparisonRows(tokenRows, tokenSortBy),
+    [tokenRows, tokenSortBy],
+  );
 
   if (loading && !metrics) {
     return (
@@ -381,6 +419,128 @@ export function ProjectMetricsPanel({
                 value={`${comparison.summaryDelta.duplicateFlagSubmitsDelta >= 0 ? "+" : ""}${comparison.summaryDelta.duplicateFlagSubmitsDelta}`}
                 sub={`匹配 ${comparison.matchedTasks.length} 题`}
               />
+              <KpiCard
+                label="模型调用次数 Δ"
+                value={`${comparison.tokenSummary.deltas.calls >= 0 ? "+" : ""}${comparison.tokenSummary.deltas.calls}`}
+                sub={`${comparison.tokenSummary.baseline.calls} → ${comparison.tokenSummary.candidate.calls} 次`}
+              />
+              <KpiCard
+                label="Cache 命中率 Δ"
+                value={fmtSignedPct(comparison.tokenSummary.deltas.cacheHitRateDelta)}
+                sub={`${fmtPct(comparison.tokenSummary.baseline.cacheHitRate)} → ${fmtPct(comparison.tokenSummary.candidate.cacheHitRate)}`}
+              />
+            </div>
+          )}
+
+          {/* Per-task token usage: where the difference between the two runs actually came from. */}
+          {comparison && tokenRows.length > 0 && (
+            <div className="mt-3">
+              <div className="flex items-center justify-between gap-2">
+                <SectionTitle>同题 Token 用量对比 ({tokenRows.length} 题)</SectionTitle>
+                <div className="flex items-center gap-1.5 text-[11px] text-[var(--color-muted)]">
+                  <span>排序:</span>
+                  <select
+                    value={tokenSortBy}
+                    onChange={(e) => setTokenSortBy(e.target.value as TokenComparisonSortKey)}
+                    className="rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-2 py-1 text-[11px] text-[var(--color-text)]"
+                  >
+                    <option value="totalDelta">Total 变化（幅度大→小）</option>
+                    <option value="input">Input 变化（幅度大→小）</option>
+                    <option value="output">Output 变化（幅度大→小）</option>
+                    <option value="cached">Cached 变化（幅度大→小）</option>
+                    <option value="calls">调用次数变化（幅度大→小）</option>
+                    <option value="title">题目名</option>
+                  </select>
+                </div>
+              </div>
+              <div className="mt-2 overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-[var(--color-border)] text-[10px] text-[var(--color-muted)]">
+                    <tr>
+                      <th className="py-1.5 pr-3">题目</th>
+                      <th className="py-1.5 pr-3">状态</th>
+                      <th className="py-1.5 pr-3">Input</th>
+                      <th className="py-1.5 pr-3">Output</th>
+                      <th className="py-1.5 pr-3">Cached</th>
+                      <th className="py-1.5 pr-3">Total</th>
+                      <th className="py-1.5 pr-3">调用次数</th>
+                      <th className="py-1.5 pr-3">Cache 命中率</th>
+                      <th className="py-1.5">Total Δ</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--color-border)]/50 font-mono text-[11px]">
+                    {sortedTokenRows.map((row) => (
+                      <tr key={row.matchKey}>
+                        <td className="py-1.5 pr-3 font-sans">
+                          <button
+                            type="button"
+                            onClick={() => onSelectTask(row.taskId)}
+                            className="cursor-pointer text-[var(--color-accent)] hover:underline"
+                          >
+                            {row.title}
+                          </button>
+                        </td>
+                        <td
+                          className={`py-1.5 pr-3 ${row.solvedChange > 0 ? "text-emerald-400" : row.solvedChange < 0 ? "text-amber-400" : ""}`}
+                        >
+                          {row.baselineStatus} → {row.candidateStatus}
+                        </td>
+                        <td className="py-1.5 pr-3">
+                          {formatTokensExact(row.baseline.input)} →{" "}
+                          {formatTokensExact(row.candidate.input)}
+                          <span className={deltaClass(row.inputDelta)}>
+                            {" "}
+                            {fmtSignedTokens(row.inputDelta)}
+                          </span>
+                        </td>
+                        <td className="py-1.5 pr-3">
+                          {formatTokensExact(row.baseline.output)} →{" "}
+                          {formatTokensExact(row.candidate.output)}
+                          <span className={deltaClass(row.outputDelta)}>
+                            {" "}
+                            {fmtSignedTokens(row.outputDelta)}
+                          </span>
+                        </td>
+                        <td className="py-1.5 pr-3">
+                          {formatTokensExact(row.baseline.cached)} →{" "}
+                          {formatTokensExact(row.candidate.cached)}
+                          <span className={deltaClass(row.cachedDelta)}>
+                            {" "}
+                            {fmtSignedTokens(row.cachedDelta)}
+                          </span>
+                        </td>
+                        <td className="py-1.5 pr-3">
+                          {formatTokensExact(row.baseline.totalTokens)} →{" "}
+                          {formatTokensExact(row.candidate.totalTokens)}
+                          <span className={deltaClass(row.totalTokensDelta)}>
+                            {" "}
+                            {fmtSignedTokens(row.totalTokensDelta)}
+                          </span>
+                        </td>
+                        <td className="py-1.5 pr-3">
+                          {row.baseline.calls} → {row.candidate.calls}
+                          <span className={deltaClass(row.callsDelta)}>
+                            {" "}
+                            {row.callsDelta >= 0 ? "+" : ""}
+                            {row.callsDelta}
+                          </span>
+                        </td>
+                        <td className="py-1.5 pr-3">
+                          {fmtPct(cacheHitRate(row.baseline))} →{" "}
+                          {fmtPct(cacheHitRate(row.candidate))}
+                          <span className={deltaClass(row.cacheHitRateDelta)}>
+                            {" "}
+                            {fmtSignedPct(row.cacheHitRateDelta)}
+                          </span>
+                        </td>
+                        <td className={`py-1.5 ${deltaClass(row.totalTokensDelta)}`}>
+                          {fmtSignedTokens(row.totalTokensDelta)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
         </section>

@@ -7,6 +7,7 @@ import {
   buildProjectMetrics,
   buildTaskMetrics,
   compareProjectMetrics,
+  computeCacheHitRate,
   formatComparisonMarkdown,
   formatProjectMetricsMarkdown,
 } from "../metrics/index.ts";
@@ -628,5 +629,176 @@ describe("metrics engine (causal difficulty, cost breakdown, outliers, compariso
     expect(projMetrics.outliers).toHaveLength(1);
     expect(projMetrics.outliers[0]?.reasons).toContain("high_waste_cost");
     expect(formatProjectMetricsMarkdown(projMetrics)).toContain("Token 维度核算");
+  });
+
+  it("breaks the A/B token difference down per task into input/output/cached/calls and cache hit rate", () => {
+    const { repos, graph } = setupDb();
+    const baseProj = graph.createProject("TokenBase");
+    const candProj = graph.createProject("TokenCand");
+
+    // baseline: 1000 input + 9000 cacheRead (90% hit rate), 400 output, 1 call
+    // candidate: 3000 input + 1000 cacheRead (25% hit rate), 1200 output, 3 calls
+    const makeTask = (
+      projectId: string,
+      extId: string,
+      usage: { input: number; output: number; cacheRead: number; cost: number },
+      runId: string,
+    ): void => {
+      const t = graph.createTask({
+        projectId,
+        title: extId,
+        origin: extId,
+        externalId: extId,
+        meta: { category: "web", flagCount: 1 },
+        goals: [{ description: "flag", checkerKind: "manual" }],
+      });
+      const g = graph.listGoals(t.id)[0]!;
+      const o = graph.listFacts(t.id).find((f) => f.path === "__origin__")!;
+      const p = graph.declarePossibility({
+        taskId: t.id,
+        description: "solve",
+        from: [o.id],
+        path: "web/hit",
+      });
+      const f = graph.addFact({
+        taskId: t.id,
+        content: `flag{${extId}}`,
+        path: "web/flag",
+        origin: "agent",
+      })!;
+      graph.concludePossibility({ possibilityId: p.id, factIds: [f.id] });
+      repos.goals.markSatisfied(g.id, f.id, "2026-11-19T10:01:00.000Z");
+      graph.syncTaskCompletion(t.id);
+      repos.agentRuns.create({
+        id: runId,
+        taskId: t.id,
+        kind: "subagent",
+        parentAgentId: null,
+        possibilityId: p.id,
+        round: 1,
+        model: "openai/gpt-5",
+        status: "completed",
+        startedAt: "2026-11-19T10:00:00.000Z",
+        finishedAt: "2026-11-19T10:01:00.000Z",
+        factIds: [f.id],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [g.id],
+        messages: [makeUsageMsg(usage)],
+      });
+    };
+
+    makeTask(
+      baseProj.id,
+      "t-01",
+      { input: 1000, output: 400, cacheRead: 9000, cost: 0.1 },
+      "base-t01",
+    );
+    makeTask(
+      candProj.id,
+      "t-01",
+      { input: 3000, output: 1200, cacheRead: 1000, cost: 0.2 },
+      "cand-t01",
+    );
+
+    const base = buildProjectMetrics(repos, baseProj.id)!;
+    const cand = buildProjectMetrics(repos, candProj.id)!;
+    const cmp = compareProjectMetrics(base, cand);
+
+    expect(cmp.matchedTasks).toHaveLength(1);
+    const row = cmp.matchedTasks[0]!;
+    const td = row.tokenDeltas;
+
+    expect(td.inputDelta).toBe(2000);
+    expect(td.outputDelta).toBe(800);
+    expect(td.cachedDelta).toBe(1000 - 9000);
+    expect(td.callsDelta).toBe(0); // one assistant turn in each run
+    // Baseline hit rate 9000/(1000+9000)=90%; candidate 1000/(3000+1000)=25%.
+    // The delta is the change in the rate, computed per run — not the ratio of
+    // the differences of numerator and denominator.
+    expect(td.cacheHitRateDelta).toBeCloseTo(0.25 - 0.9, 4);
+    expect(row.deltas.totalTokensDelta).toBe(
+      row.candidate.tokenUsage.total.totalTokens - row.baseline.tokenUsage.total.totalTokens,
+    );
+
+    // Whole-run summary aggregates the matched tasks.
+    expect(cmp.tokenSummary.baseline.input).toBe(1000);
+    expect(cmp.tokenSummary.candidate.input).toBe(3000);
+    expect(cmp.tokenSummary.deltas.input).toBe(2000);
+    expect(cmp.tokenSummary.baseline.cacheHitRate).toBeCloseTo(0.9, 4);
+    expect(cmp.tokenSummary.candidate.cacheHitRate).toBeCloseTo(0.25, 4);
+    expect(cmp.tokenSummary.deltas.cacheHitRateDelta).toBeCloseTo(-0.65, 4);
+
+    // The Markdown report carries the new per-task token columns.
+    const md = formatComparisonMarkdown(cmp);
+    expect(md).toContain("Input Δ");
+    expect(md).toContain("Output Δ");
+    expect(md).toContain("Cached Δ");
+    expect(md).toContain("Cache 命中率 Δ");
+    expect(md).toContain("Token 构成");
+  });
+
+  it("uses the canonical cache hit rate denominator, excluding cacheWrite", () => {
+    // input=1000, cacheRead=9000, cacheWrite=500 -> 90% on the canonical
+    // denominator; the web panel's display variant would report 85.7%.
+    expect(computeCacheHitRate({ input: 1000, cacheRead: 9000 })).toBeCloseTo(0.9, 6);
+    expect(computeCacheHitRate({ input: 0, cacheRead: 0 })).toBe(0);
+  });
+
+  it("reports no cache hit rate change when one run never made a model call", () => {
+    const { repos, graph } = setupDb();
+    const baseProj = graph.createProject("SkewBase");
+    const candProj = graph.createProject("SkewCand");
+
+    // Baseline actually ran (86% cache hit rate); the candidate task exists
+    // but never called a model, so it has no rate to compare against.
+    const makeTask = (
+      projectId: string,
+      extId: string,
+      messages: ReturnType<typeof makeUsageMsg>[],
+      runId: string,
+    ): void => {
+      const t = graph.createTask({
+        projectId,
+        title: extId,
+        origin: extId,
+        externalId: extId,
+        meta: { category: "web", flagCount: 1 },
+        goals: [{ description: "flag", checkerKind: "manual" }],
+      });
+      repos.agentRuns.create({
+        id: runId,
+        taskId: t.id,
+        kind: "subagent",
+        parentAgentId: null,
+        possibilityId: null,
+        round: 1,
+        model: "openai/gpt-5",
+        status: "completed",
+        startedAt: "2026-11-19T10:00:00.000Z",
+        finishedAt: "2026-11-19T10:01:00.000Z",
+        factIds: [],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [],
+        messages,
+      });
+    };
+
+    makeTask(
+      baseProj.id,
+      "s-01",
+      [makeUsageMsg({ input: 1000, output: 400, cacheRead: 9000, cost: 0 })],
+      "skew-base",
+    );
+    makeTask(candProj.id, "s-01", [], "skew-cand");
+
+    const cmp = compareProjectMetrics(
+      buildProjectMetrics(repos, baseProj.id)!,
+      buildProjectMetrics(repos, candProj.id)!,
+    );
+    const td = cmp.matchedTasks[0]!.tokenDeltas;
+    // The candidate made no calls, so there is no rate change to report —
+    // not a -86 point "regression".
+    expect(td.cacheHitRateDelta).toBe(0);
+    expect(td.callsDelta).toBe(-1);
   });
 });

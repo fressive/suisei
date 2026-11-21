@@ -957,6 +957,21 @@ export interface ProjectMetrics {
   tasks: TaskMetrics[];
 }
 
+/**
+ * Per-task token-usage deltas between two runs.
+ *
+ * Mirrors `TokenUsageDeltas` in packages/core/src/metrics/project-metrics.ts.
+ * The cache hit rate uses the canonical metric denominator
+ * (`input + cacheRead`), so it matches the single-project metrics.
+ */
+export interface TokenUsageDeltas {
+  inputDelta: number;
+  outputDelta: number;
+  cachedDelta: number;
+  callsDelta: number;
+  cacheHitRateDelta: number;
+}
+
 export interface MatchedTaskComparison {
   matchKey: string;
   title: string;
@@ -974,6 +989,17 @@ export interface MatchedTaskComparison {
     wallClockMsDelta: number;
     duplicateFlagSubmitsDelta: number;
   };
+  tokenDeltas: TokenUsageDeltas;
+}
+
+/** Aggregate token counters for a set of tasks. */
+export interface TokenUsageTotals {
+  input: number;
+  output: number;
+  cached: number;
+  totalTokens: number;
+  calls: number;
+  cacheHitRate: number;
 }
 
 export interface ProjectMetricsComparison {
@@ -995,6 +1021,11 @@ export interface ProjectMetricsComparison {
     avgTokensPerDifficultyUnitDelta: number;
     duplicateFlagSubmitsDelta: number;
     avgWallClockMsDelta: number;
+  };
+  tokenSummary: {
+    baseline: TokenUsageTotals;
+    candidate: TokenUsageTotals;
+    deltas: TokenUsageTotals & { cacheHitRateDelta: number };
   };
   matchedTasks: MatchedTaskComparison[];
   onlyInBaseline: Array<{ taskId: string; title: string; externalId: string | null }>;

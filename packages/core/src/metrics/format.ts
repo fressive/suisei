@@ -126,6 +126,7 @@ export function formatComparisonMarkdown(cmp: ProjectMetricsComparison): string 
   const d = cmp.summaryDelta;
   const useUsd =
     d.totalCostDelta !== 0 || cmp.matchedTasks.some((m) => m.baseline.costBreakdown.hasUsdCost);
+  const tokens = cmp.tokenSummary;
   const lines: string[] = [
     `# 评测对比: ${cmp.baselineTitle} → ${cmp.candidateTitle}`,
     "",
@@ -135,17 +136,21 @@ export function formatComparisonMarkdown(cmp: ProjectMetricsComparison): string 
       ? `- 总成本变化: ${signedUsd(d.totalCostDelta)}${d.totalCostChangePct !== null ? ` (${signedPct(d.totalCostChangePct)})` : ""} ｜ 单位难度均价变化: ${signedUsd(d.avgCostPerDifficultyUnitDelta)}`
       : `- 总 Token 变化: ${signedTokens(d.totalTokensDelta)}${d.totalTokensChangePct !== null ? ` (${signedPct(d.totalTokensChangePct)})` : ""} ｜ 单位难度 Token 变化: ${signedTokens(d.avgTokensPerDifficultyUnitDelta)}`,
     `- Goodput 变化: ${signedPct(d.goodputCostRatioDelta)} ｜ 重复提交变化: ${d.duplicateFlagSubmitsDelta >= 0 ? "+" : ""}${d.duplicateFlagSubmitsDelta} ｜ 平均耗时变化: ${d.avgWallClockMsDelta >= 0 ? "+" : "-"}${duration(Math.abs(d.avgWallClockMsDelta))}`,
+    `- Token 构成（匹配题合计）: Input ${compactTokens(tokens.baseline.input)} → ${compactTokens(tokens.candidate.input)} (${signedTokens(tokens.deltas.input)}) ｜ Output ${compactTokens(tokens.baseline.output)} → ${compactTokens(tokens.candidate.output)} (${signedTokens(tokens.deltas.output)}) ｜ Cached ${compactTokens(tokens.baseline.cached)} → ${compactTokens(tokens.candidate.cached)} (${signedTokens(tokens.deltas.cached)})`,
+    `- 模型调用次数: ${tokens.baseline.calls} → ${tokens.candidate.calls} (${tokens.deltas.calls >= 0 ? "+" : ""}${tokens.deltas.calls}) ｜ Cache 命中率: ${pct(tokens.baseline.cacheHitRate)} → ${pct(tokens.candidate.cacheHitRate)} (${signedPct(tokens.deltas.cacheHitRateDelta)})`,
     "",
     `## 同题逐题对比 (${cmp.matchedTasks.length} 题)`,
     "",
-    `| 题目 | Baseline → Candidate | ${useUsd ? "成本变化" : "Token 变化"} | 单位难度变化 | Goodput 变化 | 重复提交变化 |`,
-    "| --- | --- | ---: | ---: | ---: | ---: |",
+    `| 题目 | Baseline → Candidate | Input Δ | Output Δ | Cached Δ | Total Δ | 调用次数 Δ | Cache 命中率 Δ | ${useUsd ? "成本变化 | " : ""}单位难度变化 | Goodput 变化 | 重复提交变化 |`,
+    `| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ${useUsd ? "---: | " : ""}---: | ---: | ---: |`,
   ];
 
   for (const item of cmp.matchedTasks) {
     const statusText = `${item.baseline.solved ? "PASS" : item.baseline.status} → ${item.candidate.solved ? "PASS" : item.candidate.status}`;
+    const td = item.tokenDeltas;
+    const costCell = useUsd ? `${signedUsd(item.deltas.totalCostDelta)} | ` : "";
     lines.push(
-      `| ${item.title} | ${statusText} | ${useUsd ? signedUsd(item.deltas.totalCostDelta) : signedTokens(item.deltas.totalTokensDelta)} | ${useUsd ? signedUsd(item.deltas.costPerDifficultyUnitDelta) : signedTokens(item.deltas.tokensPerDifficultyUnitDelta)} | ${signedPct(item.deltas.goodputCostRatioDelta)} | ${item.deltas.duplicateFlagSubmitsDelta >= 0 ? "+" : ""}${item.deltas.duplicateFlagSubmitsDelta} |`,
+      `| ${item.title} | ${statusText} | ${signedTokens(td.inputDelta)} | ${signedTokens(td.outputDelta)} | ${signedTokens(td.cachedDelta)} | ${signedTokens(item.deltas.totalTokensDelta)} | ${td.callsDelta >= 0 ? "+" : ""}${td.callsDelta} | ${signedPct(td.cacheHitRateDelta)} | ${costCell}${useUsd ? signedUsd(item.deltas.costPerDifficultyUnitDelta) : signedTokens(item.deltas.tokensPerDifficultyUnitDelta)} | ${signedPct(item.deltas.goodputCostRatioDelta)} | ${item.deltas.duplicateFlagSubmitsDelta >= 0 ? "+" : ""}${item.deltas.duplicateFlagSubmitsDelta} |`,
     );
   }
 

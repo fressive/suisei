@@ -2,6 +2,7 @@ import { now } from "../ids.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import type { DifficultyTier } from "./causal-difficulty.ts";
 import {
+  computeCacheHitRate,
   computeTaskMetrics,
   type BroadcastStatsSnapshot,
   type TaskMetrics,
@@ -91,6 +92,28 @@ export interface ProjectMetrics {
   tasks: TaskMetrics[];
 }
 
+/**
+ * Per-task token-usage deltas between two runs.
+ *
+ * These describe *where* a run's tokens went, not just how many: a large
+ * `totalTokensDelta` can mean the agent produced more output, or that it
+ * re-read the same context without hitting the prompt cache. The cache hit
+ * rate uses the canonical metric denominator (`input + cacheRead`), matching
+ * `computeCacheHitRate` in task-metrics.ts.
+ */
+export interface TokenUsageDeltas {
+  /** Uncached input tokens: candidate minus baseline. */
+  inputDelta: number;
+  /** Output completion tokens: candidate minus baseline. */
+  outputDelta: number;
+  /** Cached tokens (`cacheRead + cacheWrite`): candidate minus baseline. */
+  cachedDelta: number;
+  /** LLM response turns reporting usage: candidate minus baseline. */
+  callsDelta: number;
+  /** Cache hit rate: candidate minus baseline, as a ratio (0..1). */
+  cacheHitRateDelta: number;
+}
+
 export interface MatchedTaskComparison {
   matchKey: string;
   title: string;
@@ -108,6 +131,8 @@ export interface MatchedTaskComparison {
     wallClockMsDelta: number;
     duplicateFlagSubmitsDelta: number;
   };
+  /** Breakdown of where the token difference came from. */
+  tokenDeltas: TokenUsageDeltas;
 }
 
 export interface ProjectMetricsComparison {
@@ -130,9 +155,30 @@ export interface ProjectMetricsComparison {
     duplicateFlagSubmitsDelta: number;
     avgWallClockMsDelta: number;
   };
+  /**
+   * Whole-run token composition: the baseline and candidate totals side by
+   * side, plus their difference. Aggregated over matched Tasks only, so the
+   * numbers line up with the per-task table below.
+   */
+  tokenSummary: {
+    baseline: TokenUsageTotals;
+    candidate: TokenUsageTotals;
+    deltas: TokenUsageTotals & { cacheHitRateDelta: number };
+  };
   matchedTasks: MatchedTaskComparison[];
   onlyInBaseline: Array<{ taskId: string; title: string; externalId: string | null }>;
   onlyInCandidate: Array<{ taskId: string; title: string; externalId: string | null }>;
+}
+
+/** Aggregate token counters for a set of tasks. */
+export interface TokenUsageTotals {
+  input: number;
+  output: number;
+  cached: number;
+  totalTokens: number;
+  calls: number;
+  /** Cache hit rate over the canonical `input + cacheRead` denominator. */
+  cacheHitRate: number;
 }
 
 export interface BuildProjectMetricsOptions {
@@ -522,6 +568,65 @@ function taskMatchKey(task: TaskMetrics): string {
 }
 
 /**
+ * Break a per-task token difference into its components.
+ *
+ * The cache hit rate is computed for each run first and then subtracted, so
+ * the result is the change in the *rate* — not the change in the ratio of
+ * differences, which would mix numerator and denominator movement.
+ */
+function computeTokenDeltas(baseline: TaskMetrics, candidate: TaskMetrics): TokenUsageDeltas {
+  const base = baseline.tokenUsage.total;
+  const cand = candidate.tokenUsage.total;
+  // A run that never made a model call has no meaningful cache hit rate, so
+  // its side counts as absent rather than as 0%. Comparing "did not run"
+  // against "86% hit rate" as a -86 point change would read as a regression
+  // when it really means "this task did not run in that run".
+  const comparable = base.calls > 0 && cand.calls > 0;
+  return {
+    inputDelta: cand.input - base.input,
+    outputDelta: cand.output - base.output,
+    cachedDelta: cand.cached - base.cached,
+    callsDelta: cand.calls - base.calls,
+    cacheHitRateDelta: comparable
+      ? round4(computeCacheHitRate(cand) - computeCacheHitRate(base))
+      : 0,
+  };
+}
+
+/**
+ * Aggregate token counters across tasks.
+ *
+ * The cache hit rate is derived from the summed `input` and `cacheRead`, not
+ * by averaging per-task rates — a run with one tiny task would otherwise skew
+ * the average the same way a single large task would.
+ */
+function sumTokenTotals(tasks: readonly TaskMetrics[]): TokenUsageTotals {
+  let input = 0;
+  let output = 0;
+  let cached = 0;
+  let cacheRead = 0;
+  let totalTokens = 0;
+  let calls = 0;
+  for (const task of tasks) {
+    const total = task.tokenUsage.total;
+    input += total.input;
+    output += total.output;
+    cached += total.cached;
+    cacheRead += total.cacheRead;
+    totalTokens += total.totalTokens;
+    calls += total.calls;
+  }
+  return {
+    input,
+    output,
+    cached,
+    totalTokens,
+    calls,
+    cacheHitRate: round4(computeCacheHitRate({ input, cacheRead })),
+  };
+}
+
+/**
  * Compare two benchmark runs (baseline vs candidate) by aligning shared Tasks
  * on `externalId` (falling back to normalized `title`).
  */
@@ -577,6 +682,7 @@ export function compareProjectMetrics(
         duplicateFlagSubmitsDelta:
           candTask.flagSubmitDuplicateCount - baseTask.flagSubmitDuplicateCount,
       },
+      tokenDeltas: computeTokenDeltas(baseTask, candTask),
     });
   }
 
@@ -596,6 +702,9 @@ export function compareProjectMetrics(
   const cSum = candidate.summary;
   const totalCostDelta = round6(cSum.totalCost - bSum.totalCost);
   const totalTokensDelta = cSum.totalTokens - bSum.totalTokens;
+
+  const baselineTokenTotals = sumTokenTotals(matchedTasks.map((m) => m.baseline));
+  const candidateTokenTotals = sumTokenTotals(matchedTasks.map((m) => m.candidate));
 
   return {
     baselineProjectId: baseline.projectId,
@@ -623,6 +732,20 @@ export function compareProjectMetrics(
         cSum.avgTokensPerDifficultyUnit - bSum.avgTokensPerDifficultyUnit,
       duplicateFlagSubmitsDelta: cSum.totalDuplicateFlagSubmits - bSum.totalDuplicateFlagSubmits,
       avgWallClockMsDelta: cSum.avgWallClockMs - bSum.avgWallClockMs,
+    },
+    tokenSummary: {
+      baseline: baselineTokenTotals,
+      candidate: candidateTokenTotals,
+      deltas: {
+        input: candidateTokenTotals.input - baselineTokenTotals.input,
+        output: candidateTokenTotals.output - baselineTokenTotals.output,
+        cached: candidateTokenTotals.cached - baselineTokenTotals.cached,
+        totalTokens: candidateTokenTotals.totalTokens - baselineTokenTotals.totalTokens,
+        calls: candidateTokenTotals.calls - baselineTokenTotals.calls,
+        cacheHitRateDelta: round4(
+          candidateTokenTotals.cacheHitRate - baselineTokenTotals.cacheHitRate,
+        ),
+      },
     },
     matchedTasks,
     onlyInBaseline,

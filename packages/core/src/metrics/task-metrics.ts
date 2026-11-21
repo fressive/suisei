@@ -21,6 +21,21 @@ export interface BroadcastStatsSnapshot {
   factsBroadcasted: number;
 }
 
+/**
+ * Cache hit rate over the canonical metric denominator.
+ *
+ * The denominator is `input + cacheRead` — the uncached input plus the cached
+ * input that was served from cache. It deliberately excludes `cacheWrite`
+ * (tokens written into the cache are not a cache hit), which is why this
+ * helper exists: the web panel has its own display-oriented variant that
+ * includes `cacheWrite`, and mixing the two would show two different hit
+ * rates for the same task.
+ */
+export function computeCacheHitRate(counters: { input: number; cacheRead: number }): number {
+  const denominator = counters.input + counters.cacheRead;
+  return denominator > 0 ? counters.cacheRead / denominator : 0;
+}
+
 export interface TaskCostBreakdown {
   /** Whether provider usage reported non-zero USD cost (`false` falls back to Token efficiency ratios). */
   hasUsdCost: boolean;
@@ -336,9 +351,12 @@ export function computeTaskMetrics(input: ComputeTaskMetricsInput): TaskMetrics 
   const totalCost = round6(tokenUsage.total.cost);
   const totalTokens = tokenUsage.total.totalTokens;
   const hasUsdCost = totalCost > 0;
-  const cacheDenominator = tokenUsage.total.input + tokenUsage.total.cacheRead;
-  const cacheHitRate =
-    cacheDenominator > 0 ? round4(tokenUsage.total.cacheRead / cacheDenominator) : 0;
+  const cacheHitRate = round4(
+    computeCacheHitRate({
+      input: tokenUsage.total.input,
+      cacheRead: tokenUsage.total.cacheRead,
+    }),
+  );
 
   const effectiveHops = Math.max(
     1,

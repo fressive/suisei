@@ -7,6 +7,7 @@ export {
   type DifficultyTier,
 } from "./causal-difficulty.ts";
 export {
+  computeCacheHitRate,
   computeTaskMetrics,
   type BroadcastStatsSnapshot,
   type ComputeTaskMetricsInput,
@@ -25,5 +26,7 @@ export {
   type ProjectMetricsComparison,
   type ProjectMetricsSummary,
   type TaskOutlierAlert,
+  type TokenUsageDeltas,
+  type TokenUsageTotals,
 } from "./project-metrics.ts";
 export { formatComparisonMarkdown, formatProjectMetricsMarkdown } from "./format.ts";

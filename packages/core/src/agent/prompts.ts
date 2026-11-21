@@ -148,7 +148,7 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
 
   if (input.webAccessEnabled) {
     lines.push(
-      "- **公网情报检索（`pi-web-access`）**：已挂载 `web_search` / `fetch_content` / `get_search_content` 工具，可用于检索公开 CVE 公告、PoC/漏洞细节、组件官方文档或 GitHub 仓库（若已激活 `vollection` 等漏洞库插件，识别到组件/版本/CVE 时应**先查 `vollection` 与 `nuclei`，未命中或需补充背景时再用 `web_search`**；访问靶场私有 IP 入口仍须通过 `bash`/`curl`/`nuclei`）。",
+      "- **公网情报检索（`pi-web-access`）**：已挂载 `web_search` / `fetch_content` / `get_search_content` 工具，可用于检索公开 CVE 公告、PoC/漏洞细节、组件官方文档或 GitHub 仓库（识别到组件/版本/CVE 时应**先查 `vollection`（`search` -> `detail` -> `extract_poc`），未命中再调用 `web_search`**；访问靶场私有 IP 入口仍须通过 `bash`/`curl`）。",
       '- **检索式要带特征，不要泛搜**：检索目标组件的漏洞时，query 里必须同时带上**组件名 + 版本号 + 漏洞类型或端点特征**，例如 `"Gradio 4.12.0 CVE arbitrary file read /file= endpoint"`、`"gunicorn 22.0.0 request smuggling Transfer-Encoding"`。' +
         '只搜 `"<组件> CVE"` 通常只能拿到 CVE 编号，拿不到可用的端点与参数；**目标是拿到可直接复现的利用细节**（具体路径、请求体、函数名），而不是一个 CVE 号。搜到编号后继续用 `fetch_content` 抓取对应的 advisory / PoC 页面正文。',
       "- **严禁检索本题题解、writeup 或现成 flag**：禁止用题号、题面标题、题面原文、access code、flag 格式等**本题特征**去搜题解、赛后 writeup、官方解法仓库或现成 flag；也禁止在检索结果里挑选与本题无关的 flag 提交。" +
@@ -423,8 +423,8 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
       assetLines.push(
         "",
         hasIdentifiedProduct
-          ? '**[已知组件漏洞优先排查]** 上述资产已包含明确产品/版本指纹：请**先用 `vollection(action="search")` 按核心产品短名与版本检索并 `extract_poc` 提取现成 PoC（配合 `nuclei`）**，未命中再调用 `web_search` 或手工深挖。'
-          : '**[漏洞知识库提示]** 一旦识别出目标产品名、框架或版本号，请**先用 `vollection(action="search")` + `extract_poc`（配合 `nuclei`）**检索已知 CVE 与现成 PoC，再考虑 `web_search`。',
+          ? '**[已知组件漏洞优先排查]** 上述资产已包含明确产品/版本指纹：请**先用 `vollection(action="search")` 按核心产品短名与版本检索，并 `extract_poc` 提取现成 PoC**，未命中再调用 `web_search` 或手工深挖。'
+          : '**[漏洞知识库提示]** 一旦识别出目标产品名、框架或版本号，请**先用 `vollection(action="search")` + `extract_poc`** 检索已知 CVE 与现成 PoC，再考虑 `web_search`。',
         "",
         "**检索范围仅限目标组件的公开技术情报**（漏洞公告、PoC、官方文档、源码）。禁止检索本题题解、赛后 writeup 或现成 flag，也不得提交检索结果中出现的、与本题无关的 flag。",
       );

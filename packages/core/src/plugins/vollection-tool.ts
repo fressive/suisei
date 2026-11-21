@@ -108,7 +108,7 @@ export function createVollectionTool(
                 ? ["设置 `only_collected=false` 查询尚未打包 PoC 的全量 CVE 索引"]
                 : []),
               ...(result.version ? ["去掉 `version` 过滤以查看相邻受影响版本与 PoC 思路"] : []),
-              "若仍未命中，再辅以 `nuclei` 或 `web_search`",
+              "若仍未命中，再辅以 `web_search`",
             ];
             return {
               content: [

@@ -32,7 +32,6 @@ import { createSubmitResultTool } from "../checker/submit-result-tool.ts";
 import { createContainerTool, createSubmitFlagTool } from "../plugins/container-tool.ts";
 import { recordContainerAddresses } from "../plugins/sync.ts";
 import type { HintPolicy } from "../plugins/hint-policy.ts";
-import { createNucleiTool } from "../plugins/nuclei-tool.ts";
 import { commitCandidates } from "./commit-candidates.ts";
 import { applyChainRules } from "./chain-rules.ts";
 import { computeCoverage, renderCoverageDiscipline } from "./coverage.ts";
@@ -175,10 +174,6 @@ export interface OrchestratorOptions {
   onAgentUpdate?: (run: AgentRunRecord) => void;
   /** Called immediately when all remaining Goals of a Task pass verification. */
   onAllGoalsPassed?: (taskId: string) => void;
-  /** Explicit nuclei binary path; otherwise auto-detected / PATH. */
-  nucleiBinPath?: string;
-  /** Explicit nuclei template repository root; otherwise auto-detected. */
-  nucleiTemplateDir?: string;
   /**
    * Seal off hints for every Task in this process.
    *
@@ -472,7 +467,6 @@ export class Orchestrator {
   private formatBroadcastSource(fact: Fact): string {
     if (fact.path.startsWith("validation/")) return "平台验证";
     if (fact.path.startsWith("container/")) return "容器状态";
-    if (fact.discoveredBy === "nuclei") return "Nuclei 扫描";
     if (fact.discoveredBy === "operator") return "人工补充";
     if (fact.discoveredBy === "checker") return "Checker 判定";
     if (fact.discoveredBy && fact.discoveredBy !== "platform") {
@@ -806,54 +800,6 @@ export class Orchestrator {
     return tools;
   }
 
-  /**
-   * The `nuclei` tool for a Task.
-   *
-   * Kept out of `platformTools` on purpose: this is not a platform
-   * capability, it is a general detection tool. Every Subagent gets it.
-   *
-   * The tool reports its findings here rather than writing them itself,
-   * because the main agent is the only writer to the Fact graph (spec §2).
-   * A detection that fired becomes a Fact the next turn — and every sibling
-   * Subagent — can see, so the same template is not re-run against the same
-   * host by a different agent.
-   */
-  private nucleiTool(taskId: string, workspace: string): ToolDefinition {
-    return createNucleiTool({
-      graph: this.options.graph,
-      taskId,
-      cwd: workspace,
-      ...(this.options.nucleiBinPath ? { binPath: this.options.nucleiBinPath } : {}),
-      ...(this.options.nucleiTemplateDir ? { templateDir: this.options.nucleiTemplateDir } : {}),
-      recordFindings: (findings, context) => {
-        const task = this.options.graph.getTask(context.taskId);
-        if (!task) return;
-        const code = task.externalId ?? "task";
-        for (const finding of findings) {
-          const detail = [
-            finding.severity ? `严重级别 ${finding.severity}` : "",
-            finding.cveIds?.length ? `CVE ${finding.cveIds.join("/")}` : "",
-            finding.matchedAt ? `命中 ${finding.matchedAt}` : "",
-            finding.extractedResults?.length
-              ? `提取 ${finding.extractedResults.join(" | ").slice(0, 300)}`
-              : "",
-          ]
-            .filter(Boolean)
-            .join("，");
-          this.options.graph.addFact({
-            taskId: context.taskId,
-            content: `nuclei 模板 ${finding.templateId} 在${context.target ? ` ${context.target}` : "目标"}命中${
-              finding.name ? `（${finding.name}）` : ""
-            }${detail ? `：${detail}` : ""}`,
-            path: `recon/${code}/nuclei`,
-            origin: "agent",
-            discoveredBy: "nuclei",
-          });
-        }
-      },
-    });
-  }
-
   private activeIntelPlugins(): VulnerabilityIntelPlugin[] {
     const intel = this.options.plugins?.intel;
     if (!intel) return [];
@@ -1184,11 +1130,6 @@ export class Orchestrator {
           // agent's PATH, and the agent went off reading the framework's
           // own source and database to find it.
           ...this.platformTools(possibility.taskId, goals, agentKey),
-          // A real "product → CVE → PoC" step, instead of the model recalling
-          // a CVE from memory and hand-writing a request that may not match
-          // the target. Findings are reported back so the main agent (the
-          // single writer) can land them as Facts.
-          this.nucleiTool(possibility.taskId, workspace),
           ...intelTools,
         ],
       });

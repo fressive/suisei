@@ -364,23 +364,6 @@ export {
   type TaskOutlierReason,
 } from "./metrics/index.ts";
 export {
-  createNucleiTool,
-  buildNucleiArgs,
-  parseNucleiOutput,
-  searchTemplates,
-  formatFindings,
-  normalizeCve,
-  isCveId,
-  resolveNucleiBin,
-  resolveTemplateDir,
-  candidateNucleiPaths,
-  candidateTemplateDirs,
-  type NucleiRequest,
-  type NucleiFinding,
-  type NucleiToolOptions,
-  type NucleiExecutor,
-} from "./plugins/nuclei-tool.ts";
-export {
   syncPlatformTasks,
   recordContainerAddresses,
   type PlatformSyncSummary,

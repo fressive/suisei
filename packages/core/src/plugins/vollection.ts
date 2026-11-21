@@ -1638,7 +1638,7 @@ export function createVollectionPlugin(service: VollectionService): Vulnerabilit
             : "在线 API";
       return (
         `- **首选漏洞与 PoC 知识库（\`vollection\` 插件 · ${modeDesc}）**：一旦识别到目标组件名称/框架/版本号或疑似 CVE 编号，` +
-        "**应优先调用 `vollection` 工具（`search` -> `detail` -> `extract_poc`）配合 `nuclei` 检索并提取现成 PoC，再考虑通用 `web_search` 或手工盲测**；" +
+        "**应优先调用 `vollection` 工具（`search` -> `detail` -> `extract_poc`）检索并提取现成 PoC，再考虑通用 `web_search` 或手工盲测**；" +
         "`query` 请传核心产品短名（如 `ofbiz`、`dify`、`hugegraph`，版本号单传 `version`），也可读取 `vollection-vuln-search` Skill；把提取的 PoC 解压至工作区后结合实测复现，再用 `record_fact` 沉淀确认结论。"
       );
     },

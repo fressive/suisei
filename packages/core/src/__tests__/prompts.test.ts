@@ -366,7 +366,10 @@ describe("interrupted summary prompt", () => {
     const webIdx = sysPrompt.indexOf("公网情报检索（`pi-web-access`）");
     expect(volIdx).toBeGreaterThan(-1);
     expect(webIdx).toBeGreaterThan(volIdx);
-    expect(sysPrompt).toContain("先查 `vollection` 与 `nuclei`");
+    expect(sysPrompt).toContain("先查 `vollection`");
+    // The nuclei tool was removed: it was never installed in the runtime image,
+    // so every call it received failed.
+    expect(sysPrompt).not.toContain("nuclei");
 
     const webAssetPrompt = buildDiscoveryPrompt({
       possibility,

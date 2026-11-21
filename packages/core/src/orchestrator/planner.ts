@@ -287,7 +287,7 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
         "",
         ...activeIntelHints,
         "",
-        "**规划优先级原则**：当已知事实或资产指纹中包含明确产品名/组件/版本号（如 Web 框架、AI 平台、CMS、中间件等）且尚未系统核查其历史漏洞时，应**优先声明并派发 `vuln/known-cve` 探索方向，要求 Subagent 先用 `vollection`（`search` -> `extract_poc`）配合 `nuclei` 检索并实测现成 PoC，再考虑通用 `web_search` 或盲测**。",
+        "**规划优先级原则**：当已知事实或资产指纹中包含明确产品名/组件/版本号（如 Web 框架、AI 平台、CMS、中间件等）且尚未系统核查其历史漏洞时，应**优先声明并派发 `vuln/known-cve` 探索方向，要求 Subagent 先用 `vollection`（`search` -> `detail` -> `extract_poc`）检索并实测现成 PoC，再考虑通用 `web_search` 或盲测**。",
       ].join("\n"),
     );
   }

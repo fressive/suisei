@@ -84,7 +84,7 @@ export const SURFACE_FAMILIES: readonly SurfaceFamily[] = [
     id: "rce",
     label: "代码执行",
     namespaces: ["rce", "exploit", "shell", "exec"],
-    probes: ["已知 CVE 定向利用（nuclei）", "反序列化", "表达式注入（SpEL/OGNL）", "上传到 Shell"],
+    probes: ["已知 CVE 定向利用", "反序列化", "表达式注入（SpEL/OGNL）", "上传到 Shell"],
   },
   {
     id: "enum",

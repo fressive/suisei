@@ -121,7 +121,9 @@ export class SupervisorRuntime {
   supervise(taskId: string): SupervisorDecision {
     const allPossibilities = this.graph.listPossibilities(taskId);
     const active = allPossibilities.filter((p) => p.owner && !p.toFactId && !p.toGoalId);
-    const open = allPossibilities.filter((p) => !p.owner && !p.toFactId && !p.toGoalId);
+    const open = allPossibilities.filter(
+      (p) => !p.owner && !p.toFactId && !p.toGoalId && !p.supersededAt,
+    );
     const facts = this.graph.listFacts(taskId);
     const goals = this.graph.listGoals(taskId);
 
@@ -163,7 +165,9 @@ export class SupervisorRuntime {
     const progressLog = this.readProgressLog(taskId);
 
     const active = allPossibilities.filter((p) => p.owner && !p.toFactId && !p.toGoalId);
-    const open = allPossibilities.filter((p) => !p.owner && !p.toFactId && !p.toGoalId);
+    const open = allPossibilities.filter(
+      (p) => !p.owner && !p.toFactId && !p.toGoalId && !p.supersededAt,
+    );
 
     const ruleDecision = decide(
       {
@@ -443,7 +447,9 @@ export class SupervisorRuntime {
     activeLines: PossibilityWithSources[],
     respectPreferredDispatch = false,
   ): { selected: PossibilityWithSources[]; droppedDuplicates: DroppedCandidate[] } {
-    const open = possibilities.filter((p) => !p.toFactId && !p.toGoalId && !p.owner);
+    const open = possibilities.filter(
+      (p) => !p.toFactId && !p.toGoalId && !p.owner && !p.supersededAt,
+    );
     const suppressed = this.suppressedDuplicatesByTask.get(taskId);
     const ignoredSourceIds = originFactIds(facts);
     const selected: PossibilityWithSources[] = [];

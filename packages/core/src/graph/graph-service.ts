@@ -962,6 +962,7 @@ export class GraphService {
       path: input.path ?? "",
       createdAt: at,
       concludedAt: null,
+      supersededAt: null,
       seq: this.nextSeq(),
     };
     this.repos.possibilities.insert(possibility);

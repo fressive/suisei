@@ -308,7 +308,7 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
     lines.push(["## 最近探索进展与已排除方向 (progress.log)", "", trimmed].join("\n"));
   }
 
-  const open = input.possibilities.filter((p) => !p.toFactId && !p.toGoalId);
+  const open = input.possibilities.filter((p) => !p.toFactId && !p.toGoalId && !p.supersededAt);
   lines.push(
     [
       "## 当前探索方向 (Possibility)",
@@ -356,6 +356,10 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
       "   - 也可直接引用本轮 `declare` 数组中刚声明的方向，格式为 `@new:0`、`@new:1`、`@new:2`（对应 `declare` 数组下标），首轮即可按你指定的优先级直接派发。",
       "   - 若你刻意决定本轮暂缓某些方向，只在 `dispatch` 中列出要立即派发的方向，系统会尊重你的选择，不再强行补满剩余槽位。",
       "3. 如果所有 Goal 已满足，`dispatch` 返回空数组。",
+      "",
+      "**你的声明代表当前意图，不是待办清单**：本轮 `declare` 之外、且尚未开始探索的旧方向会被系统替换出候选队列。" +
+        "所以只声明你**现在**真正想做的方向；仍然值得做的旧方向，请原样重新声明一遍（描述与 path 保持一致即可），" +
+        "否则它们会被当作已被放弃。",
       "",
       "注意：Planner 阶段无任何可用工具（禁止输出 DSML/XML 工具调用标签或 bash 命令），请严格只输出 JSON:",
       "",

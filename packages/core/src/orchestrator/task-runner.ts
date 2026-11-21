@@ -1,7 +1,7 @@
 import type { Repositories } from "../repositories/interfaces.ts";
 import { GraphService } from "../graph/graph-service.ts";
 import { CheckerService } from "../checker/checker-service.ts";
-import { newId } from "../ids.ts";
+import { newId, now } from "../ids.ts";
 import type { AgentRunRecord, TaskRunPhase } from "../types.ts";
 import type { SupervisorDecision } from "../supervisor/supervisor.ts";
 import {
@@ -321,7 +321,23 @@ export class TaskRunner {
       const declaredIds: string[] = [];
       const declareIndexToId: Array<string | undefined> = [];
       const taskFacts = this.options.repos.facts.listByTask(taskId);
+      // Directions declared in an earlier round and still open. The planner
+      // re-declares a direction it still wants by repeating its description and
+      // path; matching on that reuses the original Possibility instead of
+      // creating a second one, so the original is not retired as "replaced" and
+      // the direction keeps its identity across rounds.
+      const openByPath = new Map<string, string>();
+      for (const possibility of this.options.repos.possibilities.listUnclaimed(taskId)) {
+        const key = possibility.path.trim().toLowerCase();
+        if (key && !openByPath.has(key)) openByPath.set(key, possibility.id);
+      }
       for (const declaration of plan.declare) {
+        const existingId = openByPath.get(declaration.path.trim().toLowerCase());
+        if (existingId) {
+          declaredIds.push(existingId);
+          declareIndexToId.push(existingId);
+          continue;
+        }
         try {
           const { resolved, unresolved } = graph.resolveFactReferences(taskId, declaration.from);
           let sources = resolved;
@@ -372,6 +388,41 @@ export class TaskRunner {
       }
 
       const preferredDispatch = resolvePlanDispatchIds(plan, declareIndexToId);
+
+      /*
+       * Replace, don't accumulate — but only after this round's dispatch.
+       *
+       * The planner declares directions faster than the explorers consume
+       * them — measured at ~2.9 declarations per planner run against ~1.9
+       * dispatches per round — so the open set grew every round and left a
+       * backlog of directions that were never dispatched (316 on one measured
+       * run, 54% of them untouched for two rounds or more).
+       *
+       * The planner's declaration is therefore treated as its *current*
+       * intent: a direction that was neither claimed by an explorer, nor
+       * re-declared this round, nor picked for dispatch this round, leaves the
+       * candidate pool.
+       *
+       * It has to run after the dispatch, because a direction the planner
+       * picked for dispatch but did not re-declare is still wanted — dropping
+       * it before dispatch would silently cancel the planner's own choice.
+       * Lines being explored right now are untouched: the planner changing its
+       * mind must not withdraw work in flight.
+       */
+      const supersedeReplaced = (): void => {
+        const keep = new Set([...declaredIds, ...preferredDispatch]);
+        const supersededIds = this.options.repos.possibilities.supersedeUnclaimed(
+          taskId,
+          [...keep],
+          now(),
+        );
+        if (supersededIds.length > 0) {
+          this.log(
+            "info",
+            `task ${taskId} 第 ${rounds} 轮替换 ${supersededIds.length} 个未派发的旧探索方向`,
+          );
+        }
+      };
 
       // Optional dynamic per-round Subagent concurrency based on live complexity/efficiency.
       let roundMaxDispatch = maxDispatch;
@@ -548,6 +599,10 @@ export class TaskRunner {
           prevRoundEffectiveRuns += 1;
         }
       }
+
+      // The dispatch is done, so the directions that were neither claimed,
+      // re-declared, nor picked for dispatch can now leave the candidate pool.
+      supersedeReplaced();
 
       const collectSatisfiedGoals = (): void => {
         for (const goal of graph.listGoals(taskId)) {

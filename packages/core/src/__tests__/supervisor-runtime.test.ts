@@ -1384,4 +1384,76 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("replaces unclaimed directions the planner did not re-declare, keeping dispatched ones", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-sup-replace-"));
+    try {
+      const { repos, graph, checker, workspaces, logs, task, orchestrator } = setupEnv(tempDir);
+      const originFact = graph.listFacts(task.id)[0]!;
+
+      // Two directions from an earlier round: one still wanted, one abandoned.
+      const pWanted = graph.declarePossibility({
+        taskId: task.id,
+        description: "仍然想做的方向",
+        from: [originFact.id],
+        path: "cred/ssh",
+      });
+      const pAbandoned = graph.declarePossibility({
+        taskId: task.id,
+        description: "已经放弃的方向",
+        from: [originFact.id],
+        path: "recon/old",
+      });
+
+      // The planner re-declares only the direction it still wants, and dispatches it.
+      const planner: Planner = {
+        async plan(): Promise<Plan> {
+          return {
+            declare: [
+              {
+                description: "仍然想做的方向",
+                from: [originFact.id],
+                path: "cred/ssh",
+              },
+            ],
+            dispatch: [],
+            reasoning: "只保留还想做的方向",
+          };
+        },
+      };
+
+      runPromptHook = async () => JSON.stringify({ facts: [], possibilities: [] });
+
+      const runner = new TaskRunner({
+        graph,
+        repos,
+        checker,
+        orchestrator,
+        planner,
+        supervisor: new SupervisorRuntime({
+          graph,
+          orchestrator,
+          repos,
+          workspaces,
+          log: (level, message) => logs.push({ level, message }),
+        }),
+        maxRounds: 1,
+        maxDispatchPerRound: 3,
+        watchdogIntervalMs: 0,
+        log: (level, message) => logs.push({ level, message }),
+      });
+
+      await runner.run(task.id);
+
+      // The abandoned direction leaves the candidate pool.
+      expect(repos.possibilities.get(pAbandoned.id)?.supersededAt).toBeTruthy();
+      // The one the planner re-declared stays open.
+      expect(repos.possibilities.get(pWanted.id)?.supersededAt).toBeNull();
+      // And it is still dispatchable.
+      expect(repos.possibilities.listUnclaimed(task.id).map((p) => p.id)).toContain(pWanted.id);
+      expect(logs.some((l) => l.message.includes("替换"))).toBe(true);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

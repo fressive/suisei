@@ -132,6 +132,17 @@ export interface PossibilityRepository {
   /** Possibilities with their source Fact ids attached. */
   listByTaskWithSources(taskId: string): PossibilityWithSources[];
   listUnclaimed(taskId: string): Possibility[];
+  /**
+   * Drop the Possibilities the planner replaced.
+   *
+   * After each planning round, every direction that is neither claimed by an
+   * explorer nor re-declared this round is superseded — it stays in the graph
+   * for provenance, but leaves the dispatch candidate pool so the open set
+   * tracks the planner's current intent instead of growing every round.
+   *
+   * Returns the ids that were superseded.
+   */
+  supersedeUnclaimed(taskId: string, keepIds: readonly string[], at: string): string[];
   /** Claim a Possibility. Returns false if another owner got there first. */
   claim(id: string, owner: string, at: string): boolean;
   /** Release a claim (timeout, crash, abort). */

@@ -471,8 +471,8 @@ class SqlitePossibilityRepository implements PossibilityRepository {
 
   insert(possibility: Possibility): void {
     this.db.run(
-      `INSERT INTO possibilities (id, task_id, description, creator, owner, claimed_at, last_seen_at, to_fact_id, to_goal_id, path, created_at, concluded_at, seq)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO possibilities (id, task_id, description, creator, owner, claimed_at, last_seen_at, to_fact_id, to_goal_id, path, created_at, concluded_at, superseded_at, seq)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       possibility.id,
       possibility.taskId,
       possibility.description,
@@ -485,6 +485,7 @@ class SqlitePossibilityRepository implements PossibilityRepository {
       possibility.path,
       possibility.createdAt,
       possibility.concludedAt,
+      possibility.supersededAt,
       possibility.seq,
     );
   }
@@ -512,10 +513,46 @@ class SqlitePossibilityRepository implements PossibilityRepository {
   listUnclaimed(taskId: string): Possibility[] {
     return this.db
       .all(
-        "SELECT * FROM possibilities WHERE task_id = ? AND owner IS NULL AND to_fact_id IS NULL AND to_goal_id IS NULL ORDER BY created_at ASC",
+        "SELECT * FROM possibilities WHERE task_id = ? AND owner IS NULL AND to_fact_id IS NULL AND to_goal_id IS NULL AND superseded_at IS NULL ORDER BY created_at ASC",
         taskId,
       )
       .map(toPossibility);
+  }
+
+  /**
+   * Drop the Possibilities the planner replaced.
+   *
+   * The planner declares directions faster than the explorers consume them, so
+   * without this the open set grows without bound and most of it is never
+   * dispatched. After each planning round, every direction that was neither
+   * claimed by an explorer nor re-declared this round is superseded.
+   *
+   * Only unclaimed, unconcluded directions are touched: a line that is being
+   * explored right now must not be withdrawn because the planner changed its
+   * mind, and a concluded Possibility has already produced its outcome.
+   *
+   * Returns the ids that were superseded.
+   */
+  supersedeUnclaimed(taskId: string, keepIds: readonly string[], at: string): string[] {
+    const keep = new Set(keepIds);
+    const candidates = this.db
+      .all(
+        "SELECT id FROM possibilities WHERE task_id = ? AND owner IS NULL AND to_fact_id IS NULL AND to_goal_id IS NULL AND superseded_at IS NULL",
+        taskId,
+      )
+      .map((row) => String(row["id"]))
+      .filter((id) => !keep.has(id));
+    if (candidates.length === 0) return [];
+    // Mark exactly the candidates, not "everything unclaimed": the kept ids
+    // were re-declared this round and must stay open.
+    for (const id of candidates) {
+      this.db.run(
+        "UPDATE possibilities SET superseded_at = ? WHERE id = ? AND superseded_at IS NULL",
+        at,
+        id,
+      );
+    }
+    return candidates;
   }
 
   /**

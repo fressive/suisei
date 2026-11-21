@@ -431,6 +431,15 @@ export interface Possibility {
   path: string;
   createdAt: string;
   concludedAt: string | null;
+  /**
+   * Set when the planner replaced this direction with a different one.
+   *
+   * A superseded Possibility was never explored and produced nothing — it is
+   * not a conclusion. It is excluded from the dispatch candidate pool so the
+   * open set reflects the planner's current intent instead of accumulating
+   * every direction ever thought of.
+   */
+  supersededAt: string | null;
   /** Insertion sequence — total order against Facts. */
   seq: number;
 }

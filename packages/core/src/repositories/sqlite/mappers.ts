@@ -156,6 +156,7 @@ export function toPossibility(row: Row): Possibility {
     path: str(row, "path"),
     createdAt: str(row, "created_at"),
     concludedAt: strOrNull(row, "concluded_at"),
+    supersededAt: strOrNull(row, "superseded_at"),
     seq: Number(row["seq"] ?? 0),
   };
 }

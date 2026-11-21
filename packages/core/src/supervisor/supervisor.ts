@@ -268,7 +268,7 @@ export function decide(input: SupervisorInput, overlapThreshold = 0.5): Supervis
     (p) => !terminate.includes(p.id) && !stalled.includes(p.id),
   );
   const openUnclaimed = (input.openPossibilities ?? []).filter(
-    (p) => !p.owner && !p.toFactId && !p.toGoalId,
+    (p) => !p.owner && !p.toFactId && !p.toGoalId && !p.supersededAt,
   );
 
   // Identify Goals that have no live or pending line pushing them.

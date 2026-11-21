@@ -8,7 +8,7 @@
  * Never edit an applied migration in place.
  */
 
-export const SCHEMA_VERSION = 11;
+export const SCHEMA_VERSION = 12;
 
 export const MIGRATIONS: string[] = [
   // --- v1: initial schema -------------------------------------------------
@@ -315,5 +315,16 @@ DROP INDEX IF EXISTS idx_tasks_external_id;
 CREATE UNIQUE INDEX idx_tasks_external_id
   ON tasks(project_id, external_id)
   WHERE external_id IS NOT NULL;
+`,
+  // --- v12: mark Possibilities the planner replaced ------------------------
+  // The planner declares Possibilities faster than the explorers consume them,
+  // so every Task accumulated a backlog of directions that were never
+  // dispatched (316 on one measured run). `superseded_at` records that a
+  // direction was dropped from the candidate pool because the planner declared
+  // something else instead. It is deliberately NOT `concluded_at`: a superseded
+  // Possibility has no conclusion, and reusing that column would corrupt the
+  // causal-depth and wasted-possibility metrics.
+  `
+ALTER TABLE possibilities ADD COLUMN superseded_at TEXT;
 `,
 ];

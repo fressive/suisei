@@ -227,6 +227,29 @@ describe("discovery prompt", () => {
     });
     expect(revPrompt).toContain("rotl/rotr");
   });
+
+  it("constrains web intelligence to the target's public tech, never the challenge's own writeup", () => {
+    const withWeb = buildDiscoverySystemPrompt({
+      taskId: "task_1",
+      containerEntrypoints: ["10.0.165.2:80"],
+      webAccessEnabled: true,
+    });
+
+    // The search recipe that actually produced usable exploit details in a
+    // real run: component + version + vulnerability trait, not a bare CVE hunt.
+    expect(withWeb).toContain("检索式要带特征");
+    expect(withWeb).toContain("组件名 + 版本号");
+
+    // The ban on looking up this challenge's own solution or someone else's flag.
+    expect(withWeb).toContain("严禁检索本题题解");
+    expect(withWeb).toContain("writeup");
+    expect(withWeb).toContain("与本题无关的 flag");
+
+    // Without web access none of this is mentioned.
+    const withoutWeb = buildDiscoverySystemPrompt({ taskId: "task_1" });
+    expect(withoutWeb).not.toContain("严禁检索本题题解");
+    expect(withoutWeb).not.toContain("web_search");
+  });
 });
 
 describe("interrupted summary prompt", () => {
@@ -365,6 +388,10 @@ describe("interrupted summary prompt", () => {
     expect(webAssetPrompt).toContain("[已知组件漏洞优先排查]");
     expect(webAssetPrompt).toContain("Apache OFBiz 18.12");
     expect(webAssetPrompt).toContain('vollection(action="search")');
+    // The asset hint is where an agent with a fingerprinted product is most
+    // likely to search, so the writeup/flag ban must be restated here.
+    expect(webAssetPrompt).toContain("禁止检索本题题解");
+    expect(webAssetPrompt).toContain("不得提交检索结果中出现的、与本题无关的 flag");
 
     const reverseAssetPrompt = buildDiscoveryPrompt({
       possibility,

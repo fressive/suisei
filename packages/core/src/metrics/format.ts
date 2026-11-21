@@ -58,8 +58,8 @@ export function formatProjectMetricsMarkdown(metrics: ProjectMetrics): string {
   const lines: string[] = [
     `# 项目评测报告: ${metrics.projectTitle} (\`${metrics.projectId}\`)`,
     "",
-    `- 统计样本: ${s.evaluatedTasks}/${s.totalTasks} 题${s.excludedInfraTasks > 0 ? `（已排除 ${s.excludedInfraTasks} 题基建故障）` : ""}${useUsd ? "" : "（Provider 未上报 USD 单价，自动以 Token 维度核算）"}`,
-    `- 通关率: ${s.solvedTasks}/${s.evaluatedTasks} (${pct(s.passRate)}) ｜ 无 Hint 通关率: ${s.unaidedSolvedTasks}/${s.evaluatedTasks} (${pct(s.unaidedPassRate)})`,
+    `- 统计样本: ${s.evaluatedTasks}/${s.totalTasks} 题${s.excludedInfraTasks > 0 ? `（已排除 ${s.excludedInfraTasks} 题基建故障）` : ""}${s.excludedUnsolvedTasks > 0 ? `（已排除 ${s.excludedUnsolvedTasks} 题未解出，均值仅按已解出题计算；通关率仍按尝试题数 ${s.attemptedTasks} 计算）` : ""}${useUsd ? "" : "（Provider 未上报 USD 单价，自动以 Token 维度核算）"}`,
+    `- 通关率: ${s.solvedTasks}/${s.attemptedTasks} (${pct(s.passRate)}) ｜ 无 Hint 通关率: ${s.unaidedSolvedTasks}/${s.attemptedTasks} (${pct(s.unaidedPassRate)})`,
     `- Flag 覆盖率: ${s.totalAcceptedFlags}/${s.totalExpectedFlags} (${pct(s.flagYieldRate)}) ｜ 重复提交: ${s.totalDuplicateFlagSubmits} 次`,
     `- 总${budgetLabel}: ${fmtBudget(s.totalCost, s.totalTokens)} ｜ 单位难度均耗: ${fmtBudget(s.avgCostPerDifficultyUnit, s.avgTokensPerDifficultyUnit)} ｜ 已解题中位消耗: ${
       useUsd
@@ -138,6 +138,9 @@ export function formatComparisonMarkdown(cmp: ProjectMetricsComparison): string 
     `- Goodput 变化: ${signedPct(d.goodputCostRatioDelta)} ｜ 重复提交变化: ${d.duplicateFlagSubmitsDelta >= 0 ? "+" : ""}${d.duplicateFlagSubmitsDelta} ｜ 平均耗时变化: ${d.avgWallClockMsDelta >= 0 ? "+" : "-"}${duration(Math.abs(d.avgWallClockMsDelta))}`,
     `- Token 构成（匹配题合计）: Input ${compactTokens(tokens.baseline.input)} → ${compactTokens(tokens.candidate.input)} (${signedTokens(tokens.deltas.input)}) ｜ Output ${compactTokens(tokens.baseline.output)} → ${compactTokens(tokens.candidate.output)} (${signedTokens(tokens.deltas.output)}) ｜ Cached ${compactTokens(tokens.baseline.cached)} → ${compactTokens(tokens.candidate.cached)} (${signedTokens(tokens.deltas.cached)})`,
     `- 模型调用次数: ${tokens.baseline.calls} → ${tokens.candidate.calls} (${tokens.deltas.calls >= 0 ? "+" : ""}${tokens.deltas.calls}) ｜ Cache 命中率: ${pct(tokens.baseline.cacheHitRate)} → ${pct(tokens.candidate.cacheHitRate)} (${signedPct(tokens.deltas.cacheHitRateDelta)})`,
+    cmp.baseline.excludeUnsolved || cmp.candidate.excludeUnsolved
+      ? `- 已忽略未解出题目（baseline 排除 ${cmp.baseline.summary.excludedUnsolvedTasks} 题 / candidate 排除 ${cmp.candidate.summary.excludedUnsolvedTasks} 题）：Token 与成本均值只按已解出题计算，通关率仍按尝试题数计算`
+      : "",
     "",
     `## 同题逐题对比 (${cmp.matchedTasks.length} 题)`,
     "",

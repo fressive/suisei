@@ -84,7 +84,9 @@ function usage(): void {
   suisei project list
   suisei project export <project-id> [--out <file>] [--gzip] [--no-agents] [--no-progress] [--include-secrets]
   suisei project import <file> [--on-conflict copy|clone|replace|fail] [--title "<名称>"] [--no-agents] [--no-progress] [--strip-secrets]
-  suisei project metrics <project-id> [--compare <candidate-project-id>] [--exclude-infra] [--format md|json]
+  suisei project metrics <project-id> [--compare <candidate-project-id>] [--exclude-infra] [--exclude-unsolved] [--format md|json]
+                         # --exclude-infra 剔除基建/配额故障导致的未解题
+                         # --exclude-unsolved 剔除所有未解出的题目（A/B 对比时只保留两轮都解出的题）
   suisei platform fetch [--kind ctf|tsec] [--url <平台API>] [--token <token>] [--project <project-id>]
                          [--only <题号> ...] [--skip-completed] [--hints [题号] ...]
                          # tsec 用 BENCHMARK_BASE_URL / BENCHMARK_TOKEN
@@ -297,19 +299,26 @@ async function main(): Promise<number> {
             return 1;
           }
           const excludeInfraFailures = switchFlag("exclude-infra");
+          const excludeUnsolved = switchFlag("exclude-unsolved");
           const formatArg = (flag("format") ?? "md").toLowerCase();
           if (formatArg !== "md" && formatArg !== "json") {
             console.error(`不支持的输出格式: ${formatArg}（可选 md | json）`);
             return 1;
           }
-          const metrics = buildProjectMetrics(app.repos, projectId, { excludeInfraFailures });
+          const metrics = buildProjectMetrics(app.repos, projectId, {
+            excludeInfraFailures,
+            excludeUnsolved,
+          });
           if (!metrics) {
             console.error(`项目 ${projectId} 不存在`);
             return 1;
           }
           const compareId = flag("compare");
           if (compareId) {
-            const candidate = buildProjectMetrics(app.repos, compareId, { excludeInfraFailures });
+            const candidate = buildProjectMetrics(app.repos, compareId, {
+              excludeInfraFailures,
+              excludeUnsolved,
+            });
             if (!candidate) {
               console.error(`对比项目 ${compareId} 不存在`);
               return 1;

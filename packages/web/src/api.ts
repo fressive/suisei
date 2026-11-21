@@ -913,7 +913,9 @@ export interface ProjectMetricsSummary {
   hasUsdCost: boolean;
   totalTasks: number;
   evaluatedTasks: number;
+  attemptedTasks: number;
   excludedInfraTasks: number;
+  excludedUnsolvedTasks: number;
   solvedTasks: number;
   unaidedSolvedTasks: number;
   passRate: number;
@@ -950,6 +952,7 @@ export interface ProjectMetrics {
   projectTitle: string;
   generatedAt: string;
   excludeInfraFailures: boolean;
+  excludeUnsolved: boolean;
   summary: ProjectMetricsSummary;
   byDifficultyTier: MetricsBucketSummary[];
   byCategory: MetricsBucketSummary[];
@@ -1008,6 +1011,8 @@ export interface ProjectMetricsComparison {
   candidateProjectId: string;
   candidateTitle: string;
   generatedAt: string;
+  baseline: ProjectMetrics;
+  candidate: ProjectMetrics;
   summaryDelta: {
     passRateDelta: number;
     unaidedPassRateDelta: number;
@@ -1133,10 +1138,16 @@ export const api = {
     return request<ProjectOverview>(`/api/projects/${projectId}/overview${query}`);
   },
 
-  projectMetrics: (projectId: string, options?: { excludeInfra?: boolean }) => {
-    const query = options?.excludeInfra ? "?excludeInfra=1" : "";
+  projectMetrics: (
+    projectId: string,
+    options?: { excludeInfra?: boolean; excludeUnsolved?: boolean },
+  ) => {
+    const query = new URLSearchParams();
+    if (options?.excludeInfra) query.set("excludeInfra", "1");
+    if (options?.excludeUnsolved) query.set("excludeUnsolved", "1");
+    const suffix = query.toString() ? `?${query.toString()}` : "";
     return request<ProjectMetrics>(
-      `/api/projects/${encodeURIComponent(projectId)}/metrics${query}`,
+      `/api/projects/${encodeURIComponent(projectId)}/metrics${suffix}`,
     );
   },
 
@@ -1146,13 +1157,14 @@ export const api = {
   compareMetrics: (
     baselineProjectId: string,
     candidateProjectId: string,
-    options?: { excludeInfra?: boolean },
+    options?: { excludeInfra?: boolean; excludeUnsolved?: boolean },
   ) => {
     const query = new URLSearchParams({
       baseline: baselineProjectId,
       candidate: candidateProjectId,
     });
     if (options?.excludeInfra) query.set("excludeInfra", "1");
+    if (options?.excludeUnsolved) query.set("excludeUnsolved", "1");
     return request<ProjectMetricsComparison>(`/api/metrics/compare?${query.toString()}`);
   },
 

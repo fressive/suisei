@@ -47,8 +47,13 @@ export interface TaskOutlierAlert {
 export interface ProjectMetricsSummary {
   hasUsdCost: boolean;
   totalTasks: number;
+  /** Tasks the efficiency aggregates are computed over (equals `attemptedTasks` unless unsolved tasks are excluded). */
   evaluatedTasks: number;
+  /** Tasks the run actually attempted — the denominator for pass rate and flag coverage. */
+  attemptedTasks: number;
   excludedInfraTasks: number;
+  /** Tasks dropped from the evaluated set because they were never solved. */
+  excludedUnsolvedTasks: number;
   solvedTasks: number;
   unaidedSolvedTasks: number;
   passRate: number;
@@ -85,6 +90,8 @@ export interface ProjectMetrics {
   projectTitle: string;
   generatedAt: string;
   excludeInfraFailures: boolean;
+  /** Whether unsolved tasks were excluded from the evaluated set. */
+  excludeUnsolved: boolean;
   summary: ProjectMetricsSummary;
   byDifficultyTier: MetricsBucketSummary[];
   byCategory: MetricsBucketSummary[];
@@ -141,6 +148,10 @@ export interface ProjectMetricsComparison {
   candidateProjectId: string;
   candidateTitle: string;
   generatedAt: string;
+  /** The baseline ProjectMetrics, so consumers can read its filter settings. */
+  baseline: ProjectMetrics;
+  /** The candidate ProjectMetrics, so consumers can read its filter settings. */
+  candidate: ProjectMetrics;
   summaryDelta: {
     passRateDelta: number;
     unaidedPassRateDelta: number;
@@ -183,6 +194,14 @@ export interface TokenUsageTotals {
 
 export interface BuildProjectMetricsOptions {
   excludeInfraFailures?: boolean;
+  /**
+   * Drop tasks that were not solved from the evaluated set.
+   *
+   * In an A/B comparison this keeps only the tasks both runs actually
+   * attempted-and-solved, which is what makes the per-task deltas meaningful:
+   * a task one run never touched has no comparable token usage.
+   */
+  excludeUnsolved?: boolean;
   nowIso?: string;
   getBroadcastStats?: (taskId: string) => BroadcastStatsSnapshot | undefined;
 }
@@ -371,6 +390,7 @@ export function buildProjectMetrics(
 
   const generatedAt = options?.nowIso ?? now();
   const excludeInfraFailures = Boolean(options?.excludeInfraFailures);
+  const excludeUnsolved = Boolean(options?.excludeUnsolved);
   const rawTasks = repos.tasks.listByProject(projectId);
 
   const allTaskMetrics: TaskMetrics[] = rawTasks.map((task) => {
@@ -386,15 +406,32 @@ export function buildProjectMetrics(
     });
   });
 
-  const evaluated = excludeInfraFailures
+  const afterInfra = excludeInfraFailures
     ? allTaskMetrics.filter((item) => !(item.infraAffected && !item.solved))
     : allTaskMetrics;
-  const excludedInfraTasks = allTaskMetrics.length - evaluated.length;
+  const excludedInfraTasks = allTaskMetrics.length - afterInfra.length;
 
-  const solvedTasks = evaluated.filter((item) => item.solved);
-  const unaidedSolvedTasks = evaluated.filter((item) => item.unaidedSolved);
-  const totalExpectedFlags = evaluated.reduce((acc, item) => acc + item.expectedFlagCount, 0);
-  const totalAcceptedFlags = evaluated.reduce((acc, item) => acc + item.acceptedFlagCount, 0);
+  /*
+   * `attempted` is every task the run actually tried — the denominator for the
+   * outcome rates (pass rate, flag coverage). Those must keep counting
+   * failures, otherwise excluding unsolved tasks would report a perfect 100%
+   * pass rate and hide the very result the reader is looking at.
+   *
+   * `evaluated` is the set the efficiency aggregates are computed over. With
+   * `excludeUnsolved` it drops the tasks that were never solved, so an
+   * unsolved task no longer dilutes the average cost / token figures.
+   *
+   * With the filter off the two sets are identical and every metric behaves
+   * exactly as before.
+   */
+  const attempted = afterInfra;
+  const evaluated = excludeUnsolved ? afterInfra.filter((item) => item.solved) : afterInfra;
+  const excludedUnsolvedTasks = afterInfra.length - evaluated.length;
+
+  const solvedTasks = attempted.filter((item) => item.solved);
+  const unaidedSolvedTasks = attempted.filter((item) => item.unaidedSolved);
+  const totalExpectedFlags = attempted.reduce((acc, item) => acc + item.expectedFlagCount, 0);
+  const totalAcceptedFlags = attempted.reduce((acc, item) => acc + item.acceptedFlagCount, 0);
 
   const totalCost = round6(evaluated.reduce((acc, item) => acc + item.costBreakdown.totalCost, 0));
   const totalTokens = evaluated.reduce((acc, item) => acc + item.costBreakdown.totalTokens, 0);
@@ -479,19 +516,22 @@ export function buildProjectMetrics(
     hasUsdCost,
     totalTasks: allTaskMetrics.length,
     evaluatedTasks: evaluated.length,
+    /** Tasks the run actually attempted — the denominator for the outcome rates. */
+    attemptedTasks: attempted.length,
     excludedInfraTasks,
+    excludedUnsolvedTasks,
     solvedTasks: solvedTasks.length,
     unaidedSolvedTasks: unaidedSolvedTasks.length,
-    passRate: evaluated.length > 0 ? round4(solvedTasks.length / evaluated.length) : 0,
+    passRate: attempted.length > 0 ? round4(solvedTasks.length / attempted.length) : 0,
     unaidedPassRate:
-      evaluated.length > 0 ? round4(unaidedSolvedTasks.length / evaluated.length) : 0,
+      attempted.length > 0 ? round4(unaidedSolvedTasks.length / attempted.length) : 0,
     totalExpectedFlags,
     totalAcceptedFlags,
     flagYieldRate:
       totalExpectedFlags > 0
         ? round4(Math.min(1, totalAcceptedFlags / totalExpectedFlags))
-        : evaluated.length > 0
-          ? round4(solvedTasks.length / evaluated.length)
+        : attempted.length > 0
+          ? round4(solvedTasks.length / attempted.length)
           : 0,
     totalCost,
     totalTokens,
@@ -553,6 +593,7 @@ export function buildProjectMetrics(
     projectTitle: project.title,
     generatedAt,
     excludeInfraFailures,
+    excludeUnsolved,
     summary,
     byDifficultyTier,
     byCategory,
@@ -712,6 +753,8 @@ export function compareProjectMetrics(
     candidateProjectId: candidate.projectId,
     candidateTitle: candidate.projectTitle,
     generatedAt: now(),
+    baseline,
+    candidate,
     summaryDelta: {
       passRateDelta: round4(cSum.passRate - bSum.passRate),
       unaidedPassRateDelta: round4(cSum.unaidedPassRate - bSum.unaidedPassRate),

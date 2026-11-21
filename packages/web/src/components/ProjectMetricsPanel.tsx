@@ -115,6 +115,7 @@ export function ProjectMetricsPanel({
   const [metrics, setMetrics] = useState<ProjectMetrics | null>(null);
   const [loading, setLoading] = useState(true);
   const [excludeInfra, setExcludeInfra] = useState(false);
+  const [excludeUnsolved, setExcludeUnsolved] = useState(false);
   const [sortBy, setSortBy] = useState<TaskSortKey>("costPerDifficultyUnit");
 
   const [projects, setProjects] = useState<Project[]>([]);
@@ -127,7 +128,7 @@ export function ProjectMetricsPanel({
     setLoading(true);
     try {
       const [nextMetrics, allProjects] = await Promise.all([
-        api.projectMetrics(projectId, { excludeInfra }),
+        api.projectMetrics(projectId, { excludeInfra, excludeUnsolved }),
         api.projects().catch(() => [] as Project[]),
       ]);
       setMetrics(nextMetrics);
@@ -137,7 +138,7 @@ export function ProjectMetricsPanel({
     } finally {
       setLoading(false);
     }
-  }, [projectId, excludeInfra, onError]);
+  }, [projectId, excludeInfra, excludeUnsolved, onError]);
 
   useEffect(() => {
     void loadMetrics();
@@ -151,7 +152,7 @@ export function ProjectMetricsPanel({
     let cancelled = false;
     setLoadingCompare(true);
     api
-      .compareMetrics(compareBaselineId, projectId, { excludeInfra })
+      .compareMetrics(compareBaselineId, projectId, { excludeInfra, excludeUnsolved })
       .then((res) => {
         if (!cancelled) setComparison(res);
       })
@@ -167,7 +168,7 @@ export function ProjectMetricsPanel({
     return () => {
       cancelled = true;
     };
-  }, [compareBaselineId, projectId, excludeInfra, onError]);
+  }, [compareBaselineId, projectId, excludeInfra, excludeUnsolved, onError]);
 
   const useUsd = metrics?.summary.hasUsdCost ?? false;
 
@@ -250,6 +251,14 @@ export function ProjectMetricsPanel({
                 Token 核算模式
               </span>
             )}
+            {s.excludedUnsolvedTasks > 0 && (
+              <span
+                className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-300"
+                title={`均值仅按 ${s.evaluatedTasks} 题已解出题计算；通关率仍按尝试题数 ${s.attemptedTasks} 计算`}
+              >
+                已排除 {s.excludedUnsolvedTasks} 题未解出
+              </span>
+            )}
           </div>
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--color-muted)]">
@@ -260,6 +269,18 @@ export function ProjectMetricsPanel({
                 className="h-3.5 w-3.5 accent-[var(--color-accent)]"
               />
               剔除基建/配额故障未解题
+            </label>
+            <label
+              className="flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--color-muted)]"
+              title="只统计两轮都解出的题目，避免未解题稀释均值"
+            >
+              <input
+                type="checkbox"
+                checked={excludeUnsolved}
+                onChange={(e) => setExcludeUnsolved(e.target.checked)}
+                className="h-3.5 w-3.5 accent-[var(--color-accent)]"
+              />
+              忽略未解出题目
             </label>
             {projects.length > 0 && (
               <select
@@ -286,7 +307,7 @@ export function ProjectMetricsPanel({
           <KpiCard
             label="通关率 (无 Hint)"
             value={fmtPct(s.passRate)}
-            sub={`${s.solvedTasks}/${s.evaluatedTasks} · 无Hint ${fmtPct(s.unaidedPassRate)}`}
+            sub={`${s.solvedTasks}/${s.attemptedTasks} · 无Hint ${fmtPct(s.unaidedPassRate)}`}
           />
           <KpiCard
             label="Flag 覆盖率"

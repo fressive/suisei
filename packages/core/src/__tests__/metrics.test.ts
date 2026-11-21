@@ -744,6 +744,167 @@ describe("metrics engine (causal difficulty, cost breakdown, outliers, compariso
     expect(computeCacheHitRate({ input: 0, cacheRead: 0 })).toBe(0);
   });
 
+  it("drops unsolved tasks from the evaluated set when excludeUnsolved is set", () => {
+    const { repos, graph } = setupDb();
+    const project = graph.createProject("UnsolvedFilterProj");
+
+    const makeTask = (extId: string, solved: boolean, tokens: number): void => {
+      const t = graph.createTask({
+        projectId: project.id,
+        title: extId,
+        origin: extId,
+        externalId: extId,
+        meta: { category: "web", flagCount: 1 },
+        goals: [{ description: "flag", checkerKind: "manual" }],
+      });
+      if (solved) {
+        const g = graph.listGoals(t.id)[0]!;
+        const o = graph.listFacts(t.id).find((f) => f.path === "__origin__")!;
+        const p = graph.declarePossibility({
+          taskId: t.id,
+          description: "solve",
+          from: [o.id],
+          path: "web/hit",
+        });
+        const f = graph.addFact({
+          taskId: t.id,
+          content: `flag{${extId}}`,
+          path: "web/flag",
+          origin: "agent",
+        })!;
+        graph.concludePossibility({ possibilityId: p.id, factIds: [f.id] });
+        repos.goals.markSatisfied(g.id, f.id, "2026-11-19T10:01:00.000Z");
+        graph.syncTaskCompletion(t.id);
+      }
+      repos.agentRuns.create({
+        id: `run-${extId}`,
+        taskId: t.id,
+        kind: "subagent",
+        parentAgentId: null,
+        possibilityId: null,
+        round: 1,
+        model: "openai/gpt-5",
+        status: solved ? "completed" : "timeout",
+        startedAt: "2026-11-19T10:00:00.000Z",
+        finishedAt: "2026-11-19T10:01:00.000Z",
+        factIds: [],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [],
+        messages: [makeUsageMsg({ input: tokens, output: tokens / 10, cost: 0.01 })],
+      });
+    };
+
+    makeTask("u-01", true, 1000);
+    makeTask("u-02", true, 2000);
+    makeTask("u-03", false, 5000);
+
+    const all = buildProjectMetrics(repos, project.id)!;
+    expect(all.summary.totalTasks).toBe(3);
+    expect(all.summary.evaluatedTasks).toBe(3);
+    expect(all.summary.attemptedTasks).toBe(3);
+    expect(all.summary.solvedTasks).toBe(2);
+    expect(all.excludeUnsolved).toBe(false);
+
+    const filtered = buildProjectMetrics(repos, project.id, { excludeUnsolved: true })!;
+    expect(filtered.excludeUnsolved).toBe(true);
+    expect(filtered.summary.totalTasks).toBe(3);
+    // The efficiency aggregates run over the solved tasks only...
+    expect(filtered.summary.evaluatedTasks).toBe(2);
+    expect(filtered.summary.excludedUnsolvedTasks).toBe(1);
+    expect(filtered.tasks.map((t) => t.title).sort()).toEqual(["u-01", "u-02"]);
+    // ...but the outcome rates still count the failure, otherwise the filter
+    // would report a perfect pass rate and hide the result being measured.
+    expect(filtered.summary.attemptedTasks).toBe(3);
+    expect(filtered.summary.solvedTasks).toBe(2);
+    expect(filtered.summary.passRate).toBeCloseTo(2 / 3, 4);
+    // The unsolved task's tokens are no longer part of the totals.
+    expect(filtered.summary.totalTokens).toBeLessThan(all.summary.totalTokens);
+
+    // The report says how many were dropped and that the rates are unaffected.
+    const md = formatProjectMetricsMarkdown(filtered);
+    expect(md).toContain("已排除 1 题未解出");
+    expect(md).toContain("通关率仍按尝试题数 3 计算");
+  });
+
+  it("keeps only tasks solved in both runs when comparing with excludeUnsolved", () => {
+    const { repos, graph } = setupDb();
+    const baseProj = graph.createProject("UnsolvedBase");
+    const candProj = graph.createProject("UnsolvedCand");
+
+    const makeTask = (projectId: string, extId: string, solved: boolean, runId: string): void => {
+      const t = graph.createTask({
+        projectId,
+        title: extId,
+        origin: extId,
+        externalId: extId,
+        meta: { category: "web", flagCount: 1 },
+        goals: [{ description: "flag", checkerKind: "manual" }],
+      });
+      if (solved) {
+        const g = graph.listGoals(t.id)[0]!;
+        const o = graph.listFacts(t.id).find((f) => f.path === "__origin__")!;
+        const p = graph.declarePossibility({
+          taskId: t.id,
+          description: "solve",
+          from: [o.id],
+          path: "web/hit",
+        });
+        const f = graph.addFact({
+          taskId: t.id,
+          content: `flag{${extId}}`,
+          path: "web/flag",
+          origin: "agent",
+        })!;
+        graph.concludePossibility({ possibilityId: p.id, factIds: [f.id] });
+        repos.goals.markSatisfied(g.id, f.id, "2026-11-19T10:01:00.000Z");
+        graph.syncTaskCompletion(t.id);
+      }
+      repos.agentRuns.create({
+        id: runId,
+        taskId: t.id,
+        kind: "subagent",
+        parentAgentId: null,
+        possibilityId: null,
+        round: 1,
+        model: "openai/gpt-5",
+        status: solved ? "completed" : "timeout",
+        startedAt: "2026-11-19T10:00:00.000Z",
+        finishedAt: "2026-11-19T10:01:00.000Z",
+        factIds: [],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [],
+        messages: [makeUsageMsg({ input: 1000, output: 100, cost: 0.01 })],
+      });
+    };
+
+    // Both runs solved u-01; only the baseline solved u-02; neither solved u-03.
+    makeTask(baseProj.id, "u-01", true, "ub-01");
+    makeTask(candProj.id, "u-01", true, "uc-01");
+    makeTask(baseProj.id, "u-02", true, "ub-02");
+    makeTask(candProj.id, "u-02", false, "uc-02");
+    makeTask(baseProj.id, "u-03", false, "ub-03");
+    makeTask(candProj.id, "u-03", false, "uc-03");
+
+    const opts = { excludeUnsolved: true };
+    const cmp = compareProjectMetrics(
+      buildProjectMetrics(repos, baseProj.id, opts)!,
+      buildProjectMetrics(repos, candProj.id, opts)!,
+    );
+
+    expect(cmp.matchedTasks).toHaveLength(1);
+    expect(cmp.matchedTasks[0]!.title).toBe("u-01");
+    // u-02 was solved only in the baseline, so it is dropped by the filter and
+    // reported as baseline-only rather than as a matched pair.
+    expect(cmp.onlyInBaseline.map((t) => t.title)).toEqual(["u-02"]);
+    expect(cmp.onlyInCandidate).toHaveLength(0);
+
+    // The comparison report states that unsolved tasks were ignored and that
+    // the outcome rates were left untouched.
+    const md = formatComparisonMarkdown(cmp);
+    expect(md).toContain("已忽略未解出题目");
+    expect(md).toContain("通关率仍按尝试题数计算");
+  });
+
   it("reports no cache hit rate change when one run never made a model call", () => {
     const { repos, graph } = setupDb();
     const baseProj = graph.createProject("SkewBase");

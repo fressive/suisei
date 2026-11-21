@@ -2198,7 +2198,7 @@ describe("api server", () => {
 
       const p1 = app.graph.createProject("MetricsBase");
       const p2 = app.graph.createProject("MetricsCand");
-      app.graph.createTask({
+      const t1 = app.graph.createTask({
         projectId: p1.id,
         title: "chal-a",
         origin: "chal-a",
@@ -2215,6 +2215,17 @@ describe("api server", () => {
         goals: [{ description: "get flag", checkerKind: "manual" }],
       });
 
+      // The baseline solved its chal-a too, so the pair is comparable.
+      const g1 = app.graph.listGoals(t1.id)[0]!;
+      const f1 = app.graph.addFact({
+        taskId: t1.id,
+        content: "平台接受提交的 flag: flag{ok}",
+        path: "validation/chal-a",
+        origin: "system",
+      })!;
+      app.repos.goals.markSatisfied(g1.id, f1.id, new Date().toISOString());
+      app.graph.syncTaskCompletion(t1.id);
+
       const g2 = app.graph.listGoals(t2.id)[0]!;
       const f2 = app.graph.addFact({
         taskId: t2.id,
@@ -2225,6 +2236,16 @@ describe("api server", () => {
       app.repos.goals.markSatisfied(g2.id, f2.id, new Date().toISOString());
       app.graph.syncTaskCompletion(t2.id);
 
+      // A second task in the candidate project that was never solved.
+      app.graph.createTask({
+        projectId: p2.id,
+        title: "chal-b",
+        origin: "chal-b",
+        externalId: "chal-b",
+        meta: { category: "web", flagCount: 1 },
+        goals: [{ description: "get flag", checkerKind: "manual" }],
+      });
+
       const projRes = await fetch(`${base}/api/projects/${p2.id}/metrics`);
       expect(projRes.status).toBe(200);
       const projMetrics = (await projRes.json()) as {
@@ -2233,7 +2254,8 @@ describe("api server", () => {
       };
       expect(projMetrics.projectId).toBe(p2.id);
       expect(projMetrics.summary.solvedTasks).toBe(1);
-      expect(projMetrics.summary.passRate).toBe(1);
+      // Two tasks in p2, one solved — without the filter the rate is 1/2.
+      expect(projMetrics.summary.passRate).toBe(0.5);
 
       const taskRes = await fetch(`${base}/api/tasks/${t2.id}/metrics`);
       expect(taskRes.status).toBe(200);
@@ -2249,9 +2271,47 @@ describe("api server", () => {
         summaryDelta: { passRateDelta: number };
         matchedTasks: Array<{ externalId: string | null }>;
       };
-      expect(cmp.summaryDelta.passRateDelta).toBe(1);
+      // Baseline solved its only task (1/1), candidate solved one of two (1/2).
+      expect(cmp.summaryDelta.passRateDelta).toBe(-0.5);
       expect(cmp.matchedTasks).toHaveLength(1);
       expect(cmp.matchedTasks[0]?.externalId).toBe("chal-a");
+
+      // excludeUnsolved drops unsolved tasks from the evaluated set. The
+      // outcome rates still count the failure, so the pass rate stays honest.
+      const unsolvedRes = await fetch(
+        `${base}/api/projects/${encodeURIComponent(p2.id)}/metrics?excludeUnsolved=1`,
+      );
+      expect(unsolvedRes.status).toBe(200);
+      const unsolvedMetrics = (await unsolvedRes.json()) as {
+        excludeUnsolved: boolean;
+        summary: {
+          evaluatedTasks: number;
+          attemptedTasks: number;
+          excludedUnsolvedTasks: number;
+          solvedTasks: number;
+          passRate: number;
+        };
+      };
+      expect(unsolvedMetrics.excludeUnsolved).toBe(true);
+      // p2 has two tasks, one solved and one not — the filter drops the
+      // unsolved one from the evaluated set but keeps it in the rate
+      // denominator, so the pass rate still shows the failure.
+      expect(unsolvedMetrics.summary.attemptedTasks).toBe(2);
+      expect(unsolvedMetrics.summary.evaluatedTasks).toBe(1);
+      expect(unsolvedMetrics.summary.excludedUnsolvedTasks).toBe(1);
+      expect(unsolvedMetrics.summary.solvedTasks).toBe(1);
+      expect(unsolvedMetrics.summary.passRate).toBe(0.5);
+
+      const unsolvedCmp = await fetch(
+        `${base}/api/metrics/compare?baseline=${encodeURIComponent(p1.id)}&candidate=${encodeURIComponent(p2.id)}&excludeUnsolved=1`,
+      );
+      expect(unsolvedCmp.status).toBe(200);
+      const unsolvedCmpJson = (await unsolvedCmp.json()) as {
+        matchedTasks: Array<{ externalId: string | null }>;
+      };
+      // Only the task solved in both runs survives the filter.
+      expect(unsolvedCmpJson.matchedTasks).toHaveLength(1);
+      expect(unsolvedCmpJson.matchedTasks[0]?.externalId).toBe("chal-a");
 
       const badCmp = await fetch(`${base}/api/metrics/compare?baseline=${p1.id}`);
       expect(badCmp.status).toBe(400);

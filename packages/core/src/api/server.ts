@@ -632,8 +632,11 @@ export class ApiServer {
       const projectId = ctx.params["pid"] as string;
       const excludeInfraFailures =
         ctx.query.get("excludeInfra") === "1" || ctx.query.get("excludeInfra") === "true";
+      const excludeUnsolved =
+        ctx.query.get("excludeUnsolved") === "1" || ctx.query.get("excludeUnsolved") === "true";
       const metrics = buildProjectMetrics(this.options.repos, projectId, {
         excludeInfraFailures,
+        excludeUnsolved,
         nowIso: now(),
         ...(this.options.runtime?.getBroadcastStats
           ? { getBroadcastStats: this.options.runtime.getBroadcastStats }
@@ -651,8 +654,11 @@ export class ApiServer {
       }
       const excludeInfraFailures =
         ctx.query.get("excludeInfra") === "1" || ctx.query.get("excludeInfra") === "true";
+      const excludeUnsolved =
+        ctx.query.get("excludeUnsolved") === "1" || ctx.query.get("excludeUnsolved") === "true";
       const opts = {
         excludeInfraFailures,
+        excludeUnsolved,
         nowIso: now(),
         ...(this.options.runtime?.getBroadcastStats
           ? { getBroadcastStats: this.options.runtime.getBroadcastStats }

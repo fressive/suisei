@@ -70,7 +70,7 @@ export function ModelInput({
             onChange={(e) => {
               if (e.target.value) onChange(e.target.value);
             }}
-            className="w-40 shrink-0 font-mono text-[11px]"
+            className="w-44 shrink-0 font-mono text-[11px]"
           >
             <option value="">选择目录模型…</option>
             {configuredModels.length > 0 && (

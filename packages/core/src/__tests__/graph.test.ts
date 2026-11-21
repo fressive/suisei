@@ -7,6 +7,7 @@ import { Database } from "../db/database.ts";
 import { MIGRATIONS, SCHEMA_VERSION } from "../db/schema.ts";
 import { createSqliteRepositories } from "../repositories/sqlite/index.ts";
 import { GraphService, resolveReferences } from "../graph/graph-service.ts";
+import { extractHttpTitle, normalizeAssetBanner } from "../graph/asset-meta.ts";
 import { syncPlatformTasks } from "../plugins/sync.ts";
 
 /**
@@ -534,5 +535,40 @@ describe("graph invariants", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("normalizes and persists asset banner metadata including HTTP <title> extraction", () => {
+    expect(extractHttpTitle("<html><head><title>\n  Admin &amp; Ops\n</title></head></html>")).toBe(
+      "Admin & Ops",
+    );
+    expect(extractHttpTitle("SSH-2.0-OpenSSH_8.9p1")).toBeUndefined();
+    expect(normalizeAssetBanner("<title>ComfyUI &#x27;Web&#x27;</title>")).toBe("ComfyUI 'Web'");
+    expect(normalizeAssetBanner("  220-FTP Ready\r\n  220 Welcome  ")).toBe(
+      "220-FTP Ready 220 Welcome",
+    );
+
+    const project = graph.createProject("Banner Project");
+    const httpAsset = graph.createAsset({
+      projectId: project.id,
+      kind: "url",
+      name: "http://10.0.0.5:8080",
+      product: "nginx",
+      version: "1.24.0",
+      banner: "<html><head><title>  Welcome to nginx! &amp; Demo  </title></head></html>",
+    });
+    expect(httpAsset.meta).toEqual({
+      product: "nginx",
+      version: "1.24.0",
+      banner: "Welcome to nginx! & Demo",
+    });
+
+    // Clearing banner with null or empty string removes it without touching product/version.
+    const cleared = graph.updateAsset(httpAsset.id, { banner: null });
+    expect(cleared.meta).toEqual({ product: "nginx", version: "1.24.0" });
+
+    const withTcpBanner = graph.updateAsset(httpAsset.id, {
+      meta: { ...cleared.meta, banner: "SSH-2.0-OpenSSH_8.9p1\n" },
+    });
+    expect(withTcpBanner.meta.banner).toBe("SSH-2.0-OpenSSH_8.9p1");
   });
 });

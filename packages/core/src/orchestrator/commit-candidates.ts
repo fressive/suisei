@@ -73,6 +73,7 @@ export async function commitCandidates(options: CommitOptions): Promise<CommitRe
       asset: candidate.asset ?? null,
       product: candidate.product ?? null,
       version: candidate.version ?? null,
+      banner: candidate.banner ?? null,
       resolveAsset: options.resolveAsset,
       ...(options.validateFact ? { validateFact: options.validateFact } : {}),
     });

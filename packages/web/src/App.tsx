@@ -34,6 +34,22 @@ import {
 } from "./components/TokenUsagePanel.tsx";
 import { Button, ConfirmModal, SectionTitle, StatusBadge } from "./components/ui.tsx";
 import {
+  BrandMark,
+  IconAgents,
+  IconChevronDown,
+  IconChevronRight,
+  IconClose,
+  IconCpu,
+  IconGraph,
+  IconPlay,
+  IconPlus,
+  IconRefresh,
+  IconSettings,
+  IconStop,
+  IconTrash,
+  IconUpload,
+} from "./components/icons.tsx";
+import {
   applyEvent,
   applyTaskEventToList,
   loadUiPreferences,
@@ -575,7 +591,9 @@ export function App(): React.ReactElement {
 
   const satisfiedGoals = graph?.goals.filter((g) => g.satisfied).length ?? 0;
   const openPossibilities =
-    graph?.possibilities.filter((p) => !p.toFactId && !p.toGoalId).length ?? 0;
+    graph?.possibilities.filter((p) => !p.toFactId && !p.toGoalId && !p.supersededAt).length ?? 0;
+  const goalPct =
+    graph && graph.goals.length > 0 ? Math.round((satisfiedGoals / graph.goals.length) * 100) : 0;
   const taskTokenUsage = useMemo(() => {
     if (taskAgents.length > 0) {
       return mergeTokenUsageSummaries(taskAgents.map((agent) => agent.tokenUsage));
@@ -586,38 +604,41 @@ export function App(): React.ReactElement {
   return (
     <div className="flex h-full flex-col overflow-hidden">
       {/* Header */}
-      <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-[var(--color-border)] bg-[var(--color-panel)] px-4">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <span className="font-mono text-sm font-semibold tracking-wide text-[var(--color-text)]">
-            SUISEI
-          </span>
+      <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--color-border)] bg-[var(--color-panel)] px-4 shadow-[inset_0_-1px_0_rgba(255,255,255,0.03)]">
+        <div className="flex min-w-0 items-center gap-3">
+          <div className="flex items-center gap-2">
+            <BrandMark size={19} className="text-[var(--color-accent)]" />
+            <span className="font-mono text-[13px] font-semibold tracking-[0.14em] text-[var(--color-text)]">
+              SUISEI
+            </span>
+          </div>
 
           {focusedProject && (
-            <div className="hidden items-center gap-0.5 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)] p-0.5 text-[11px] md:flex">
+            <div className="hidden items-center gap-0.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/80 p-0.5 text-[11px] md:flex">
               <button
                 type="button"
                 onClick={() => {
                   setSelectedProjectId(focusedProject.id);
                   setMainView("project");
                 }}
-                className={`cursor-pointer rounded px-2 py-0.5 transition-colors ${
+                className={`cursor-pointer rounded-md px-2.5 py-1 transition-all ${
                   mainView === "project"
-                    ? "bg-[var(--color-accent)]/20 font-medium text-[var(--color-accent)]"
+                    ? "bg-[var(--color-panel-2)] font-medium text-[var(--color-accent)] shadow-xs"
                     : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
                 }`}
               >
-                项目
+                项目概览
               </button>
               <button
                 type="button"
                 onClick={() => setMainView("task")}
-                className={`cursor-pointer rounded px-2 py-0.5 transition-colors ${
+                className={`cursor-pointer rounded-md px-2.5 py-1 transition-all ${
                   mainView === "task"
-                    ? "bg-[var(--color-accent)]/20 font-medium text-[var(--color-accent)]"
+                    ? "bg-[var(--color-panel-2)] font-medium text-[var(--color-accent)] shadow-xs"
                     : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
                 }`}
               >
-                任务
+                任务工作台
               </button>
             </div>
           )}
@@ -627,22 +648,22 @@ export function App(): React.ReactElement {
               type="button"
               onClick={() => setProjectModal({ open: true, project: focusedProject })}
               title="打开当前项目设置"
-              className="hidden cursor-pointer items-center gap-1 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)] px-2 py-0.5 text-[11px] text-[var(--color-muted)] hover:border-[var(--color-accent)]/60 hover:text-[var(--color-text)] lg:inline-flex"
+              className="hidden cursor-pointer items-center gap-1.5 rounded-md border border-[var(--color-border)]/80 bg-[var(--color-panel-2)]/65 px-2.5 py-1 text-[11px] text-[var(--color-muted)] transition-colors hover:border-[var(--color-accent)]/50 hover:text-[var(--color-text)] lg:inline-flex"
             >
               <span className="max-w-36 truncate font-medium text-[var(--color-text)]">
                 {focusedProject.title}
               </span>
-              <span className="text-[10px]">⚙</span>
+              <IconSettings size={12} className="opacity-70" />
             </button>
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-2">
           {!isProjectView && activeTask && (
-            <div className="flex items-center gap-1.5 rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-2 py-0.5">
+            <div className="flex items-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/85 px-2 py-1">
               <StatusBadge status={activeTask.status} />
               {(taskRunning || activeTask.status === "running") && (
-                <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[var(--color-ok)]">
+                <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[var(--color-ok)] tabular-nums">
                   <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
                   {taskRunInfo ? `R${taskRunInfo.round}/${taskRunInfo.maxRounds}` : "运行中"}
                 </span>
@@ -654,7 +675,8 @@ export function App(): React.ReactElement {
                   disabled={taskActionBusy || taskRunning}
                   onClick={() => void handleRunTask()}
                 >
-                  {taskRunning ? "运行中…" : "启动"}
+                  <IconPlay size={10} />
+                  <span>{taskRunning ? "运行中…" : "启动"}</span>
                 </Button>
               )}
               <Button
@@ -666,28 +688,40 @@ export function App(): React.ReactElement {
                 {taskRunning ||
                 activeTask.status === "running" ||
                 activeTask.status === "active" ||
-                activeTask.status === "pending"
-                  ? "停止"
-                  : "恢复"}
+                activeTask.status === "pending" ? (
+                  <>
+                    <IconStop size={10} />
+                    <span>停止</span>
+                  </>
+                ) : (
+                  <>
+                    <IconPlay size={10} />
+                    <span>恢复</span>
+                  </>
+                )}
               </Button>
               <Button
                 size="xs"
                 variant="danger"
                 disabled={taskActionBusy || taskRunning || activeTask.status === "running"}
                 onClick={() => setDeleteTaskConfirmOpen(true)}
+                title="删除任务"
               >
-                删除
+                <IconTrash size={11} />
               </Button>
             </div>
           )}
 
           <div
-            className="hidden items-center gap-1.5 px-1.5 font-mono text-[10px] text-[var(--color-muted)] sm:flex"
+            className="hidden items-center gap-1.5 rounded-full border border-[var(--color-border)]/70 bg-[var(--color-bg)]/60 px-2.5 py-1 font-mono text-[10px] text-[var(--color-muted)] sm:flex"
             title={`SSE 事件流: ${sseLabel}`}
           >
             <span
               className="h-1.5 w-1.5 rounded-full"
-              style={{ backgroundColor: sseIndicatorColor }}
+              style={{
+                backgroundColor: sseIndicatorColor,
+                boxShadow: `0 0 6px ${sseIndicatorColor}`,
+              }}
             />
             <span className="hidden lg:inline">{sseLabel}</span>
           </div>
@@ -697,18 +731,24 @@ export function App(): React.ReactElement {
             variant="secondary"
             onClick={() => setProjectModal({ open: true, project: null })}
           >
-            + 项目
+            <IconPlus size={12} />
+            <span>项目</span>
           </Button>
           <Button size="sm" variant="primary" onClick={() => setTaskModalOpen(true)}>
-            + 任务
+            <IconPlus size={12} />
+            <span>任务</span>
           </Button>
+
+          <span className="hidden h-4 w-px bg-[var(--color-border)] sm:inline-block" />
+
           <Button
             size="sm"
             variant="ghost"
             onClick={() => setModelsModalOpen(true)}
             title="模型、Provider 与 API Key 管理"
           >
-            模型
+            <IconCpu size={13} />
+            <span>模型</span>
           </Button>
           <Button
             size="sm"
@@ -716,20 +756,22 @@ export function App(): React.ReactElement {
             onClick={() => setSettingsModalOpen(true)}
             title="系统与运行设置"
           >
-            ⚙ 设置
+            <IconSettings size={13} />
+            <span>设置</span>
           </Button>
         </div>
       </header>
 
       {error && (
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--color-danger)]/40 bg-[var(--color-danger)]/15 px-4 py-1.5 text-xs text-[var(--color-danger)]">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--color-danger)]/40 bg-[var(--color-danger)]/14 px-4 py-1.5 text-xs text-[var(--color-danger)]">
           <span className="truncate">{error}</span>
           <button
             type="button"
             onClick={() => setError(null)}
-            className="cursor-pointer font-mono text-[11px] underline"
+            className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[11px] hover:bg-[var(--color-danger)]/15"
           >
-            关闭
+            <IconClose size={11} />
+            <span>关闭</span>
           </button>
         </div>
       )}
@@ -740,203 +782,227 @@ export function App(): React.ReactElement {
           isProjectView ? "grid-cols-[270px_1fr]" : "grid-cols-[270px_1fr_360px]"
         }`}
       >
-        {/* Left sidebar: Projects + Tasks + Live logs */}
-        <aside className="min-h-0 overflow-y-auto border-r border-[var(--color-border)] bg-[var(--color-panel)]">
-          {/* Projects */}
-          <div className="border-b border-[var(--color-border)] p-3">
-            <div className="flex items-center justify-between">
-              <SectionTitle>项目 ({projects.length})</SectionTitle>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setImportProjectModalOpen(true)}
-                  className="cursor-pointer text-[11px] text-[var(--color-muted)] hover:text-[var(--color-text)] hover:underline"
-                  title="从 .suisei.json / .suisei.json.gz 导入项目备份"
-                >
-                  导入
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setProjectModal({ open: true, project: null })}
-                  className="cursor-pointer text-[11px] text-[var(--color-accent)] hover:underline"
-                >
-                  + 新建
-                </button>
+        {/* Left sidebar: Projects + Tasks + Docked Live logs */}
+        <aside className="flex min-h-0 flex-col border-r border-[var(--color-border)] bg-[var(--color-panel)]">
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            {/* Projects */}
+            <div className="border-b border-[var(--color-border)] p-3">
+              <div className="flex items-center justify-between">
+                <SectionTitle>项目 ({projects.length})</SectionTitle>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setImportProjectModalOpen(true)}
+                    className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-[var(--color-muted)] transition-colors hover:text-[var(--color-text)]"
+                    title="从 .suisei.json / .suisei.json.gz 导入项目备份"
+                  >
+                    <IconUpload size={11} />
+                    <span>导入</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setProjectModal({ open: true, project: null })}
+                    className="inline-flex cursor-pointer items-center gap-0.5 text-[11px] font-medium text-[var(--color-accent)] hover:underline"
+                  >
+                    <IconPlus size={11} />
+                    <span>新建</span>
+                  </button>
+                </div>
               </div>
-            </div>
 
-            <ul className="mt-2 space-y-1">
-              <li>
-                <button
-                  type="button"
-                  onClick={() => handleSelectProject(null)}
-                  className={`flex w-full cursor-pointer items-center justify-between rounded px-2 py-1.5 text-left text-xs transition-colors ${
-                    selectedProjectId === null
-                      ? "border border-[var(--color-accent)]/40 bg-[var(--color-panel-2)] text-[var(--color-text)]"
-                      : "text-[var(--color-muted)] hover:bg-[var(--color-panel-2)] hover:text-[var(--color-text)]"
-                  }`}
-                >
-                  <span>全部项目</span>
-                  <span className="font-mono text-[10px] opacity-80">{tasks.length}</span>
-                </button>
-              </li>
-
-              {projects.map((project) => {
-                const selected = selectedProjectId === project.id;
-                const count = taskCountsByProject.get(project.id) ?? 0;
-                const runningCount = runningCountsByProject.get(project.id) ?? 0;
-                const projectTip =
-                  [project.settings.platform?.kind, project.settings.scope, project.description]
-                    .filter(Boolean)
-                    .join(" · ") || undefined;
-                return (
-                  <li key={project.id} className="group flex items-stretch gap-0.5">
-                    <button
-                      type="button"
-                      title={projectTip}
-                      onClick={() => handleSelectProject(project.id)}
-                      className={`min-w-0 flex-1 cursor-pointer rounded px-2 py-1.5 text-left text-xs transition-colors ${
-                        selected
-                          ? "border border-[var(--color-accent)]/40 bg-[var(--color-panel-2)] text-[var(--color-text)]"
-                          : "text-[var(--color-text)]/85 hover:bg-[var(--color-panel-2)]"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="flex min-w-0 items-center gap-1.5">
-                          {runningCount > 0 && (
-                            <span
-                              title={`${runningCount} 个任务运行中`}
-                              className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--color-ok)]"
-                            />
-                          )}
-                          <span className="truncate font-medium">{project.title}</span>
-                          {project.settings.platform?.kind && (
-                            <span className="shrink-0 rounded bg-[var(--color-accent)]/15 px-1 font-mono text-[9px] text-[var(--color-accent)]">
-                              {project.settings.platform.kind}
-                            </span>
-                          )}
-                        </span>
-                        <span className="shrink-0 font-mono text-[10px] text-[var(--color-muted)]">
-                          {count}
-                        </span>
-                      </div>
-                    </button>
-                    {project.settings.platform?.kind && (
-                      <button
-                        type="button"
-                        title="同步平台题目"
-                        disabled={syncingProjectId === project.id}
-                        onClick={() => void handleQuickSyncProject(project)}
-                        className="cursor-pointer rounded px-1 text-[11px] text-[var(--color-accent)] opacity-60 hover:bg-[var(--color-panel-2)] hover:opacity-100 disabled:opacity-30"
-                      >
-                        {syncingProjectId === project.id ? "…" : "↻"}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      title="项目设置"
-                      onClick={() => setProjectModal({ open: true, project })}
-                      className="cursor-pointer rounded px-1 text-[11px] text-[var(--color-muted)] opacity-60 hover:bg-[var(--color-panel-2)] hover:text-[var(--color-text)] hover:opacity-100"
-                    >
-                      ⚙
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          </div>
-
-          {/* Tasks */}
-          <div className="border-b border-[var(--color-border)] p-3">
-            <div className="flex items-center justify-between">
-              <SectionTitle>任务 ({visibleTasks.length})</SectionTitle>
-              <button
-                type="button"
-                onClick={() => setTaskModalOpen(true)}
-                className="cursor-pointer text-[11px] text-[var(--color-accent)] hover:underline"
-              >
-                + 新建
-              </button>
-            </div>
-
-            {visibleTasks.length === 0 ? (
-              <div className="mt-2.5 rounded border border-dashed border-[var(--color-border)] p-2.5 text-center text-[11px] text-[var(--color-muted)]">
-                <p>{projects.length === 0 ? "先创建一个项目再添加任务" : "当前项目下暂无任务"}</p>
-                <button
-                  type="button"
-                  onClick={() =>
-                    projects.length === 0
-                      ? setProjectModal({ open: true, project: null })
-                      : setTaskModalOpen(true)
-                  }
-                  className="mt-1.5 cursor-pointer text-[var(--color-accent)] hover:underline"
-                >
-                  {projects.length === 0 ? "+ 创建项目" : "+ 新建任务"}
-                </button>
-              </div>
-            ) : (
               <ul className="mt-2 space-y-1">
-                {visibleTasks.map((task) => {
-                  const selected = task.id === selectedTaskId;
-                  const proj = projectById.get(task.projectId);
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectProject(null)}
+                    className={`flex w-full cursor-pointer items-center justify-between rounded-md border px-2.5 py-1.5 text-left text-xs transition-all ${
+                      selectedProjectId === null
+                        ? "border-[var(--color-accent)]/55 bg-[var(--color-panel-2)] text-[var(--color-text)] ring-1 ring-[var(--color-accent)]/20"
+                        : "border-transparent text-[var(--color-muted)] hover:bg-[var(--color-panel-2)]/65 hover:text-[var(--color-text)]"
+                    }`}
+                  >
+                    <span className="flex items-center gap-1.5 font-medium">
+                      {selectedProjectId === null && (
+                        <span className="h-3 w-0.5 rounded-full bg-[var(--color-accent)]" />
+                      )}
+                      <span>全部项目</span>
+                    </span>
+                    <span className="rounded bg-[var(--color-bg)]/70 px-1.5 py-0.5 font-mono text-[10px] tabular-nums opacity-85">
+                      {tasks.length}
+                    </span>
+                  </button>
+                </li>
+
+                {projects.map((project) => {
+                  const selected = selectedProjectId === project.id;
+                  const count = taskCountsByProject.get(project.id) ?? 0;
+                  const runningCount = runningCountsByProject.get(project.id) ?? 0;
+                  const projectTip =
+                    [project.settings.platform?.kind, project.settings.scope, project.description]
+                      .filter(Boolean)
+                      .join(" · ") || undefined;
                   return (
-                    <li key={task.id}>
+                    <li key={project.id} className="group flex items-stretch gap-0.5">
                       <button
                         type="button"
-                        title={task.id}
-                        onClick={() => handleSelectTask(task.id)}
-                        className={`w-full cursor-pointer rounded px-2 py-1.5 text-left text-xs transition-colors ${
+                        title={projectTip}
+                        onClick={() => handleSelectProject(project.id)}
+                        className={`min-w-0 flex-1 cursor-pointer rounded-md border px-2.5 py-1.5 text-left text-xs transition-all ${
                           selected
-                            ? "border border-[var(--color-accent)]/50 bg-[var(--color-panel-2)] text-[var(--color-text)]"
-                            : "border border-transparent hover:bg-[var(--color-panel-2)]/60"
+                            ? "border-[var(--color-accent)]/55 bg-[var(--color-panel-2)] text-[var(--color-text)] ring-1 ring-[var(--color-accent)]/20"
+                            : "border-transparent text-[var(--color-text)]/85 hover:bg-[var(--color-panel-2)]/65"
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-1.5">
-                          <span className="truncate font-medium">{task.title}</span>
-                          <StatusBadge status={task.status} />
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            {selected && (
+                              <span className="h-3 w-0.5 shrink-0 rounded-full bg-[var(--color-accent)]" />
+                            )}
+                            {runningCount > 0 && (
+                              <span
+                                title={`${runningCount} 个任务运行中`}
+                                className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--color-ok)]"
+                              />
+                            )}
+                            <span className="truncate font-medium">{project.title}</span>
+                            {project.settings.platform?.kind && (
+                              <span className="shrink-0 rounded bg-[var(--color-accent)]/12 px-1.5 py-0.5 font-mono text-[9px] text-[var(--color-accent)]">
+                                {project.settings.platform.kind}
+                              </span>
+                            )}
+                          </span>
+                          <span className="shrink-0 font-mono text-[10px] text-[var(--color-muted)] tabular-nums">
+                            {count}
+                          </span>
                         </div>
-                        {selectedProjectId === null && proj && (
-                          <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--color-muted)]">
-                            {proj.title}
-                          </div>
-                        )}
                       </button>
+                      <div className="flex shrink-0 items-center opacity-55 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                        {project.settings.platform?.kind && (
+                          <button
+                            type="button"
+                            title="同步平台题目"
+                            disabled={syncingProjectId === project.id}
+                            onClick={() => void handleQuickSyncProject(project)}
+                            className="inline-flex h-7 w-6 cursor-pointer items-center justify-center rounded text-[var(--color-accent)] hover:bg-[var(--color-panel-2)] disabled:opacity-30"
+                          >
+                            <IconRefresh
+                              size={12}
+                              className={syncingProjectId === project.id ? "animate-spin" : ""}
+                            />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          title="项目设置"
+                          onClick={() => setProjectModal({ open: true, project })}
+                          className="inline-flex h-7 w-6 cursor-pointer items-center justify-center rounded text-[var(--color-muted)] hover:bg-[var(--color-panel-2)] hover:text-[var(--color-text)]"
+                        >
+                          <IconSettings size={12} />
+                        </button>
+                      </div>
                     </li>
                   );
                 })}
               </ul>
-            )}
+            </div>
+
+            {/* Tasks */}
+            <div className="p-3">
+              <div className="flex items-center justify-between">
+                <SectionTitle>任务 ({visibleTasks.length})</SectionTitle>
+                <button
+                  type="button"
+                  onClick={() => setTaskModalOpen(true)}
+                  className="inline-flex cursor-pointer items-center gap-0.5 text-[11px] font-medium text-[var(--color-accent)] hover:underline"
+                >
+                  <IconPlus size={11} />
+                  <span>新建</span>
+                </button>
+              </div>
+
+              {visibleTasks.length === 0 ? (
+                <div className="mt-2.5 rounded-lg border border-dashed border-[var(--color-border)] bg-[var(--color-bg)]/35 p-3 text-center text-[11px] text-[var(--color-muted)]">
+                  <p>{projects.length === 0 ? "先创建一个项目再添加任务" : "当前项目下暂无任务"}</p>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      projects.length === 0
+                        ? setProjectModal({ open: true, project: null })
+                        : setTaskModalOpen(true)
+                    }
+                    className="mt-1.5 inline-flex cursor-pointer items-center gap-1 font-medium text-[var(--color-accent)] hover:underline"
+                  >
+                    <IconPlus size={11} />
+                    <span>{projects.length === 0 ? "创建项目" : "新建任务"}</span>
+                  </button>
+                </div>
+              ) : (
+                <ul className="mt-2 space-y-1">
+                  {visibleTasks.map((task) => {
+                    const selected = task.id === selectedTaskId;
+                    const proj = projectById.get(task.projectId);
+                    return (
+                      <li key={task.id}>
+                        <button
+                          type="button"
+                          title={task.id}
+                          onClick={() => handleSelectTask(task.id)}
+                          className={`w-full cursor-pointer rounded-md border px-2.5 py-2 text-left text-xs transition-all ${
+                            selected
+                              ? "border-[var(--color-accent)]/55 bg-[var(--color-panel-2)] text-[var(--color-text)] ring-1 ring-[var(--color-accent)]/20"
+                              : "border-transparent hover:bg-[var(--color-panel-2)]/60"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              {selected && (
+                                <span className="h-3 w-0.5 shrink-0 rounded-full bg-[var(--color-accent)]" />
+                              )}
+                              <span className="truncate font-medium">{task.title}</span>
+                            </span>
+                            <StatusBadge status={task.status} />
+                          </div>
+                          {selectedProjectId === null && proj && (
+                            <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--color-muted)]">
+                              {proj.title}
+                            </div>
+                          )}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
           </div>
 
-          {/* Collapsible Compact Live Logs */}
-          <div className="p-3">
+          {/* Docked Collapsible Compact Live Logs */}
+          <div className="shrink-0 border-t border-[var(--color-border)] bg-[var(--color-bg)]/45 p-3">
             <button
               type="button"
               onClick={() => setLogsOpen((open) => !open)}
-              className="flex w-full cursor-pointer items-center justify-between text-left"
+              className="flex w-full cursor-pointer items-center justify-between text-left text-[var(--color-muted)] hover:text-[var(--color-text)]"
             >
               <SectionTitle>最近日志 ({logs.length})</SectionTitle>
-              <span className="font-mono text-[10px] text-[var(--color-muted)]">
-                {logsOpen ? "▾" : "▸"}
-              </span>
+              {logsOpen ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
             </button>
             {logsOpen &&
               (logs.length === 0 ? (
                 <p className="mt-2 text-[11px] text-[var(--color-muted)]">尚无事件。</p>
               ) : (
-                <ul className="mt-2 space-y-1 font-mono text-[10px]">
-                  {logs.slice(0, 10).map((entry, idx) => (
+                <ul className="mt-2 max-h-36 space-y-1 overflow-y-auto pr-1 font-mono text-[10px]">
+                  {logs.slice(0, 12).map((entry, idx) => (
                     <li
                       key={idx}
-                      className={
+                      className={`leading-relaxed ${
                         entry.level === "error"
                           ? "text-[var(--color-danger)]"
                           : entry.level === "warn"
                             ? "text-[var(--color-warn)]"
                             : "text-[var(--color-muted)]"
-                      }
+                      }`}
                     >
-                      <span className="mr-1 opacity-60">{entry.at}</span>
+                      <span className="mr-1.5 opacity-55 tabular-nums">{entry.at}</span>
                       {entry.message}
                     </li>
                   ))}
@@ -966,33 +1032,62 @@ export function App(): React.ReactElement {
           ) : activeTask && graph ? (
             <div className="flex min-h-0 flex-1 flex-col gap-2.5 p-3">
               {/* Task summary strip */}
-              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-panel)] px-3 py-2 text-xs">
-                <div
-                  className="min-w-0 truncate font-semibold text-[var(--color-text)]"
-                  title={
-                    activeProject?.settings.scope
-                      ? `${activeTask.title} · Scope: ${activeProject.settings.scope}`
-                      : activeTask.title
-                  }
-                >
-                  {activeTask.title}
+              <div className="suisei-card flex shrink-0 flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[var(--color-border)] px-3.5 py-2 text-xs">
+                <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+                  <div
+                    className="min-w-0 truncate text-[13px] font-semibold text-[var(--color-text)]"
+                    title={
+                      activeProject?.settings.scope
+                        ? `${activeTask.title} · Scope: ${activeProject.settings.scope}`
+                        : activeTask.title
+                    }
+                  >
+                    {activeTask.title}
+                  </div>
+                  {activeProject?.settings.scope && (
+                    <span className="hidden max-w-44 truncate rounded border border-[var(--color-border)]/80 bg-[var(--color-bg)]/60 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-muted)] xl:inline-block">
+                      {activeProject.settings.scope}
+                    </span>
+                  )}
                 </div>
 
-                <div className="flex shrink-0 items-center gap-2.5 font-mono text-[11px] text-[var(--color-muted)]">
-                  <span>
-                    Goal{" "}
+                <div className="flex shrink-0 flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums">
+                  <span className="inline-flex items-center gap-1.5 rounded-md border border-[var(--color-border)]/70 bg-[var(--color-bg)]/60 px-2 py-0.5">
+                    <span className="text-[10px] text-[var(--color-muted)]">Goal</span>
                     <strong className="text-[var(--color-text)]">
                       {satisfiedGoals}/{graph.goals.length}
                     </strong>
+                    {graph.goals.length > 0 && (
+                      <span className="h-1.5 w-8 overflow-hidden rounded-full bg-[var(--color-panel-2)]">
+                        <span
+                          className="block h-full rounded-full bg-[var(--color-ok)] transition-all"
+                          style={{ width: `${goalPct}%` }}
+                        />
+                      </span>
+                    )}
                   </span>
-                  <span>
-                    Fact <strong className="text-[var(--color-text)]">{graph.facts.length}</strong>
+
+                  <span className="inline-flex items-center gap-1 rounded-md border border-[var(--color-border)]/70 bg-[var(--color-bg)]/60 px-2 py-0.5">
+                    <span className="text-[10px] text-[var(--color-muted)]">Fact</span>
+                    <strong className="text-[var(--color-text)]">{graph.facts.length}</strong>
                   </span>
+
                   {openPossibilities > 0 && (
-                    <span>
-                      待探 <strong className="text-[var(--color-warn)]">{openPossibilities}</strong>
+                    <span
+                      title="当前未结题 open possibility 数量（上限 3）"
+                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 ${
+                        openPossibilities >= 3
+                          ? "border-[var(--color-warn)]/45 bg-[var(--color-warn)]/12 text-[var(--color-warn)]"
+                          : "border-[var(--color-border)]/70 bg-[var(--color-bg)]/60 text-[var(--color-muted)]"
+                      }`}
+                    >
+                      <span className="text-[10px]">待探</span>
+                      <strong className={openPossibilities >= 3 ? "" : "text-[var(--color-warn)]"}>
+                        {openPossibilities}/3
+                      </strong>
                     </span>
                   )}
+
                   <TokenSummaryInline
                     summary={taskTokenUsage}
                     label="Tokens"
@@ -1002,32 +1097,35 @@ export function App(): React.ReactElement {
                 </div>
 
                 {/* Sibling switcher: Graph vs Agents panel */}
-                <div className="flex shrink-0 items-center rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] p-0.5 text-[11px]">
+                <div className="flex shrink-0 items-center rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/85 p-0.5 text-[11px]">
                   <button
                     type="button"
                     onClick={() => setTaskCenterTab("graph")}
-                    className={`cursor-pointer rounded px-2.5 py-1 font-medium transition-colors ${
+                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition-all ${
                       taskCenterTab === "graph"
-                        ? "bg-[var(--color-panel-2)] text-[var(--color-text)] shadow-sm"
+                        ? "bg-[var(--color-panel-2)] text-[var(--color-text)] shadow-xs"
                         : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
                     }`}
                   >
-                    探索图谱
+                    <IconGraph size={12} />
+                    <span>探索图谱</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setTaskCenterTab("agents")}
-                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded px-2.5 py-1 font-medium transition-colors ${
+                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition-all ${
                       taskCenterTab === "agents"
-                        ? "bg-[var(--color-panel-2)] text-[var(--color-text)] shadow-sm"
+                        ? "bg-[var(--color-panel-2)] text-[var(--color-text)] shadow-xs"
                         : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
                     }`}
                   >
-                    {taskAgents.some((a) => a.status === "running") && (
+                    {taskAgents.some((a) => a.status === "running") ? (
                       <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
+                    ) : (
+                      <IconAgents size={12} />
                     )}
                     <span>Agent 面板</span>
-                    <span className="rounded bg-[var(--color-panel)] px-1 py-0.2 font-mono text-[10px] text-[var(--color-muted)]">
+                    <span className="rounded bg-[var(--color-panel)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--color-muted)] tabular-nums">
                       {taskAgents.length}
                     </span>
                   </button>
@@ -1087,20 +1185,54 @@ export function App(): React.ReactElement {
               )}
             </div>
           ) : (
-            <div className="flex flex-1 items-center justify-center p-8">
-              <div className="max-w-md rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-6 text-center shadow-lg">
-                <div className="font-mono text-xs uppercase tracking-widest text-[var(--color-accent)]">
-                  Suisei Operator Console
+            <div className="suisei-canvas-grid flex flex-1 items-center justify-center p-8">
+              <div className="suisei-card max-w-lg rounded-2xl border border-[var(--color-border)] p-6 text-center shadow-xl">
+                <div className="inline-flex items-center gap-2 rounded-full border border-[var(--color-accent)]/35 bg-[var(--color-accent)]/10 px-3 py-1 font-mono text-[10px] uppercase tracking-widest text-[var(--color-accent)]">
+                  <BrandMark size={13} />
+                  <span>Suisei Operator Console</span>
                 </div>
-                <h1 className="mt-2 text-base font-semibold text-[var(--color-text)]">
-                  {projects.length === 0 ? "从创建第一个项目开始" : "创建或选择一个任务"}
+                <h1 className="mt-3 text-base font-semibold tracking-tight text-[var(--color-text)]">
+                  {projects.length === 0 ? "从创建第一个项目开始" : "创建或选择一个探索任务"}
                 </h1>
-                <p className="mt-2 text-xs leading-relaxed text-[var(--color-muted)]">
+                <p className="mt-1.5 text-xs leading-relaxed text-[var(--color-muted)]">
                   {projects.length === 0
-                    ? "项目用于组织评估范围（Scope）、默认 Goal Checker 与模型覆盖策略；任务则基于 Fact / Possibility 图谱驱动多轮自主探索。"
-                    : "选择左侧任务查看实时探索图谱，或新建一个带 Goal 与初始资产的探索任务。"}
+                    ? "项目用于组织评估范围（Scope）、平台同步与默认模型覆盖；任务基于 Fact / Possibility 因果图谱驱动多轮自主探索。"
+                    : "选择左侧任务进入实时因果图谱与 Agent 派生追踪，或新建带 Goal 与初始资产的任务。"}
                 </p>
-                <div className="mt-4 flex flex-wrap justify-center gap-2">
+
+                <div className="mt-4 grid grid-cols-3 gap-2 text-left text-[11px]">
+                  <div className="rounded-lg border border-[var(--color-border)]/70 bg-[var(--color-bg)]/55 p-2.5">
+                    <div className="font-mono text-[10px] text-[var(--color-accent)]">
+                      01 · CONFIG
+                    </div>
+                    <div className="mt-0.5 font-medium text-[var(--color-text)]">配置模型凭据</div>
+                    <div className="mt-0.5 text-[10px] text-[var(--color-muted)]">
+                      设定 Planner / Agent 路由
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-[var(--color-border)]/70 bg-[var(--color-bg)]/55 p-2.5">
+                    <div className="font-mono text-[10px] text-[var(--color-accent)]">
+                      02 · SCOPE
+                    </div>
+                    <div className="mt-0.5 font-medium text-[var(--color-text)]">
+                      建立项目或导入
+                    </div>
+                    <div className="mt-0.5 text-[10px] text-[var(--color-muted)]">
+                      同步题库或绑定范围
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-[var(--color-border)]/70 bg-[var(--color-bg)]/55 p-2.5">
+                    <div className="font-mono text-[10px] text-[var(--color-accent)]">
+                      03 · GRAPH
+                    </div>
+                    <div className="mt-0.5 font-medium text-[var(--color-text)]">启动多轮探索</div>
+                    <div className="mt-0.5 text-[10px] text-[var(--color-muted)]">
+                      实时追踪 Fact 与 Agent
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mt-5 flex flex-wrap justify-center gap-2">
                   {focusedProject && (
                     <Button variant="secondary" size="md" onClick={() => setMainView("project")}>
                       打开项目视图
@@ -1111,24 +1243,28 @@ export function App(): React.ReactElement {
                     size="md"
                     onClick={() => setProjectModal({ open: true, project: null })}
                   >
-                    + 新建项目
+                    <IconPlus size={12} />
+                    <span>新建项目</span>
                   </Button>
                   <Button
                     variant="secondary"
                     size="md"
                     onClick={() => setImportProjectModalOpen(true)}
                   >
-                    导入项目
+                    <IconUpload size={12} />
+                    <span>导入项目</span>
                   </Button>
                   <Button
                     variant={projects.length > 0 ? "primary" : "secondary"}
                     size="md"
                     onClick={() => setTaskModalOpen(true)}
                   >
-                    + 新建任务
+                    <IconPlus size={12} />
+                    <span>新建任务</span>
                   </Button>
                   <Button variant="ghost" size="md" onClick={() => setSettingsModalOpen(true)}>
-                    ⚙ 系统设置
+                    <IconSettings size={13} />
+                    <span>系统设置</span>
                   </Button>
                 </div>
               </div>

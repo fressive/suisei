@@ -36,7 +36,7 @@ export interface PlanInput {
   goals: Goal[];
   facts: Fact[];
   possibilities: Possibility[];
-  /** Task-scoped and shared Assets (with product/version & container_status). */
+  /** Task-scoped and shared Assets (with product/version/banner & container_status). */
   assets?: PromptAsset[];
   /** Challenge category when known or inferred (`reverse` / `pwn` / `web` / `pentest` / `cloud`). */
   category?: string;

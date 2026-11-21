@@ -24,6 +24,7 @@ interface AssetDraft {
   state: AssetState;
   product: string;
   version: string;
+  banner: string;
 }
 
 interface TaskModalProps {
@@ -143,6 +144,7 @@ export function TaskModal({
         state: a.state,
         ...(a.product.trim() ? { product: a.product.trim() } : {}),
         ...(a.version.trim() ? { version: a.version.trim() } : {}),
+        ...(a.banner.trim() ? { banner: a.banner.trim() } : {}),
       }));
 
     setCreating(true);
@@ -405,7 +407,14 @@ export function TaskModal({
                 onClick={() =>
                   setAssets((current) => [
                     ...current,
-                    { kind: "host", name: "", state: "unknown", product: "", version: "" },
+                    {
+                      kind: "host",
+                      name: "",
+                      state: "unknown",
+                      product: "",
+                      version: "",
+                      banner: "",
+                    },
                   ])
                 }
               >
@@ -465,6 +474,11 @@ export function TaskModal({
                     placeholder="版本（可选，如 1.24.0）"
                   />
                 </div>
+                <TextInput
+                  value={asset.banner}
+                  onChange={(e) => updateAsset(index, { banner: e.target.value })}
+                  placeholder="Banner / HTTP Title（可选，HTTP 服务填页面 title）"
+                />
               </div>
             ))}
           </div>

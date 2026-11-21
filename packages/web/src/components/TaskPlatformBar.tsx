@@ -6,7 +6,8 @@ import {
   type TaskPlatformInfo,
   type TaskPlatformStatus,
 } from "../api.ts";
-import { Button, ConfirmModal, containerStatusStyle } from "./ui.tsx";
+import { Button, ConfirmModal, ContainerStatusBadge, containerStatusStyle } from "./ui.tsx";
+import { IconCheck, IconCopy, IconPlay, IconRefresh, IconStop } from "./icons.tsx";
 
 interface TaskPlatformBarProps {
   task: Task;
@@ -31,13 +32,25 @@ export function TaskPlatformBar({
   const [busyAction, setBusyAction] = useState<"status" | "start" | "close" | "hint" | null>(null);
   const [hintText, setHintText] = useState<string | null>(null);
   const [hintConfirmOpen, setHintConfirmOpen] = useState(false);
+  const [copiedAddr, setCopiedAddr] = useState<string | null>(null);
 
   useEffect(() => {
     setStatusInfo(null);
     setHintText(null);
     setHintConfirmOpen(false);
     setBusyAction(null);
+    setCopiedAddr(null);
   }, [task.id]);
+
+  const handleCopyAddress = async (addr: string): Promise<void> => {
+    try {
+      await navigator.clipboard?.writeText(addr);
+      setCopiedAddr(addr);
+      window.setTimeout(() => setCopiedAddr((cur) => (cur === addr ? null : cur)), 1400);
+    } catch {
+      // Clipboard may be blocked on plain HTTP origins.
+    }
+  };
 
   if (!platform.externalId && !platform.configured) {
     return null;
@@ -70,9 +83,9 @@ export function TaskPlatformBar({
             ),
           );
 
-  const badge = containerStatusStyle(
-    statusInfo?.containerStatus ?? (knownAddresses.length > 0 ? "available" : undefined),
-  );
+  const resolvedContainerStatus =
+    statusInfo?.containerStatus ?? (knownAddresses.length > 0 ? "available" : undefined);
+  void containerStatusStyle(resolvedContainerStatus);
 
   const handleCheckStatus = async (): Promise<void> => {
     setBusyAction("status");
@@ -151,10 +164,10 @@ export function TaskPlatformBar({
 
   return (
     <>
-      <div className="flex shrink-0 flex-col gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-panel)] px-3 py-2 text-xs">
+      <div className="suisei-card flex shrink-0 flex-col gap-1.5 rounded-xl border border-[var(--color-border)] px-3.5 py-2 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <span className="rounded border border-[var(--color-accent)]/40 bg-[var(--color-accent)]/10 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-accent)]">
+            <span className="rounded-md border border-[var(--color-accent)]/40 bg-[var(--color-accent)]/12 px-2 py-0.5 font-mono text-[10px] font-medium text-[var(--color-accent)]">
               {platform.label}
             </span>
             {platform.externalId && (
@@ -164,25 +177,24 @@ export function TaskPlatformBar({
               </span>
             )}
             {platform.supportsContainer && (
-              <span
-                className="rounded px-1.5 py-0.5 font-mono text-[10px]"
-                style={{ color: badge.color, border: `1px solid ${badge.color}40` }}
-              >
-                {badge.label}
-              </span>
+              <ContainerStatusBadge status={resolvedContainerStatus} />
             )}
             {knownAddresses.map((addr) => (
-              <span
+              <button
                 key={addr}
-                className="rounded bg-[var(--color-bg)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-ok)]"
+                type="button"
+                title="点击复制入口地址"
+                onClick={() => void handleCopyAddress(addr)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--color-ok)]/35 bg-[var(--color-ok)]/10 px-2 py-0.5 font-mono text-[10px] text-[var(--color-ok)] transition-colors hover:bg-[var(--color-ok)]/18"
               >
-                {addr}
-              </span>
+                <span>{addr}</span>
+                {copiedAddr === addr ? <IconCheck size={10} /> : <IconCopy size={10} />}
+              </button>
             ))}
             {statusInfo && typeof statusInfo.flagCount === "number" && (
-              <span className="font-mono text-[10px] text-[var(--color-muted)]">
+              <span className="rounded border border-[var(--color-border)] bg-[var(--color-bg)]/60 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-muted)] tabular-nums">
                 Flags: {statusInfo.correctFlagCount ?? 0}/{statusInfo.flagCount}
-                {statusInfo.isCompleted ? " (已完成)" : ""}
+                {statusInfo.isCompleted ? " · 已完成" : ""}
               </span>
             )}
           </div>
@@ -208,7 +220,11 @@ export function TaskPlatformBar({
                         disabled={busyAction !== null}
                         onClick={() => void handleCheckStatus()}
                       >
-                        {busyAction === "status" ? "查询中…" : "查询状态"}
+                        <IconRefresh
+                          size={11}
+                          className={busyAction === "status" ? "animate-spin" : ""}
+                        />
+                        <span>{busyAction === "status" ? "查询中…" : "查询状态"}</span>
                       </Button>
                       <Button
                         size="xs"
@@ -216,7 +232,8 @@ export function TaskPlatformBar({
                         disabled={busyAction !== null}
                         onClick={() => void handleContainer("start")}
                       >
-                        {busyAction === "start" ? "启动中…" : "启动容器"}
+                        <IconPlay size={10} />
+                        <span>{busyAction === "start" ? "启动中…" : "启动容器"}</span>
                       </Button>
                       <Button
                         size="xs"
@@ -224,7 +241,8 @@ export function TaskPlatformBar({
                         disabled={busyAction !== null}
                         onClick={() => void handleContainer("close")}
                       >
-                        {busyAction === "close" ? "关闭中…" : "关闭容器"}
+                        <IconStop size={10} />
+                        <span>{busyAction === "close" ? "关闭中…" : "关闭容器"}</span>
                       </Button>
                     </>
                   )}

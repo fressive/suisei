@@ -138,10 +138,10 @@ export function SettingsModal({
 
   const tabs: Array<{ id: SettingsTab; label: string }> = [
     { id: "runtime", label: "模型与调度" },
-    { id: "web-access", label: "联网搜索 (pi-web-access)" },
-    { id: "vollection", label: "漏洞库 (Vollection)" },
+    { id: "web-access", label: "联网搜索" },
+    { id: "vollection", label: "漏洞库" },
     { id: "ui", label: "图谱与界面" },
-    { id: "checkers", label: "Checker 与插件" },
+    { id: "checkers", label: "Checker" },
     { id: "env", label: "运行环境" },
   ];
 
@@ -150,7 +150,7 @@ export function SettingsModal({
       open={open}
       title="系统设置"
       subtitle="配置模型路由、并发限制、图谱视图偏好与运行时状态"
-      widthClass="max-w-2xl"
+      widthClass="max-w-3xl"
       onClose={onClose}
       footer={
         tab === "runtime" ? (
@@ -174,8 +174,8 @@ export function SettingsModal({
       }
     >
       <div className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-border)] pb-2">
-          <div className="flex flex-wrap gap-1">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-border)] pb-2.5">
+          <div className="flex flex-wrap gap-1 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/65 p-1">
             {tabs.map((item) => (
               <button
                 key={item.id}
@@ -185,9 +185,9 @@ export function SettingsModal({
                   setError(null);
                   setNotice(null);
                 }}
-                className={`cursor-pointer rounded px-2.5 py-1 text-xs transition-colors ${
+                className={`cursor-pointer rounded-md px-2.5 py-1 text-xs transition-all ${
                   tab === item.id
-                    ? "bg-[var(--color-panel-2)] font-medium text-[var(--color-text)]"
+                    ? "bg-[var(--color-panel-2)] font-medium text-[var(--color-accent)] shadow-xs"
                     : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
                 }`}
               >

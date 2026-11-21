@@ -36,10 +36,15 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+::selection {
+  background: color-mix(in srgb, var(--color-accent) 28%, transparent);
+  color: var(--color-text);
+}
+
 * {
   box-sizing: border-box;
   scrollbar-width: thin;
-  scrollbar-color: var(--color-border) transparent;
+  scrollbar-color: color-mix(in srgb, var(--color-border) 85%, transparent) transparent;
 }
 
 *::-webkit-scrollbar {
@@ -52,6 +57,61 @@ body {
 }
 
 *::-webkit-scrollbar-thumb {
-  background: var(--color-border);
-  border-radius: 3px;
+  background: color-mix(in srgb, var(--color-border) 85%, transparent);
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--color-muted) 65%, transparent);
+}
+
+/* Subtle tactical dot matrix behind graph canvas */
+.suisei-canvas-grid {
+  background-color: var(--color-panel);
+  background-image:
+    radial-gradient(
+      circle at 1px 1px,
+      color-mix(in srgb, var(--color-border) 42%, transparent) 1px,
+      transparent 0
+    ),
+    radial-gradient(
+      ellipse at 50% 0%,
+      color-mix(in srgb, var(--color-accent) 5%, transparent) 0%,
+      transparent 68%
+    );
+  background-size:
+    20px 20px,
+    100% 100%;
+}
+
+/* Layered surface highlight for cards and panels within existing palette */
+.suisei-card {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--color-panel-2) 34%, var(--color-panel)) 0%,
+    var(--color-panel) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--color-text) 5%, transparent),
+    0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+.suisei-subcard {
+  background: color-mix(in srgb, var(--color-bg) 68%, var(--color-panel));
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--color-text) 3%, transparent);
+}
+
+@keyframes suiseiModalEnter {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.988);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.suisei-modal-enter {
+  animation: suiseiModalEnter 140ms cubic-bezier(0.16, 1, 0.3, 1);
 }

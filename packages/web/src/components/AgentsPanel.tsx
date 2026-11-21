@@ -16,6 +16,7 @@ import {
   TokenSummaryInline,
 } from "./TokenUsagePanel.tsx";
 import { Button } from "./ui.tsx";
+import { IconAgents, IconBolt, IconBrain, IconMessage, IconRefresh, IconWrench } from "./icons.tsx";
 
 interface AgentsPanelProps {
   taskId: string;
@@ -232,14 +233,17 @@ export function AgentsPanel({
   const activeAgent = detail?.agent ?? null;
 
   return (
-    <div className="flex min-h-0 flex-1 overflow-hidden rounded-lg border border-[var(--color-border)] bg-[var(--color-panel)]">
+    <div className="flex min-h-0 flex-1 overflow-hidden rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] shadow-[inset_0_1px_0_rgba(255,255,255,0.03)]">
       {/* Left column: Agent hierarchy & derivation list */}
       <div className="flex min-h-0 w-80 shrink-0 flex-col border-r border-[var(--color-border)] bg-[var(--color-panel)]">
-        <div className="shrink-0 space-y-2 border-b border-[var(--color-border)] p-3">
+        <div className="shrink-0 space-y-2 border-b border-[var(--color-border)] bg-[var(--color-panel-2)]/25 p-3">
           <div className="flex items-center justify-between gap-2">
             <div>
-              <div className="text-xs font-semibold text-[var(--color-text)]">Agent 派生列表</div>
-              <div className="font-mono text-[10px] text-[var(--color-muted)]">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--color-text)]">
+                <IconAgents size={13} className="text-[var(--color-accent)]" />
+                <span>Agent 派生列表</span>
+              </div>
+              <div className="mt-0.5 font-mono text-[10px] text-[var(--color-muted)] tabular-nums">
                 Planner {counts.planners}
                 {counts.supervisors > 0 ? ` · Supervisor ${counts.supervisors}` : ""} · Subagent{" "}
                 {counts.subagents}
@@ -247,29 +251,38 @@ export function AgentsPanel({
                 {counts.running > 0 ? ` · 运行中 ${counts.running}` : ""}
               </div>
               {totalAgentTokens.total.totalTokens > 0 && (
-                <div className="mt-0.5 font-mono text-[10px]">
+                <div className="mt-1 font-mono text-[10px]">
                   <TokenSummaryInline summary={totalAgentTokens} label="累计" />
                 </div>
               )}
             </div>
             <Button size="xs" variant="secondary" disabled={loading} onClick={onRefresh}>
-              {loading ? "加载…" : "↻ 刷新"}
+              <IconRefresh size={11} className={loading ? "animate-spin" : ""} />
+              <span>{loading ? "加载…" : "刷新"}</span>
             </Button>
           </div>
 
           <div className="flex flex-wrap gap-1">
-            {(["all", "running", "completed", "failed", "timeout"] as const).map((status) => (
+            {(
+              [
+                { id: "all", label: `全部 (${agents.length})` },
+                { id: "running", label: "运行" },
+                { id: "completed", label: "完成" },
+                { id: "failed", label: "失败" },
+                { id: "timeout", label: "超时" },
+              ] as const
+            ).map((item) => (
               <button
-                key={status}
+                key={item.id}
                 type="button"
-                onClick={() => setStatusFilter(status)}
-                className={`cursor-pointer rounded px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
-                  statusFilter === status
-                    ? "bg-[var(--color-accent)]/20 text-[var(--color-accent)]"
-                    : "text-[var(--color-muted)] hover:bg-[var(--color-panel-2)]"
+                onClick={() => setStatusFilter(item.id)}
+                className={`cursor-pointer rounded-md px-2 py-0.5 font-mono text-[10px] whitespace-nowrap transition-colors ${
+                  statusFilter === item.id
+                    ? "border border-[var(--color-accent)]/45 bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
+                    : "border border-transparent text-[var(--color-muted)] hover:bg-[var(--color-panel-2)] hover:text-[var(--color-text)]"
                 }`}
               >
-                {status === "all" ? `全部 (${agents.length})` : status}
+                {item.label}
               </button>
             ))}
           </div>
@@ -277,13 +290,13 @@ export function AgentsPanel({
 
         <div className="min-h-0 flex-1 overflow-y-auto p-2">
           {filteredTree.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-[var(--color-border)] p-4 text-center text-xs text-[var(--color-muted)]">
+            <div className="rounded-lg border border-dashed border-[var(--color-border)] bg-[var(--color-bg)]/35 p-4 text-center text-xs text-[var(--color-muted)]">
               {agents.length === 0
-                ? "当前任务尚未记录 Planner / Subagent 运行记录。点击「启动探索」后，这里会实时显示 Agent 派生树与完整思考/工具日志。"
+                ? "当前任务尚未记录 Planner / Subagent 运行记录。点击「启动」后，这里会实时显示 Agent 派生树与完整思考/工具日志。"
                 : "没有符合当前状态筛选条件的 Agent。"}
             </div>
           ) : (
-            <ul className="space-y-1">
+            <ul className="space-y-1.5">
               {filteredTree.map(({ agent, depth, parent }) => {
                 const selected = agent.id === selectedAgentId;
                 const statusMeta = AGENT_STATUS_META[agent.status];
@@ -295,30 +308,30 @@ export function AgentsPanel({
                     <button
                       type="button"
                       onClick={() => onSelectAgent(agent.id)}
-                      className={`w-full cursor-pointer rounded-md border px-2.5 py-2 text-left text-xs transition-colors ${
+                      className={`w-full cursor-pointer rounded-lg border px-2.5 py-2 text-left text-xs transition-all ${
                         selected
-                          ? "border-[var(--color-accent)]/70 bg-[var(--color-panel-2)] text-[var(--color-text)]"
-                          : "border-transparent bg-[var(--color-bg)]/40 hover:border-[var(--color-border)] hover:bg-[var(--color-panel-2)]/60"
+                          ? "border-[var(--color-accent)]/70 bg-[var(--color-panel-2)] text-[var(--color-text)] ring-1 ring-[var(--color-accent)]/25"
+                          : "border-[var(--color-border)]/70 bg-[var(--color-bg)]/45 hover:border-[var(--color-border)] hover:bg-[var(--color-panel-2)]/65"
                       }`}
                     >
                       <div className="flex items-center justify-between gap-1.5">
                         <div className="flex min-w-0 items-center gap-1.5">
                           {depth > 0 && (
-                            <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                            <span className="font-mono text-[10px] text-[var(--color-muted)]/70">
                               └─
                             </span>
                           )}
                           <span
-                            className="shrink-0 rounded px-1 py-0.5 font-mono text-[9px] font-semibold uppercase"
+                            className="shrink-0 rounded px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase"
                             style={{
                               color: kindMeta.color,
-                              backgroundColor: `color-mix(in srgb, ${kindMeta.color} 15%, transparent)`,
+                              backgroundColor: `color-mix(in srgb, ${kindMeta.color} 14%, transparent)`,
                             }}
                           >
                             {kindMeta.label}
                           </span>
                           {agent.round !== null && (
-                            <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                            <span className="font-mono text-[10px] text-[var(--color-muted)] tabular-nums">
                               R{agent.round}
                             </span>
                           )}
@@ -328,10 +341,11 @@ export function AgentsPanel({
                         </div>
 
                         <span
-                          className="inline-flex shrink-0 items-center gap-1 rounded px-1 py-0.5 font-mono text-[9px]"
+                          className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 font-mono text-[9px]"
                           style={{
                             color: statusMeta.color,
-                            border: `1px solid ${statusMeta.color}40`,
+                            border: `1px solid color-mix(in srgb, ${statusMeta.color} 35%, transparent)`,
+                            backgroundColor: `color-mix(in srgb, ${statusMeta.color} 10%, transparent)`,
                           }}
                         >
                           {statusMeta.pulse && (
@@ -342,7 +356,7 @@ export function AgentsPanel({
                       </div>
 
                       {agent.possibilityDescription && (
-                        <div className="mt-1 line-clamp-2 text-[11px] text-[var(--color-text)]/90">
+                        <div className="mt-1.5 line-clamp-2 text-[11px] leading-snug text-[var(--color-text)]/90">
                           {agent.possibilityDescription}
                         </div>
                       )}
@@ -357,10 +371,19 @@ export function AgentsPanel({
                         ) : null}
                       </div>
 
-                      <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[10px] text-[var(--color-muted)]">
-                        <span>💬 {agent.messageCount}</span>
-                        <span>🧠 {agent.thinkingCount}</span>
-                        <span>🔧 {agent.toolCallCount}</span>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-2.5 font-mono text-[10px] text-[var(--color-muted)] tabular-nums">
+                        <span className="inline-flex items-center gap-1" title="消息数">
+                          <IconMessage size={10} />
+                          {agent.messageCount}
+                        </span>
+                        <span className="inline-flex items-center gap-1" title="思考轮次">
+                          <IconBrain size={10} />
+                          {agent.thinkingCount}
+                        </span>
+                        <span className="inline-flex items-center gap-1" title="工具调用">
+                          <IconWrench size={10} />
+                          {agent.toolCallCount}
+                        </span>
                         {agent.factIds.length > 0 && (
                           <span className="text-[var(--color-ok)]">
                             Fact +{agent.factIds.length}
@@ -373,15 +396,18 @@ export function AgentsPanel({
                         )}
                         {(agent.tokenUsage?.total.totalTokens ?? agent.totalTokens) > 0 && (
                           <span
+                            className="inline-flex items-center gap-0.5"
                             title={`I ${agent.tokenUsage?.total.input ?? 0} / O ${agent.tokenUsage?.total.output ?? 0} / C ${agent.tokenUsage?.total.cached ?? 0}`}
                           >
-                            ⚡{" "}
+                            <IconBolt size={10} className="text-[var(--color-accent)]" />
                             {formatTokensCompact(
                               agent.tokenUsage?.total.totalTokens ?? agent.totalTokens,
                             )}
                           </span>
                         )}
-                        <span className="ml-auto">{formatDuration(agent.durationMs)}</span>
+                        <span className="ml-auto opacity-85">
+                          {formatDuration(agent.durationMs)}
+                        </span>
                       </div>
                     </button>
                   </li>
@@ -548,7 +574,8 @@ export function AgentsPanel({
                     variant="secondary"
                     onClick={() => void fetchDetail(activeAgent.id, false)}
                   >
-                    ↻ 刷新详情
+                    <IconRefresh size={11} />
+                    <span>刷新详情</span>
                   </Button>
                 </div>
               </div>
@@ -663,26 +690,29 @@ function MessageCard({
           : "var(--color-muted)";
 
   return (
-    <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-panel)] p-3 text-xs">
+    <div
+      className="suisei-card rounded-xl border border-[var(--color-border)] border-l-2 p-3 text-xs"
+      style={{ borderLeftColor: roleColor }}
+    >
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-border)]/50 pb-1.5 font-mono text-[10px]">
         <div className="flex items-center gap-2">
-          <span className="font-semibold" style={{ color: roleColor }}>
+          <span className="font-semibold tracking-wide" style={{ color: roleColor }}>
             {roleLabel}
           </span>
           {message.model && <span className="text-[var(--color-muted)]">{message.model}</span>}
           {message.stopReason && (
-            <span className="rounded bg-[var(--color-bg)] px-1 py-0.5 text-[9px] text-[var(--color-muted)]">
+            <span className="rounded bg-[var(--color-bg)] px-1.5 py-0.5 text-[9px] text-[var(--color-muted)]">
               stop: {message.stopReason}
             </span>
           )}
           {message.isError && (
-            <span className="rounded bg-[var(--color-danger)]/20 px-1 py-0.5 text-[9px] text-[var(--color-danger)]">
+            <span className="rounded bg-[var(--color-danger)]/20 px-1.5 py-0.5 text-[9px] text-[var(--color-danger)]">
               error
             </span>
           )}
         </div>
 
-        <div className="flex items-center gap-2 text-[var(--color-muted)]">
+        <div className="flex items-center gap-2 text-[var(--color-muted)] tabular-nums">
           {message.usage && (
             <span>
               tokens {message.usage.totalTokens} (I {message.usage.input} / O {message.usage.output}
@@ -698,7 +728,7 @@ function MessageCard({
       </div>
 
       {message.errorMessage && (
-        <div className="mb-2 rounded border border-[var(--color-danger)]/40 bg-[var(--color-danger)]/10 p-2 font-mono text-[11px] text-[var(--color-danger)]">
+        <div className="mb-2 rounded-md border border-[var(--color-danger)]/40 bg-[var(--color-danger)]/10 p-2 font-mono text-[11px] text-[var(--color-danger)]">
           {message.errorMessage}
         </div>
       )}
@@ -710,12 +740,15 @@ function MessageCard({
               <details
                 key={index}
                 open={expandThinking}
-                className="rounded border border-purple-500/30 bg-purple-950/20 px-2.5 py-2"
+                className="rounded-lg border border-indigo-400/25 bg-indigo-950/15 px-3 py-2"
               >
-                <summary className="cursor-pointer select-none font-mono text-[10px] font-semibold text-purple-300">
-                  🧠 THINKING {block.redacted ? "(redacted)" : `(${block.thinking.length} chars)`}
+                <summary className="flex cursor-pointer select-none items-center gap-1.5 font-mono text-[10px] font-semibold text-indigo-300">
+                  <IconBrain size={11} />
+                  <span>
+                    THINKING {block.redacted ? "(redacted)" : `(${block.thinking.length} chars)`}
+                  </span>
                 </summary>
-                <pre className="mt-2 whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-purple-100/90">
+                <pre className="mt-2 whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-indigo-100/90">
                   {block.thinking || "(empty)"}
                 </pre>
               </details>
@@ -728,22 +761,23 @@ function MessageCard({
               <details
                 key={index}
                 open={expandTools}
-                className="rounded border border-amber-500/35 bg-amber-950/15 px-2.5 py-2"
+                className="rounded-lg border border-[var(--color-warn)]/30 bg-[var(--color-warn)]/5 px-3 py-2"
               >
-                <summary className="flex cursor-pointer select-none flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-amber-200">
-                  <span>
-                    🔧 TOOL CALL: <strong className="text-amber-300">{block.name}</strong>
-                    {block.id && (
-                      <span className="ml-1.5 text-[var(--color-muted)]">({block.id})</span>
-                    )}
+                <summary className="flex cursor-pointer select-none flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-[var(--color-text)]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <IconWrench size={11} className="text-[var(--color-warn)]" />
+                    <span>
+                      TOOL CALL: <strong className="text-[var(--color-warn)]">{block.name}</strong>
+                    </span>
+                    {block.id && <span className="text-[var(--color-muted)]">({block.id})</span>}
                   </span>
                   {pairedResult && (
                     <span
-                      className={
+                      className={`tabular-nums ${
                         pairedResult.isError
                           ? "text-[var(--color-danger)]"
                           : "text-[var(--color-ok)]"
-                      }
+                      }`}
                     >
                       {pairedResult.isError ? "✖ Error" : "✓ Result"}
                       {pairedResult.durationMs !== undefined
@@ -758,7 +792,7 @@ function MessageCard({
                     <div className="mb-1 font-mono text-[9px] uppercase text-[var(--color-muted)]">
                       Arguments
                     </div>
-                    <pre className="max-h-60 overflow-auto rounded bg-[var(--color-bg)] p-2 font-mono text-[11px] text-[var(--color-text)]">
+                    <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-md border border-[var(--color-border)]/60 bg-[var(--color-bg)] p-2 font-mono text-[11px] text-[var(--color-text)]">
                       {formatJson(block.arguments)}
                     </pre>
                   </div>
@@ -769,7 +803,7 @@ function MessageCard({
                         Result ({pairedResult.toolName ?? block.name})
                       </div>
                       <pre
-                        className={`max-h-72 overflow-auto rounded bg-[var(--color-bg)] p-2 font-mono text-[11px] whitespace-pre-wrap break-words ${
+                        className={`max-h-72 overflow-auto rounded-md border border-[var(--color-border)]/60 bg-[var(--color-bg)] p-2 font-mono text-[11px] whitespace-pre-wrap break-words ${
                           pairedResult.isError
                             ? "text-[var(--color-danger)]"
                             : "text-[var(--color-text)]"

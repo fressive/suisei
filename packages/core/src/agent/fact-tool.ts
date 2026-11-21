@@ -1,5 +1,6 @@
 import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { normalizeAssetBanner } from "../graph/asset-meta.ts";
 import type { GraphService } from "../graph/graph-service.ts";
 import type { Asset, Fact } from "../types.ts";
 
@@ -41,11 +42,18 @@ const factSchema = Type.Object({
       description: "关联资产识别出的版本号（可选，需配合 asset 使用，如 1.24.0、2.4.54、8.9p1）。",
     }),
   ),
+  banner: Type.Optional(
+    Type.String({
+      description:
+        "关联资产识别出的服务 banner（可选，需配合 asset 使用；HTTP/HTTPS 服务取页面 <title> 文本，如 Welcome to nginx!、Admin Login；非 HTTP 服务取原始响应 banner，如 SSH-2.0-OpenSSH_8.9p1）。",
+    }),
+  ),
 });
 
 export interface AssetResolveDetails {
   product?: string;
   version?: string;
+  banner?: string;
 }
 
 export interface RecordFactInput {
@@ -57,6 +65,7 @@ export interface RecordFactInput {
   asset?: string | null;
   product?: string | null;
   version?: string | null;
+  banner?: string | null;
   resolveAsset: (reference: string, details?: AssetResolveDetails) => Asset;
   /** Optional guardrail returning an error message when the target/fact is out of scope. */
   validateFact?: (input: { content: string; path: string; asset?: string | null }) => string | null;
@@ -98,11 +107,13 @@ export async function recordAgentFact(input: RecordFactInput): Promise<RecordFac
   if (assetRef) {
     const product = input.product?.trim();
     const version = input.version?.trim();
+    const banner = input.banner ? normalizeAssetBanner(input.banner) : "";
     const details: AssetResolveDetails | undefined =
-      product || version
+      product || version || banner
         ? {
             ...(product ? { product } : {}),
             ...(version ? { version } : {}),
+            ...(banner ? { banner } : {}),
           }
         : undefined;
     // An agent discovering a new target should not fail for naming a host
@@ -154,7 +165,7 @@ export function createFactTool(options: FactToolOptions): ToolDefinition<typeof 
     label: "Record Fact",
     description:
       "每确认一条可独立复核的客观发现时立即调用，将单个 Fact 实时写入事实图谱并返回短 id（可用于后续 possibilities 引用）。不要把所有发现攒到最后才写。",
-    promptSnippet: "record_fact(content, path, asset?, product?, version?)",
+    promptSnippet: "record_fact(content, path, asset?, product?, version?, banner?)",
     parameters: factSchema,
     async execute(_toolCallId, params, signal) {
       if (options.signal?.aborted || signal?.aborted) {
@@ -182,6 +193,7 @@ export function createFactTool(options: FactToolOptions): ToolDefinition<typeof 
         ...(params.asset !== undefined ? { asset: params.asset } : {}),
         ...(params.product !== undefined ? { product: params.product } : {}),
         ...(params.version !== undefined ? { version: params.version } : {}),
+        ...(params.banner !== undefined ? { banner: params.banner } : {}),
         resolveAsset: options.resolveAsset,
         ...(options.validateFact ? { validateFact: options.validateFact } : {}),
       });

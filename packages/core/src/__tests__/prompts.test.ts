@@ -8,6 +8,7 @@ import {
   buildInterruptedSummaryPrompt,
   hasInterruptedHistory,
   loadAgentToolReference,
+  renderAsset,
   selectSteppedTail,
   sliceProgressTailStable,
 } from "../agent/prompts.ts";
@@ -624,5 +625,53 @@ describe("interrupted summary prompt", () => {
 
     const sys = buildDiscoverySystemPrompt({ taskId: "t1" });
     expect(sys).toContain("双指纹查库与按需切片读源码");
+  });
+
+  it("renders asset banner alongside fingerprint and instructs HTTP title extraction", () => {
+    expect(
+      renderAsset({
+        id: "asset_http",
+        name: "http://10.0.0.5:8080",
+        kind: "url",
+        state: "alive",
+        meta: {
+          product: "nginx",
+          version: "1.24.0",
+          banner: "<title>Admin &amp; Portal</title>",
+        },
+      }),
+    ).toBe(
+      "- [asset_http] url http://10.0.0.5:8080 (alive) [nginx 1.24.0] [banner: Admin & Portal]",
+    );
+
+    const longBanner = "A".repeat(160);
+    const renderedLong = renderAsset({
+      id: "asset_long",
+      name: "10.0.0.5:22",
+      kind: "service",
+      state: "alive",
+      meta: { banner: longBanner },
+    });
+    expect(renderedLong).toContain("[banner: ");
+    expect(renderedLong).toContain("…]");
+
+    const prompt = buildDiscoveryPrompt({
+      possibility,
+      taskId: "task_1",
+      context: emptyContext,
+      goals: [goal],
+      assets: [
+        {
+          id: "asset_http",
+          name: "http://10.0.0.5:8080",
+          kind: "url",
+          state: "alive",
+          meta: { product: "nginx", version: "1.24.0", banner: "Admin Portal" },
+        },
+      ],
+      workspace: "/tmp/ws/agent_1",
+    });
+    expect(prompt).toContain("[banner: Admin Portal]");
+    expect(prompt).toContain("HTTP 服务取页面 `<title>`");
   });
 });

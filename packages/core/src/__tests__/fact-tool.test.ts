@@ -20,14 +20,18 @@ describe("record_fact tool", () => {
       origin: "target",
       goals: [],
     });
-    const resolveAsset = (reference: string, details?: { product?: string; version?: string }) => {
+    const resolveAsset = (
+      reference: string,
+      details?: { product?: string; version?: string; banner?: string },
+    ) => {
       const assets = graph.listAssets(project.id);
       const existing = assets.find((a) => a.id === reference || a.name === reference);
       if (existing) {
-        if (details?.product || details?.version) {
+        if (details?.product || details?.version || details?.banner) {
           return graph.updateAsset(existing.id, {
             ...(details.product ? { product: details.product } : {}),
             ...(details.version ? { version: details.version } : {}),
+            ...(details.banner ? { banner: details.banner } : {}),
           });
         }
         return existing;
@@ -39,6 +43,7 @@ describe("record_fact tool", () => {
         state: "unknown",
         ...(details?.product ? { product: details.product } : {}),
         ...(details?.version ? { version: details.version } : {}),
+        ...(details?.banner ? { banner: details.banner } : {}),
       });
     };
     // Clear initial task-setup __origin__ / __goal__ events before testing tool emissions.
@@ -67,6 +72,7 @@ describe("record_fact tool", () => {
         asset: "10.0.0.5:8080",
         product: "nginx",
         version: "1.24.0",
+        banner: "<title>Welcome to nginx!</title>",
       },
       undefined,
       undefined,
@@ -79,6 +85,7 @@ describe("record_fact tool", () => {
     expect(graph.getAsset(fact1.assetId!)?.meta).toMatchObject({
       product: "nginx",
       version: "1.24.0",
+      banner: "Welcome to nginx!",
     });
     expect(events.filter((e) => e.type === "fact_added")).toHaveLength(1);
     expect((r1.content[0] as { text: string }).text).toContain(fact1.id.slice(0, 8));

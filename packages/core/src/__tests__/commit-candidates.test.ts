@@ -51,6 +51,7 @@ describe("commitCandidates", () => {
           name: reference,
           ...(details?.product ? { product: details.product } : {}),
           ...(details?.version ? { version: details.version } : {}),
+          ...(details?.banner ? { banner: details.banner } : {}),
         }),
     });
 
@@ -177,7 +178,7 @@ describe("commitCandidates", () => {
     expect(result.possibilities).toHaveLength(0);
   });
 
-  it("enriches linked asset meta with product and version from candidate facts", async () => {
+  it("enriches linked asset meta with product, version, and banner from candidate facts", async () => {
     const { task, project } = setup();
     const existing = graph.createAsset({
       projectId: project.id,
@@ -197,6 +198,7 @@ describe("commitCandidates", () => {
             asset: "10.0.0.8:80",
             product: "Apache httpd",
             version: "2.4.54",
+            banner: "<title>Apache2 Ubuntu Default Page</title>",
           },
         ],
         possibilities: [],
@@ -209,6 +211,7 @@ describe("commitCandidates", () => {
       unique_code: "b-01",
       product: "Apache httpd",
       version: "2.4.54",
+      banner: "Apache2 Ubuntu Default Page",
     });
   });
 });

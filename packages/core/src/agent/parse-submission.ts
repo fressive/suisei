@@ -1,3 +1,5 @@
+import { normalizeAssetBanner } from "../graph/asset-meta.ts";
+
 /**
  * Structured output parsing (spec §4.3).
  *
@@ -20,6 +22,7 @@ export interface CandidateFact {
   asset?: string | null;
   product?: string | null;
   version?: string | null;
+  banner?: string | null;
 }
 
 export interface CandidatePossibility {
@@ -163,40 +166,41 @@ export function parseSubmission(text: string): AgentSubmission | null {
   return { facts, possibilities };
 }
 
+function readCandidateString(obj: Record<string, unknown>, keys: readonly string[]): string | null {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (trimmed) return trimmed;
+    }
+  }
+  return null;
+}
+
 function parseCandidateFact(entry: unknown): CandidateFact | null {
   if (!entry || typeof entry !== "object") return null;
   const obj = entry as Record<string, unknown>;
   const content = typeof obj["content"] === "string" ? obj["content"].trim() : "";
   if (!content) return null;
   const path = typeof obj["path"] === "string" ? obj["path"].trim() : "";
-  const asset =
-    typeof obj["asset"] === "string"
-      ? obj["asset"].trim()
-      : typeof obj["assetId"] === "string"
-        ? obj["assetId"].trim()
-        : null;
-  const productRaw =
-    typeof obj["product"] === "string"
-      ? obj["product"].trim()
-      : typeof obj["assetProduct"] === "string"
-        ? obj["assetProduct"].trim()
-        : typeof obj["asset_product"] === "string"
-          ? obj["asset_product"].trim()
-          : null;
-  const versionRaw =
-    typeof obj["version"] === "string"
-      ? obj["version"].trim()
-      : typeof obj["assetVersion"] === "string"
-        ? obj["assetVersion"].trim()
-        : typeof obj["asset_version"] === "string"
-          ? obj["asset_version"].trim()
-          : null;
+  const asset = readCandidateString(obj, ["asset", "assetId"]);
+  const productRaw = readCandidateString(obj, ["product", "assetProduct", "asset_product"]);
+  const versionRaw = readCandidateString(obj, ["version", "assetVersion", "asset_version"]);
+  const bannerCandidate = readCandidateString(obj, [
+    "banner",
+    "assetBanner",
+    "asset_banner",
+    "httpTitle",
+    "http_title",
+  ]);
+  const bannerRaw = bannerCandidate ? normalizeAssetBanner(bannerCandidate) : null;
   return {
     content,
     path,
     asset: asset || null,
     ...(productRaw ? { product: productRaw } : {}),
     ...(versionRaw ? { version: versionRaw } : {}),
+    ...(bannerRaw ? { banner: bannerRaw } : {}),
   };
 }
 

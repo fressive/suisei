@@ -462,8 +462,8 @@ export function ModelsModal({
       >
         <div className="space-y-4">
           {/* Tabs bar */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-border)] pb-2">
-            <div className="flex flex-wrap gap-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-border)] pb-2.5">
+            <div className="flex flex-wrap gap-1 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/65 p-1">
               {(
                 [
                   { id: "catalog", label: `模型目录 (${models.length})` },
@@ -484,9 +484,9 @@ export function ModelsModal({
                     setError(null);
                     setNotice(null);
                   }}
-                  className={`cursor-pointer rounded px-2.5 py-1 text-xs transition-colors ${
+                  className={`cursor-pointer rounded-md px-2.5 py-1 text-xs transition-all ${
                     tab === item.id
-                      ? "bg-[var(--color-panel-2)] font-medium text-[var(--color-text)]"
+                      ? "bg-[var(--color-panel-2)] font-medium text-[var(--color-accent)] shadow-xs"
                       : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
                   }`}
                 >

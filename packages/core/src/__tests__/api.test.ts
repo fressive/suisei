@@ -165,7 +165,7 @@ describe("api server", () => {
     expect(patchedProj.settings.scope).toBe("10.10.0.0/16");
     expect(patchedProj.settings.plannerModel).toBe("openai/gpt-5.4-mini");
 
-    // Create & update project asset (including product/version metadata preservation)
+    // Create & update project asset (including product/version/banner metadata preservation)
     const assetRes = await fetch(`${base}/api/projects/${createdProj.id}/assets`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -175,6 +175,7 @@ describe("api server", () => {
         state: "unknown",
         product: "nginx",
         version: "1.24.0",
+        banner: "<title>Welcome to nginx!</title>",
         meta: { unique_code: "c-01" },
       }),
     });
@@ -188,12 +189,20 @@ describe("api server", () => {
       unique_code: "c-01",
       product: "nginx",
       version: "1.24.0",
+      banner: "Welcome to nginx!",
     });
+
+    const badBannerPatch = await fetch(`${base}/api/assets/${asset.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ banner: 123 }),
+    });
+    expect(badBannerPatch.status).toBe(400);
 
     const assetPatchRes = await fetch(`${base}/api/assets/${asset.id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ state: "alive", product: "OpenResty", version: null }),
+      body: JSON.stringify({ state: "alive", product: "OpenResty", version: null, banner: null }),
     });
     expect(assetPatchRes.status).toBe(200);
     const updatedAsset = (await assetPatchRes.json()) as {
@@ -206,6 +215,19 @@ describe("api server", () => {
       product: "OpenResty",
     });
 
+    // Reject invalid asset banner in POST /api/tasks before creating a task
+    const badTaskAssetRes = await fetch(`${base}/api/tasks`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        projectId: createdProj.id,
+        title: "Invalid banner task",
+        goals: [{ description: "Find admin panel", checkerKind: "manual" }],
+        assets: [{ kind: "url", name: "http://10.10.1.5:9000", banner: 42 }],
+      }),
+    });
+    expect(badTaskAssetRes.status).toBe(400);
+
     // Create task with origin + goals + initial assets
     const taskRes = await fetch(`${base}/api/tasks`, {
       method: "POST",
@@ -215,7 +237,15 @@ describe("api server", () => {
         title: "Web enum",
         origin: "Start from 10.10.1.5:8080",
         goals: [{ description: "Find admin panel", checkerKind: "manual", criteria: "HTTP 200" }],
-        assets: [{ kind: "url", name: "http://10.10.1.5:8080", product: "Flask", version: "3.0" }],
+        assets: [
+          {
+            kind: "url",
+            name: "http://10.10.1.5:8080",
+            product: "Flask",
+            version: "3.0",
+            banner: "Flask Demo App",
+          },
+        ],
       }),
     });
     expect(taskRes.status).toBe(200);
@@ -229,6 +259,7 @@ describe("api server", () => {
     expect(projectAssets.find((a) => a.name === "http://10.10.1.5:8080")?.meta).toMatchObject({
       product: "Flask",
       version: "3.0",
+      banner: "Flask Demo App",
     });
 
     // Add manual fact & declare possibility referencing it

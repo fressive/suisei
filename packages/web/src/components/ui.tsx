@@ -6,10 +6,11 @@ import {
   type TextareaHTMLAttributes,
 } from "react";
 import type { TaskStatus } from "../api.ts";
+import { IconCheck, IconClose } from "./icons.tsx";
 
 export function SectionTitle({ children }: { children: React.ReactNode }): React.ReactElement {
   return (
-    <h2 className="text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)]">
+    <h2 className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
       {children}
     </h2>
   );
@@ -20,22 +21,28 @@ const STATUS_META: Record<TaskStatus, { color: string; label: string; title: str
   pending: { color: "var(--color-warn)", label: "pending", title: "待启动运行" },
   active: { color: "var(--color-accent)", label: "active", title: "就绪 / 可继续运行" },
   stopped: { color: "var(--color-danger)", label: "stopped", title: "已停止" },
-  completed: { color: "#10b981", label: "finished ✓", title: "全部目标已达成" },
-  finished: { color: "#10b981", label: "finished ✓", title: "全部目标已达成" },
+  completed: { color: "#10b981", label: "finished", title: "全部目标已达成" },
+  finished: { color: "#10b981", label: "finished", title: "全部目标已达成" },
 };
 
 export function StatusBadge({ status }: { status: TaskStatus }): React.ReactElement {
   const meta = STATUS_META[status] ?? STATUS_META.active;
+  const done = status === "completed" || status === "finished";
   return (
     <span
       title={meta.title}
-      className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[9px] uppercase"
-      style={{ color: meta.color, border: `1px solid ${meta.color}40` }}
+      className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 font-mono text-[9px] font-medium uppercase tracking-wide tabular-nums"
+      style={{
+        color: meta.color,
+        border: `1px solid color-mix(in srgb, ${meta.color} 35%, transparent)`,
+        backgroundColor: `color-mix(in srgb, ${meta.color} 11%, transparent)`,
+      }}
     >
       {status === "running" && (
         <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
       )}
-      {meta.label}
+      {done && <IconCheck size={9} />}
+      <span>{meta.label}</span>
     </span>
   );
 }
@@ -63,11 +70,11 @@ export function ContainerStatusBadge({
   const meta = containerStatusStyle(status);
   return (
     <span
-      className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px]"
+      className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[10px] font-medium"
       style={{
         color: meta.color,
-        border: `1px solid ${meta.color}50`,
-        backgroundColor: "color-mix(in srgb, currentColor 10%, transparent)",
+        border: `1px solid color-mix(in srgb, ${meta.color} 38%, transparent)`,
+        backgroundColor: `color-mix(in srgb, ${meta.color} 11%, transparent)`,
       }}
     >
       {status === "available" && <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-ok)]" />}
@@ -90,24 +97,24 @@ export function Button({
 }: ButtonProps): React.ReactElement {
   const sizeClass =
     size === "xs"
-      ? "px-1.5 py-0.5 text-[10px]"
+      ? "h-6 px-2 text-[11px] rounded"
       : size === "md"
-        ? "px-3 py-1.5 text-xs"
-        : "px-2.5 py-1 text-xs";
+        ? "h-8 px-3.5 text-xs rounded-md"
+        : "h-7 px-2.5 text-xs rounded-md";
 
   const variantClass =
     variant === "primary"
-      ? "border border-[var(--color-accent)]/60 bg-[var(--color-accent)]/20 text-[var(--color-accent)] hover:bg-[var(--color-accent)]/30"
+      ? "border border-[var(--color-accent)]/55 bg-[var(--color-accent)]/18 text-[var(--color-accent)] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] hover:border-[var(--color-accent)]/80 hover:bg-[var(--color-accent)]/28"
       : variant === "danger"
-        ? "border border-[var(--color-danger)]/50 bg-[var(--color-danger)]/15 text-[var(--color-danger)] hover:bg-[var(--color-danger)]/25"
+        ? "border border-[var(--color-danger)]/45 bg-[var(--color-danger)]/14 text-[var(--color-danger)] hover:border-[var(--color-danger)]/75 hover:bg-[var(--color-danger)]/24"
         : variant === "ghost"
-          ? "border border-transparent text-[var(--color-muted)] hover:bg-[var(--color-panel-2)] hover:text-[var(--color-text)]"
-          : "border border-[var(--color-border)] bg-[var(--color-panel-2)] text-[var(--color-text)] hover:border-[var(--color-muted)]/60";
+          ? "border border-transparent text-[var(--color-muted)] hover:bg-[var(--color-panel-2)]/85 hover:text-[var(--color-text)]"
+          : "border border-[var(--color-border)] bg-[var(--color-panel-2)]/90 text-[var(--color-text)] shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] hover:border-[var(--color-muted)]/60 hover:bg-[var(--color-panel-2)]";
 
   return (
     <button
       type="button"
-      className={`inline-flex cursor-pointer items-center justify-center gap-1 rounded font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${sizeClass} ${variantClass} ${className}`}
+      className={`inline-flex cursor-pointer items-center justify-center gap-1.5 font-medium transition-all duration-150 focus-visible:ring-1 focus-visible:ring-[var(--color-accent)] focus-visible:outline-none active:translate-y-[0.5px] disabled:pointer-events-none disabled:opacity-40 ${sizeClass} ${variantClass} ${className}`}
       {...rest}
     >
       {children}
@@ -116,20 +123,24 @@ export function Button({
 }
 
 const INPUT_BASE =
-  "w-full rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-2.5 py-1.5 text-xs text-[var(--color-text)] placeholder:text-[var(--color-muted)]/60 focus:border-[var(--color-accent)] focus:outline-none disabled:opacity-50";
+  "rounded-md border border-[var(--color-border)] bg-[var(--color-bg)]/85 px-2.5 py-1.5 text-xs text-[var(--color-text)] placeholder:text-[var(--color-muted)]/60 transition-colors hover:border-[var(--color-muted)]/45 focus:border-[var(--color-accent)] focus:ring-1 focus:ring-[var(--color-accent)]/25 focus:outline-none disabled:opacity-50";
+
+function withWidth(className: string): string {
+  return /\bw-\S+/.test(className) ? className : `w-full ${className}`;
+}
 
 export function TextInput({
   className = "",
   ...rest
 }: InputHTMLAttributes<HTMLInputElement>): React.ReactElement {
-  return <input className={`${INPUT_BASE} ${className}`} {...rest} />;
+  return <input className={`${INPUT_BASE} ${withWidth(className)}`} {...rest} />;
 }
 
 export function TextArea({
   className = "",
   ...rest
 }: TextareaHTMLAttributes<HTMLTextAreaElement>): React.ReactElement {
-  return <textarea className={`${INPUT_BASE} leading-relaxed ${className}`} {...rest} />;
+  return <textarea className={`${INPUT_BASE} leading-relaxed ${withWidth(className)}`} {...rest} />;
 }
 
 export function Select({
@@ -138,7 +149,7 @@ export function Select({
   ...rest
 }: SelectHTMLAttributes<HTMLSelectElement>): React.ReactElement {
   return (
-    <select className={`${INPUT_BASE} ${className}`} {...rest}>
+    <select className={`${INPUT_BASE} cursor-pointer ${withWidth(className)}`} {...rest}>
       {children}
     </select>
   );
@@ -156,9 +167,9 @@ export function Field({
   children: React.ReactNode;
 }): React.ReactElement {
   return (
-    <label className="block space-y-1">
+    <label className="block space-y-1.5">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-[11px] font-medium text-[var(--color-text)]">
+        <span className="text-[11px] font-medium text-[var(--color-text)]/95">
           {label}
           {required && <span className="ml-0.5 text-[var(--color-danger)]">*</span>}
         </span>
@@ -199,7 +210,7 @@ export function Modal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-[2px]"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -207,27 +218,29 @@ export function Modal({
       <div
         role="dialog"
         aria-modal="true"
-        className={`flex max-h-[88vh] w-full flex-col overflow-hidden rounded-lg border border-[var(--color-border)] bg-[var(--color-panel)] shadow-2xl ${widthClass}`}
+        className={`suisei-modal-enter flex max-h-[88vh] w-full flex-col overflow-hidden rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] shadow-[0_24px_64px_rgba(0,0,0,0.6),inset_0_1px_0_rgba(255,255,255,0.06)] ${widthClass}`}
       >
-        <div className="flex items-start justify-between gap-3 border-b border-[var(--color-border)] px-4 py-3">
+        <div className="flex items-start justify-between gap-3 border-b border-[var(--color-border)] bg-[var(--color-panel-2)]/40 px-4 py-3">
           <div>
-            <h3 className="text-sm font-semibold text-[var(--color-text)]">{title}</h3>
+            <h3 className="text-sm font-semibold tracking-tight text-[var(--color-text)]">
+              {title}
+            </h3>
             {subtitle && <p className="mt-0.5 text-[11px] text-[var(--color-muted)]">{subtitle}</p>}
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="关闭"
-            className="cursor-pointer rounded px-1.5 py-0.5 text-sm text-[var(--color-muted)] hover:bg-[var(--color-panel-2)] hover:text-[var(--color-text)]"
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-[var(--color-muted)] transition-colors hover:bg-[var(--color-panel-2)] hover:text-[var(--color-text)]"
           >
-            ×
+            <IconClose size={14} />
           </button>
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3.5">{children}</div>
 
         {footer && (
-          <div className="flex items-center justify-end gap-2 border-t border-[var(--color-border)] bg-[var(--color-panel)] px-4 py-2.5">
+          <div className="flex items-center justify-end gap-2 border-t border-[var(--color-border)] bg-[var(--color-bg)]/45 px-4 py-2.5">
             {footer}
           </div>
         )}

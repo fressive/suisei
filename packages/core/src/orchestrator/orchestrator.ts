@@ -2,6 +2,7 @@ import type { ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-age
 import type { PluginRegistry, VulnerabilityIntelPlugin } from "../plugins/types.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import { GraphService } from "../graph/graph-service.ts";
+import { normalizeAssetBanner } from "../graph/asset-meta.ts";
 import { assembleContext, type AssembledContext } from "../context/context.ts";
 import { CheckerService } from "../checker/checker-service.ts";
 import { createSubagentSession, runPrompt, type AgentSessionHandle } from "../agent/pi-runtime.ts";
@@ -2120,6 +2121,7 @@ export class Orchestrator {
 
     const product = details?.product?.trim();
     const version = details?.version?.trim();
+    const banner = details?.banner ? normalizeAssetBanner(details.banner) : undefined;
 
     // By id or by name (task-owned assets appear before project-shared ones).
     const existing =
@@ -2128,10 +2130,12 @@ export class Orchestrator {
     if (existing) {
       const productPatch = product && existing.meta["product"] !== product ? product : undefined;
       const versionPatch = version && existing.meta["version"] !== version ? version : undefined;
-      if (productPatch !== undefined || versionPatch !== undefined) {
+      const bannerPatch = banner && existing.meta["banner"] !== banner ? banner : undefined;
+      if (productPatch !== undefined || versionPatch !== undefined || bannerPatch !== undefined) {
         return graph.updateAsset(existing.id, {
           ...(productPatch !== undefined ? { product: productPatch } : {}),
           ...(versionPatch !== undefined ? { version: versionPatch } : {}),
+          ...(bannerPatch !== undefined ? { banner: bannerPatch } : {}),
         });
       }
       return existing;
@@ -2139,7 +2143,7 @@ export class Orchestrator {
 
     const scopeToTask = Boolean(task.externalId) || graph.listTaskOwnedAssets(task.id).length > 0;
 
-    // New asset — register it cleanly with optional product/version fingerprint.
+    // New asset — register it cleanly with optional product/version/banner fingerprint.
     return graph.createAsset({
       projectId: task.projectId,
       ...(scopeToTask ? { taskId: task.id } : {}),
@@ -2148,6 +2152,7 @@ export class Orchestrator {
       state: "unknown",
       ...(product ? { product } : {}),
       ...(version ? { version } : {}),
+      ...(banner ? { banner } : {}),
     });
   }
 

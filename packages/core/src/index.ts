@@ -15,6 +15,7 @@ export { SCHEMA_VERSION } from "./db/schema.ts";
 
 export { GraphService } from "./graph/graph-service.ts";
 export type { GraphEventLike } from "./graph/graph-service.ts";
+export { extractHttpTitle, normalizeAssetBanner } from "./graph/asset-meta.ts";
 export {
   MAX_OPEN_POSSIBILITIES,
   countOpenPossibilities,
@@ -121,6 +122,7 @@ export {
   buildDiscoveryPrompt,
   buildDiscoverySystemPrompt,
   loadAgentToolReference,
+  renderAsset,
   summarizeValidationProgress,
   type DiscoverySystemPromptInput,
   type PromptAsset,

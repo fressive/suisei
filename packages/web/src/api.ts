@@ -356,6 +356,7 @@ export type AssetState = "unknown" | "alive" | "suspicious" | "compromised";
 export interface AssetMeta extends Record<string, unknown> {
   product?: string;
   version?: string;
+  banner?: string;
   unique_code?: string;
   container_status?: string;
 }
@@ -368,6 +369,26 @@ export interface Asset {
   name: string;
   meta: AssetMeta;
   state: AssetState;
+}
+
+export interface AssetDetails {
+  product: string;
+  version: string;
+  banner: string;
+  label: string;
+}
+
+/** Extract normalized `product`, `version`, and `banner` strings from an Asset. */
+export function getAssetDetails(asset: Pick<Asset, "meta">): AssetDetails {
+  const product = typeof asset.meta["product"] === "string" ? asset.meta["product"].trim() : "";
+  const version = typeof asset.meta["version"] === "string" ? asset.meta["version"].trim() : "";
+  const banner = typeof asset.meta["banner"] === "string" ? asset.meta["banner"].trim() : "";
+  return {
+    product,
+    version,
+    banner,
+    label: [product, version].filter(Boolean).join(" "),
+  };
 }
 
 export interface Fact {
@@ -395,6 +416,7 @@ export interface Possibility {
   path: string;
   createdAt: string;
   concludedAt: string | null;
+  supersededAt?: string | null;
   seq: number;
   sources?: string[];
   targets?: string[];
@@ -1308,6 +1330,7 @@ export const api = {
       state?: AssetState;
       product?: string | null;
       version?: string | null;
+      banner?: string | null;
       meta?: AssetMeta;
     },
   ) =>
@@ -1322,6 +1345,7 @@ export const api = {
       state?: AssetState;
       product?: string | null;
       version?: string | null;
+      banner?: string | null;
       meta?: AssetMeta;
     },
   ) =>
@@ -1412,6 +1436,7 @@ export const api = {
       state?: AssetState;
       product?: string | null;
       version?: string | null;
+      banner?: string | null;
       taskScoped?: boolean;
     }>;
   }) =>

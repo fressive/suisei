@@ -1445,6 +1445,7 @@ describe("causal graph connectivity & multi-target integration", () => {
             asset: "10.88.0.5:8000",
             product: "nginx",
             version: "1.24.0",
+            banner: "<title>Target Portal</title>",
           },
           undefined,
           undefined,
@@ -1468,6 +1469,7 @@ describe("causal graph connectivity & multi-target integration", () => {
         container_status: "available",
         product: "nginx",
         version: "1.24.0",
+        banner: "Target Portal",
       });
       expect(graph.getAsset(finalTaskAssets[0]!.id)?.meta).toEqual({
         unique_code: "b-01",

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { Fact, Possibility, TaskGraph } from "../api.ts";
-import { buildPossibilityElements } from "../components/GraphView.tsx";
+import { getAssetDetails, type Fact, type Possibility, type TaskGraph } from "../api.ts";
+import { buildAssetElements, buildPossibilityElements } from "../components/GraphView.tsx";
 import { applyEvent } from "../state.ts";
 
 function makeFact(id: string, path = "recon"): Fact {
@@ -217,5 +217,49 @@ describe("buildPossibilityElements", () => {
       },
     });
     expect(failedGraph?.possibilities[0]?.owner).toBeNull();
+  });
+
+  it("extracts asset details and includes banner in graph asset nodes", () => {
+    const details = getAssetDetails({
+      meta: {
+        product: "nginx",
+        version: "1.24.0",
+        banner: "Welcome to nginx!",
+      },
+    });
+    expect(details).toEqual({
+      product: "nginx",
+      version: "1.24.0",
+      banner: "Welcome to nginx!",
+      label: "nginx 1.24.0",
+    });
+
+    const nodes = buildAssetElements([
+      {
+        id: "asset_1",
+        projectId: "proj_1",
+        kind: "url",
+        name: "http://10.0.0.5:8080",
+        state: "alive",
+        meta: {
+          product: "nginx",
+          version: "1.24.0",
+          banner: "Welcome to nginx!",
+        },
+      },
+      {
+        id: "asset_2",
+        projectId: "proj_1",
+        kind: "service",
+        name: "10.0.0.5:22",
+        state: "alive",
+        meta: {
+          banner: "SSH-2.0-OpenSSH_8.9p1",
+        },
+      },
+    ]);
+
+    expect(nodes[0]?.data.detail).toBe("url / alive / nginx 1.24.0 / Welcome to nginx!");
+    expect(nodes[1]?.data.detail).toBe("service / alive / SSH-2.0-OpenSSH_8.9p1");
   });
 });

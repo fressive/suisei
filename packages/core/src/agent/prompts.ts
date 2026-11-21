@@ -5,6 +5,7 @@ import type { AgentTranscriptMessage, Fact, Goal, Possibility } from "../types.t
 import type { AssembledContext } from "../context/context.ts";
 import type { ProgressEntry } from "./progress-log.ts";
 import { MAX_OPEN_POSSIBILITIES } from "../graph/open-possibilities.ts";
+import { normalizeAssetBanner } from "../graph/asset-meta.ts";
 import { extractTaskContainerScope } from "./network-scope.ts";
 
 /**
@@ -287,7 +288,7 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
     [
       "## 工具汇报规范",
       `- \`record_progress\`（进度记录${input.progressLogPath ? `: ${input.progressLogPath}` : ""}，非 Fact）：推进新阶段/耗时脚本前写入，大输出存 \`artifacts/\`。`,
-      "- `record_fact`：**一条一条**实时落库已证实结论（禁写猜测；负结论须含测试用户/词表/端口；显式指定分类 `path`）。",
+      "- `record_fact`：**一条一条**实时落库已证实结论（禁写猜测；负结论须含测试用户/词表/端口；显式指定分类 `path`）；识别出服务指纹或 banner 时配合 `asset` 填入 `product`/`version`/`banner`（HTTP 服务取页面 `<title>`）。",
       "- **必须探索并结题 (mark done)**：结束前须通过 `record_fact` 记录有效发现或限定范围的负结论（说明已测接口/参数/工具与观察结果），使当前 possibility 明确结题，避免长期停留在 `open`。",
       ...(input.goals.length > 0
         ? [
@@ -547,7 +548,7 @@ function renderSubmissionRules(taskId: string): string {
     `- task_id: \`${taskId}\`；\`facts\` 仅放可独立复核的客观结论（\`path\` 显式分类，如 \`recon/host-a\`）；\`possibilities.from\` 引用前 8 位 fact id 或 \`sha256(task_id + "\\0" + content)\`；系统上限为 ${MAX_OPEN_POSSIBILITIES} 个 open possibility，超限禁止新增。`,
     "- 最终回复**只包含 JSON**（无新结论均返回空数组）：",
     "```json",
-    '{ "facts": [{ "content": "...", "path": "recon/host-a", "asset": "asset_id", "product": "nginx", "version": "1.24.0" }], "possibilities": [{ "from": ["fact_id"], "description": "...", "path": "lateral/host-b" }] }',
+    '{ "facts": [{ "content": "...", "path": "recon/host-a", "asset": "asset_id", "product": "nginx", "version": "1.24.0", "banner": "Welcome to nginx!" }], "possibilities": [{ "from": ["fact_id"], "description": "...", "path": "lateral/host-b" }] }',
     "```",
   ].join("\n");
 }
@@ -745,12 +746,20 @@ export function sortPromptAssets<
   });
 }
 
+const MAX_PROMPT_BANNER_CHARS = 120;
+
 export function renderAsset(asset: PromptAsset): string {
   const product = typeof asset.meta?.["product"] === "string" ? asset.meta["product"].trim() : "";
   const version = typeof asset.meta?.["version"] === "string" ? asset.meta["version"].trim() : "";
+  const rawBanner =
+    typeof asset.meta?.["banner"] === "string" ? normalizeAssetBanner(asset.meta["banner"]) : "";
+  const banner =
+    rawBanner.length > MAX_PROMPT_BANNER_CHARS
+      ? `${rawBanner.slice(0, MAX_PROMPT_BANNER_CHARS - 1)}…`
+      : rawBanner;
   const containerStatus =
     typeof asset.meta?.["container_status"] === "string" ? asset.meta["container_status"] : "";
   const fingerprint = [product, version].filter(Boolean).join(" ");
   const containerTag = containerStatus === "stopped" ? " [已停用旧容器]" : "";
-  return `- [${asset.id}] ${asset.kind} ${asset.name} (${asset.state})${containerTag}${fingerprint ? ` [${fingerprint}]` : ""}`;
+  return `- [${asset.id}] ${asset.kind} ${asset.name} (${asset.state})${containerTag}${fingerprint ? ` [${fingerprint}]` : ""}${banner ? ` [banner: ${banner}]` : ""}`;
 }

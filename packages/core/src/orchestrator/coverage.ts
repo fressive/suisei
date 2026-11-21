@@ -50,7 +50,12 @@ export const SURFACE_FAMILIES: readonly SurfaceFamily[] = [
     id: "recon",
     label: "侦察与指纹",
     namespaces: ["recon"],
-    probes: ["端口/服务扫描", "Web 指纹与版本", "目录与备份文件枚举", "robots.txt / sitemap"],
+    probes: [
+      "端口/服务扫描",
+      "Web 指纹、版本与 Banner/Title",
+      "目录与备份文件枚举",
+      "robots.txt / sitemap",
+    ],
   },
   {
     id: "auth",

@@ -177,6 +177,16 @@ const VALID_MUTABLE_TASK_STATUSES = new Set<TaskStatus>([
 const VALID_INITIAL_TASK_STATUSES = new Set<TaskStatus>(["pending", "active", "stopped"]);
 const MAX_RECENT_LOGS = 300;
 
+function assertOptionalAssetFingerprintStrings(body: Record<string, unknown> | undefined): void {
+  if (!body) return;
+  for (const field of ["product", "version", "banner"] as const) {
+    const val = body[field];
+    if (val !== undefined && val !== null && typeof val !== "string") {
+      throw new HttpError(400, `invalid asset ${field}`);
+    }
+  }
+}
+
 export class ApiServer {
   private readonly server: Server;
   private readonly routes: Route[] = [];
@@ -848,6 +858,7 @@ export class ApiServer {
         meta?: Record<string, unknown>;
         product?: string | null;
         version?: string | null;
+        banner?: string | null;
       };
       const name = typeof body?.name === "string" ? body.name.trim() : "";
       if (!name) throw new HttpError(400, "name is required");
@@ -870,24 +881,12 @@ export class ApiServer {
           throw new HttpError(404, "task not found in project");
         }
       }
-      if (
-        body?.product !== undefined &&
-        body.product !== null &&
-        typeof body.product !== "string"
-      ) {
-        throw new HttpError(400, "invalid asset product");
-      }
-      if (
-        body?.version !== undefined &&
-        body.version !== null &&
-        typeof body.version !== "string"
-      ) {
-        throw new HttpError(400, "invalid asset version");
-      }
+      assertOptionalAssetFingerprintStrings(body as Record<string, unknown> | undefined);
       const existing = this.options.repos.assets.findByName(projectId, kind, name, taskId);
       if (existing) {
         const hasMeta = body?.meta !== undefined;
-        const hasFingerprint = body?.product !== undefined || body?.version !== undefined;
+        const hasFingerprint =
+          body?.product !== undefined || body?.version !== undefined || body?.banner !== undefined;
         return this.options.graph.updateAsset(existing.id, {
           state,
           ...(hasMeta || hasFingerprint
@@ -895,6 +894,7 @@ export class ApiServer {
             : {}),
           ...(body?.product !== undefined ? { product: body.product } : {}),
           ...(body?.version !== undefined ? { version: body.version } : {}),
+          ...(body?.banner !== undefined ? { banner: body.banner } : {}),
         });
       }
       return this.options.graph.createAsset({
@@ -906,6 +906,7 @@ export class ApiServer {
         ...(body?.meta ? { meta: body.meta } : {}),
         ...(body?.product !== undefined ? { product: body.product } : {}),
         ...(body?.version !== undefined ? { version: body.version } : {}),
+        ...(body?.banner !== undefined ? { banner: body.banner } : {}),
       });
     });
 
@@ -920,29 +921,18 @@ export class ApiServer {
         meta?: Record<string, unknown>;
         product?: string | null;
         version?: string | null;
+        banner?: string | null;
       };
       if (body?.state !== undefined && !VALID_ASSET_STATES.has(body.state)) {
         throw new HttpError(400, "invalid asset state");
       }
-      if (
-        body?.product !== undefined &&
-        body.product !== null &&
-        typeof body.product !== "string"
-      ) {
-        throw new HttpError(400, "invalid asset product");
-      }
-      if (
-        body?.version !== undefined &&
-        body.version !== null &&
-        typeof body.version !== "string"
-      ) {
-        throw new HttpError(400, "invalid asset version");
-      }
+      assertOptionalAssetFingerprintStrings(body as Record<string, unknown> | undefined);
       return this.options.graph.updateAsset(assetId, {
         ...(body?.state !== undefined ? { state: body.state } : {}),
         ...(body?.meta !== undefined ? { meta: { ...existing.meta, ...body.meta } } : {}),
         ...(body?.product !== undefined ? { product: body.product } : {}),
         ...(body?.version !== undefined ? { version: body.version } : {}),
+        ...(body?.banner !== undefined ? { banner: body.banner } : {}),
       });
     });
 
@@ -1185,6 +1175,7 @@ export class ApiServer {
           meta?: Record<string, unknown>;
           product?: string | null;
           version?: string | null;
+          banner?: string | null;
           taskScoped?: boolean;
         }>;
       };
@@ -1205,6 +1196,11 @@ export class ApiServer {
         if (goal.checkerKind && !VALID_CHECKER_KINDS.has(goal.checkerKind)) {
           throw new HttpError(400, "invalid checkerKind");
         }
+      }
+      for (const asset of body.assets ?? []) {
+        const name = asset.name?.trim();
+        if (!name || !VALID_ASSET_KINDS.has(asset.kind)) continue;
+        assertOptionalAssetFingerprintStrings(asset as Record<string, unknown>);
       }
 
       const cleanMeta = sanitizeTaskMeta(body.meta);
@@ -1234,6 +1230,7 @@ export class ApiServer {
           ...(asset.meta ? { meta: asset.meta } : {}),
           ...(asset.product !== undefined ? { product: asset.product } : {}),
           ...(asset.version !== undefined ? { version: asset.version } : {}),
+          ...(asset.banner !== undefined ? { banner: asset.banner } : {}),
         });
       }
 

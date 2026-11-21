@@ -242,7 +242,7 @@ export function ProjectMetricsPanel({
   return (
     <div className="space-y-3.5">
       {/* Controls & KPI strip */}
-      <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-3.5">
+      <section className="suisei-card rounded-xl border border-[var(--color-border)] p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <SectionTitle>成本与效率评测总览</SectionTitle>
@@ -777,11 +777,15 @@ function KpiCard({
   sub?: string;
 }): React.ReactElement {
   return (
-    <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/50 px-2.5 py-2">
+    <div className="suisei-subcard rounded-lg border border-[var(--color-border)] px-3 py-2.5">
       <div className="text-[10px] text-[var(--color-muted)]">{label}</div>
-      <div className="mt-0.5 font-mono text-sm font-semibold text-[var(--color-text)]">{value}</div>
+      <div className="mt-1 font-mono text-base font-semibold text-[var(--color-text)] tabular-nums">
+        {value}
+      </div>
       {sub && (
-        <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--color-muted)]">{sub}</div>
+        <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--color-muted)] tabular-nums">
+          {sub}
+        </div>
       )}
     </div>
   );

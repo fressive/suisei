@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   api,
+  getAssetDetails,
   type Asset,
   type AssetKind,
   type AssetState,
@@ -16,6 +17,7 @@ import {
 } from "../api.ts";
 import type { SelectedNode } from "../state.ts";
 import { Button, SectionTitle, Select, TextArea, TextInput } from "./ui.tsx";
+import { IconCheck, IconClose, IconCopy, IconRefresh, IconTarget } from "./icons.tsx";
 
 export interface LogEntry {
   level: string;
@@ -65,14 +67,19 @@ export function InspectorPanel({
 
   if (!task || !graph) {
     return (
-      <div className="flex h-full items-center justify-center p-6 text-center text-xs text-[var(--color-muted)]">
-        选择一个任务后，可在此查看并操作 Goal、Fact、Possibility、资产与 Trace。
+      <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-xs text-[var(--color-muted)]">
+        <IconTarget size={22} className="text-[var(--color-muted)]/50" />
+        <p className="max-w-56 leading-relaxed">
+          选择一个任务后，可在此查看并操作 Goal、Fact、Possibility、资产与 Trace。
+        </p>
       </div>
     );
   }
 
   const satisfiedCount = graph.goals.filter((g) => g.satisfied).length;
-  const openPosCount = graph.possibilities.filter((p) => !p.toFactId && !p.toGoalId).length;
+  const openPosCount = graph.possibilities.filter(
+    (p) => !p.toFactId && !p.toGoalId && !p.supersededAt,
+  ).length;
   const taskAssetCount = filterTaskAssets(task, graph).length;
 
   const handleJumpDeclareFromFact = (factId: string): void => {
@@ -94,7 +101,7 @@ export function InspectorPanel({
       )}
 
       {/* Tab bar */}
-      <div className="grid shrink-0 grid-cols-4 border-b border-[var(--color-border)] bg-[var(--color-panel)]">
+      <div className="flex shrink-0 items-stretch border-b border-[var(--color-border)] bg-[var(--color-panel)]">
         <TabButton
           active={tab === "goals"}
           onClick={() => setTab("goals")}
@@ -192,30 +199,26 @@ function TabButton({
     <button
       type="button"
       onClick={onClick}
-      className={`flex cursor-pointer items-center justify-center gap-1 border-b-2 px-1.5 py-2 text-[11px] font-medium transition-colors ${
+      className={`flex flex-1 cursor-pointer items-center justify-center gap-1 whitespace-nowrap border-b-2 px-2 py-2.5 text-[11px] font-medium transition-colors ${
         active
-          ? "border-[var(--color-accent)] text-[var(--color-accent)]"
-          : "border-transparent text-[var(--color-muted)] hover:text-[var(--color-text)]"
+          ? "border-[var(--color-accent)] bg-[var(--color-panel-2)]/35 text-[var(--color-accent)]"
+          : "border-transparent text-[var(--color-muted)] hover:bg-[var(--color-panel-2)]/20 hover:text-[var(--color-text)]"
       }`}
     >
       <span>{label}</span>
       {badge !== undefined && (
-        <span className="rounded bg-[var(--color-panel-2)] px-1 py-0.2 font-mono text-[9px] text-[var(--color-muted)]">
+        <span
+          className={`rounded-full px-1.5 py-0.2 font-mono text-[9px] tabular-nums ${
+            active
+              ? "bg-[var(--color-accent)]/18 text-[var(--color-accent)]"
+              : "bg-[var(--color-panel-2)] text-[var(--color-muted)]"
+          }`}
+        >
           {badge}
         </span>
       )}
     </button>
   );
-}
-
-function getAssetFingerprint(asset: Asset): { product: string; version: string; label: string } {
-  const product = typeof asset.meta["product"] === "string" ? asset.meta["product"].trim() : "";
-  const version = typeof asset.meta["version"] === "string" ? asset.meta["version"].trim() : "";
-  return {
-    product,
-    version,
-    label: [product, version].filter(Boolean).join(" "),
-  };
 }
 
 function SelectedNodeCard({
@@ -237,6 +240,7 @@ function SelectedNodeCard({
   const [editingAsset, setEditingAsset] = useState(false);
   const [productInput, setProductInput] = useState("");
   const [versionInput, setVersionInput] = useState("");
+  const [bannerInput, setBannerInput] = useState("");
   const [savingAsset, setSavingAsset] = useState(false);
 
   const selectedAsset =
@@ -247,12 +251,14 @@ function SelectedNodeCard({
   useEffect(() => {
     setEditingAsset(false);
     if (selectedAsset) {
-      const fp = getAssetFingerprint(selectedAsset);
+      const fp = getAssetDetails(selectedAsset);
       setProductInput(fp.product);
       setVersionInput(fp.version);
+      setBannerInput(fp.banner);
     } else {
       setProductInput("");
       setVersionInput("");
+      setBannerInput("");
     }
   }, [selectedAsset?.id]);
 
@@ -382,7 +388,7 @@ function SelectedNodeCard({
   } else {
     const asset = selectedAsset;
     if (!asset) return null;
-    const fp = getAssetFingerprint(asset);
+    const fp = getAssetDetails(asset);
     const handleSaveAssetFingerprint = async (event: React.FormEvent): Promise<void> => {
       event.preventDefault();
       setSavingAsset(true);
@@ -391,6 +397,7 @@ function SelectedNodeCard({
         const updated = await api.updateAsset(asset.id, {
           product: productInput.trim() || null,
           version: versionInput.trim() || null,
+          banner: bannerInput.trim() || null,
         });
         onGraphMutated({
           ...graph,
@@ -420,11 +427,15 @@ function SelectedNodeCard({
             onClick={() => {
               setProductInput(fp.product);
               setVersionInput(fp.version);
+              setBannerInput(fp.banner);
               setEditingAsset(!editingAsset);
             }}
           >
             {editingAsset ? "取消" : "补充/编辑"}
           </Button>
+        </div>
+        <div className="mt-1 break-words font-mono text-[10px] text-[var(--color-muted)]">
+          Banner: {fp.banner || "-"}
         </div>
         {editingAsset && (
           <form
@@ -443,6 +454,11 @@ function SelectedNodeCard({
                 placeholder="版本（如 1.24.0）"
               />
             </div>
+            <TextInput
+              value={bannerInput}
+              onChange={(e) => setBannerInput(e.target.value)}
+              placeholder="Banner / HTTP Title（HTTP 服务填页面 title）"
+            />
             <div className="flex justify-end">
               <Button type="submit" size="xs" variant="primary" disabled={savingAsset}>
                 {savingAsset ? "保存中…" : "保存补充信息"}
@@ -460,30 +476,39 @@ function SelectedNodeCard({
   }
 
   return (
-    <div className="shrink-0 border-b border-[var(--color-border)] bg-[var(--color-panel-2)]/70 px-3.5 py-2.5">
+    <div className="shrink-0 border-b border-[var(--color-border)] bg-[var(--color-panel-2)]/55 px-3.5 py-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
       <div className="flex items-center justify-between gap-2">
         <span
-          className="rounded px-1.5 py-0.5 font-mono text-[9px] font-semibold"
-          style={{ color: badgeColor, border: `1px solid ${badgeColor}40` }}
+          className="rounded-full px-2 py-0.5 font-mono text-[9px] font-semibold tracking-wide"
+          style={{
+            color: badgeColor,
+            border: `1px solid color-mix(in srgb, ${badgeColor} 38%, transparent)`,
+            backgroundColor: `color-mix(in srgb, ${badgeColor} 12%, transparent)`,
+          }}
         >
           {badge}
         </span>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
             onClick={() => handleCopyId(selectedNode.id)}
-            className="cursor-pointer font-mono text-[10px] text-[var(--color-muted)] hover:text-[var(--color-text)]"
-            title={selectedNode.id}
+            className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-muted)] transition-colors hover:bg-[var(--color-panel-2)] hover:text-[var(--color-text)]"
+            title={`复制 ID: ${selectedNode.id}`}
           >
-            {copied ? "已复制" : selectedNode.id.slice(0, 8)}
+            <span>{copied ? "已复制" : selectedNode.id.slice(0, 8)}</span>
+            {copied ? (
+              <IconCheck size={10} className="text-[var(--color-ok)]" />
+            ) : (
+              <IconCopy size={10} />
+            )}
           </button>
           <button
             type="button"
             onClick={() => onSelectNode(null)}
-            className="cursor-pointer text-xs text-[var(--color-muted)] hover:text-[var(--color-text)]"
+            className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded text-[var(--color-muted)] transition-colors hover:bg-[var(--color-panel-2)] hover:text-[var(--color-text)]"
             title="取消选中"
           >
-            ×
+            <IconClose size={12} />
           </button>
         </div>
       </div>
@@ -721,7 +746,13 @@ function GoalCard({
   };
 
   return (
-    <li className="rounded border border-[var(--color-border)] bg-[var(--color-panel-2)]/40 p-2.5 text-xs">
+    <li
+      className={`rounded-lg border p-3 text-xs transition-colors ${
+        goal.satisfied
+          ? "border-[var(--color-border)] border-l-2 border-l-[var(--color-ok)] bg-[var(--color-panel-2)]/30"
+          : "border-[var(--color-border)] border-l-2 border-l-[var(--color-warn)] bg-[var(--color-panel-2)]/35"
+      }`}
+    >
       <div className="flex items-start gap-2">
         <span
           className="mt-1 inline-block h-2 w-2 shrink-0 rounded-full"
@@ -1259,35 +1290,49 @@ function PossibilityRow({
   onSelect: () => void;
 }): React.ReactElement {
   const concluded = Boolean(possibility.toFactId || possibility.toGoalId);
+  const superseded = Boolean(!concluded && possibility.supersededAt);
+  const stateLabel = concluded
+    ? "done"
+    : superseded
+      ? "replaced"
+      : possibility.owner
+        ? "claimed"
+        : "open";
+  const stateColor = concluded
+    ? "var(--color-ok)"
+    : superseded
+      ? "var(--color-muted)"
+      : possibility.owner
+        ? "var(--color-warn)"
+        : "var(--color-accent)";
+
   return (
     <li>
       <button
         type="button"
         onClick={onSelect}
-        className={`w-full cursor-pointer rounded border px-2 py-1.5 text-left transition-colors ${
+        className={`w-full cursor-pointer rounded-lg border px-2.5 py-2 text-left transition-all ${
           selected
-            ? "border-[var(--color-accent)] bg-[var(--color-panel-2)]"
-            : "border-[var(--color-border)] bg-[var(--color-panel-2)]/30 hover:bg-[var(--color-panel-2)]"
-        }`}
+            ? "border-[var(--color-accent)] bg-[var(--color-panel-2)] shadow-xs"
+            : "border-[var(--color-border)] bg-[var(--color-panel-2)]/25 hover:border-[var(--color-muted)]/50 hover:bg-[var(--color-panel-2)]/60"
+        } ${superseded ? "opacity-60" : ""}`}
       >
         <div className="flex items-center justify-between gap-2">
-          <span className="truncate text-[11px] text-[var(--color-text)]">
+          <span className="truncate text-[11px] font-medium text-[var(--color-text)]">
             {possibility.description}
           </span>
           <span
-            className="shrink-0 font-mono text-[9px] uppercase"
+            className="shrink-0 rounded-full px-1.5 py-0.2 font-mono text-[9px] uppercase"
             style={{
-              color: concluded
-                ? "var(--color-ok)"
-                : possibility.owner
-                  ? "var(--color-warn)"
-                  : "var(--color-muted)",
+              color: stateColor,
+              border: `1px solid color-mix(in srgb, ${stateColor} 35%, transparent)`,
+              backgroundColor: `color-mix(in srgb, ${stateColor} 10%, transparent)`,
             }}
           >
-            {concluded ? "done" : possibility.owner ? "claimed" : "open"}
+            {stateLabel}
           </span>
         </div>
-        <div className="mt-0.5 flex items-center justify-between font-mono text-[10px] text-[var(--color-muted)]">
+        <div className="mt-1 flex items-center justify-between font-mono text-[10px] text-[var(--color-muted)] tabular-nums">
           <span>#{possibility.seq}</span>
           <span className="truncate">{possibility.path || "-"}</span>
         </div>
@@ -1310,16 +1355,16 @@ function FactRow({
       <button
         type="button"
         onClick={onSelect}
-        className={`w-full cursor-pointer rounded border px-2 py-1.5 text-left transition-colors ${
+        className={`w-full cursor-pointer rounded-lg border px-2.5 py-2 text-left transition-all ${
           selected
-            ? "border-[var(--color-accent)] bg-[var(--color-panel-2)]"
-            : "border-[var(--color-border)] bg-[var(--color-panel-2)]/30 hover:bg-[var(--color-panel-2)]"
+            ? "border-[var(--color-accent)] bg-[var(--color-panel-2)] shadow-xs"
+            : "border-[var(--color-border)] bg-[var(--color-panel-2)]/25 hover:border-[var(--color-muted)]/50 hover:bg-[var(--color-panel-2)]/60"
         }`}
       >
         <p className="line-clamp-2 text-[11px] leading-snug text-[var(--color-text)]">
           {fact.content}
         </p>
-        <div className="mt-0.5 flex items-center justify-between font-mono text-[10px] text-[var(--color-muted)]">
+        <div className="mt-1 flex items-center justify-between font-mono text-[10px] text-[var(--color-muted)] tabular-nums">
           <span>
             #{fact.seq} · {fact.origin}
           </span>
@@ -1372,6 +1417,7 @@ function AssetsTab({
   const [name, setName] = useState("");
   const [product, setProduct] = useState("");
   const [version, setVersion] = useState("");
+  const [banner, setBanner] = useState("");
   const [state, setState] = useState<AssetState>("unknown");
   const [taskOnly, setTaskOnly] = useState(Boolean(task.externalId));
   const [busy, setBusy] = useState(false);
@@ -1396,12 +1442,14 @@ function AssetsTab({
         state,
         ...(product.trim() ? { product: product.trim() } : {}),
         ...(version.trim() ? { version: version.trim() } : {}),
+        ...(banner.trim() ? { banner: banner.trim() } : {}),
       });
       await onRefreshAll();
       setScope(taskOnly ? "task" : "project");
       setName("");
       setProduct("");
       setVersion("");
+      setBanner("");
       setShowAdd(false);
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
@@ -1502,6 +1550,11 @@ function AssetsTab({
               placeholder="版本（可选，如 1.24.0）"
             />
           </div>
+          <TextInput
+            value={banner}
+            onChange={(e) => setBanner(e.target.value)}
+            placeholder="Banner / HTTP Title（可选，HTTP 服务填页面 title）"
+          />
           <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--color-muted)]">
             <input
               type="checkbox"
@@ -1539,7 +1592,7 @@ function AssetsTab({
             const shortId = asset.id.replace(/^asset_/, "").slice(0, 6);
             const uniqueCode =
               typeof asset.meta["unique_code"] === "string" ? asset.meta["unique_code"] : "";
-            const fp = getAssetFingerprint(asset);
+            const fp = getAssetDetails(asset);
             const scopeLabel = asset.taskId === task.id ? "本任务" : "项目共享";
             return (
               <li
@@ -1565,6 +1618,14 @@ function AssetsTab({
                       </span>
                     )}
                   </div>
+                  {fp.banner && (
+                    <div
+                      className="truncate font-mono text-[10px] text-[var(--color-text)]/80"
+                      title={fp.banner}
+                    >
+                      banner: {fp.banner}
+                    </div>
+                  )}
                   <div className="font-mono text-[10px] text-[var(--color-muted)]">
                     {asset.kind} · {scopeLabel}
                     {uniqueCode ? ` · ${uniqueCode}` : ""} · {shortId}
@@ -1628,7 +1689,8 @@ function TraceTab({
       <div className="flex items-center justify-between">
         <SectionTitle>运行 Trace & 日志</SectionTitle>
         <Button size="xs" onClick={() => void refreshTrace()} disabled={loading}>
-          {loading ? "加载中…" : "刷新"}
+          <IconRefresh size={11} className={loading ? "animate-spin" : ""} />
+          <span>{loading ? "加载中…" : "刷新"}</span>
         </Button>
       </div>
 

@@ -377,6 +377,8 @@ export interface AssetMeta extends Record<string, unknown> {
   product?: string;
   /** Identified version string (e.g. "1.24.0", "2.4.54", "8.9p1"). */
   version?: string;
+  /** Identified service banner, or page `<title>` for HTTP/HTTPS services. */
+  banner?: string;
   /** Platform external task identifier associated with container hosts. */
   unique_code?: string;
   /** Latest platform container lifecycle status. */

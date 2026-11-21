@@ -9,6 +9,7 @@ import {
   formatProjectMetricsMarkdown,
   probeIsolationLayer,
   recordContainerAddresses,
+  renderAsset,
   serializeProjectBundle,
   Suisei,
   syncPlatformTasks,
@@ -635,6 +636,12 @@ async function main(): Promise<number> {
             console.log(
               `  ${goal.satisfied ? "✓" : "○"} ${goal.id}  ${goal.description} (${goal.checkerKind})`,
             );
+          }
+          if (graph.assets.length > 0) {
+            console.log(`\nAssets (${graph.assets.length}):`);
+            for (const asset of graph.assets) {
+              console.log(`  ${renderAsset(asset)}`);
+            }
           }
           console.log(`\nFacts (${graph.facts.length}):`);
           for (const fact of graph.facts) {

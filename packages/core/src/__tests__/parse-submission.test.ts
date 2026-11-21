@@ -90,4 +90,33 @@ describe("parseSubmission", () => {
     const submission = parseSubmission('{"possibilities":[{"from":"f1","description":"d"}]}');
     expect(submission?.possibilities[0]?.from).toEqual(["f1"]);
   });
+
+  it("extracts product, version, and normalized banner/httpTitle fields on candidate facts", () => {
+    const submission = parseSubmission(
+      JSON.stringify({
+        facts: [
+          {
+            content: "HTTP 服务首页为登录框",
+            path: "recon/http",
+            asset: "http://10.0.0.5:8080",
+            asset_product: "Werkzeug",
+            asset_version: "3.0.1",
+            banner: "<title>  Admin &amp; Console  </title>",
+          },
+          {
+            content: "SSH 端口开放",
+            path: "recon/ssh",
+            asset: "10.0.0.5:22",
+            http_title: "SSH-2.0-OpenSSH_8.9p1",
+          },
+        ],
+      }),
+    );
+    expect(submission?.facts[0]).toMatchObject({
+      product: "Werkzeug",
+      version: "3.0.1",
+      banner: "Admin & Console",
+    });
+    expect(submission?.facts[1]?.banner).toBe("SSH-2.0-OpenSSH_8.9p1");
+  });
 });

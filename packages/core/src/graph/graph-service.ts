@@ -1,5 +1,6 @@
 import type { Repositories } from "../repositories/interfaces.ts";
 import { computeFactId, newId, now } from "../ids.ts";
+import { applyMergedAssetMeta, normalizeAssetMetaPatch } from "./asset-meta.ts";
 import { isReservedFactPath, type FactDeduplicator } from "./fact-dedup.ts";
 import { countOpenPossibilities, listOpenPossibilities } from "./open-possibilities.ts";
 import {
@@ -482,6 +483,7 @@ export class GraphService {
     meta?: AssetMeta;
     product?: string | null;
     version?: string | null;
+    banner?: string | null;
     state?: AssetState;
   }): Asset {
     const name = input.name.trim();
@@ -492,6 +494,7 @@ export class GraphService {
     const incomingMeta = normalizeAssetMetaPatch(input.meta, {
       ...(input.product !== undefined ? { product: input.product } : {}),
       ...(input.version !== undefined ? { version: input.version } : {}),
+      ...(input.banner !== undefined ? { banner: input.banner } : {}),
     });
     const existing = this.repos.assets.findByName(input.projectId, input.kind, name, taskId);
     if (existing) {
@@ -567,6 +570,7 @@ export class GraphService {
       meta?: AssetMeta;
       product?: string | null;
       version?: string | null;
+      banner?: string | null;
     },
   ): Asset {
     const existing = this.repos.assets.get(assetId);
@@ -574,12 +578,14 @@ export class GraphService {
     if (patch.state !== undefined) {
       this.repos.assets.updateState(assetId, patch.state);
     }
-    const hasFingerprintPatch = patch.product !== undefined || patch.version !== undefined;
+    const hasFingerprintPatch =
+      patch.product !== undefined || patch.version !== undefined || patch.banner !== undefined;
     if (patch.meta !== undefined || hasFingerprintPatch) {
       const baseMeta = patch.meta !== undefined ? { ...patch.meta } : { ...existing.meta };
       const normalized = normalizeAssetMetaPatch(baseMeta, {
         ...(patch.product !== undefined ? { product: patch.product } : {}),
         ...(patch.version !== undefined ? { version: patch.version } : {}),
+        ...(patch.banner !== undefined ? { banner: patch.banner } : {}),
       });
       this.repos.assets.updateMeta(assetId, applyMergedAssetMeta({}, normalized));
     }
@@ -1244,39 +1250,5 @@ function mergeProjectSettings(existing: ProjectSettings, patch: ProjectSettings)
     ...(maxContainers !== undefined ? { maxContainers } : {}),
     ...(lastSyncedAt ? { lastSyncedAt } : {}),
   };
-  return next;
-}
-
-function normalizeAssetMetaPatch(
-  meta: AssetMeta | undefined,
-  extra: { product?: string | null; version?: string | null },
-): { values: AssetMeta; unset: Array<"product" | "version"> } {
-  const values: AssetMeta = meta ? { ...meta } : {};
-  const unset: Array<"product" | "version"> = [];
-
-  for (const field of ["product", "version"] as const) {
-    const raw = extra[field] !== undefined ? extra[field] : values[field];
-    if (extra[field] === null || (typeof raw === "string" && raw.trim() === "")) {
-      delete values[field];
-      unset.push(field);
-    } else if (typeof raw === "string") {
-      values[field] = raw.trim();
-    } else if (values[field] === null) {
-      delete values[field];
-      unset.push(field);
-    }
-  }
-
-  return { values, unset };
-}
-
-function applyMergedAssetMeta(
-  base: AssetMeta,
-  patch: { values: AssetMeta; unset: Array<"product" | "version"> },
-): AssetMeta {
-  const next: AssetMeta = { ...base, ...patch.values };
-  for (const field of patch.unset) {
-    delete next[field];
-  }
   return next;
 }

@@ -24,6 +24,19 @@ import {
 } from "./TokenUsagePanel.tsx";
 import { ProjectMetricsPanel } from "./ProjectMetricsPanel.tsx";
 import { Button, ContainerStatusBadge, SectionTitle, StatusBadge } from "./ui.tsx";
+import {
+  IconArrowDown,
+  IconArrowUp,
+  IconCheck,
+  IconClose,
+  IconCopy,
+  IconDownload,
+  IconPlay,
+  IconPlus,
+  IconRefresh,
+  IconSettings,
+  IconStop,
+} from "./icons.tsx";
 
 interface ProjectViewProps {
   project: Project;
@@ -869,24 +882,28 @@ export function ProjectView({
     },
   ];
 
+  const goalTotal = stats?.totalGoals ?? 0;
+  const goalDone = stats?.satisfiedGoals ?? 0;
+  const goalPct = goalTotal > 0 ? Math.round((goalDone / goalTotal) * 100) : 0;
+
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto p-4">
-      <div className="mx-auto flex max-w-6xl flex-col gap-3.5">
+    <div className="min-h-0 flex-1 overflow-y-auto p-4 lg:p-5">
+      <div className="mx-auto flex max-w-7xl flex-col gap-3.5">
         {/* Top Project Summary Header */}
-        <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-3.5">
+        <section className="suisei-card rounded-xl border border-[var(--color-border)] p-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="min-w-0 space-y-0.5">
+            <div className="min-w-0 space-y-1">
               <div className="flex flex-wrap items-center gap-2">
-                <h1 className="truncate text-base font-semibold text-[var(--color-text)]">
+                <h1 className="truncate text-base font-semibold tracking-tight text-[var(--color-text)]">
                   {project.title}
                 </h1>
                 {platform && (
-                  <span className="rounded bg-[var(--color-accent)]/15 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-accent)]">
+                  <span className="rounded-md border border-[var(--color-accent)]/35 bg-[var(--color-accent)]/12 px-2 py-0.5 font-mono text-[10px] font-medium text-[var(--color-accent)]">
                     {platform.label}
                   </span>
                 )}
                 {project.settings.scope && (
-                  <span className="truncate font-mono text-[10px] text-[var(--color-muted)]">
+                  <span className="max-w-xs truncate rounded border border-[var(--color-border)]/80 bg-[var(--color-bg)]/60 px-2 py-0.5 font-mono text-[10px] text-[var(--color-muted)]">
                     {project.settings.scope}
                   </span>
                 )}
@@ -898,7 +915,8 @@ export function ProjectView({
 
             <div className="flex shrink-0 flex-wrap items-center gap-1.5">
               <Button size="sm" variant="primary" onClick={onCreateTask}>
-                + 任务
+                <IconPlus size={12} />
+                <span>任务</span>
               </Button>
               {project.settings.platform?.kind && (
                 <Button
@@ -911,7 +929,8 @@ export function ProjectView({
                     )
                   }
                 >
-                  {syncingProject ? "同步中…" : "↻ 同步"}
+                  <IconRefresh size={12} className={syncingProject ? "animate-spin" : ""} />
+                  <span>{syncingProject ? "同步中…" : "同步"}</span>
                 </Button>
               )}
               <Button
@@ -920,7 +939,8 @@ export function ProjectView({
                 disabled={refreshingContainers}
                 onClick={() => void loadOverview({ includeContainers: true })}
               >
-                {refreshingContainers ? "刷新中…" : "↻ 刷新"}
+                <IconRefresh size={12} className={refreshingContainers ? "animate-spin" : ""} />
+                <span>{refreshingContainers ? "刷新中…" : "刷新"}</span>
               </Button>
               {onExportProject && (
                 <Button
@@ -929,7 +949,8 @@ export function ProjectView({
                   onClick={() => onExportProject(overview?.project ?? project)}
                   title="导出该项目数据为 .suisei.json.gz / .suisei.json"
                 >
-                  导出
+                  <IconDownload size={12} />
+                  <span>导出</span>
                 </Button>
               )}
               <Button
@@ -937,25 +958,31 @@ export function ProjectView({
                 variant="ghost"
                 onClick={() => onOpenProjectSettings(overview?.project ?? project)}
               >
-                ⚙ 设置
+                <IconSettings size={12} />
+                <span>设置</span>
               </Button>
             </div>
           </div>
 
           {/* KPI Stat Cards */}
-          <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
+          <div className="mt-3.5 grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
             <button
               type="button"
               onClick={() => setActiveTab("tasks")}
-              className="cursor-pointer rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/60 px-3 py-2 text-left transition-colors hover:border-[var(--color-accent)]/40"
+              className="suisei-subcard cursor-pointer rounded-lg border border-[var(--color-border)] px-3 py-2.5 text-left transition-all hover:border-[var(--color-accent)]/45"
               title="查看任务与运行状态"
             >
-              <div className="text-[10px] text-[var(--color-muted)]">运行中</div>
-              <div className="mt-0.5 flex items-baseline justify-between">
-                <span className="font-mono text-base font-semibold text-[var(--color-ok)]">
+              <div className="flex items-center justify-between text-[10px] text-[var(--color-muted)]">
+                <span>运行中</span>
+                {(stats?.runningCount ?? 0) > 0 && (
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
+                )}
+              </div>
+              <div className="mt-1 flex items-baseline justify-between font-mono tabular-nums">
+                <span className="text-lg font-semibold text-[var(--color-ok)]">
                   {stats?.runningCount ?? 0}
                 </span>
-                <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                <span className="text-[10px] text-[var(--color-muted)]">
                   上限 {stats?.concurrency.global ?? 0}
                 </span>
               </div>
@@ -964,47 +991,58 @@ export function ProjectView({
             <button
               type="button"
               onClick={() => setActiveTab("tasks")}
-              className="cursor-pointer rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/60 px-3 py-2 text-left transition-colors hover:border-[var(--color-accent)]/40"
+              className="suisei-subcard cursor-pointer rounded-lg border border-[var(--color-border)] px-3 py-2.5 text-left transition-all hover:border-[var(--color-accent)]/45"
               title="查看全部任务"
             >
               <div className="text-[10px] text-[var(--color-muted)]">任务</div>
-              <div className="mt-0.5 flex items-baseline justify-between">
-                <span className="font-mono text-base font-semibold text-[var(--color-text)]">
+              <div className="mt-1 flex items-baseline justify-between font-mono tabular-nums">
+                <span className="text-lg font-semibold text-[var(--color-text)]">
                   {stats?.totalTasks ?? 0}
                 </span>
-                <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                <span className="text-[10px] text-[var(--color-muted)]">
                   待 {stats?.byStatus.pending ?? 0} · 活 {stats?.byStatus.active ?? 0}
                 </span>
               </div>
             </button>
 
-            <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/60 px-3 py-2">
-              <div className="text-[10px] text-[var(--color-muted)]">Goal</div>
-              <div className="mt-0.5 flex items-baseline justify-between">
-                <span className="font-mono text-base font-semibold text-[var(--color-accent)]">
-                  {stats?.satisfiedGoals ?? 0}/{stats?.totalGoals ?? 0}
+            <div className="suisei-subcard rounded-lg border border-[var(--color-border)] px-3 py-2.5">
+              <div className="flex items-center justify-between text-[10px] text-[var(--color-muted)]">
+                <span>Goal 达成</span>
+                {goalTotal > 0 && <span className="font-mono tabular-nums">{goalPct}%</span>}
+              </div>
+              <div className="mt-1 flex items-baseline justify-between font-mono tabular-nums">
+                <span className="text-lg font-semibold text-[var(--color-accent)]">
+                  {goalDone}/{goalTotal}
                 </span>
-                <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                <span className="text-[10px] text-[var(--color-muted)]">
                   已完成 {(stats?.byStatus.finished ?? 0) + (stats?.byStatus.completed ?? 0)}
                 </span>
               </div>
+              {goalTotal > 0 && (
+                <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-[var(--color-panel-2)]">
+                  <div
+                    className="h-full rounded-full bg-[var(--color-accent)] transition-all"
+                    style={{ width: `${goalPct}%` }}
+                  />
+                </div>
+              )}
             </div>
 
             <button
               type="button"
               disabled={!showContainersTab}
               onClick={() => showContainersTab && setActiveTab("containers")}
-              className={`rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/60 px-3 py-2 text-left transition-colors ${
-                showContainersTab ? "cursor-pointer hover:border-[var(--color-accent)]/40" : ""
+              className={`suisei-subcard rounded-lg border border-[var(--color-border)] px-3 py-2.5 text-left transition-all ${
+                showContainersTab ? "cursor-pointer hover:border-[var(--color-accent)]/45" : ""
               }`}
               title={showContainersTab ? "查看已开远程容器" : undefined}
             >
               <div className="text-[10px] text-[var(--color-muted)]">已开容器</div>
-              <div className="mt-0.5 flex items-baseline justify-between">
-                <span className="font-mono text-base font-semibold text-[var(--color-text)]">
+              <div className="mt-1 flex items-baseline justify-between font-mono tabular-nums">
+                <span className="text-lg font-semibold text-[var(--color-text)]">
                   {stats?.activeContainers ?? 0}/{containers.length}
                 </span>
-                <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                <span className="text-[10px] text-[var(--color-muted)]">
                   资产 {stats?.aliveAssets ?? 0}/{stats?.totalAssets ?? 0}
                 </span>
               </div>
@@ -1013,20 +1051,20 @@ export function ProjectView({
             <button
               type="button"
               onClick={() => setActiveTab("tokens")}
-              className={`col-span-2 cursor-pointer rounded-lg border px-3 py-2 text-left transition-colors sm:col-span-1 ${
+              className={`suisei-subcard col-span-2 cursor-pointer rounded-lg border px-3 py-2.5 text-left transition-all sm:col-span-1 ${
                 currentTab === "tokens"
                   ? "border-[var(--color-accent)]/60 bg-[var(--color-accent)]/10"
-                  : "border-[var(--color-border)] bg-[var(--color-bg)]/60 hover:border-[var(--color-accent)]/40"
+                  : "border-[var(--color-border)] hover:border-[var(--color-accent)]/45"
               }`}
               title={`${buildTokenTooltip(projectTokenUsage)}\n点击查看按模型明细`}
             >
               <div className="text-[10px] text-[var(--color-muted)]">Token 消耗</div>
-              <div className="mt-0.5 flex items-baseline justify-between gap-2">
-                <span className="font-mono text-base font-semibold text-[var(--color-text)]">
+              <div className="mt-1 flex items-baseline justify-between gap-2 font-mono tabular-nums">
+                <span className="text-lg font-semibold text-[var(--color-text)]">
                   {formatTokensCompact(projectTokenUsage.total.totalTokens)}
                 </span>
                 {projectTokenUsage.total.totalTokens > 0 && (
-                  <span className="truncate font-mono text-[10px] text-[var(--color-muted)]">
+                  <span className="truncate text-[10px] text-[var(--color-muted)]">
                     I {formatTokensCompact(projectTokenUsage.total.input)} · O{" "}
                     {formatTokensCompact(projectTokenUsage.total.output)} · C{" "}
                     {formatTokensCompact(projectTokenUsage.total.cached)}
@@ -1040,7 +1078,7 @@ export function ProjectView({
         {/* Functional Tabs */}
         <nav
           aria-label="项目功能视图"
-          className="flex flex-wrap items-center gap-1.5 rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-1.5"
+          className="flex flex-wrap items-center gap-1 rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-1.5"
         >
           {projectTabs.map((tab) => {
             const isActive = currentTab === tab.key;
@@ -1059,10 +1097,10 @@ export function ProjectView({
                 role="tab"
                 aria-selected={isActive}
                 onClick={() => setActiveTab(tab.key)}
-                className={`flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                className={`flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-all ${
                   isActive
                     ? "bg-[var(--color-accent)]/15 text-[var(--color-accent)] shadow-xs ring-1 ring-[var(--color-accent)]/40"
-                    : "text-[var(--color-muted)] hover:bg-[var(--color-bg)]/60 hover:text-[var(--color-text)]"
+                    : "text-[var(--color-muted)] hover:bg-[var(--color-panel-2)]/65 hover:text-[var(--color-text)]"
                 }`}
               >
                 {tab.pulseDot && (
@@ -1070,7 +1108,9 @@ export function ProjectView({
                 )}
                 <span>{tab.label}</span>
                 {tab.badge !== undefined && (
-                  <span className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${badgeClass}`}>
+                  <span
+                    className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] tabular-nums ${badgeClass}`}
+                  >
                     {tab.badge}
                   </span>
                 )}
@@ -1384,7 +1424,7 @@ export function ProjectView({
                                     onClick={() => void handleMoveQueueItem(entry.taskId, "up")}
                                     title="上移"
                                   >
-                                    ↑
+                                    <IconArrowUp size={11} />
                                   </Button>
                                   <Button
                                     size="xs"
@@ -1397,7 +1437,7 @@ export function ProjectView({
                                     onClick={() => void handleMoveQueueItem(entry.taskId, "down")}
                                     title="下移"
                                   >
-                                    ↓
+                                    <IconArrowDown size={11} />
                                   </Button>
                                   <Button
                                     size="xs"
@@ -1406,7 +1446,7 @@ export function ProjectView({
                                     onClick={() => void handleRemoveQueuedTasks([entry.taskId])}
                                     title="移出队列"
                                   >
-                                    ×
+                                    <IconClose size={11} />
                                   </Button>
                                 </div>
                               )}
@@ -1486,9 +1526,14 @@ export function ProjectView({
                                 type="button"
                                 title="点击复制入口地址"
                                 onClick={() => void handleCopyAddress(addr)}
-                                className="cursor-pointer rounded border border-[var(--color-ok)]/40 bg-[var(--color-ok)]/10 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-ok)] hover:bg-[var(--color-ok)]/20"
+                                className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--color-ok)]/40 bg-[var(--color-ok)]/10 px-2 py-0.5 font-mono text-[10px] text-[var(--color-ok)] transition-colors hover:bg-[var(--color-ok)]/20"
                               >
-                                {addr} {copiedAddr === addr ? "✓" : "⧉"}
+                                <span>{addr}</span>
+                                {copiedAddr === addr ? (
+                                  <IconCheck size={10} />
+                                ) : (
+                                  <IconCopy size={10} />
+                                )}
                               </button>
                             ))}
                             {item.error && (
@@ -1654,10 +1699,12 @@ export function ProjectView({
       <li
         key={task.id}
         title={`最近活动 ${formatShortTime(summary.lastActivityAt)}${task.meta?.difficulty ? ` · 难度 ${task.meta.difficulty}` : ""}`}
-        className={`rounded-lg border px-2.5 py-2 text-xs transition-colors ${
+        className={`rounded-lg border px-3 py-2.5 text-xs transition-all ${
           isChecked
-            ? "border-[var(--color-accent)]/60 bg-[var(--color-accent)]/5"
-            : "border-[var(--color-border)] bg-[var(--color-bg)]/50"
+            ? "border-[var(--color-accent)]/60 bg-[var(--color-accent)]/8"
+            : isRunning
+              ? "border-[var(--color-ok)]/35 border-l-2 border-l-[var(--color-ok)] bg-[var(--color-bg)]/60 hover:border-[var(--color-ok)]/60"
+              : "border-[var(--color-border)] bg-[var(--color-bg)]/50 hover:border-[var(--color-muted)]/45 hover:bg-[var(--color-bg)]/75"
         }`}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1761,7 +1808,8 @@ export function ProjectView({
                 disabled={Boolean(busy)}
                 onClick={() => void handleRunTask(task.id)}
               >
-                {busy === "run" ? "…" : "启动"}
+                <IconPlay size={10} />
+                <span>{busy === "run" ? "…" : "启动"}</span>
               </Button>
             )}
             {isRunning && (
@@ -1771,7 +1819,8 @@ export function ProjectView({
                 disabled={Boolean(busy)}
                 onClick={() => void handleSetTaskStatus(task.id, "stopped")}
               >
-                {busy === "stopped" ? "…" : "停止"}
+                <IconStop size={10} />
+                <span>{busy === "stopped" ? "…" : "停止"}</span>
               </Button>
             )}
             {!isRunning && task.status === "stopped" && (

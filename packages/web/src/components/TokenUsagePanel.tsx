@@ -135,17 +135,17 @@ export function TokenSummaryInline({
   const tooltip = buildTokenTooltip(safe);
 
   const inner = (
-    <>
-      <span className="text-[var(--color-muted)]">{label}</span>{" "}
+    <span className="inline-flex items-center gap-1 whitespace-nowrap">
+      <span className="text-[var(--color-muted)]">{label}</span>
       <strong className="text-[var(--color-text)]">{formatTokensCompact(total.totalTokens)}</strong>
       {total.totalTokens > 0 && (
-        <span className="ml-1 text-[10px] text-[var(--color-muted)]">
+        <span className="text-[10px] text-[var(--color-muted)]">
           (I <span className="text-[var(--color-accent)]">{formatTokensCompact(total.input)}</span>{" "}
           / O <span className="text-[var(--color-warn)]">{formatTokensCompact(total.output)}</span>{" "}
           / C <span className="text-[var(--color-ok)]">{formatTokensCompact(total.cached)}</span>)
         </span>
       )}
-    </>
+    </span>
   );
 
   if (onClick) {
@@ -154,7 +154,7 @@ export function TokenSummaryInline({
         type="button"
         onClick={onClick}
         title={`${tooltip}\n点击查看按模型 I/O/Cached 明细`}
-        className={`cursor-pointer rounded border px-2 py-0.5 font-mono text-[11px] transition-colors ${
+        className={`inline-flex cursor-pointer items-center rounded border px-2 py-0.5 font-mono text-[11px] tabular-nums transition-colors ${
           active
             ? "border-[var(--color-accent)]/70 bg-[var(--color-accent)]/15"
             : "border-[var(--color-border)] bg-[var(--color-bg)]/60 hover:border-[var(--color-accent)]/50"
@@ -166,7 +166,7 @@ export function TokenSummaryInline({
   }
 
   return (
-    <span title={tooltip} className="inline-flex items-center font-mono">
+    <span title={tooltip} className="inline-flex items-center font-mono tabular-nums">
       {inner}
     </span>
   );
@@ -218,8 +218,8 @@ export function TokenUsageCard({
 
   return (
     <section
-      className={`rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] ${
-        compact ? "p-3" : "p-3.5"
+      className={`suisei-card rounded-xl border border-[var(--color-border)] ${
+        compact ? "p-3" : "p-4"
       }`}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -325,10 +325,10 @@ export function TokenUsageCard({
             暂无模型调用 Token 记录；启动探索或评判后将在此按模型实时统计 Input / Output / Cached。
           </p>
         ) : (
-          <div className="mt-3 overflow-x-auto rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/50">
-            <table className="w-full border-collapse text-left font-mono text-[11px]">
+          <div className="mt-3 overflow-x-auto rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/55">
+            <table className="w-full border-collapse text-left font-mono text-[11px] tabular-nums">
               <thead>
-                <tr className="border-b border-[var(--color-border)] text-[10px] text-[var(--color-muted)]">
+                <tr className="border-b border-[var(--color-border)] bg-[var(--color-panel-2)]/35 text-[10px] text-[var(--color-muted)]">
                   <th className="px-3 py-2 font-medium">模型</th>
                   <th className="px-2 py-2 text-right font-medium">调用</th>
                   <th className="px-2 py-2 text-right font-medium text-[var(--color-accent)]">

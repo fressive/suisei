@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type cytoscape from "cytoscape";
 import type { Core } from "cytoscape";
-import type { TaskGraph } from "../api.ts";
+import { getAssetDetails, type Asset, type TaskGraph } from "../api.ts";
 import type { GraphLayoutName, SelectedNode, UiPreferences } from "../state.ts";
+import { IconFit, IconMinus, IconPlus, IconRefresh } from "./icons.tsx";
 
 /**
  * Graph visualization.
@@ -65,6 +66,24 @@ export interface PossibilityLike {
   path: string;
   sources?: string[];
   targets?: string[];
+}
+
+export function buildAssetElements(assets: readonly Asset[]): GraphNode[] {
+  return assets.map((asset) => {
+    const fp = getAssetDetails(asset);
+    const bannerSummary = fp.banner ? truncateLabel(fp.banner, 36) : "";
+    const detail = [asset.kind, asset.state, fp.label, bannerSummary].filter(Boolean).join(" / ");
+    return {
+      group: "nodes",
+      data: {
+        id: `asset:${asset.id}`,
+        label: truncateLabel(asset.name, 32),
+        kind: "asset",
+        path: "",
+        detail,
+      },
+    };
+  });
 }
 
 export function buildPossibilityElements(params: {
@@ -245,19 +264,20 @@ const STYLESHEET: cytoscape.StylesheetStyle[] = [
       "text-overflow-wrap": "anywhere",
       "text-max-width": `${NODE_LABEL_MAX_WIDTH}px`,
       "text-valign": "bottom",
-      "text-margin-y": 5,
-      "text-background-color": "#0e1218",
-      "text-background-opacity": 0.85,
-      "text-background-padding": "2px",
-      color: "#c8ccd4",
+      "text-margin-y": 6,
+      "text-background-color": "#11141b",
+      "text-background-opacity": 0.9,
+      "text-background-padding": "3px",
+      "text-background-shape": "roundrectangle",
+      color: "#d4d8e1",
       "background-color": COLORS.fact,
-      "border-width": 1,
-      "border-color": "#1d2129",
+      "border-width": 1.5,
+      "border-color": "#181c24",
       width: 26,
       height: 26,
       shape: "ellipse",
-      "transition-property": "opacity, border-color",
-      "transition-duration": 120,
+      "transition-property": "opacity, border-color, border-width",
+      "transition-duration": 140,
     },
   },
   {
@@ -363,11 +383,11 @@ const STYLESHEET: cytoscape.StylesheetStyle[] = [
   {
     selector: ":selected",
     style: {
-      "border-color": "#e8eaf0",
-      "border-width": 3,
-      "overlay-color": "#e8eaf0",
-      "overlay-opacity": 0.12,
-      "overlay-padding": 6,
+      "border-color": "#67e8f9",
+      "border-width": 2.5,
+      "overlay-color": "#38bdf8",
+      "overlay-opacity": 0.14,
+      "overlay-padding": 7,
     },
   },
   {
@@ -710,26 +730,9 @@ export function GraphView({
     }
 
     if (uiPrefs.showAssets) {
-      for (const asset of graph.assets) {
-        const id = `asset:${asset.id}`;
-        nodeIds.add(id);
-        const product =
-          typeof asset.meta["product"] === "string" ? asset.meta["product"].trim() : "";
-        const version =
-          typeof asset.meta["version"] === "string" ? asset.meta["version"].trim() : "";
-        const fingerprint = [product, version].filter(Boolean).join(" ");
-        nodes.push({
-          group: "nodes",
-          data: {
-            id,
-            label: truncateLabel(asset.name, 32),
-            kind: "asset",
-            path: "",
-            detail: fingerprint
-              ? `${asset.kind} / ${asset.state} / ${fingerprint}`
-              : `${asset.kind} / ${asset.state}`,
-          },
-        });
+      for (const node of buildAssetElements(graph.assets)) {
+        nodeIds.add(node.data.id);
+        nodes.push(node);
       }
     }
 
@@ -959,12 +962,12 @@ export function GraphView({
     // element's automatic minimum size is its content size, so the graph
     // would push the page taller than the viewport instead of scrolling
     // within it.
-    <div className="relative min-h-0 flex-1 overflow-hidden rounded-lg border border-[var(--color-border)] bg-[var(--color-panel)]">
+    <div className="suisei-canvas-grid relative min-h-0 flex-1 overflow-hidden rounded-xl border border-[var(--color-border)] shadow-[inset_0_1px_0_rgba(255,255,255,0.03)]">
       <div ref={containerRef} className="h-full w-full" />
 
       {/* Top canvas control bar */}
-      <div className="pointer-events-none absolute inset-x-2.5 top-2.5 flex flex-wrap items-center justify-between gap-2">
-        <div className="pointer-events-auto flex flex-wrap items-center gap-1.5 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)]/90 px-2 py-1 text-[11px] backdrop-blur-sm">
+      <div className="pointer-events-none absolute inset-x-3 top-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="pointer-events-auto flex flex-wrap items-center gap-1.5 rounded-lg border border-[var(--color-border)]/85 bg-[var(--color-bg)]/88 px-2 py-1 text-[11px] shadow-lg backdrop-blur-md">
           <select
             aria-label="图谱布局"
             value={uiPrefs.layout}
@@ -974,7 +977,7 @@ export function GraphView({
                 layout: event.target.value as GraphLayoutName,
               })
             }
-            className="cursor-pointer rounded border border-[var(--color-border)] bg-[var(--color-panel)] px-1.5 py-0.5 text-[11px] text-[var(--color-text)] focus:border-[var(--color-accent)] focus:outline-none"
+            className="h-6 cursor-pointer rounded border border-[var(--color-border)] bg-[var(--color-panel)] px-2 text-[11px] text-[var(--color-text)] transition-colors hover:border-[var(--color-muted)]/60 focus:border-[var(--color-accent)] focus:outline-none"
           >
             <option value="cose">力导向 (cose)</option>
             <option value="breadthfirst">层次树 (breadthfirst)</option>
@@ -985,7 +988,7 @@ export function GraphView({
             aria-label="按 Path 过滤"
             value={pathFilter}
             onChange={(event) => onChangePathFilter(event.target.value)}
-            className="max-w-36 cursor-pointer rounded border border-[var(--color-border)] bg-[var(--color-panel)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-text)] focus:border-[var(--color-accent)] focus:outline-none"
+            className="h-6 max-w-40 cursor-pointer rounded border border-[var(--color-border)] bg-[var(--color-panel)] px-2 font-mono text-[10px] text-[var(--color-text)] transition-colors hover:border-[var(--color-muted)]/60 focus:border-[var(--color-accent)] focus:outline-none"
           >
             <option value="">全部 Path ({availablePaths.length})</option>
             {availablePaths.map((p) => (
@@ -994,6 +997,8 @@ export function GraphView({
               </option>
             ))}
           </select>
+
+          <span className="h-3.5 w-px bg-[var(--color-border)]/80" />
 
           <TogglePill
             active={uiPrefs.showAssets}
@@ -1017,18 +1022,21 @@ export function GraphView({
           />
         </div>
 
-        <div className="pointer-events-auto flex items-center gap-1 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)]/90 px-1.5 py-1 text-[11px] backdrop-blur-sm">
+        <div className="pointer-events-auto flex items-center gap-0.5 rounded-lg border border-[var(--color-border)]/85 bg-[var(--color-bg)]/88 p-1 text-[11px] shadow-lg backdrop-blur-md">
           <ToolbarButton onClick={() => setRelayoutTick((v) => v + 1)} title="重新计算布局">
-            重排
+            <IconRefresh size={12} />
+            <span>重排</span>
           </ToolbarButton>
           <ToolbarButton onClick={handleFit} title="缩放适配全部节点">
-            适配
+            <IconFit size={12} />
+            <span>适配</span>
           </ToolbarButton>
+          <span className="mx-0.5 h-3.5 w-px bg-[var(--color-border)]/80" />
           <ToolbarButton onClick={() => handleZoom(1.25)} title="放大">
-            +
+            <IconPlus size={12} />
           </ToolbarButton>
           <ToolbarButton onClick={() => handleZoom(0.8)} title="缩小">
-            −
+            <IconMinus size={12} />
           </ToolbarButton>
         </div>
       </div>
@@ -1036,21 +1044,21 @@ export function GraphView({
       {/* Empty graph / filtered empty prompt */}
       {visibleNodeCount === 0 && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6">
-          <div className="pointer-events-auto max-w-xs rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/90 px-4 py-3 text-center backdrop-blur-sm">
-            <p className="text-xs font-medium text-[var(--color-text)]">当前视图无可展示节点</p>
-            <p className="mt-1 text-[11px] text-[var(--color-muted)]">
+          <div className="suisei-card pointer-events-auto max-w-xs rounded-xl border border-[var(--color-border)] px-5 py-4 text-center shadow-xl">
+            <p className="text-xs font-semibold text-[var(--color-text)]">当前视图无可展示节点</p>
+            <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--color-muted)]">
               {pathFilter
                 ? `当前 Path 过滤 "${pathFilter}" 下暂无节点。`
                 : hiddenReservedCount > 0
-                  ? `已隐藏 ${hiddenReservedCount} 个保留 Fact（如 __origin__）。`
+                  ? `已隐藏 ${hiddenReservedCount} 个系统保留 Fact（如 __origin__）。`
                   : "可在右侧录入初始 Fact、声明 Possibility 或添加 Goal。"}
             </p>
-            <div className="mt-2.5 flex justify-center gap-2">
+            <div className="mt-3 flex justify-center gap-2">
               {pathFilter && (
                 <button
                   type="button"
                   onClick={() => onChangePathFilter("")}
-                  className="cursor-pointer rounded border border-[var(--color-border)] bg-[var(--color-panel-2)] px-2 py-1 text-[11px] text-[var(--color-text)] hover:border-[var(--color-accent)]"
+                  className="cursor-pointer rounded-md border border-[var(--color-border)] bg-[var(--color-panel-2)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-text)] hover:border-[var(--color-accent)]"
                 >
                   清除 Path 过滤
                 </button>
@@ -1059,7 +1067,7 @@ export function GraphView({
                 <button
                   type="button"
                   onClick={() => onUpdateUiPrefs({ ...uiPrefs, showReserved: true })}
-                  className="cursor-pointer rounded border border-[var(--color-accent)]/50 bg-[var(--color-accent)]/15 px-2 py-1 text-[11px] text-[var(--color-accent)]"
+                  className="cursor-pointer rounded-md border border-[var(--color-accent)]/50 bg-[var(--color-accent)]/15 px-2.5 py-1 text-[11px] font-medium text-[var(--color-accent)]"
                 >
                   显示保留节点
                 </button>
@@ -1070,18 +1078,18 @@ export function GraphView({
       )}
 
       {/* Compact legend at bottom-left */}
-      <div className="pointer-events-none absolute bottom-2.5 left-2.5 flex flex-wrap items-center gap-3 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)]/80 px-2.5 py-1 text-[10px] text-[var(--color-muted)] backdrop-blur-sm">
+      <div className="pointer-events-none absolute bottom-3 left-3 flex flex-wrap items-center gap-3 rounded-lg border border-[var(--color-border)]/85 bg-[var(--color-bg)]/85 px-3 py-1.5 text-[10px] text-[var(--color-muted)] shadow-md backdrop-blur-md">
         <LegendItem color={COLORS.fact} label="Fact" />
         {uiPrefs.showReserved && <LegendItem color={COLORS.factReserved} label="系统 Fact" />}
-        <LegendItem color={COLORS.possibility} label="开放方向" dashed />
-        <LegendItem color={COLORS.possibility} label="已收敛推导" />
-        <LegendItem color={COLORS.goal} label="Goal" />
-        {uiPrefs.showAssets && <LegendItem color={COLORS.asset} label="资产" />}
+        <LegendItem color={COLORS.possibility} label="开放方向" dashed shape="diamond" />
+        <LegendItem color={COLORS.possibility} label="已收敛推导" shape="diamond" />
+        <LegendItem color={COLORS.goal} label="Goal" shape="rect" />
+        {uiPrefs.showAssets && <LegendItem color={COLORS.asset} label="资产" shape="diamond" />}
         {selectedNode && (
           <button
             type="button"
             onClick={() => onSelectNode(null)}
-            className="pointer-events-auto cursor-pointer font-mono text-[10px] text-[var(--color-accent)] hover:underline"
+            className="pointer-events-auto ml-1 cursor-pointer border-l border-[var(--color-border)] pl-2.5 font-mono text-[10px] text-[var(--color-accent)] hover:underline"
           >
             清除选中
           </button>
@@ -1104,13 +1112,18 @@ function TogglePill({
     <button
       type="button"
       onClick={onClick}
-      className={`cursor-pointer rounded px-1.5 py-0.5 text-[10px] transition-colors ${
+      className={`inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2 text-[10px] font-medium transition-all ${
         active
-          ? "border border-[var(--color-accent)]/50 bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
-          : "border border-transparent bg-[var(--color-panel)] text-[var(--color-muted)] hover:text-[var(--color-text)]"
+          ? "border border-[var(--color-accent)]/45 bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
+          : "border border-transparent bg-[var(--color-panel)]/80 text-[var(--color-muted)] hover:bg-[var(--color-panel-2)] hover:text-[var(--color-text)]"
       }`}
     >
-      {label}
+      <span
+        className={`h-1.5 w-1.5 rounded-full ${
+          active ? "bg-[var(--color-accent)]" : "bg-[var(--color-muted)]/40"
+        }`}
+      />
+      <span>{label}</span>
     </button>
   );
 }
@@ -1129,7 +1142,7 @@ function ToolbarButton({
       type="button"
       title={title}
       onClick={onClick}
-      className="cursor-pointer rounded px-1.5 py-0.5 text-[11px] text-[var(--color-text)] hover:bg-[var(--color-panel-2)]"
+      className="inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2 text-[11px] font-medium text-[var(--color-text)] transition-colors hover:bg-[var(--color-panel-2)]"
     >
       {children}
     </button>
@@ -1140,15 +1153,23 @@ function LegendItem({
   color,
   label,
   dashed = false,
+  shape = "circle",
 }: {
   color: string;
   label: string;
   dashed?: boolean;
+  shape?: "circle" | "diamond" | "rect";
 }): React.ReactElement {
+  const shapeClass =
+    shape === "diamond"
+      ? "rotate-45 rounded-[1px]"
+      : shape === "rect"
+        ? "rounded-[2px]"
+        : "rounded-full";
   return (
-    <span className="inline-flex items-center gap-1">
+    <span className="inline-flex items-center gap-1.5">
       <span
-        className="inline-block h-2 w-2 rounded-full"
+        className={`inline-block h-2 w-2 ${shapeClass}`}
         style={{
           backgroundColor: dashed ? "transparent" : color,
           border: `1.5px ${dashed ? "dashed" : "solid"} ${color}`,

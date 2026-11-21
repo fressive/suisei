@@ -507,4 +507,33 @@ describe("subagent sandbox tools (P0-2 & P0-3)", () => {
     expect(out).toContain("art READABLE");
     expect(out).toContain("cwd READABLE");
   });
+
+  it("emits bash execution heartbeats during long-running commands and stops timers on exit", async () => {
+    const t = setupSandboxTree();
+    const events: string[] = [];
+    const tools = createSandboxedBuiltinTools(t.cwd, {
+      ...t.sandbox,
+      bashHeartbeatIntervalMs: 25,
+      onBashActivity: (event) => {
+        events.push(event.phase);
+      },
+    });
+    const bashTool = tools.find((tool) => tool.name === "bash")!;
+
+    await bashTool.execute(
+      "hb-long",
+      { command: "sleep 0.09" },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+
+    expect(events[0]).toBe("start");
+    expect(events).toContain("heartbeat");
+    expect(events[events.length - 1]).toBe("end");
+
+    const countAfterEnd = events.length;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(events.length).toBe(countAfterEnd);
+  });
 });

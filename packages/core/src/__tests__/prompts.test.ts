@@ -417,4 +417,16 @@ describe("interrupted summary prompt", () => {
     });
     expect(reverseAssetPrompt).not.toContain("[已知组件漏洞优先排查]");
   });
+
+  it("includes Docker bridge gateway disambiguation, scoped negative-fact rules, and pre-scan progress reminders", () => {
+    const sysPrompt = buildDiscoverySystemPrompt({
+      taskId: "task_gw",
+      containerEntrypoints: ["10.0.10.2:8080"],
+    });
+
+    expect(sysPrompt).toContain("172.x.0.1");
+    expect(sysPrompt).toContain("严谨限定负结论边界");
+    expect(sysPrompt).toContain("耗时操作前先报进度");
+    expect(sysPrompt).toContain("onelistforall*.txt");
+  });
 });

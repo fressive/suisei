@@ -838,4 +838,137 @@ describe("TaskScheduler dispatching & constraints", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("keeps solo deferred remote container alive instead of churning, but closes it when another remote task waits", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-sched-keep-container-"));
+    const app = new Suisei({
+      databasePath: join(tempDir, "suisei.db"),
+      dataRoot: join(tempDir, "data"),
+      recoverStale: false,
+      log: () => undefined,
+    });
+
+    try {
+      const closedContainers: string[] = [];
+      let startCalls = 0;
+      const provider: PlatformProvider = {
+        kind: "mock-keep",
+        label: "MockKeep",
+        supportsContainer: true,
+        createPlugin: (): PlatformContainerPlugin => ({
+          kind: "mock-keep",
+          fetchTasks: async () => [],
+          async startContainer() {
+            startCalls += 1;
+            return {
+              addresses: [`10.9.0.${startCalls}:80`],
+              status: "available",
+            };
+          },
+          async getChallengeStatus(externalId) {
+            return {
+              externalId,
+              containerStatus: "available",
+              addresses: ["10.9.0.1:80"],
+            };
+          },
+          async closeContainer(externalId) {
+            closedContainers.push(externalId);
+            return { closed: true };
+          },
+        }),
+      };
+      app.registerPlatformProvider(provider);
+
+      const proj = app.graph.createProject("Keep Container", {
+        settings: {
+          platform: { kind: "mock-keep", baseUrl: "http://mock.local", token: "tok" },
+        },
+      });
+      const t1 = app.graph.createTask({
+        projectId: proj.id,
+        title: "chal-solo",
+        origin: "chal-solo",
+        externalId: "c-solo",
+        meta: { requiresContainer: true },
+        goals: [],
+      });
+      const t2 = app.graph.createTask({
+        projectId: proj.id,
+        title: "chal-peer",
+        origin: "chal-peer",
+        externalId: "c-peer",
+        meta: { requiresContainer: true },
+        goals: [],
+      });
+      app.graph.createAsset({
+        projectId: proj.id,
+        taskId: t1.id,
+        kind: "host",
+        name: "10.9.0.1:80",
+        state: "alive",
+        meta: { unique_code: "c-solo", container_status: "available" },
+      });
+
+      app.updateRuntimeSettings({
+        autoScheduleEnabled: true,
+        maxConcurrentTasks: 1,
+        maxConcurrentRemoteTasks: 1,
+        maxConcurrentLocalTasks: 1,
+      });
+
+      let deferMode = true;
+      let finishOnce = false;
+      app.taskRunner.run = async (taskId) => {
+        if (taskId === t1.id && deferMode) {
+          deferMode = false;
+          return {
+            taskId,
+            rounds: 1,
+            completed: false,
+            factsAdded: 0,
+            possibilitiesDeclared: 0,
+            goalsSatisfied: [],
+            deferredReason: "UND_ERR_SOCKET",
+            deferredErrorKind: "retry_exhausted",
+          };
+        }
+        if (!finishOnce) {
+          finishOnce = true;
+          return {
+            taskId,
+            rounds: 1,
+            completed: false,
+            factsAdded: 0,
+            possibilitiesDeclared: 0,
+            goalsSatisfied: [],
+            deferredReason: "UND_ERR_SOCKET",
+            deferredErrorKind: "retry_exhausted",
+          };
+        }
+        app.graph.setTaskStatus(taskId, "finished");
+        return {
+          taskId,
+          rounds: 1,
+          completed: true,
+          factsAdded: 0,
+          possibilitiesDeclared: 0,
+          goalsSatisfied: [],
+        };
+      };
+
+      // Solo task defers -> container must NOT be closed immediately.
+      app.scheduler.enqueue([t1.id]);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(closedContainers).toEqual([]);
+
+      // Enqueue t2 -> when t2 defers while t1 is queued, t2's container IS released for the waiting task.
+      app.scheduler.enqueue([t2.id]);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(closedContainers).toContain("c-peer");
+    } finally {
+      await app.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

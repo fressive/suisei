@@ -37,6 +37,7 @@ export interface LlmSupervisorInput {
   round?: number;
   agentId?: string;
   parentAgentId?: string | null;
+  activeExecutionHints?: Record<string, string>;
   model?: string;
   thinkingLevel?: ThinkingLevel;
   signal?: AbortSignal;
@@ -264,10 +265,13 @@ export function buildSupervisorPrompt(
       "## 正在运行的活跃探索线 (active)",
       "",
       ...(input.active.length > 0
-        ? input.active.map(
-            (p) =>
-              `- \`${p.id}\` [${p.path || "未分类"}] ${p.description} | owner=${p.owner ?? "无"} | sources=[${p.sources.map((s) => s.slice(0, 8)).join(",")}] | lastSeen=${p.lastSeenAt ?? p.createdAt}`,
-          )
+        ? input.active.map((p) => {
+            const activeCmd = input.activeExecutionHints?.[p.id];
+            return (
+              `- \`${p.id}\` [${p.path || "未分类"}] ${p.description} | owner=${p.owner ?? "无"} | sources=[${p.sources.map((s) => s.slice(0, 8)).join(",")}] | lastSeen=${p.lastSeenAt ?? p.createdAt}` +
+              (activeCmd ? ` | activeCmd=${activeCmd}` : "")
+            );
+          })
         : ["（当前无活跃探索线）"]),
     ].join("\n"),
   );
@@ -324,7 +328,7 @@ export function buildSupervisorPrompt(
       "## 判定原则与输出要求",
       "",
       "1. 如果两条活跃探索线实质在攻同一个目标或做重复尝试，只保留信息更充分的一条，把多余的 id 放入 `terminate`。",
-      "2. 结合 `lastSeen` 和 `progress.log`，如果某条活跃线长时间原地打转或完全无推进，把它的 id 放入 `stalled`；如果仍在有效推进则不要误杀。",
+      "2. 结合 `lastSeen`、`activeCmd` 和 `progress.log`，如果某条活跃线长时间原地打转或完全无推进，把它的 id 放入 `stalled`；若行内带有活跃的 `activeCmd=...` 且 `lastSeen` 较新，说明后台脚本正在阻塞运行中，切勿误判为停滞。",
       "3. 只有当全部活跃线都需停止、或有明确未满足 Goal 无人推进时才把 `replan` 设为 `true`。",
       "4. 所有 id 必须精确来自上面列出的列表；没有问题时数组返回空 `[]`。",
       "",

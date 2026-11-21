@@ -88,6 +88,16 @@ export interface SubagentSandboxOptions {
   deadlineMs?: number;
   /** Optional predicate returning true once all Task Goals are satisfied. */
   shouldStopExploring?: () => boolean;
+  /**
+   * Optional callback invoked when a validated `bash` command starts running,
+   * emits streaming output, stays active across heartbeat intervals, or ends.
+   */
+  onBashActivity?: (event: {
+    phase: "start" | "output" | "heartbeat" | "end";
+    command: string;
+  }) => void;
+  /** Interval (ms) between periodic heartbeats while a `bash` command is running (default 30s). */
+  bashHeartbeatIntervalMs?: number;
   /** Disable or force kernel `bwrap` wrapping; defaults to auto-detect on Linux. */
   enableBwrap?: boolean;
   /**
@@ -978,13 +988,43 @@ export function createSandboxedBuiltinTools(
         if (fallbackReason) return failTool(fallbackReason);
       }
       const timeout = clampTimeoutSeconds(params.timeout, sandbox);
-      return baseBash.execute(
-        toolCallId,
-        { command: params.command, timeout },
-        signal,
-        onUpdate,
-        ctx,
-      );
+      const notifyActivity = sandbox.onBashActivity;
+      const heartbeatIntervalMs =
+        sandbox.bashHeartbeatIntervalMs === undefined
+          ? 30_000
+          : Math.max(0, sandbox.bashHeartbeatIntervalMs);
+      let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+      const wrappedOnUpdate: typeof onUpdate = notifyActivity
+        ? (partial) => {
+            notifyActivity({ phase: "output", command: params.command });
+            onUpdate?.(partial);
+          }
+        : onUpdate;
+
+      if (notifyActivity) {
+        notifyActivity({ phase: "start", command: params.command });
+        if (heartbeatIntervalMs > 0) {
+          heartbeatTimer = setInterval(() => {
+            if (signal?.aborted || sandbox.shouldStopExploring?.()) return;
+            notifyActivity({ phase: "heartbeat", command: params.command });
+          }, heartbeatIntervalMs);
+          heartbeatTimer.unref?.();
+        }
+      }
+      try {
+        return await baseBash.execute(
+          toolCallId,
+          { command: params.command, timeout },
+          signal,
+          wrappedOnUpdate,
+          ctx,
+        );
+      } finally {
+        if (heartbeatTimer !== undefined) {
+          clearInterval(heartbeatTimer);
+        }
+        notifyActivity?.({ phase: "end", command: params.command });
+      }
     },
   };
 

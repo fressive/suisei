@@ -19,19 +19,36 @@ const QUOTA_EXHAUSTED_PATTERN = new RegExp(
     "credit balance is too low",
     "exceeded your current quota",
     "usage limit reached",
-    "billing(?:_not_active|.{0,30}(?:limit|exhausted|disabled))",
+    "billing(?:_not_active|_error|.{0,30}(?:limit|exhausted|disabled))",
+    "insufficient\\s+(?:user\\s+)?balance",
+    "balance\\s+(?:is\\s+)?(?:insufficient|too\\s+low|exhausted|depleted)",
+    "top\\s*up.*balance",
+    "账户?余额(?:不足|用尽|耗尽)",
   ].join("|"),
   "i",
 );
 
-const AUTH_ERROR_PATTERN = new RegExp(
+const EXPLICIT_AUTH_ERROR_PATTERN = new RegExp(
   [
-    "(?<![a-z0-9])(?:401|403)(?![a-z0-9])",
+    "(?<![a-z0-9])401(?![a-z0-9])",
     "unauthorized",
     "invalid[ _-]?api[ _-]?key",
     "authentication[ _-]?(?:error|failed)",
     "invalid[ _-]?token",
     "permission_error",
+  ].join("|"),
+  "i",
+);
+
+const HTTP_403_PATTERN = /(?<![a-z0-9])403(?![a-z0-9])/;
+
+const CONTENT_AUDIT_REJECT_PATTERN = new RegExp(
+  [
+    "内容审计",
+    "命中风险规则",
+    "content[ _-]?(?:filter|moderation|policy)",
+    "safety[ _-]?filter",
+    "invalid_request_error",
   ].join("|"),
   "i",
 );
@@ -47,7 +64,10 @@ export function classifyLlmErrorMessage(
   if (QUOTA_EXHAUSTED_PATTERN.test(message)) {
     return "quota_exhausted";
   }
-  if (AUTH_ERROR_PATTERN.test(message)) {
+  if (EXPLICIT_AUTH_ERROR_PATTERN.test(message)) {
+    return "auth_error";
+  }
+  if (HTTP_403_PATTERN.test(message) && !CONTENT_AUDIT_REJECT_PATTERN.test(message)) {
     return "auth_error";
   }
   return "other";

@@ -11,6 +11,8 @@ WEB ENUMERATION & WORDLISTS
   ffuf -noninteractive -t 10 -maxtime 90 -w "$ONELISTFORALL" -u 'http://target/FUZZ'
   - `ONELISTFORALL` defaults to `/usr/share/wordlists/onelistforall.txt` (-> `onelistforallshort.txt`).
   - Prefer `onelistforallmicro.txt` first; escalate to `onelistforallshort.txt` only when needed.
+  - STRICT SCOPE: `onelistforallmicro.txt`, `onelistforallshort.txt`, and `$ONELISTFORALL` are Web path/file wordlists ONLY — NEVER pass them as password, username, or SSH/login brute-force dictionaries.
+  - For credential/SSH verification with confirmed context clues or enumerated users, construct a small targeted candidate file (`<= 50` entries, e.g. `./artifacts/creds.txt`), remember each `sshpass`/`paramiko` attempt only tests one credential pair per connection, and report the exact `(users × passwords)` scope in `record_fact`.
 
 NETWORK, PROTOCOLS & SERVICE CLIENTS
   nmap -sT -Pn --top-ports 1000 --max-retries 2 <internal-ip>   # never scan sibling platform IPs in entry /24

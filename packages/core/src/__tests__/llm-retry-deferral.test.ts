@@ -168,7 +168,30 @@ describe("runPrompt LLM retry-exhausted detection", () => {
     expect(classifyLlmErrorMessage('{"code":"1308","message":"usage limit"}')).toBe(
       "quota_exhausted",
     );
+    expect(
+      classifyLlmErrorMessage(
+        '403: {"message":"Insufficient user balance. Please top up your user balance.","type":"billing_error"}',
+      ),
+    ).toBe("quota_exhausted");
+    expect(classifyLlmErrorMessage('403: {"message":"账户余额不足，请充值"}')).toBe(
+      "quota_exhausted",
+    );
+    expect(
+      classifyLlmErrorMessage(
+        '403: {"message":"内容审计命中风险规则","type":"invalid_request_error"}',
+      ),
+    ).toBe("other");
+    expect(classifyLlmErrorMessage("403 Forbidden: permission_error")).toBe("auth_error");
+    expect(classifyLlmErrorMessage("403 Forbidden")).toBe("auth_error");
     expect(classifyLlmErrorMessage("401 Unauthorized: invalid api key")).toBe("auth_error");
+
+    const billingErr = new LlmApiError(
+      '403: {"message":"Insufficient user balance. Please top up your user balance.","type":"billing_error"}',
+      { retryExhausted: false },
+    );
+    expect(isLlmQuotaExhaustedError(billingErr)).toBe(true);
+    expect(isLlmDeferrableError(billingErr)).toBe(true);
+    expect(isLlmAuthError(billingErr)).toBe(false);
 
     const quotaErr = new LlmApiError(minimaxMsg, { retryExhausted: false, retryAttempts: 0 });
     expect(isLlmQuotaExhaustedError(quotaErr)).toBe(true);
@@ -376,6 +399,93 @@ describe("TaskScheduler requeueToBack and cooldown", () => {
       scheduler.notifyConfigChanged();
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(started).toEqual([t1.id, t2.id]);
+
+      scheduler.dispose();
+    } finally {
+      db.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("applies exponential backoff on consecutive LLM deferrals and resets on progress or config change", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-sched-exp-"));
+    const db = new Database(join(tempDir, "test.db"));
+
+    try {
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const project = graph.createProject("proj-exp");
+      const t1 = graph.createTask({ projectId: project.id, title: "t1", origin: "t1", goals: [] });
+
+      const settings = {
+        ...loadRuntimeSettings(repos.settings),
+        autoScheduleEnabled: true,
+        maxConcurrentTasks: 1,
+        maxConcurrentLocalTasks: 1,
+      };
+      const started: string[] = [];
+      const running = new Set<string>();
+      const logs: string[] = [];
+
+      const scheduler = new TaskScheduler({
+        graph,
+        repos,
+        getSettings: () => settings,
+        isTaskRunning: (id) => running.has(id),
+        listRunningTaskIds: () => Array.from(running),
+        llmRetryBackoffMs: 45,
+        llmMaxRetryBackoffMs: 110,
+        startTask: (taskId) => {
+          started.push(taskId);
+          running.add(taskId);
+          graph.setTaskStatus(taskId, "running");
+        },
+        onLog: (_level, message) => {
+          logs.push(message);
+        },
+      });
+
+      scheduler.enqueue([t1.id]);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      expect(started.length).toBe(1);
+
+      // 1st deferral -> base backoff (45ms).
+      running.delete(t1.id);
+      graph.setTaskStatus(t1.id, "active");
+      scheduler.onTaskRunFinished(t1.id, { deferToBack: true, reason: "socket error 1" });
+      await new Promise((resolve) => setTimeout(resolve, 65));
+      expect(started.length).toBe(2);
+
+      // 2nd consecutive deferral without progress -> doubled backoff (90ms).
+      running.delete(t1.id);
+      graph.setTaskStatus(t1.id, "active");
+      scheduler.onTaskRunFinished(t1.id, { deferToBack: true, reason: "socket error 2" });
+      await new Promise((resolve) => setTimeout(resolve, 55));
+      expect(started.length).toBe(2);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(started.length).toBe(3);
+
+      // 3rd consecutive deferral -> capped at llmMaxRetryBackoffMs (110ms), not 180ms.
+      running.delete(t1.id);
+      graph.setTaskStatus(t1.id, "active");
+      scheduler.onTaskRunFinished(t1.id, { deferToBack: true, reason: "socket error 3" });
+      await new Promise((resolve) => setTimeout(resolve, 75));
+      expect(started.length).toBe(3);
+      await new Promise((resolve) => setTimeout(resolve, 65));
+      expect(started.length).toBe(4);
+      expect(logs.some((msg) => msg.includes("第 2 次延后"))).toBe(true);
+      expect(logs.some((msg) => msg.includes("第 3 次延后"))).toBe(true);
+
+      // Deferral after making round progress resets attempt counter back to 1 (base 45ms).
+      running.delete(t1.id);
+      graph.setTaskStatus(t1.id, "active");
+      scheduler.onTaskRunFinished(t1.id, {
+        deferToBack: true,
+        hadProgress: true,
+        reason: "socket error 4",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 65));
+      expect(started.length).toBe(5);
 
       scheduler.dispose();
     } finally {

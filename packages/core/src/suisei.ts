@@ -576,6 +576,7 @@ export class Suisei {
     this.runControllers.set(taskId, runController);
     let deferredReason: string | undefined;
     let deferredErrorKind: "retry_exhausted" | "quota_exhausted" | undefined;
+    let hadProgress = false;
 
     const runPromise = this.taskRunner
       .run(taskId, {
@@ -589,6 +590,9 @@ export class Suisei {
         },
       })
       .then(async (summary) => {
+        if (summary.rounds > 1 || summary.factsAdded > 0 || summary.possibilitiesDeclared > 0) {
+          hadProgress = true;
+        }
         if (summary.deferredReason) {
           deferredReason = summary.deferredReason;
           deferredErrorKind = summary.deferredErrorKind;
@@ -638,21 +642,37 @@ export class Suisei {
         if (finalStatus !== "completed" && finalStatus !== "finished") {
           this.terminalCloseStates.delete(taskId);
         }
+        const shouldDefer = Boolean(deferredReason) && !this.shuttingDown;
+        const keepContainerAlive =
+          shouldDefer &&
+          finalStatus !== "completed" &&
+          finalStatus !== "finished" &&
+          finalStatus !== "stopped" &&
+          !this.scheduler.hasWaitingRemoteTask(taskId);
         // The run is over, so the task is no longer running — release the
-        // container. A run that ends without satisfying its goals used to
-        // leave the container alive, and the platform allows only a few at
-        // once, so three such runs would block every other task.
+        // container unless it only deferred for LLM cooldown and no other
+        // queued remote task is waiting for a slot.
         if (finalStatus !== "completed" && finalStatus !== "finished") {
-          void this.closeTaskContainer(taskId, { force: false });
+          if (keepContainerAlive) {
+            this.api?.emit({
+              type: "log",
+              level: "info",
+              taskId,
+              ...(current ? { projectId: current.projectId } : {}),
+              message: `任务 "${current?.title ?? taskId}" 因 LLM 临时受限延后重排且当前无其他等待的远程任务，保留当前容器以便冷却后复用`,
+            });
+          } else {
+            void this.closeTaskContainer(taskId, { force: false });
+          }
         }
         this.api?.emit({ type: "task_run", taskId, running: false });
-        const shouldDefer = Boolean(deferredReason) && !this.shuttingDown;
         this.scheduler.onTaskRunFinished(
           taskId,
           shouldDefer
             ? {
                 deferToBack: true,
                 llmQuotaExhausted: deferredErrorKind === "quota_exhausted",
+                hadProgress,
                 reason: deferredReason,
               }
             : this.shuttingDown

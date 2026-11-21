@@ -296,6 +296,13 @@ export class SupervisorRuntime {
     if (wantsLlm && this.llmSupervisor && task && !options.signal?.aborted) {
       this.lastLlmSignatureByTask.set(taskId, llmSignature);
       try {
+        const activeExecutionHints: Record<string, string> = {};
+        for (const p of active) {
+          const hint = this.orchestrator.getActiveExecutionHint?.(taskId, p.id, nowMs);
+          if (hint) {
+            activeExecutionHints[p.id] = hint;
+          }
+        }
         const verdict = await this.llmSupervisor.review({
           taskId,
           taskTitle: task.title,
@@ -305,6 +312,7 @@ export class SupervisorRuntime {
           facts,
           ruleDecision,
           progressLog,
+          ...(Object.keys(activeExecutionHints).length > 0 ? { activeExecutionHints } : {}),
           ...(options.round !== undefined ? { round: options.round } : {}),
           ...(agentId ? { agentId } : {}),
           ...(options.parentAgentId !== undefined ? { parentAgentId: options.parentAgentId } : {}),

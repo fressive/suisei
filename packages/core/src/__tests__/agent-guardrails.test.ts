@@ -26,6 +26,12 @@ interface MockHookContext {
   cwd?: string;
   systemPrompt?: string;
   supportsImages?: boolean;
+  sandbox?: {
+    onBashActivity?: (event: {
+      phase: "start" | "output" | "heartbeat" | "end";
+      command: string;
+    }) => void;
+  };
   emitTranscriptTick: () => void;
   aborted: Promise<void>;
 }
@@ -42,6 +48,7 @@ vi.mock("../agent/pi-runtime.ts", () => {
         systemPrompt?: string;
         customTools?: ToolDefinition[];
         supportsImages?: boolean;
+        sandbox?: MockHookContext["sandbox"];
       }) => {
         const listeners = new Set<(event: unknown) => void>();
         let abortedResolve: (() => void) | undefined;
@@ -91,6 +98,7 @@ vi.mock("../agent/pi-runtime.ts", () => {
           systemPrompt?: string;
           customTools?: ToolDefinition[];
           supportsImages?: boolean;
+          sandbox?: MockHookContext["sandbox"];
         };
         __aborted?: Promise<void>;
         __listeners?: Set<(event: unknown) => void>;
@@ -100,6 +108,7 @@ vi.mock("../agent/pi-runtime.ts", () => {
         cwd: ext.__options?.cwd,
         systemPrompt: ext.__options?.systemPrompt,
         supportsImages: ext.supportsImages,
+        sandbox: ext.__options?.sandbox,
         aborted: ext.__aborted ?? new Promise(() => {}),
         emitTranscriptTick: () => {
           for (const listener of ext.__listeners ?? []) {
@@ -684,6 +693,82 @@ describe("agent guardrails & lifecycle isolation", () => {
       expect(capturedPrompt).toContain("vuln/known-cve");
       expect(capturedPrompt).toContain("[Apache OFBiz 18.12]");
       expect(capturedPrompt).toContain("禁止在无明显提示下规划爆破方向");
+      expect(capturedPrompt).toContain("核验负结论的覆盖边界");
+      expect(capturedPrompt).toContain("过滤宿主网桥网关噪音");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("tracks active bash execution hints and refreshes lastSeenAt only on bash heartbeat (not transcript noise)", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-bash-hb-"));
+    try {
+      const db = new Database(":memory:");
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const checker = new CheckerService(graph, repos, new CheckerRegistry());
+      const workspaces = new WorkspaceManager(tempDir);
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        log: () => undefined,
+      });
+
+      const project = graph.createProject("Bash Heartbeat");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "b-01",
+        origin: "ctf",
+      });
+      const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+      const pos = graph.declarePossibility({
+        taskId: task.id,
+        description: "verify active bash heartbeat",
+        from: [origin.id],
+        path: "exploit/ssh",
+      });
+
+      let seenAfterStart: string | null | undefined;
+      let hintDuringRun: string | undefined;
+      let seenAfterHeartbeat: string | null | undefined;
+      let hintAfterEnd: string | undefined;
+
+      sessionHook = async (_tools, _prompt, ctx) => {
+        const sandbox = ctx.sandbox;
+        expect(sandbox?.onBashActivity).toBeTypeOf("function");
+
+        ctx.emitTranscriptTick();
+        const beforeStart = graph.getPossibility(pos.id)?.lastSeenAt;
+
+        sandbox!.onBashActivity!({ phase: "start", command: "python3 /tmp/spray.py --users all" });
+        seenAfterStart = graph.getPossibility(pos.id)?.lastSeenAt;
+        hintDuringRun = orchestrator.getActiveExecutionHint(task.id, pos.id);
+        expect(seenAfterStart).toBe(beforeStart);
+
+        await new Promise((r) => setTimeout(r, 15));
+        sandbox!.onBashActivity!({
+          phase: "heartbeat",
+          command: "python3 /tmp/spray.py --users all",
+        });
+        seenAfterHeartbeat = graph.getPossibility(pos.id)?.lastSeenAt;
+        expect(seenAfterHeartbeat).toBeTruthy();
+        expect(seenAfterHeartbeat).not.toBe(beforeStart);
+
+        sandbox!.onBashActivity!({ phase: "end", command: "python3 /tmp/spray.py --users all" });
+        hintAfterEnd = orchestrator.getActiveExecutionHint(task.id, pos.id);
+        return "{}";
+      };
+
+      await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: { ...pos, sources: [origin.id] },
+        agentKey: "agent-bash-hb",
+      });
+
+      expect(hintDuringRun).toContain('bash("python3 /tmp/spray.py --users all"');
+      expect(hintAfterEnd).toBeUndefined();
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

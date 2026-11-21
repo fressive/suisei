@@ -35,6 +35,8 @@ export interface TaskSchedulerOptions {
   remoteCapacityRetryMs?: number;
   /** Cooldown (ms) before re-dispatching a task deferred due to LLM retry exhaustion (default 30s). */
   llmRetryBackoffMs?: number;
+  /** Maximum cooldown (ms) for exponential LLM retry backoff on a single task (default 5m). */
+  llmMaxRetryBackoffMs?: number;
   /** Global scheduler cooldown (ms) when provider quota/billing limit is exhausted (default 5m). */
   llmQuotaCooldownMs?: number;
 }
@@ -211,6 +213,7 @@ export class TaskScheduler {
   private readonly inFlightLaunches = new Set<Promise<void>>();
   private readonly llmDeferredUntil = new Map<string, number>();
   private readonly llmDeferredTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly llmDeferralCounts = new Map<string, number>();
   private llmQuotaPausedUntil: number | null = null;
   private llmQuotaTimer: ReturnType<typeof setTimeout> | null = null;
   private remoteCapacityPaused = false;
@@ -294,6 +297,40 @@ export class TaskScheduler {
       clearTimeout(timer);
     }
     this.llmDeferredTimers.clear();
+  }
+
+  private resetLlmDeferralCount(taskId?: string): void {
+    if (taskId) {
+      this.llmDeferralCounts.delete(taskId);
+    } else {
+      this.llmDeferralCounts.clear();
+    }
+  }
+
+  private nextLlmDeferralMs(taskId: string): { backoffMs: number; attempt: number } {
+    const attempt = (this.llmDeferralCounts.get(taskId) ?? 0) + 1;
+    this.llmDeferralCounts.set(taskId, attempt);
+    const baseMs = Math.max(0, this.options.llmRetryBackoffMs ?? 30_000);
+    if (baseMs <= 0) {
+      return { backoffMs: 0, attempt };
+    }
+    const maxMs = Math.max(baseMs, this.options.llmMaxRetryBackoffMs ?? 5 * 60_000);
+    const scaled = baseMs * Math.pow(2, Math.min(attempt - 1, 6));
+    return { backoffMs: Math.min(maxMs, scaled), attempt };
+  }
+
+  /** Return true if another runnable queued task requiring a remote container is waiting. */
+  hasWaitingRemoteTask(excludeTaskId?: string): boolean {
+    for (const entry of this.options.repos.schedulerQueue.list()) {
+      if (entry.status !== "queued") continue;
+      if (excludeTaskId && entry.taskId === excludeTaskId) continue;
+      const task = this.options.graph.getTask(entry.taskId);
+      if (!task || !isRunnableTaskStatus(task.status)) continue;
+      if (classifyRemoteTask(task, this.options.graph, this.options.getPlatformProvider)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private clearLlmQuotaPause(): void {
@@ -441,6 +478,7 @@ export class TaskScheduler {
     if (added.length > 0 || options?.front) {
       for (const taskId of taskIds) {
         if (!this.options.isTaskRunning(taskId) && !this.preparing.has(taskId)) {
+          this.resetLlmDeferralCount(taskId);
           this.clearLlmDeferral(taskId);
         }
       }
@@ -462,6 +500,7 @@ export class TaskScheduler {
   remove(taskIds: string[]): RemoveTasksResult {
     const unique = Array.from(new Set(taskIds.filter(Boolean)));
     for (const id of unique) {
+      this.resetLlmDeferralCount(id);
       this.clearLlmDeferral(id);
     }
     const removedCount = unique.length > 0 ? this.options.repos.schedulerQueue.remove(unique) : 0;
@@ -477,9 +516,11 @@ export class TaskScheduler {
   reorder(orderedTaskIds: string[], projectId?: string): SchedulerState {
     if (projectId) {
       for (const entry of this.options.repos.schedulerQueue.listByProject(projectId)) {
+        this.resetLlmDeferralCount(entry.taskId);
         this.clearLlmDeferral(entry.taskId);
       }
     } else {
+      this.resetLlmDeferralCount();
       this.clearAllLlmDeferrals();
     }
     this.options.repos.schedulerQueue.reorder(orderedTaskIds, projectId);
@@ -495,10 +536,12 @@ export class TaskScheduler {
     if (projectId) {
       for (const entry of this.options.repos.schedulerQueue.listByProject(projectId)) {
         if (entry.status === "queued") {
+          this.resetLlmDeferralCount(entry.taskId);
           this.clearLlmDeferral(entry.taskId);
         }
       }
     } else {
+      this.resetLlmDeferralCount();
       this.clearAllLlmDeferrals();
     }
     const removedCount = this.options.repos.schedulerQueue.clear(projectId);
@@ -519,6 +562,7 @@ export class TaskScheduler {
     if (!isTerminalTaskStatus(status)) {
       return;
     }
+    this.resetLlmDeferralCount(taskId);
     this.clearLlmDeferral(taskId);
     const removed = this.options.repos.schedulerQueue.remove([taskId]);
     if (removed > 0) {
@@ -533,6 +577,7 @@ export class TaskScheduler {
       deferToBack?: boolean;
       llmQuotaExhausted?: boolean;
       preserveOnShutdown?: boolean;
+      hadProgress?: boolean;
       reason?: string;
     },
   ): void {
@@ -556,14 +601,21 @@ export class TaskScheduler {
           projectId: task.projectId,
           addedAt: now(),
         });
-        const backoffMs = Math.max(0, this.options.llmRetryBackoffMs ?? 30_000);
+        if (options.hadProgress) {
+          this.resetLlmDeferralCount(task.id);
+        }
+        const { backoffMs, attempt } = this.nextLlmDeferralMs(task.id);
         if (backoffMs > 0) {
           this.scheduleLlmDeferral(task.id, backoffMs);
         } else {
           this.clearLlmDeferral(task.id);
         }
         const cooldownHint =
-          backoffMs > 0 ? `（冷却 ${Math.round(backoffMs / 1000)}s 后可重排）` : "";
+          backoffMs > 0
+            ? attempt > 1
+              ? `（第 ${attempt} 次延后，退避冷却 ${Math.round(backoffMs / 1000)}s 后可重排）`
+              : `（冷却 ${Math.round(backoffMs / 1000)}s 后可重排）`
+            : "";
         const reasonHint = options.reason ? `: ${options.reason}` : "";
         this.options.onLog?.(
           "warn",
@@ -579,6 +631,7 @@ export class TaskScheduler {
       }
     }
 
+    this.resetLlmDeferralCount(taskId);
     this.clearLlmDeferral(taskId);
     this.options.repos.schedulerQueue.remove([taskId]);
     this.emitState();
@@ -588,6 +641,7 @@ export class TaskScheduler {
   notifyConfigChanged(): void {
     this.clearRemoteCapacityPause();
     this.clearLlmQuotaPause();
+    this.resetLlmDeferralCount();
     this.clearAllLlmDeferrals();
     this.pump();
     this.emitState();

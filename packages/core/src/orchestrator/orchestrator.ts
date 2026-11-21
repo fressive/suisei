@@ -109,9 +109,11 @@ interface PendingJudgment {
 interface ActiveSubagent {
   taskId: string;
   agentKey: string;
+  possibilityId?: string;
   controller: AbortController;
   handle?: { abort(): Promise<void> };
   steer?: (text: string) => Promise<unknown>;
+  activeBash?: { command: string; startedAtMs: number };
   stopReason?: TaskStopReason;
   wrapUpTimer?: NodeJS.Timeout;
   finalizing?: boolean;
@@ -132,6 +134,8 @@ export interface OrchestratorOptions {
   provider?: string;
   /** Per-Subagent timeout. */
   timeoutMs?: number;
+  /** Interval (ms) for bash execution heartbeat ticks updating `lastSeenAt` (default 30s). */
+  bashHeartbeatIntervalMs?: number;
   /** Timeout budget (ms) for post-timeout/interruption Fact summarization. */
   summaryTimeoutMs?: number;
   /** Optional model override specifically for post-interruption Fact summarization. */
@@ -399,6 +403,28 @@ export class Orchestrator {
       this.clearPendingBroadcast(entry.taskId);
       this.broadcastedFactIdsByTask.delete(entry.taskId);
     }
+  }
+
+  /** Describe an active `bash` command running under `possibilityId` for supervisor inspection. */
+  getActiveExecutionHint(
+    taskId: string,
+    possibilityId: string,
+    nowMs = Date.now(),
+  ): string | undefined {
+    const taskAgents = this.activeByTask.get(taskId);
+    if (!taskAgents) return undefined;
+    for (const entry of taskAgents.values()) {
+      if (
+        entry.possibilityId === possibilityId &&
+        !entry.stopReason &&
+        !entry.finalizing &&
+        entry.activeBash
+      ) {
+        const elapsedSec = Math.max(0, Math.round((nowMs - entry.activeBash.startedAtMs) / 1000));
+        return `bash("${entry.activeBash.command}", 已运行 ${elapsedSec}s)`;
+      }
+    }
+    return undefined;
   }
 
   /** Return runtime broadcast delivery counters recorded for `taskId` in this process. */
@@ -859,6 +885,7 @@ export class Orchestrator {
     }
 
     const entry = this.registerActiveAgent(possibility.taskId, agentKey);
+    entry.possibilityId = possibility.id;
     const shouldPersistRun = Boolean(repos.tasks.get(possibility.taskId));
     let slotAcquired = false;
     let runPersisted = false;
@@ -1054,6 +1081,23 @@ export class Orchestrator {
           ...(this.options.databasePath ? { databasePath: this.options.databasePath } : {}),
           ...(this.options.repoRoot ? { repoRoot: this.options.repoRoot } : {}),
           deadlineMs,
+          ...(this.options.bashHeartbeatIntervalMs !== undefined
+            ? { bashHeartbeatIntervalMs: this.options.bashHeartbeatIntervalMs }
+            : {}),
+          onBashActivity: (event) => {
+            if (event.phase === "start") {
+              entry.activeBash = {
+                command: summarizeBashCommand(event.command),
+                startedAtMs: Date.now(),
+              };
+            } else if (event.phase === "heartbeat") {
+              if (!entry.stopReason && !entry.controller.signal.aborted && !entry.finalizing) {
+                graph.touchPossibility(possibility.id);
+              }
+            } else if (event.phase === "end") {
+              entry.activeBash = undefined;
+            }
+          },
           shouldStopExploring: () =>
             Boolean(entry.stopReason) ||
             this.areAllTaskGoalsCovered(possibility.taskId) ||
@@ -2364,6 +2408,11 @@ export function inferAssetKind(name: string): AssetKind {
   }
   if (name.includes(":")) return "service";
   return "host";
+}
+
+function summarizeBashCommand(command: string): string {
+  const collapsed = command.replace(/\s+/g, " ").trim();
+  return collapsed.length <= 80 ? collapsed : `${collapsed.slice(0, 77)}...`;
 }
 
 function lastAssistantStopReason(

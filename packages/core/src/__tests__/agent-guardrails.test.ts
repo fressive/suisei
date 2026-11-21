@@ -683,6 +683,7 @@ describe("agent guardrails & lifecycle isolation", () => {
       expect(capturedPrompt).toContain("`vollection` 插件");
       expect(capturedPrompt).toContain("vuln/known-cve");
       expect(capturedPrompt).toContain("[Apache OFBiz 18.12]");
+      expect(capturedPrompt).toContain("禁止在无明显提示下规划爆破方向");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

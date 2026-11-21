@@ -127,6 +127,7 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
   }
 
   lines.push(
+    "- **禁止在无明显提示下进行爆破**：严禁在缺少源码线索、配置文件提示或页面“弱口令/存在特定接口”等明确依据的情况下，对登录口、SSH、Token/Session 密钥、密码或哈希展开大词表/盲目爆破；仅在已有明确提示时使用小规模精准常用词表结合全量已枚举用户名定向验证，且严禁误将目录路径词表（如 `onelistforall*.txt`）当作密码词表使用。",
     "- **并发与探测速率限制**：HTTP 爆破、目录枚举或盲注并发不得超过 10；每条 curl/扫描命令必须设置超时（如 `--max-time 8`），优先小字典与源码 clues，禁止单条命令长时间阻塞或大字典空转。",
     "- **防自毁与无损探索**：测试 LFI/文件包含前优先尝试只读协议（`php://filter`、`/proc/self/environ`、`session`）；若需向 Web 日志写探针，先用无语法破坏的纯文本标记确认包含路径，严禁直接向共享 `access.log`/`error.log` 写入残缺可执行代码（如未闭合 PHP 标签）。",
     "- **实时沉淀**：每确认一条客观发现立即调用 `record_fact`；每推进一轮实质探索且方向/目标变化时调用 `record_progress`。",

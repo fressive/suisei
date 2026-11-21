@@ -209,6 +209,7 @@ describe("discovery prompt", () => {
     });
     expect(sysPrompt).toContain("10.0.165.2:80");
     expect(sysPrompt).toContain("严禁从攻击机侧扫描入口所在 /24");
+    expect(sysPrompt).toContain("禁止在无明显提示下进行爆破");
     expect(sysPrompt).toContain("access.log");
     expect(sysPrompt).toContain("/tmp/artifacts");
     expect(sysPrompt).toContain("控制单步思考长度");

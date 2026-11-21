@@ -113,6 +113,30 @@ describe("coverage computation", () => {
     expect(untriedIds).not.toContain("recon");
     expect(untriedIds).not.toContain("auth");
   });
+
+  it("stops listing the harvest family as untried once every Goal is satisfied", () => {
+    // Nothing was harvested, but the Task is done — reporting "go collect the
+    // flag" as an untried surface would push the planner after a flag it
+    // already has.
+    const report = computeCoverage({
+      facts: [],
+      possibilities: [],
+      goals: [goal(true)],
+    });
+    expect(report.untried.map((f) => f.id)).not.toContain("harvest");
+    expect(report.tried.map((f) => f.id)).toContain("harvest");
+    // The other families are unaffected.
+    expect(report.untried.map((f) => f.id)).toContain("lateral");
+  });
+
+  it("still lists the harvest family as untried while a Goal is outstanding", () => {
+    const report = computeCoverage({
+      facts: [],
+      possibilities: [],
+      goals: [goal(false)],
+    });
+    expect(report.untried.map((f) => f.id)).toContain("harvest");
+  });
 });
 
 describe("coverage rendering", () => {

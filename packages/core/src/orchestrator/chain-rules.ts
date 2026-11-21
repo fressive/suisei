@@ -95,8 +95,7 @@ const EXECUTION_HINT =
   /(命令执行|代码执行|rce|getshell|shell|反弹|reverse shell|webshell|写马|上传.*(成功|webshell)|whoami|uid=|系统权限|命令回显)/i;
 const READ_HINT =
   /(任意文件读|文件读取|目录遍历|path traversal|\.\.\/|lfi|读取到|内容为|文件内容|数据库.*(读出|读取))/i;
-const HOST_HINT =
-  /(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})/;
+const HOST_HINT = /(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})/;
 
 /** Does the Fact describe something that *is* a secret to be used? */
 function looksLikeCredential(content: string): boolean {
@@ -113,8 +112,7 @@ function looksLikeCredential(content: string): boolean {
 export const CHAIN_RULES: readonly ChainRule[] = [
   {
     kind: "session",
-    matches: (fact) =>
-      SESSION_HINT.test(fact.content) && !SESSION_NEGATIVE_HINT.test(fact.content),
+    matches: (fact) => SESSION_HINT.test(fact.content) && !SESSION_NEGATIVE_HINT.test(fact.content),
     path: (fact) => `enum/${slug(fact.path)}`,
     describe: () =>
       "已获得认证会话/凭据 —— 在已认证身份下枚举可访问的接口、文件与数据，寻找 flag 或通往内网的跳板",
@@ -142,7 +140,9 @@ export const CHAIN_RULES: readonly ChainRule[] = [
   },
   {
     kind: "host",
-    matches: (fact) => HOST_HINT.test(fact.content) && /(主机|host|服务|端口|port|网段|可达|recon|扫描)/i.test(fact.content),
+    matches: (fact) =>
+      HOST_HINT.test(fact.content) &&
+      /(主机|host|服务|端口|port|网段|可达|recon|扫描)/i.test(fact.content),
     path: (fact) => `recon/${slug(fact.path)}`,
     describe: () =>
       "发现新主机 / 新可达网段 —— 对新目标做侦察与指纹识别，寻找入口服务（不要重复扫描已知主机）",

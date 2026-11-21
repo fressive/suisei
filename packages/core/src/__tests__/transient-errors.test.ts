@@ -11,7 +11,9 @@ describe("isTransientProviderError", () => {
     // This is the exact text the bundled OpenAI SDK throws when the upstream
     // proxy cuts a chunk in half. It killed 19 runs in one window.
     expect(
-      isTransientProviderError("模型返回错误: Error reading response: malformed server-sent event JSON."),
+      isTransientProviderError(
+        "模型返回错误: Error reading response: malformed server-sent event JSON.",
+      ),
     ).toBe(true);
   });
 

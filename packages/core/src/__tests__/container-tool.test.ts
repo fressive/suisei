@@ -243,7 +243,7 @@ describe("container tool", () => {
    * costs a little effort; allowing when unsure costs points.
    */
   describe("hint gate", () => {
-    const hintTool = (taskId: string, projectId: string) =>
+    const hintTool = (taskId: string) =>
       createContainerTool({
         graph,
         repos,
@@ -264,9 +264,9 @@ describe("container tool", () => {
     };
 
     it("refuses a hint before the Task has spent enough effort", async () => {
-      const { project, task } = setup();
+      const { task } = setup();
       seedScore(task.id, 1200);
-      const result = await hintTool(task.id, project.id).execute(
+      const result = await hintTool(task.id).execute(
         "c1",
         { action: "hint" },
         undefined,
@@ -278,7 +278,7 @@ describe("container tool", () => {
     });
 
     it("refuses a hint on a low-value challenge even after several attempts", async () => {
-      const { project, task } = setup();
+      const { task } = setup();
       seedScore(task.id, 100);
       // Three planner runs = real effort, but not on a prize worth a discount.
       for (let i = 0; i < 3; i++) {
@@ -300,7 +300,7 @@ describe("container tool", () => {
           messages: [],
         });
       }
-      const result = await hintTool(task.id, project.id).execute(
+      const result = await hintTool(task.id).execute(
         "c1",
         { action: "hint" },
         undefined,
@@ -312,7 +312,7 @@ describe("container tool", () => {
     });
 
     it("allows the hint once the gate opens", async () => {
-      const { project, task } = setup();
+      const { task } = setup();
       seedScore(task.id, 1200);
       for (let i = 0; i < 2; i++) {
         repos.agentRuns.create({
@@ -333,7 +333,7 @@ describe("container tool", () => {
           messages: [],
         });
       }
-      const result = await hintTool(task.id, project.id).execute(
+      const result = await hintTool(task.id).execute(
         "c1",
         { action: "hint" },
         undefined,
@@ -345,7 +345,7 @@ describe("container tool", () => {
     });
 
     it("refuses even an otherwise-eligible hint when the operator sealed the gate", async () => {
-      const { project, task } = setup();
+      const { task } = setup();
       seedScore(task.id, 1800);
       for (let i = 0; i < 5; i++) {
         repos.agentRuns.create({

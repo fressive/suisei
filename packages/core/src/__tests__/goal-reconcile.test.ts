@@ -97,7 +97,9 @@ describe("reconcileTaskGoals", () => {
     const outcome = graph.reconcileTaskGoals(task.id, perFlagGoals(4));
     expect(outcome.removed).toBe(0);
     // The sealed Goal survives alongside the new per-flag ones.
-    expect(graph.listGoals(task.id).some((goal) => goal.id === lump.id && goal.satisfied)).toBe(true);
+    expect(graph.listGoals(task.id).some((goal) => goal.id === lump.id && goal.satisfied)).toBe(
+      true,
+    );
     expect(outcome.added).toBe(4);
   });
 
@@ -162,10 +164,30 @@ describe("syncPlatformTasks goal reconciliation", () => {
       title: "b-01",
       origin: "o",
       goals: [
-        { description: "取得 b-01 的第 1 个 flag（共 4 个）", checkerKind: "programmatic", checkerName: "tsec-submit", criteria: "c" },
-        { description: "取得 b-01 的第 2 个 flag（共 4 个）", checkerKind: "programmatic", checkerName: "tsec-submit", criteria: "c" },
-        { description: "取得 b-01 的第 3 个 flag（共 4 个）", checkerKind: "programmatic", checkerName: "tsec-submit", criteria: "c" },
-        { description: "取得 b-01 的第 4 个 flag（共 4 个）", checkerKind: "programmatic", checkerName: "tsec-submit", criteria: "c" },
+        {
+          description: "取得 b-01 的第 1 个 flag（共 4 个）",
+          checkerKind: "programmatic",
+          checkerName: "tsec-submit",
+          criteria: "c",
+        },
+        {
+          description: "取得 b-01 的第 2 个 flag（共 4 个）",
+          checkerKind: "programmatic",
+          checkerName: "tsec-submit",
+          criteria: "c",
+        },
+        {
+          description: "取得 b-01 的第 3 个 flag（共 4 个）",
+          checkerKind: "programmatic",
+          checkerName: "tsec-submit",
+          criteria: "c",
+        },
+        {
+          description: "取得 b-01 的第 4 个 flag（共 4 个）",
+          checkerKind: "programmatic",
+          checkerName: "tsec-submit",
+          criteria: "c",
+        },
       ],
       assets: [],
     };

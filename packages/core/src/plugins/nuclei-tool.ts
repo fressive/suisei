@@ -44,8 +44,7 @@ const nucleiSchema = Type.Object({
   ),
   cve: Type.Optional(
     Type.String({
-      description:
-        "CVE 编号，例如 CVE-2024-39907。优先用这个 —— 有编号就按编号定向，不要盲扫",
+      description: "CVE 编号，例如 CVE-2024-39907。优先用这个 —— 有编号就按编号定向，不要盲扫",
     }),
   ),
   tags: Type.Optional(
@@ -69,9 +68,7 @@ const nucleiSchema = Type.Object({
         "允许无条件全量扫描（很慢，谨慎）。默认 false：没有 cve/tags/templates 时工具会拒绝",
     }),
   ),
-  timeoutSec: Type.Optional(
-    Type.Number({ description: "单次扫描总超时（秒），默认 180" }),
-  ),
+  timeoutSec: Type.Optional(Type.Number({ description: "单次扫描总超时（秒），默认 180" })),
 });
 
 export type NucleiAction = "scan" | "search";
@@ -127,7 +124,10 @@ export interface NucleiToolOptions {
   /** Injected runner (tests). */
   executor?: NucleiExecutor;
   /** Record a fired template as a Fact. Wired to the main agent. */
-  recordFindings?: (findings: NucleiFinding[], context: { taskId: string; target?: string }) => void;
+  recordFindings?: (
+    findings: NucleiFinding[],
+    context: { taskId: string; target?: string },
+  ) => void;
 }
 
 const CVE_PATTERN = /^CVE-\d{4}-\d{4,}$/i;
@@ -191,10 +191,7 @@ export function firstExisting(paths: readonly string[]): string | undefined {
  * spawning fails with a clear message, which beats silently running a
  * different binary than the operator asked for.
  */
-export function resolveNucleiBin(
-  explicit?: string,
-  env: NodeJS.ProcessEnv = process.env,
-): string {
+export function resolveNucleiBin(explicit?: string, env: NodeJS.ProcessEnv = process.env): string {
   if (explicit && explicit.trim().length > 0) return explicit.trim();
   const fromEnv = env["NUCLEI_BIN"]?.trim();
   if (fromEnv) return fromEnv;
@@ -343,7 +340,9 @@ export function parseNucleiOutput(raw: string): NucleiFinding[] {
       ...(typeof info["name"] === "string" ? { name: info["name"] } : {}),
       ...(typeof info["severity"] === "string" ? { severity: info["severity"] } : {}),
       ...(typeof parsed["matched-at"] === "string" ? { matchedAt: parsed["matched-at"] } : {}),
-      ...(typeof parsed["matcher-name"] === "string" ? { matcherName: parsed["matcher-name"] } : {}),
+      ...(typeof parsed["matcher-name"] === "string"
+        ? { matcherName: parsed["matcher-name"] }
+        : {}),
       ...(extractedResults.length > 0 ? { extractedResults } : {}),
       ...(typeof info["description"] === "string" ? { description: info["description"] } : {}),
       ...(cveIds.length > 0 ? { cveIds } : {}),
@@ -446,7 +445,12 @@ export function createNucleiExecutor(): NucleiExecutor {
       execFile(
         input.bin,
         input.args,
-        { cwd: input.cwd, timeout: input.timeoutMs, maxBuffer: 32 * 1024 * 1024, windowsHide: true },
+        {
+          cwd: input.cwd,
+          timeout: input.timeoutMs,
+          maxBuffer: 32 * 1024 * 1024,
+          windowsHide: true,
+        },
         (error, stdout, stderr) => {
           const exitCode =
             error && typeof (error as { code?: unknown }).code === "number"
@@ -533,7 +537,9 @@ export function createNucleiTool(options: NucleiToolOptions): ToolDefinition<typ
         // Report paths relative to the repo root and with forward slashes:
         // that is exactly what `-t` wants back on the next scan, and it stays
         // stable across Windows and POSIX.
-        const relativePaths = matches.map((path) => relative(templateDir, path).replace(/\\/g, "/"));
+        const relativePaths = matches.map((path) =>
+          relative(templateDir, path).replace(/\\/g, "/"),
+        );
         const text =
           relativePaths.length > 0
             ? `匹配到 ${relativePaths.length} 个模板:\n${relativePaths.join("\n")}`

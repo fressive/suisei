@@ -60,11 +60,15 @@ describe("chain rule classification", () => {
   });
 
   it("reads code execution as execution", () => {
-    expect(classifyFact(fact("通过 groovyProgram 实现 RCE，命令回显 uid=0(root)"))).toBe("execution");
+    expect(classifyFact(fact("通过 groovyProgram 实现 RCE，命令回显 uid=0(root)"))).toBe(
+      "execution",
+    );
   });
 
   it("reads arbitrary file read as read", () => {
-    expect(classifyFact(fact("利用路径穿越实现任意文件读取，读到 /etc/passwd 内容为 ..."))).toBe("read");
+    expect(classifyFact(fact("利用路径穿越实现任意文件读取，读到 /etc/passwd 内容为 ..."))).toBe(
+      "read",
+    );
   });
 
   it("reads a new reachable host as host", () => {

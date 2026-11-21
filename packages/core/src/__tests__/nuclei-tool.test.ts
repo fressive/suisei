@@ -83,9 +83,9 @@ describe("nuclei argument building", () => {
   });
 
   it("rejects a malformed CVE", () => {
-    expect(() =>
-      buildNucleiArgs({ action: "scan", target: "http://x", cve: "CVE-2024" }),
-    ).toThrow(/CVE/);
+    expect(() => buildNucleiArgs({ action: "scan", target: "http://x", cve: "CVE-2024" })).toThrow(
+      /CVE/,
+    );
   });
 
   it("anchors template loading to the repo root when known", () => {
@@ -196,14 +196,8 @@ function buildTemplateRepo(): string {
     mkdirSync(join(full, ".."), { recursive: true });
     writeFileSync(full, body, "utf8");
   };
-  write(
-    "http/cves/2023/CVE-2023-51467.yaml",
-    "id: CVE-2023-51467\ntags: cve,apache,ofbiz\n",
-  );
-  write(
-    "http/cves/2024/CVE-2024-39907.yaml",
-    "id: CVE-2024-39907\ntags: cve,1panel\n",
-  );
+  write("http/cves/2023/CVE-2023-51467.yaml", "id: CVE-2023-51467\ntags: cve,apache,ofbiz\n");
+  write("http/cves/2024/CVE-2024-39907.yaml", "id: CVE-2024-39907\ntags: cve,1panel\n");
   write("http/misconfiguration/apache-druid.yaml", "id: apache-druid\ntags: apache,druid\n");
   write("network/detection/redis-unauth.yaml", "id: redis-unauth\ntags: redis\n");
   return root;

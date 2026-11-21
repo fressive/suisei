@@ -90,7 +90,7 @@ export interface HintGateInput {
  * carries a reason the agent can act on — "not yet" must not read as "no".
  */
 export function decideHint(input: HintGateInput): HintDecision {
-  const policy: HintPolicy = { ...DEFAULT_HINT_POLICY, ...(input.policy ?? {}) };
+  const policy: HintPolicy = { ...DEFAULT_HINT_POLICY, ...input.policy };
 
   // The hard shutoff is checked first, before `alreadyFetched`, so its reason
   // is the one the agent sees. An agent told "已经取过" on a task that has no
@@ -98,8 +98,7 @@ export function decideHint(input: HintGateInput): HintDecision {
   if (policy.disabled) {
     return {
       allowed: false,
-      reason:
-        "本次运行不取提示：这是一次无提示的能力测量，请完全依靠自己的侦察与推理推进。",
+      reason: "本次运行不取提示：这是一次无提示的能力测量，请完全依靠自己的侦察与推理推进。",
     };
   }
 
@@ -137,8 +136,7 @@ export function decideHint(input: HintGateInput): HintDecision {
   return {
     allowed: true,
     reason:
-      `已尝试 ${input.attempts} 轮仍未突破${scoreNote}，` +
-      "此时取提示可以救回这道题，允许。",
+      `已尝试 ${input.attempts} 轮仍未突破${scoreNote}，` + "此时取提示可以救回这道题，允许。",
   };
 }
 

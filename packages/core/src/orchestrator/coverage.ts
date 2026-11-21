@@ -56,7 +56,12 @@ export const SURFACE_FAMILIES: readonly SurfaceFamily[] = [
     id: "auth",
     label: "认证与凭据",
     namespaces: ["cred", "auth", "login"],
-    probes: ["弱口令/默认凭据", "登录爆破（限速）", "凭证复用（撞库到其他服务）", "JWT/cookie 伪造"],
+    probes: [
+      "弱口令/默认凭据",
+      "登录爆破（限速）",
+      "凭证复用（撞库到其他服务）",
+      "JWT/cookie 伪造",
+    ],
   },
   {
     id: "injection",
@@ -68,7 +73,12 @@ export const SURFACE_FAMILIES: readonly SurfaceFamily[] = [
     id: "file",
     label: "文件与上传",
     namespaces: ["file", "upload", "lfi", "traversal"],
-    probes: ["任意文件读取 / 目录遍历", "文件上传绕过（后缀/内容/MIME）", "本地文件包含", "备份与源码泄漏"],
+    probes: [
+      "任意文件读取 / 目录遍历",
+      "文件上传绕过（后缀/内容/MIME）",
+      "本地文件包含",
+      "备份与源码泄漏",
+    ],
   },
   {
     id: "rce",
@@ -86,13 +96,23 @@ export const SURFACE_FAMILIES: readonly SurfaceFamily[] = [
     id: "harvest",
     label: "目标收割",
     namespaces: ["harvest", "flag", "validation"],
-    probes: ["定位 flag 文件（/flag*、根目录、网站根）", "数据库中的凭据与 flag", "环境变量", "内存/进程信息"],
+    probes: [
+      "定位 flag 文件（/flag*、根目录、网站根）",
+      "数据库中的凭据与 flag",
+      "环境变量",
+      "内存/进程信息",
+    ],
   },
   {
     id: "lateral",
     label: "横向与提权",
     namespaces: ["lateral", "privesc", "internal", "tunnel"],
-    probes: ["内网网段与主机发现", "代理/隧道搭建", "提权（SUID/内核/服务）", "域内横向（凭据传递）"],
+    probes: [
+      "内网网段与主机发现",
+      "代理/隧道搭建",
+      "提权（SUID/内核/服务）",
+      "域内横向（凭据传递）",
+    ],
   },
   {
     id: "waf",
@@ -152,9 +172,7 @@ export function computeCoverage(input: {
     const familyFacts = facts.filter((fact) => pathInFamily(fact.path, family));
     const openPossibilities = possibilities.filter(
       (possibility) =>
-        !possibility.toFactId &&
-        !possibility.toGoalId &&
-        pathInFamily(possibility.path, family),
+        !possibility.toFactId && !possibility.toGoalId && pathInFamily(possibility.path, family),
     );
     // A concluded Possibility whose *original* namespace was this family also
     // counts as history, even if its Facts were filed elsewhere.
@@ -168,6 +186,13 @@ export function computeCoverage(input: {
     if (openPossibilities.length > 0) state = "open";
     else if (touched) state = "tried";
     else state = "untried";
+
+    // Once every Goal is satisfied there is nothing left to harvest, so the
+    // "harvest" family is not an open surface. Reporting it as untried would
+    // push the planner to go collect a flag it already has.
+    if (allGoalsDone && family.id === "harvest" && state === "untried") {
+      state = "tried";
+    }
 
     families.push({
       family,

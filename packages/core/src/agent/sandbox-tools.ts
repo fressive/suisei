@@ -22,6 +22,7 @@ import {
   type WriteOperations,
 } from "@earendil-works/pi-coding-agent";
 import { buildLandlockArgs, supportsLandlock } from "./landlock/binary.ts";
+import { DEFAULT_MAX_OUTPUT_CHARS, truncateToolOutput } from "./output-truncation.ts";
 
 /**
  * Sandboxed built-in tools (`read`, `write`, `edit`, `bash`) for Subagents.
@@ -77,6 +78,12 @@ export interface SubagentSandboxOptions {
   defaultBashTimeoutSec?: number;
   /** Hard ceiling on bash command timeout (seconds). */
   maxBashTimeoutSec?: number;
+  /**
+   * Per-command character cap for output handed back to the model.
+   * Over-long output is cut to its head; the agent is pointed at the file on
+   * disk for the rest. Defaults to {@link DEFAULT_MAX_OUTPUT_CHARS}.
+   */
+  maxOutputChars?: number;
   /** Overall Subagent run deadline (`Date.now()` ms) to clamp command timeouts against. */
   deadlineMs?: number;
   /** Optional predicate returning true once all Task Goals are satisfied. */
@@ -843,6 +850,7 @@ export function createSandboxedBuiltinTools(
   };
 
   const localBashOps = createLocalBashOperations();
+  const maxOutputChars = Math.max(0, sandbox.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS);
   /**
    * Resolve the isolation layer once per session. `enableBwrap` keeps working
    * as an explicit override for tests and for operators who want to force the
@@ -865,10 +873,58 @@ export function createSandboxedBuiltinTools(
       if (unsafeReason) {
         throw new Error(unsafeReason);
       }
+      /*
+       * Cap what the command feeds back into the conversation. Every later
+       * model call re-sends the whole transcript, so a long output is billed
+       * again on every remaining call of this agent.
+       *
+       * Output arrives in chunks, so the cap has to be applied to the whole
+       * command's output, not per chunk — capping each chunk separately would
+       * let a chatty command emit many truncated chunks and defeat the cap.
+       * Chunks are therefore buffered: the first ones pass through, and once
+       * the budget is spent the rest is dropped and replaced by one notice.
+       */
+      let outputChars = 0;
+      let truncationNoticeSent = false;
+      const cappedOpts = {
+        ...opts,
+        onData: (data: Buffer) => {
+          if (!opts.onData) return;
+          if (maxOutputChars <= 0) {
+            opts.onData(data);
+            return;
+          }
+          const raw = data.toString("utf8");
+          if (outputChars >= maxOutputChars) {
+            if (!truncationNoticeSent) {
+              truncationNoticeSent = true;
+              opts.onData(
+                Buffer.from(
+                  `\n\n[输出已截断：超过 ${maxOutputChars} 字符上限，后续输出已丢弃。` +
+                    "完整输出请写入 artifacts/ 后用 read 读取。]",
+                  "utf8",
+                ),
+              );
+            }
+            return;
+          }
+          const room = maxOutputChars - outputChars;
+          if (raw.length <= room) {
+            outputChars += raw.length;
+            opts.onData(data);
+            return;
+          }
+          // This chunk crosses the limit: keep the head, then close the stream.
+          outputChars = maxOutputChars;
+          const { text } = truncateToolOutput(raw, room);
+          opts.onData(Buffer.from(text, "utf8"));
+          truncationNoticeSent = true;
+        },
+      };
       if (activeLayer === "restricted-fallback") {
         const fallbackReason = isRestrictedFallbackCommandAllowed(command, effectiveCwd, sandbox);
         if (fallbackReason) throw new Error(fallbackReason);
-        return localBashOps.exec(command, effectiveCwd, opts);
+        return localBashOps.exec(command, effectiveCwd, cappedOpts);
       }
       if (activeLayer === "landlock") {
         const landlockArgs = buildLandlockArgs(
@@ -877,11 +933,11 @@ export function createSandboxedBuiltinTools(
           buildLandlockReadWriteDirs(effectiveCwd, sandbox),
         );
         const wrappedCommand = `exec ${landlockArgs.map(shellQuote).join(" ")}`;
-        return localBashOps.exec(wrappedCommand, effectiveCwd, opts);
+        return localBashOps.exec(wrappedCommand, effectiveCwd, cappedOpts);
       }
       const bwrapArgs = buildBwrapArgs(effectiveCwd, sandbox);
       const wrappedCommand = `exec ${["bwrap", ...bwrapArgs, "--", "bash", "-c", command].map(shellQuote).join(" ")}`;
-      return localBashOps.exec(wrappedCommand, effectiveCwd, opts);
+      return localBashOps.exec(wrappedCommand, effectiveCwd, cappedOpts);
     },
   };
 

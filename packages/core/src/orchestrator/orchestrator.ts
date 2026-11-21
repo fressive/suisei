@@ -5,6 +5,7 @@ import { GraphService } from "../graph/graph-service.ts";
 import { assembleContext, type AssembledContext } from "../context/context.ts";
 import { CheckerService } from "../checker/checker-service.ts";
 import { createSubagentSession, runPrompt, type AgentSessionHandle } from "../agent/pi-runtime.ts";
+import { resolveRoleThinkingLevel } from "../agent/thinking-policy.ts";
 import {
   isLlmApiError,
   isLlmAuthError,
@@ -34,6 +35,7 @@ import { recordContainerAddresses } from "../plugins/sync.ts";
 import type { HintPolicy } from "../plugins/hint-policy.ts";
 import { commitCandidates } from "./commit-candidates.ts";
 import { applyChainRules } from "./chain-rules.ts";
+import { inferTaskCategory } from "./category.ts";
 import { computeCoverage, renderCoverageDiscipline } from "./coverage.ts";
 import {
   extractAcceptedFlags,
@@ -44,9 +46,10 @@ import {
 } from "./flag-candidates.ts";
 import {
   mergeAgentTranscripts,
-  serializeAgentMessages,
+  serializeAgentTranscript,
   trackSessionTranscript,
 } from "../agent/transcript.ts";
+import { mergeTokenUsageSummaries } from "../agent/usage.ts";
 import { newId, now } from "../ids.ts";
 import type {
   AgentRunRecord,
@@ -59,6 +62,7 @@ import type {
   PossibilityWithSources,
   Task,
   ThinkingLevel,
+  TokenUsageSummary,
 } from "../types.ts";
 import { ConcurrencyLimiter, type ConcurrencyConfig } from "./concurrency.ts";
 import type { BroadcastStatsSnapshot } from "../metrics/task-metrics.ts";
@@ -92,6 +96,7 @@ export type TaskStopReason =
   | "task_paused"
   | "supervisor_terminated"
   | "supervisor_stalled"
+  | "turn_budget_exhausted"
   | "llm_retry_exhausted"
   | "llm_quota_exhausted"
   | "llm_auth_error";
@@ -190,6 +195,11 @@ export interface OrchestratorOptions {
   hintPolicy?: Partial<HintPolicy>;
   /** Enable the bundled `pi-web-access` Pi extension on exploring Subagents (default: `true`). */
   webAccessEnabled?: boolean;
+  /**
+   * Maximum consecutive tool calls without producing a new Fact before aborting
+   * the Subagent cleanly into interrupted summary salvage (default: 26; `<= 0` disables).
+   */
+  maxToolCallsWithoutFact?: number;
   /** Called for logging. */
   log?: (level: "info" | "warn" | "error", message: string) => void;
 }
@@ -691,33 +701,18 @@ export class Orchestrator {
   private budgetHint(): string {
     const minutes = Math.max(1, Math.round((this.options.timeoutMs ?? 15 * 60 * 1000) / 60_000));
     return [
-      `本轮只有约 ${minutes} 分钟，到点会被强制中断并由总结路径抢救已落地的 Fact。`,
-      `请在 ${Math.max(1, Math.round(minutes / 3))} 分钟内落地第一条 Fact；发现可直接提交的 flag 时立即调用 \`submit_flag\` 或 \`submit_result\`，不要先写完整报告。`,
-      "同一条路连续两次没有新证据就换方向，不要把剩余时间耗在重复尝试上。",
+      `本轮限 ${minutes}m（到点会中断并抢救已落地 Fact）；请在 ${Math.max(1, Math.round(minutes / 3))}m 内落地首条 Fact。`,
+      "拿到 flag 立刻调用 `submit_result`，连续两次尝试无新证据即换方向。",
     ].join("\n");
   }
 
   private checkerHints(taskId: string): string | undefined {
-    const hints: string[] = [];
+    const hints: string[] = ["调用 `submit_result` 提交结果，checker 会独立复测并返回判定。"];
 
-    // The `submit_result` tool is the primary path — the checker re-tests
-    // the result rather than judging the agent's word for it.
-    hints.push("调用 `submit_result` 工具提交结果，checker 会独立复测并返回判定。");
-
-    // Platform access is a tool, never a shell command. An earlier version
-    // told the agent to run `suisei tsec start <task-id>`; that binary is not
-    // on the agent's PATH, so the command failed and the agent went looking
-    // for the CLI — ending up reading the framework's own source and
-    // database. The `container` tool replaces it.
     const task = this.options.graph.getTask(taskId);
     if (task?.externalId) {
       hints.push(
-        "",
-        "本任务来自外部平台，容器生命周期与资源释放由外层调度器统一托管：",
-        "- 若上下文已有 `alive` 入口地址，直接测试该地址即可，**无需也不应主动关闭容器**（并发期间关闭会中断同任务其他 Agent）",
-        "- 仅当上下文没有任何可用入口地址或确认入口失联时，才调用 `container` 工具（action 传 `start`）获取或拉起入口",
-        "",
-        "**不要用 shell 去跑平台 CLI** —— 平台能力都以工具形式提供。",
+        '外部平台容器由调度器统一托管：已有 `alive` 入口直接测试且**勿主动关闭容器**；仅无可用入口或失联时调 `container` 工具（`action="start"`），**勿用 shell 跑平台 CLI**。',
       );
     }
 
@@ -903,11 +898,13 @@ export class Orchestrator {
     const ownProgressEntries: ProgressEntry[] = [];
     const fallbackConfirmedFactIds = new Set<string>();
     const sourceFactIds = new Set(repos.possibilities.listSources(possibility.id));
+    let toolCallsSinceLastFact = 0;
     const appendCommittedFact = (fact: Fact, syncRun = true): boolean => {
       if (result.committed.some((existing) => existing.id === fact.id)) {
         return false;
       }
       result.committed.push(fact);
+      toolCallsSinceLastFact = 0;
       if (syncRun && runPersisted) {
         repos.agentRuns.update(agentKey, {
           factIds: result.committed.map((f) => f.id),
@@ -972,7 +969,11 @@ export class Orchestrator {
       }
 
       model = options.agentModel || this.options.agentModel;
-      thinkingLevel = options.thinkingLevel || this.options.thinkingLevel;
+      thinkingLevel = resolveRoleThinkingLevel(
+        options.thinkingLevel || this.options.thinkingLevel,
+        "subagent",
+        options.round !== undefined ? { round: options.round } : {},
+      );
       const creatorAgent =
         possibility.creator &&
         possibility.creator !== "main-agent" &&
@@ -1043,12 +1044,13 @@ export class Orchestrator {
         : undefined;
       const webAccessEnabled = this.options.webAccessEnabled !== false;
       const toolReference = loadAgentToolReference(this.options.toolsFile);
-      const intelPlugins = this.activeIntelPlugins();
+      const canUseWebVulnIntel = category !== "reverse" && category !== "pwn";
+      const intelPlugins = canUseWebVulnIntel ? this.activeIntelPlugins() : [];
       const additionalSkillPaths = intelPlugins.flatMap((plugin) => plugin.getSkillPaths?.() ?? []);
       const extraReadOnlyPaths = intelPlugins.flatMap(
         (plugin) => plugin.getReadOnlyPaths?.() ?? [],
       );
-      const intelHints = this.collectIntelHints(intelPlugins);
+      const intelHints = canUseWebVulnIntel ? this.collectIntelHints(intelPlugins) : [];
       const agentWorkspace = workspace;
       const intelTools = intelPlugins
         .map((plugin) =>
@@ -1189,6 +1191,7 @@ export class Orchestrator {
       const validationFacts = graph
         .listFacts(possibility.taskId)
         .filter((fact) => fact.path.startsWith("validation/"));
+      const openPossibilityCount = graph.countOpenPossibilities(possibility.taskId);
       const prompt = buildDiscoveryPrompt({
         possibility,
         taskId: possibility.taskId,
@@ -1199,6 +1202,7 @@ export class Orchestrator {
         sharedArtifactsDir,
         progressLogPath: progress.path,
         checkerHints: this.checkerHints(possibility.taskId),
+        openPossibilityCount,
         ...(category ? { category } : {}),
         coverageDiscipline: this.coverageDiscipline(possibility.taskId),
         budgetHint: this.budgetHint(),
@@ -1242,10 +1246,14 @@ export class Orchestrator {
       }
 
       if (shouldPersistRun) {
-        untrack = trackSessionTranscript(handle, (messages) => {
-          repos.agentRuns.update(agentKey, { messages });
-          emitAgentUpdate();
-        });
+        untrack = trackSessionTranscript(
+          handle,
+          (messages, tokenUsage) => {
+            repos.agentRuns.update(agentKey, { messages, tokenUsage });
+            emitAgentUpdate();
+          },
+          model,
+        );
       }
 
       // Run with timeout and cancellation support. On interruption without a
@@ -1270,7 +1278,10 @@ export class Orchestrator {
       let lengthResumeAttempt = 0;
       let turnPrompt = prompt;
       let steeredForFact = false;
+      let steeredForLoop = false;
+      let steeredForConvergence = false;
       let toolExecutionCount = 0;
+      const maxToolCallsWithoutFact = this.options.maxToolCallsWithoutFact ?? 28;
       const maybeSteerFactReminder = (): void => {
         if (
           steeredForFact ||
@@ -1293,13 +1304,76 @@ export class Orchestrator {
           ),
         ).catch(() => undefined);
       };
+      const maybeSteerLoopReminder = (): void => {
+        if (
+          steeredForLoop ||
+          entry.stopReason ||
+          entry.controller.signal.aborted ||
+          this.areAllTaskGoalsCovered(possibility.taskId) ||
+          this.isTaskHalted(possibility.taskId)
+        ) {
+          return;
+        }
+        const steerFn = (handle?.session as { steer?: (text: string) => Promise<void> } | undefined)
+          ?.steer;
+        if (typeof steerFn !== "function") return;
+        steeredForLoop = true;
+        void Promise.resolve(
+          steerFn.call(
+            handle!.session,
+            "收敛提醒：你已连续多步操作未产出新的已验证 Fact。请先停下来核查脚本报错、版本漏洞或框架底层组件；若当前单一假设族多次未命中，应立即切换思路或写明覆盖边界的负结论并收敛，禁止无休止拉取或通读源码。",
+          ),
+        ).catch(() => undefined);
+      };
+      const maybeSteerConvergence = (): void => {
+        if (
+          steeredForConvergence ||
+          entry.stopReason ||
+          entry.controller.signal.aborted ||
+          this.areAllTaskGoalsCovered(possibility.taskId) ||
+          this.isTaskHalted(possibility.taskId)
+        ) {
+          return;
+        }
+        const steerFn = (handle?.session as { steer?: (text: string) => Promise<void> } | undefined)
+          ?.steer;
+        if (typeof steerFn !== "function") return;
+        steeredForConvergence = true;
+        void Promise.resolve(
+          steerFn.call(
+            handle!.session,
+            "轮次收敛提醒：当前已执行较多轮工具调用，上下文已显著膨胀。除非即将完成 Goal 验证，否则请立即停止发散试错，调用 `record_fact` / `record_progress` 写明已确认事实、已排除边界与下一步建议后直接输出最终 JSON 收工。",
+          ),
+        ).catch(() => undefined);
+      };
       const steerUnsub =
         typeof handle.session.subscribe === "function"
           ? handle.session.subscribe((event) => {
               if ((event as { type?: unknown }).type === "tool_execution_end") {
                 toolExecutionCount += 1;
+                toolCallsSinceLastFact += 1;
                 if (toolExecutionCount >= 15) {
                   maybeSteerFactReminder();
+                }
+                if (toolCallsSinceLastFact >= 20) {
+                  maybeSteerLoopReminder();
+                }
+                if (toolExecutionCount >= 28 && toolCallsSinceLastFact >= 12) {
+                  maybeSteerConvergence();
+                }
+                if (
+                  maxToolCallsWithoutFact > 0 &&
+                  toolCallsSinceLastFact >= maxToolCallsWithoutFact &&
+                  !entry.stopReason &&
+                  !entry.controller.signal.aborted &&
+                  !this.areAllTaskGoalsCovered(possibility.taskId) &&
+                  !this.isTaskHalted(possibility.taskId)
+                ) {
+                  this.log(
+                    "warn",
+                    `agent ${agentKey}: 连续 ${toolCallsSinceLastFact} 次工具调用未产出新 Fact，触发收敛回收`,
+                  );
+                  this.abortSubagent(entry, "turn_budget_exhausted");
                 }
               }
             })
@@ -1439,6 +1513,7 @@ export class Orchestrator {
           entry.stopReason === "task_paused" ||
           entry.stopReason === "supervisor_terminated" ||
           entry.stopReason === "supervisor_stalled" ||
+          entry.stopReason === "turn_budget_exhausted" ||
           entry.stopReason === "llm_retry_exhausted" ||
           entry.stopReason === "llm_quota_exhausted" ||
           entry.stopReason === "llm_auth_error") &&
@@ -1472,7 +1547,7 @@ export class Orchestrator {
       // Record what the agent has seen, so the next delta is correct.
       graph.markSeen(agentKey, context.seenFactIds);
 
-      await this.commitCandidates(result, possibility, text);
+      await this.commitCandidates(result, possibility, text, Array.from(fallbackConfirmedFactIds));
 
       // Conclude the dispatched Possibility with *all* Facts it produced
       // BEFORE running/committing checker verdicts. Otherwise, if a verdict
@@ -1515,16 +1590,18 @@ export class Orchestrator {
         this.notifyAllGoalsPassed(possibility.taskId, agentKey);
       }
 
-      // A Possibility that produced no Fact is still open — the line was
-      // explored but not resolved. Release the claim so another agent
-      // can pick it up, and so the next round can retry it.
+      // Normal completion: an explored Possibility that did not commit any new
+      // Fact is concluded with a bounded exploration-completion Fact so it is
+      // marked done instead of remaining in the open pool indefinitely.
       this.concludeOrReleasePossibility(
         possibility.id,
         result,
         Array.from(fallbackConfirmedFactIds),
+        { concludeOnEmpty: { agentKey, lastText: text } },
       );
 
       if (runPersisted) {
+        const snapshot = serializeAgentTranscript(handle.session.messages, model);
         repos.agentRuns.update(agentKey, {
           status: "completed",
           finishedAt: now(),
@@ -1532,7 +1609,8 @@ export class Orchestrator {
           factIds: result.committed.map((f) => f.id),
           spawnedPossibilityIds: result.newPossibilities.map((p) => p.id),
           claimedGoalIds: result.claimedGoalIds,
-          messages: serializeAgentMessages(handle.session.messages),
+          messages: snapshot.messages,
+          tokenUsage: snapshot.tokenUsage,
         });
         emitAgentUpdate();
       }
@@ -1581,13 +1659,16 @@ export class Orchestrator {
         Array.from(fallbackConfirmedFactIds),
       );
       if (runPersisted) {
+        const snapshot = handle
+          ? serializeAgentTranscript(handle.session.messages, model)
+          : undefined;
         repos.agentRuns.update(agentKey, {
           status: "failed",
           finishedAt: now(),
           error: result.error,
           factIds: result.committed.map((f) => f.id),
           spawnedPossibilityIds: result.newPossibilities.map((p) => p.id),
-          ...(handle ? { messages: serializeAgentMessages(handle.session.messages) } : {}),
+          ...(snapshot ? { messages: snapshot.messages, tokenUsage: snapshot.tokenUsage } : {}),
         });
         emitAgentUpdate();
       }
@@ -1667,7 +1748,10 @@ export class Orchestrator {
     possibilityId: string,
     result: DispatchResult,
     fallbackFactIds: ReadonlyArray<string> = [],
-    options: { releaseWhenEmpty?: boolean } = {},
+    options: {
+      releaseWhenEmpty?: boolean;
+      concludeOnEmpty?: { agentKey: string; lastText?: string };
+    } = {},
   ): boolean {
     const { graph } = this.options;
     const stored = graph.getPossibility(possibilityId);
@@ -1683,16 +1767,63 @@ export class Orchestrator {
       return true;
     }
 
+    if (options.concludeOnEmpty) {
+      const completionFact = this.recordExplorationCompletionFact(
+        stored,
+        options.concludeOnEmpty.agentKey,
+        options.concludeOnEmpty.lastText,
+      );
+      if (completionFact) {
+        graph.concludePossibility({
+          possibilityId,
+          factId: completionFact.id,
+        });
+        return true;
+      }
+    }
+
     if (options.releaseWhenEmpty !== false) {
       graph.releasePossibility(possibilityId);
     }
     return false;
   }
 
+  private recordExplorationCompletionFact(
+    possibility: Possibility,
+    agentKey: string,
+    lastText?: string,
+  ): Fact | undefined {
+    const { graph } = this.options;
+    const shortId = possibility.id.slice(0, 8);
+    const trimmedPath = possibility.path.trim();
+    const label = trimmedPath ? `${trimmedPath}: ` : "";
+    const desc = possibility.description.trim().replace(/\s+/g, " ").slice(0, 120);
+    const note = extractCompletionSummaryNote(lastText);
+    const content = note
+      ? `已完成方向 [${shortId}]（${label}${desc}）探索并结题：${note}`
+      : `已完成方向 [${shortId}]（${label}${desc}）探索并结题：经核查未发现新增有效线索或可利用路径`;
+    const completionPath = trimmedPath
+      ? trimmedPath.startsWith("negative/")
+        ? trimmedPath
+        : `negative/${trimmedPath}`
+      : `negative/${shortId}`;
+
+    return (
+      graph.addFact({
+        taskId: possibility.taskId,
+        content,
+        path: completionPath,
+        origin: "system",
+        discoveredBy: agentKey,
+      }) ?? graph.getFact(graph.factId(possibility.taskId, content))
+    );
+  }
+
   private async commitCandidates(
     result: DispatchResult,
     possibility: Possibility,
     text: string,
+    fallbackConfirmedFactIds: ReadonlyArray<string> = [],
   ): Promise<void> {
     const { graph, repos } = this.options;
     const task = graph.getTask(possibility.taskId);
@@ -1712,6 +1843,18 @@ export class Orchestrator {
           reference: candidate.asset ?? null,
           content: candidate.content,
         })?.reason ?? null,
+      onFactsCommitted: (written) => {
+        const seenIds = new Set(result.committed.map((fact) => fact.id));
+        for (const fact of written) {
+          if (!seenIds.has(fact.id)) {
+            seenIds.add(fact.id);
+            result.committed.push(fact);
+          }
+        }
+        this.concludeOrReleasePossibility(possibility.id, result, fallbackConfirmedFactIds, {
+          releaseWhenEmpty: false,
+        });
+      },
     });
 
     const existingIds = new Set(result.committed.map((fact) => fact.id));
@@ -2019,10 +2162,24 @@ export class Orchestrator {
    * the Subagent playbook — the difference between running `strings` on an
    * ELF and firing HTTP requests at a file server.
    */
+  /**
+   * Resolve the Task's challenge category from explicit metadata or general
+   * structural cues across its origin and discovered Facts.
+   */
+  resolveTaskCategory(taskId: string): string | undefined {
+    const { graph } = this.options;
+    const task = graph.getTask(taskId);
+    const facts = graph.listFacts(taskId);
+    const originFact = facts.find((f) => f.path === "__origin__");
+    return inferTaskCategory({
+      meta: task?.meta,
+      origin: originFact?.content ?? null,
+      facts,
+    });
+  }
+
   private taskCategory(taskId: string): string | undefined {
-    const task = this.options.graph.getTask(taskId);
-    const category = task?.meta?.category;
-    return typeof category === "string" && category.length > 0 ? category : undefined;
+    return this.resolveTaskCategory(taskId);
   }
 
   /**
@@ -2037,10 +2194,12 @@ export class Orchestrator {
   private coverageDiscipline(taskId: string): string {
     const { graph, repos } = this.options;
     try {
+      const category = this.resolveTaskCategory(taskId);
       const report = computeCoverage({
         facts: graph.listFacts(taskId),
         possibilities: graph.listPossibilities(taskId),
         goals: repos.goals.listByTask(taskId),
+        ...(category ? { category } : {}),
       });
       return renderCoverageDiscipline(report).join("\n");
     } catch {
@@ -2066,6 +2225,8 @@ export class Orchestrator {
         return "被 Supervisor 终止：探索方向重复";
       case "supervisor_stalled":
         return "被 Supervisor 回收：探索长时间停滞";
+      case "turn_budget_exhausted":
+        return "被收敛回收：连续多步未产出新 Fact";
       case "llm_retry_exhausted":
         return "同任务 Agent LLM API 重试均失败，已中止本轮执行";
       case "llm_quota_exhausted":
@@ -2104,10 +2265,12 @@ export class Orchestrator {
     options.entry.finalizing = true;
     options.untrack?.();
 
-    const rawMessages = options.handle
-      ? serializeAgentMessages(options.handle.session.messages)
+    const rawTranscript = options.handle
+      ? serializeAgentTranscript(options.handle.session.messages, options.model ?? null)
       : undefined;
+    const rawMessages = rawTranscript?.messages;
     let messages = rawMessages;
+    let tokenUsage: TokenUsageSummary | undefined = rawTranscript?.tokenUsage;
 
     const shouldSummarize =
       options.reason !== "goal_satisfied" &&
@@ -2145,11 +2308,21 @@ export class Orchestrator {
       if (summary.summaryMessages.length > 0) {
         messages = mergeAgentTranscripts(rawMessages ?? [], summary.summaryMessages);
       }
+      if (summary.summaryTokenUsage) {
+        tokenUsage = tokenUsage
+          ? mergeTokenUsageSummaries([tokenUsage, summary.summaryTokenUsage])
+          : summary.summaryTokenUsage;
+      }
       if (summary.text.trim().length > 0) {
         if (options.context) {
           graph.markSeen(options.agentKey, options.context.seenFactIds);
         }
-        await this.commitCandidates(options.result, options.possibility, summary.text);
+        await this.commitCandidates(
+          options.result,
+          options.possibility,
+          summary.text,
+          options.fallbackConfirmedFactIds ?? [],
+        );
         summarizedNow = options.result.committed.length > preSummaryCount;
       }
     }
@@ -2198,6 +2371,7 @@ export class Orchestrator {
           factIds,
           spawnedPossibilityIds,
           ...(messages ? { messages } : {}),
+          ...(tokenUsage ? { tokenUsage } : {}),
         });
         options.emitAgentUpdate();
       }
@@ -2218,6 +2392,7 @@ export class Orchestrator {
           factIds,
           spawnedPossibilityIds,
           ...(messages ? { messages } : {}),
+          ...(tokenUsage ? { tokenUsage } : {}),
         });
         options.emitAgentUpdate();
       }
@@ -2233,6 +2408,7 @@ export class Orchestrator {
         factIds,
         spawnedPossibilityIds,
         ...(messages ? { messages } : {}),
+        ...(tokenUsage ? { tokenUsage } : {}),
       });
       options.emitAgentUpdate();
     }
@@ -2257,7 +2433,11 @@ export class Orchestrator {
     model?: string;
     modelRuntime?: ModelRuntime;
     thinkingLevel?: ThinkingLevel;
-  }): Promise<{ text: string; summaryMessages: AgentTranscriptMessage[] }> {
+  }): Promise<{
+    text: string;
+    summaryMessages: AgentTranscriptMessage[];
+    summaryTokenUsage?: TokenUsageSummary;
+  }> {
     const knownFacts = this.options.graph
       .listFacts(options.taskId)
       .filter((fact) => fact.path !== "__goal__");
@@ -2291,7 +2471,9 @@ export class Orchestrator {
 
     try {
       summaryHandle = await createSubagentSession({
-        cwd: options.workspace,
+        cwd: this.options.workspaces.taskRoot(options.taskId),
+        systemPrompt:
+          "你是 Suisei 的安全探索总结 Agent，从被中断的探索历史中提炼客观事实与后续方向，不使用任何工具，只输出严格 JSON。",
         tools: [],
         ...(summaryModel ? { model: summaryModel } : {}),
         ...(options.modelRuntime ? { modelRuntime: options.modelRuntime } : {}),
@@ -2324,19 +2506,27 @@ export class Orchestrator {
         return { text: "", summaryMessages: [] };
       }
 
-      const summaryMessages = serializeAgentMessages(summaryHandle.session.messages);
+      const summaryTranscript = serializeAgentTranscript(
+        summaryHandle.session.messages,
+        summaryModel ?? null,
+      );
       return {
         text: text.trim().length > 0 ? text : fallbackSubmission(),
-        summaryMessages,
+        summaryMessages: summaryTranscript.messages,
+        summaryTokenUsage: summaryTranscript.tokenUsage,
       };
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       const prefix = isLlmApiError(error) ? "LLM API 异常" : msg;
       this.log("warn", `agent ${options.entry.agentKey} 中断总结失败 (${prefix})`);
-      const summaryMessages = summaryHandle
-        ? serializeAgentMessages(summaryHandle.session.messages)
-        : [];
-      return { text: fallbackSubmission(), summaryMessages };
+      const summaryTranscript = summaryHandle
+        ? serializeAgentTranscript(summaryHandle.session.messages, summaryModel ?? null)
+        : undefined;
+      return {
+        text: fallbackSubmission(),
+        summaryMessages: summaryTranscript?.messages ?? [],
+        ...(summaryTranscript ? { summaryTokenUsage: summaryTranscript.tokenUsage } : {}),
+      };
     } finally {
       options.entry.summaryAbort = undefined;
       if (timer) clearTimeout(timer);
@@ -2427,4 +2617,15 @@ function lastAssistantStopReason(
     return typeof msg["stopReason"] === "string" ? msg["stopReason"] : undefined;
   }
   return undefined;
+}
+
+function extractCompletionSummaryNote(lastText?: string): string {
+  if (!lastText) return "";
+  const stripped = lastText
+    .replace(/```json[\s\S]*?```/gi, "")
+    .replace(/\{[\s\S]*"facts"[\s\S]*\}\s*$/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (stripped.length < 6 || stripped === "{}") return "";
+  return stripped.length > 180 ? `${stripped.slice(0, 177)}...` : stripped;
 }

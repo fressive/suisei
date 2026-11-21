@@ -132,6 +132,8 @@ export interface AgentRunRecord {
   spawnedPossibilityIds: string[];
   claimedGoalIds: string[];
   messages: AgentTranscriptMessage[];
+  /** Cumulative token usage across all turns of this run (including turns trimmed from `messages`). */
+  tokenUsage?: TokenUsageSummary;
 }
 
 export type TaskRunPhase = "initializing" | "planning" | "supervising" | "dispatching" | "checking";

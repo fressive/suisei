@@ -843,4 +843,91 @@ describe("Vollection plugin (online API + offline bundle + Pi Skill + sandbox)",
       await new Promise<void>((resolveClose) => customServer.close(() => resolveClose()));
     }
   });
+
+  it("supports cve_id fallback on action=search and OSV advisory fallback when Vollection misses", async () => {
+    const tmp = makeTmp("suisei-vol-osv-");
+    const ws = join(tmp, "ws");
+    mkdirSync(ws, { recursive: true });
+
+    const requests: Array<{ url: string; body?: string }> = [];
+    const fetchMock: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const body = typeof init?.body === "string" ? init.body : undefined;
+      requests.push({ url, ...(body ? { body } : {}) });
+
+      if (url.endsWith("/api/vulnerabilities/CVE-2024-36401")) {
+        return new Response(
+          JSON.stringify({
+            cveId: "CVE-2024-36401",
+            title: "GeoServer WFS RCE",
+            cvssScore: 9.8,
+            severity: "CRITICAL",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/vulnerabilities?")) {
+        return new Response(JSON.stringify({ total: 0, items: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "https://osv.mock.local/v1/query") {
+        return new Response(
+          JSON.stringify({
+            vulns: [
+              {
+                id: "GHSA-xxxx-low",
+                summary: "Minor dropdown validation issue",
+                database_specific: { severity: "LOW" },
+              },
+              {
+                id: "GHSA-g9cj-cfpp-4g2x",
+                aliases: ["CVE-2024-1561"],
+                summary: "Gradio arbitrary file read via move_resource_to_block_cache",
+                database_specific: { severity: "HIGH" },
+                references: [{ url: "https://github.com/advisories/GHSA-g9cj-cfpp-4g2x" }],
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as typeof fetch;
+
+    const svc = new VollectionService({
+      dataRoot: join(tmp, "vol-data"),
+      getConfig: () => ({ baseUrl: "http://vol.mock.local", mode: "online" }),
+      osvApiUrl: "https://osv.mock.local/v1/query",
+      fetchFn: fetchMock,
+    });
+    const tool = createVollectionTool({ service: svc, workspace: ws });
+
+    // `action="search"` with `cve_id` instead of `query` gracefully resolves detail instead of failing.
+    const cveSearchRes = await tool.execute(
+      "tc_cve_in_search",
+      { action: "search", cve_id: "CVE-2024-36401" },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    expect(cveSearchRes.isError).toBeFalsy();
+    expect((cveSearchRes.content[0] as { text: string }).text).toContain("GeoServer WFS RCE");
+
+    // Vollection zero-hit with `version` automatically supplements prioritized OSV advisories.
+    const osvRes = await tool.execute(
+      "tc_osv_fallback",
+      { action: "search", query: "gradio", version: "4.12.0" },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    const osvText = (osvRes.content[0] as { text: string }).text;
+    expect(osvText).toContain("OSV 版本安全公告补充");
+    expect(osvText).toContain("CVE-2024-1561 / GHSA-g9cj-cfpp-4g2x");
+    // High-severity arbitrary file read should rank above LOW issue.
+    expect(osvText.indexOf("CVE-2024-1561")).toBeLessThan(osvText.indexOf("GHSA-xxxx-low"));
+    expect(requests.some((r) => r.url === "https://osv.mock.local/v1/query")).toBe(true);
+  });
 });

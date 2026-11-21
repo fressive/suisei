@@ -1,6 +1,8 @@
 import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import type { VollectionService } from "./vollection.ts";
+import type { VollectionOsvAdvisory, VollectionService } from "./vollection.ts";
+
+const CVE_ID_RE = /^CVE-\d{4}-\d{4,}$/i;
 
 const vollectionSchema = Type.Object({
   action: Type.Union(
@@ -81,7 +83,25 @@ export function createVollectionTool(
     async execute(_toolCallId, params) {
       try {
         if (params.action === "search") {
-          const query = params.query?.trim();
+          let query = params.query?.trim();
+          const cveFallback = params.cve_id?.trim();
+          if (!query && cveFallback) {
+            if (CVE_ID_RE.test(cveFallback)) {
+              try {
+                const detailItem = await service.getDetail({
+                  cveId: cveFallback.toUpperCase(),
+                  ...(params.mode ? { mode: params.mode } : {}),
+                });
+                return {
+                  content: [{ type: "text", text: JSON.stringify(detailItem, null, 2) }],
+                  details: { ok: true, item: detailItem },
+                };
+              } catch {
+                // Fall back to searching by CVE string if detail lookup misses.
+              }
+            }
+            query = cveFallback;
+          }
           if (!query) {
             return {
               content: [{ type: "text", text: "action=search 需要提供 query 参数。" }],
@@ -101,7 +121,26 @@ export function createVollectionTool(
             limit: Math.max(1, Math.min(50, params.limit ?? 15)),
           });
 
-          if (result.items.length === 0) {
+          const versionTrimmed = params.version?.trim();
+          let osvAdvisories: VollectionOsvAdvisory[] = [];
+          if (
+            versionTrimmed &&
+            params.mode !== "offline" &&
+            result.items.length <= 3 &&
+            typeof service.searchOsvAdvisories === "function"
+          ) {
+            const seenCves = new Set(result.items.map((item) => item.cveId.toUpperCase()));
+            const rawOsv = await service.searchOsvAdvisories({
+              query,
+              version: versionTrimmed,
+              limit: 6,
+            });
+            osvAdvisories = rawOsv.filter(
+              (adv) => !adv.cveId || !seenCves.has(adv.cveId.toUpperCase()),
+            );
+          }
+
+          if (result.items.length === 0 && osvAdvisories.length === 0) {
             const suggestions = [
               "尝试只保留核心产品短名（如 `ofbiz`、`dify`、`hugegraph`，去掉厂商/版本号前缀）",
               ...(params.only_collected !== false
@@ -123,10 +162,18 @@ export function createVollectionTool(
             };
           }
 
-          const lines: string[] = [
-            `Vollection (${result.modeUsed}) 匹配到 ${result.items.length} 条记录：`,
-            "",
-          ];
+          const lines: string[] = [];
+          if (result.items.length > 0) {
+            lines.push(
+              `Vollection (${result.modeUsed}) 匹配到 ${result.items.length} 条记录：`,
+              "",
+            );
+          } else {
+            lines.push(
+              `Vollection (${result.modeUsed}) 本地/在线库未命中 "${query}"${result.version ? ` (version ${result.version})` : ""}，以下为 OSV 版本安全公告补充：`,
+              "",
+            );
+          }
           for (const item of result.items) {
             const cvss = item.cvssScore !== null ? `${item.cvssScore}` : "N/A";
             const sev = item.severity ? ` ${item.severity}` : "";
@@ -158,6 +205,19 @@ export function createVollectionTool(
               ...(descPreview ? [`  摘要: ${descPreview}`] : []),
             );
           }
+          if (osvAdvisories.length > 0) {
+            if (result.items.length > 0) {
+              lines.push("", `### OSV 版本安全公告补充 (${query} ${versionTrimmed})`);
+            }
+            for (const adv of osvAdvisories) {
+              const idLabel = adv.cveId ? `${adv.cveId} / ${adv.id}` : adv.id;
+              const sevLabel = adv.severity ? ` [${adv.severity}]` : "";
+              lines.push(
+                `- **${idLabel}**${sevLabel}${adv.summary ? `: ${adv.summary}` : ""}`,
+                ...(adv.references.length > 0 ? [`  参考: ${adv.references.join(" , ")}`] : []),
+              );
+            }
+          }
           if (result.items.some((item) => Boolean(item.packagePath))) {
             lines.push(
               "",
@@ -167,7 +227,11 @@ export function createVollectionTool(
 
           return {
             content: [{ type: "text", text: lines.join("\n") }],
-            details: { ok: true, ...result },
+            details: {
+              ok: true,
+              ...result,
+              ...(osvAdvisories.length > 0 ? { osvAdvisories } : {}),
+            },
           };
         }
 

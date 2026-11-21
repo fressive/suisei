@@ -102,6 +102,28 @@ describe("dynamic subagent budget & per-task concurrency override", () => {
       taskMetrics: makeBaseMetrics({ expectedFlagCount: 1 }),
     });
     expect(pentest.maxDispatch).toBe(2);
+
+    const hardSingleEntry = resolveRoundSubagentBudget({
+      round: 1,
+      baseMaxDispatch: 4,
+      taskCategory: "web",
+      taskDifficulty: "hard",
+      taskScore: 500,
+      initialServiceAssetsCount: 1,
+      taskMetrics: makeBaseMetrics({ expectedFlagCount: 1 }),
+    });
+    expect(hardSingleEntry.maxDispatch).toBe(2);
+
+    const mediumScored = resolveRoundSubagentBudget({
+      round: 1,
+      baseMaxDispatch: 4,
+      taskCategory: "web",
+      taskDifficulty: "medium",
+      taskScore: 300,
+      initialServiceAssetsCount: 1,
+      taskMetrics: makeBaseMetrics({ expectedFlagCount: 1 }),
+    });
+    expect(mediumScored.maxDispatch).toBe(2);
   });
 
   it("scales up on independent open branches and shrinks on zero-yield stalls, waste, convergence, or restarts", () => {

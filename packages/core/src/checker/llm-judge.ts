@@ -1,7 +1,8 @@
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createSubagentSession, runPrompt } from "../agent/pi-runtime.ts";
 import { extractJsonObject } from "../agent/parse-submission.ts";
-import { serializeAgentMessages, trackSessionTranscript } from "../agent/transcript.ts";
+import { serializeAgentTranscript, trackSessionTranscript } from "../agent/transcript.ts";
+import { selectSteppedTail } from "../agent/prompts.ts";
 import { newId, now } from "../ids.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import type { AgentRunRecord, Task, ThinkingLevel } from "../types.ts";
@@ -150,10 +151,14 @@ export class LlmJudgeChecker implements GoalChecker {
       });
 
       if (repos && shouldPersist) {
-        untrack = trackSessionTranscript(handle, (messages) => {
-          repos.agentRuns.update(agentId, { messages });
-          emitUpdate();
-        });
+        untrack = trackSessionTranscript(
+          handle,
+          (messages, tokenUsage) => {
+            repos.agentRuns.update(agentId, { messages, tokenUsage });
+            emitUpdate();
+          },
+          model,
+        );
       }
 
       // `throwOnSessionError` is on: an errored judge turn resolves with no
@@ -163,11 +168,13 @@ export class LlmJudgeChecker implements GoalChecker {
       const text = await runPrompt(handle, prompt);
       const parsed = parseJudgeOutput(text);
       if (repos && shouldPersist) {
+        const snapshot = serializeAgentTranscript(handle.session.messages, model);
         repos.agentRuns.update(agentId, {
           status: "completed",
           finishedAt: now(),
           error: null,
-          messages: serializeAgentMessages(handle.session.messages),
+          messages: snapshot.messages,
+          tokenUsage: snapshot.tokenUsage,
         });
         emitUpdate();
       }
@@ -184,11 +191,14 @@ export class LlmJudgeChecker implements GoalChecker {
       };
     } catch (error) {
       if (repos && shouldPersist) {
+        const snapshot = handle
+          ? serializeAgentTranscript(handle.session.messages, model)
+          : undefined;
         repos.agentRuns.update(agentId, {
           status: "failed",
           finishedAt: now(),
           error: error instanceof Error ? error.message : String(error),
-          ...(handle ? { messages: serializeAgentMessages(handle.session.messages) } : {}),
+          ...(snapshot ? { messages: snapshot.messages, tokenUsage: snapshot.tokenUsage } : {}),
         });
         emitUpdate();
       }
@@ -257,59 +267,36 @@ function normalizeVerdict(value: unknown): boolean | undefined {
 
 function buildJudgePrompt(ctx: CheckContext, criteria: string, maxFacts: number): string {
   const lines: string[] = [];
+  const facts = selectSteppedTail(ctx.facts, maxFacts, 15);
 
+  // Place static role, JSON output contract, Goal/criteria, and stepped facts
+  // before the volatile candidate result & reproduction details for cache reuse.
   lines.push(
     [
-      "你是一个独立的评判者 (judge)。你的任务是审查一份**具体结果**，判断它是否真的成立。",
-      "",
-      "**你不是提出这个结果的人。** 请严格审查，不要附和。结果不成立或证据不足，必须判定为不通过。",
-      "",
+      "你是独立的评判者 (judge)，严格审查具体结果是否真正成立；不成立或证据不足则判定为不通过。",
       "## Goal",
-      "",
       ctx.goal.description,
-      "",
       "## 判定标准",
-      "",
       criteria,
-    ].join("\n"),
-  );
-
-  // The result under judgment — the thing being judged.
-  lines.push(["## 待评判的结果", "", ctx.result || ctx.candidate || "(空)"].join("\n"));
-
-  // How to reproduce it. The judge re-tests the claim, so this matters.
-  if (ctx.detail) {
-    lines.push(["## 复现细节", "", ctx.detail].join("\n"));
-  }
-
-  lines.push(
-    [
-      "## 上下文事实 (Fact)",
-      "",
-      "...以下是任务图中的事实，供你理解上下文。**判定依据是上面的结果，不是这些事实。**",
-      "",
-      ...ctx.facts
-        .slice(-maxFacts)
-        .map((fact) => `- \`${fact.id.slice(0, 8)}\` (${fact.path}): ${fact.content}`),
-    ].join("\n"),
-  );
-
-  lines.push(
-    [
-      "## 输出",
-      "",
-      "只输出 JSON:",
-      "",
+      "## 输出（只输出 JSON，`reason` 必填且将记录为可审计 Fact）",
       "```json",
-      "{",
-      '  "passed": true,',
-      '  "reason": "<理由：说明为什么这个结果成立，或为什么不成立>"',
-      "}",
+      '{ "passed": true, "reason": "<判定依据>" }',
       "```",
-      "",
-      "`reason` 是必填的 —— 它会被记录为 Fact，评判过程需要可审计。",
     ].join("\n"),
   );
+
+  lines.push(
+    [
+      "## 上下文事实 (Fact，仅供参考，判定依据是待评判结果)",
+      ...facts.map((fact) => `- \`${fact.id.slice(0, 8)}\` (${fact.path}): ${fact.content}`),
+    ].join("\n"),
+  );
+
+  lines.push(["## 待评判的结果", ctx.result || ctx.candidate || "(空)"].join("\n"));
+
+  if (ctx.detail) {
+    lines.push(["## 复现细节", ctx.detail].join("\n"));
+  }
 
   return lines.join("\n\n");
 }

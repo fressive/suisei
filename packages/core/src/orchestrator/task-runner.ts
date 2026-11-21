@@ -1,5 +1,6 @@
 import type { Repositories } from "../repositories/interfaces.ts";
 import { GraphService } from "../graph/graph-service.ts";
+import { MAX_OPEN_POSSIBILITIES, countOpenPossibilities } from "../graph/open-possibilities.ts";
 import { CheckerService } from "../checker/checker-service.ts";
 import { newId, now } from "../ids.ts";
 import type { AgentRunRecord, TaskRunPhase } from "../types.ts";
@@ -11,6 +12,7 @@ import {
 } from "../agent/llm-errors.ts";
 import { ProgressLog } from "../agent/progress-log.ts";
 import { buildTaskMetrics } from "../metrics/project-metrics.ts";
+import { computeCoverage, renderCoverageSection } from "./coverage.ts";
 import { resolveRoundSubagentBudget } from "./dynamic-budget.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { LlmPlanner, resolvePlanDispatchIds, type Planner } from "./planner.ts";
@@ -242,11 +244,26 @@ export class TaskRunner {
         reasoning: "",
       };
       let plannerFailedThisRound = false;
+      const taskCategory =
+        typeof (orchestrator as { resolveTaskCategory?: (id: string) => string | undefined })
+          .resolveTaskCategory === "function"
+          ? orchestrator.resolveTaskCategory(taskId)
+          : undefined;
+      const allowWebVulnIntel = taskCategory !== "reverse" && taskCategory !== "pwn";
       const intelHints =
+        allowWebVulnIntel &&
         typeof (orchestrator as { activeIntelHints?: () => string[] }).activeIntelHints ===
-        "function"
+          "function"
           ? orchestrator.activeIntelHints()
           : [];
+      const coverageSection = renderCoverageSection(
+        computeCoverage({
+          facts: state.facts,
+          possibilities: state.possibilities,
+          goals: state.goals,
+          ...(taskCategory ? { category: taskCategory } : {}),
+        }),
+      ).join("\n");
       try {
         const assets = orchestrator.readTaskAssets(taskId);
         const progressTail = this.options.workspaces
@@ -259,6 +276,8 @@ export class TaskRunner {
           facts: state.facts,
           possibilities: state.possibilities,
           assets,
+          ...(taskCategory ? { category: taskCategory } : {}),
+          ...(coverageSection ? { coverageSection } : {}),
           ...(intelHints.length > 0 ? { intelHints } : {}),
           ...(task.meta?.containerEpoch !== undefined
             ? { containerEpoch: task.meta.containerEpoch }
@@ -331,11 +350,27 @@ export class TaskRunner {
         const key = possibility.path.trim().toLowerCase();
         if (key && !openByPath.has(key)) openByPath.set(key, possibility.id);
       }
+      const openBeforeDeclare = countOpenPossibilities(
+        this.options.repos.possibilities.listByTask(taskId),
+      );
+      let openCount = openBeforeDeclare;
+      let blockedNewDeclarations = 0;
+
       for (const declaration of plan.declare) {
-        const existingId = openByPath.get(declaration.path.trim().toLowerCase());
+        const declPathKey = declaration.path.trim().toLowerCase();
+        const existingId = declPathKey ? openByPath.get(declPathKey) : undefined;
         if (existingId) {
           declaredIds.push(existingId);
           declareIndexToId.push(existingId);
+          continue;
+        }
+        if (openCount >= MAX_OPEN_POSSIBILITIES) {
+          blockedNewDeclarations += 1;
+          declareIndexToId.push(undefined);
+          this.log(
+            "warn",
+            `task ${taskId} 第 ${rounds} 轮已有 ${openCount} 个 open possibility（上限 ${MAX_OPEN_POSSIBILITIES}），禁止新增方向 "${declaration.description}"，请先探索并完成现有方向`,
+          );
           continue;
         }
         try {
@@ -344,6 +379,7 @@ export class TaskRunner {
           if (sources.length === 0) {
             const latest = taskFacts[taskFacts.length - 1];
             if (!latest) {
+              declareIndexToId.push(undefined);
               this.log(
                 "warn",
                 `failed to declare "${declaration.description}": task has no Facts to anchor to`,
@@ -368,6 +404,10 @@ export class TaskRunner {
             path: declaration.path,
             creator: "main-agent",
           });
+          openCount += 1;
+          if (declPathKey && !openByPath.has(declPathKey)) {
+            openByPath.set(declPathKey, created.id);
+          }
           declaredIds.push(created.id);
           declareIndexToId.push(created.id);
           possibilitiesDeclared++;
@@ -390,30 +430,37 @@ export class TaskRunner {
       const preferredDispatch = resolvePlanDispatchIds(plan, declareIndexToId);
 
       /*
-       * Replace, don't accumulate — but only after this round's dispatch.
+       * Replace, don't accumulate — before this round's dispatch when below the
+       * open-possibility cap and the planner supplied a replacement set.
        *
-       * The planner declares directions faster than the explorers consume
-       * them — measured at ~2.9 declarations per planner run against ~1.9
-       * dispatches per round — so the open set grew every round and left a
-       * backlog of directions that were never dispatched (316 on one measured
-       * run, 54% of them untouched for two rounds or more).
-       *
-       * The planner's declaration is therefore treated as its *current*
-       * intent: a direction that was neither claimed by an explorer, nor
-       * re-declared this round, nor picked for dispatch this round, leaves the
-       * candidate pool.
-       *
-       * It has to run after the dispatch, because a direction the planner
-       * picked for dispatch but did not re-declare is still wanted — dropping
-       * it before dispatch would silently cancel the planner's own choice.
-       * Lines being explored right now are untouched: the planner changing its
-       * mind must not withdraw work in flight.
+       * The planner's declaration represents its current intent when open count
+       * is under `MAX_OPEN_POSSIBILITIES`: unclaimed older directions omitted
+       * from both `declare` and `dispatch` leave the candidate pool rather than
+       * consuming dispatch budget. When `openBeforeDeclare >= MAX_OPEN_POSSIBILITIES`
+       * (or when `plan.declare` is empty), existing open directions are kept so
+       * explorers must finish and mark them done.
        */
-      const supersedeReplaced = (): void => {
-        const keep = new Set([...declaredIds, ...preferredDispatch]);
+      const resolveKeepIds = (): Set<string> => {
+        const keep = new Set<string>(declaredIds);
+        const unclaimed = this.options.repos.possibilities.listUnclaimed(taskId);
+        for (const rawId of preferredDispatch) {
+          keep.add(rawId);
+          for (const candidate of unclaimed) {
+            if (
+              candidate.id === rawId ||
+              candidate.id.startsWith(rawId) ||
+              rawId.startsWith(candidate.id)
+            ) {
+              keep.add(candidate.id);
+            }
+          }
+        }
+        return keep;
+      };
+      if (openBeforeDeclare < MAX_OPEN_POSSIBILITIES && plan.declare.length > 0) {
         const supersededIds = this.options.repos.possibilities.supersedeUnclaimed(
           taskId,
-          [...keep],
+          [...resolveKeepIds()],
           now(),
         );
         if (supersededIds.length > 0) {
@@ -422,7 +469,7 @@ export class TaskRunner {
             `task ${taskId} 第 ${rounds} 轮替换 ${supersededIds.length} 个未派发的旧探索方向`,
           );
         }
-      };
+      }
 
       // Optional dynamic per-round Subagent concurrency based on live complexity/efficiency.
       let roundMaxDispatch = maxDispatch;
@@ -435,6 +482,8 @@ export class TaskRunner {
             round: rounds,
             baseMaxDispatch: maxDispatch,
             taskCategory: liveMetrics.category,
+            ...(task.meta?.difficulty ? { taskDifficulty: task.meta.difficulty } : {}),
+            ...(task.meta?.score !== undefined ? { taskScore: task.meta.score } : {}),
             initialServiceAssetsCount: taskAssets.filter(
               (a) => a.kind === "host" || a.kind === "service" || a.kind === "url",
             ).length,
@@ -458,7 +507,10 @@ export class TaskRunner {
         round: rounds,
         parentAgentId: plannerAgentId,
         preferredDispatch,
-        respectPreferredDispatch: plan.dispatch.length > 0,
+        respectPreferredDispatch:
+          plan.dispatch.length > 0 &&
+          blockedNewDeclarations === 0 &&
+          openBeforeDeclare < MAX_OPEN_POSSIBILITIES,
         maxDispatch: roundMaxDispatch,
         signal,
       });
@@ -599,10 +651,6 @@ export class TaskRunner {
           prevRoundEffectiveRuns += 1;
         }
       }
-
-      // The dispatch is done, so the directions that were neither claimed,
-      // re-declared, nor picked for dispatch can now leave the candidate pool.
-      supersedeReplaced();
 
       const collectSatisfiedGoals = (): void => {
         for (const goal of graph.listGoals(taskId)) {

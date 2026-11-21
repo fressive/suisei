@@ -892,7 +892,7 @@ class SqliteAgentRunRepository implements AgentRunRepository {
 
   create(run: AgentRunRecord): void {
     const messages = run.messages ?? [];
-    const tokenUsage = summarizeMessagesTokenUsage(messages, run.model);
+    const tokenUsage = run.tokenUsage ?? summarizeMessagesTokenUsage(messages, run.model);
     this.db.run(
       `INSERT INTO agent_runs (
         id, task_id, kind, parent_agent_id, possibility_id,
@@ -986,7 +986,10 @@ class SqliteAgentRunRepository implements AgentRunRepository {
       sets.push("messages = ?");
       params.push(JSON.stringify(patch.messages));
     }
-    if (patch.messages !== undefined || patch.model !== undefined) {
+    if (patch.tokenUsage !== undefined) {
+      sets.push("token_usage = ?");
+      params.push(JSON.stringify(patch.tokenUsage));
+    } else if (patch.messages !== undefined || patch.model !== undefined) {
       let messages: AgentTranscriptMessage[] | undefined = patch.messages;
       let model: string | null | undefined = patch.model;
       if (messages === undefined || model === undefined) {

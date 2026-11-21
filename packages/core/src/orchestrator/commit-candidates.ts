@@ -1,4 +1,5 @@
 import type { GraphService } from "../graph/graph-service.ts";
+import { MAX_OPEN_POSSIBILITIES, countOpenPossibilities } from "../graph/open-possibilities.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import { recordAgentFact, type AssetResolveDetails } from "../agent/fact-tool.ts";
 import { parseSubmission, type AgentSubmission } from "../agent/parse-submission.ts";
@@ -43,6 +44,13 @@ export interface CommitOptions {
   resolveAsset: (reference: string, details?: AssetResolveDetails) => Asset;
   /** Optional guardrail returning an error message when the target/fact is out of scope. */
   validateFact?: (input: { content: string; path: string; asset?: string | null }) => string | null;
+  /**
+   * Optional hook invoked right after candidate Facts are written and before
+   * candidate Possibilities are evaluated (e.g. to conclude the active
+   * Possibility with those Facts so open-possibility capacity reflects the
+   * freed slot immediately).
+   */
+  onFactsCommitted?: (written: Fact[]) => void;
 }
 
 export async function commitCandidates(options: CommitOptions): Promise<CommitResult> {
@@ -77,12 +85,22 @@ export async function commitCandidates(options: CommitOptions): Promise<CommitRe
     }
   }
 
+  options.onFactsCommitted?.(result.written);
+
   // --- Validate the possibilities --------------------------------------------
   // Now that this turn's facts are in the graph, the agent's references to
   // them resolve.
+  let openCount = countOpenPossibilities(options.repos.possibilities.listByTask(taskId));
   for (const candidate of submission.possibilities) {
     if (!candidate.description.trim()) {
       result.rejections.push({ content: candidate.description, reason: "描述为空" });
+      continue;
+    }
+    if (openCount >= MAX_OPEN_POSSIBILITIES) {
+      result.rejections.push({
+        content: candidate.description,
+        reason: `当前已有 ${openCount} 个 open possibility（上限 ${MAX_OPEN_POSSIBILITIES}），禁止新增，请先探索并完成当前方向`,
+      });
       continue;
     }
     const { resolved: from, unresolved } = graph.resolveFactReferences(taskId, candidate.from);
@@ -108,6 +126,7 @@ export async function commitCandidates(options: CommitOptions): Promise<CommitRe
         path: candidate.path?.trim() ?? "",
         creator: agentKey,
       });
+      openCount += 1;
       result.possibilities.push(declared.id);
     } catch (error) {
       result.rejections.push({

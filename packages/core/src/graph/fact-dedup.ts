@@ -1,4 +1,5 @@
 import { extractJsonObject } from "../agent/parse-submission.ts";
+import { selectSteppedTail } from "../agent/prompts.ts";
 import type { Fact } from "../types.ts";
 
 /**
@@ -37,7 +38,7 @@ export function isReservedFactPath(path: string, origin?: Fact["origin"]): boole
 
 /** Build the single-turn LLM prompt comparing a new Fact against existing ones. */
 export function buildFactDedupPrompt(candidate: FactDedupCandidate, maxExistingFacts = 60): string {
-  const existing = candidate.existingFacts.slice(-maxExistingFacts);
+  const existing = selectSteppedTail(candidate.existingFacts, maxExistingFacts, 15);
   const existingLines = existing.map(
     (fact) => `- \`${fact.id.slice(0, 8)}\` [${fact.path}] ${fact.content}`,
   );
@@ -56,6 +57,11 @@ export function buildFactDedupPrompt(candidate: FactDedupCandidate, maxExistingF
     "   - 新增了此前 Fact 未记录的验证细节、复现载荷、源码位置或版本/指纹细节。",
     "3. 宁可保留略有重叠的增量细节，也绝不误合并不同实体或新发现。",
     "",
+    "只输出 JSON：",
+    "```json",
+    '{ "duplicateOf": "<匹配的已有 Fact 8位前缀或完整id；不重复则为 null>", "reason": "<一句话理由>" }',
+    "```",
+    "",
     "## 已有 Fact 列表",
     "",
     ...(existingLines.length > 0 ? existingLines : ["（暂无）"]),
@@ -63,15 +69,6 @@ export function buildFactDedupPrompt(candidate: FactDedupCandidate, maxExistingF
     "## 待写入 Fact",
     "",
     `[${candidate.path}] ${candidate.content}`,
-    "",
-    "只输出 JSON：",
-    "",
-    "```json",
-    "{",
-    '  "duplicateOf": "<匹配的已有 Fact 8位前缀或完整id；不重复则为 null>",',
-    '  "reason": "<一句话理由>"',
-    "}",
-    "```",
   ].join("\n");
 }
 

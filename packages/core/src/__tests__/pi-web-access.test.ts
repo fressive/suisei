@@ -33,14 +33,20 @@ describe("pi-web-access extension integration", () => {
       }
 
       // Structured JSON sessions (`tools: []`, e.g. Planner / Supervisor / Judge / Summarizer)
-      // must stay strictly tool-free even if `enableWebAccess` is passed.
+      // must stay strictly tool-free even if `enableWebAccess` is passed, and omit Pi SDK docs/cwd.
       const plannerHandle = await createSubagentSession({
         cwd: tempDir,
+        systemPrompt: "FIXED_PLANNER_PROMPT",
         tools: [],
         enableWebAccess: true,
       });
       try {
         expect(plannerHandle.session.getActiveToolNames()).toEqual([]);
+        expect(plannerHandle.session.systemPrompt).toContain("FIXED_PLANNER_PROMPT");
+        expect(plannerHandle.session.systemPrompt).not.toContain("Pi documentation");
+        expect(plannerHandle.session.systemPrompt).not.toContain(
+          "coding assistant running inside pi",
+        );
       } finally {
         plannerHandle.dispose();
       }

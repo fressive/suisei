@@ -42,6 +42,11 @@ export interface SupervisorRuntimeOptions {
    * watchdog invokes the Pi LLM supervisor to read `progress.log` (if configured).
    */
   progressReviewAfterMs?: number;
+  /**
+   * How long an active line may run without committing any new Fact before the
+   * watchdog wakes the LLM supervisor to evaluate unproductive spinning (default 5 min).
+   */
+  noFactReviewAfterMs?: number;
   /** Minimum overlap score before two lines are considered duplicates. */
   overlapThreshold?: number;
   /** Lower overlap bound for gray-zone semantic review. */
@@ -88,6 +93,7 @@ export class SupervisorRuntime {
   private readonly llmSupervisor: LlmSupervisor | undefined;
   private readonly stallThresholdMs: number | undefined;
   private readonly progressReviewAfterMs: number;
+  private readonly noFactReviewAfterMs: number;
   private readonly overlapThreshold: number;
   private readonly grayZoneThreshold: number;
   private readonly onAgentUpdate: ((run: AgentRunRecord) => void) | undefined;
@@ -103,6 +109,7 @@ export class SupervisorRuntime {
     this.llmSupervisor = options.llmSupervisor;
     this.stallThresholdMs = options.stallThresholdMs;
     this.progressReviewAfterMs = options.progressReviewAfterMs ?? 2 * 60 * 1000;
+    this.noFactReviewAfterMs = options.noFactReviewAfterMs ?? 5 * 60 * 1000;
     this.overlapThreshold = options.overlapThreshold ?? 0.5;
     this.grayZoneThreshold = options.grayZoneThreshold ?? 0.3;
     this.onAgentUpdate = options.onAgentUpdate;
@@ -201,19 +208,55 @@ export class SupervisorRuntime {
           )
         : { selected: [] as PossibilityWithSources[], droppedDuplicates: [] as DroppedCandidate[] };
 
-    const needsProgressReview =
-      Boolean(progressLog.trim()) &&
-      liveAfterRule.some((p) => {
-        const seen = p.lastSeenAt ? Date.parse(p.lastSeenAt) : Date.parse(p.createdAt);
-        return !Number.isNaN(seen) && nowMs - seen > this.progressReviewAfterMs;
-      });
+    const lastFactByOwnerMs = new Map<string, number>();
+    for (const fact of facts) {
+      if (!fact.discoveredBy) continue;
+      const ts = Date.parse(fact.createdAt);
+      if (Number.isNaN(ts)) continue;
+      const prev = lastFactByOwnerMs.get(fact.discoveredBy);
+      if (prev === undefined || ts > prev) {
+        lastFactByOwnerMs.set(fact.discoveredBy, ts);
+      }
+    }
+    const noFactDurationByPossibility = new Map<string, number>();
+    let maxNoFactDurationMs = 0;
+    for (const p of liveAfterRule) {
+      if (!p.owner) continue;
+      const claimedMs = Date.parse(p.claimedAt ?? p.createdAt);
+      const factMs = lastFactByOwnerMs.get(p.owner);
+      const anchorMs =
+        factMs !== undefined && !Number.isNaN(claimedMs)
+          ? Math.max(claimedMs, factMs)
+          : (factMs ?? claimedMs);
+      if (!Number.isNaN(anchorMs)) {
+        const ageMs = Math.max(0, nowMs - anchorMs);
+        noFactDurationByPossibility.set(p.id, ageMs);
+        if (ageMs > maxNoFactDurationMs) {
+          maxNoFactDurationMs = ageMs;
+        }
+      }
+    }
+    const needsNoFactReview =
+      this.noFactReviewAfterMs > 0 && maxNoFactDurationMs > this.noFactReviewAfterMs;
 
+    const needsProgressReview =
+      needsNoFactReview ||
+      (Boolean(progressLog.trim()) &&
+        liveAfterRule.some((p) => {
+          const seen = p.lastSeenAt ? Date.parse(p.lastSeenAt) : Date.parse(p.createdAt);
+          return !Number.isNaN(seen) && nowMs - seen > this.progressReviewAfterMs;
+        }));
+
+    const noFactBucket = needsNoFactReview
+      ? Math.floor(maxNoFactDurationMs / Math.max(1, this.progressReviewAfterMs))
+      : 0;
     const llmSignature = [
       options.round ?? 0,
       active.map((p) => p.id).join(","),
       ruleDecision.ambiguousPairs?.map((p) => `${p.aId}:${p.bId}`).join(",") ?? "",
       ruleDecision.unaddressedGoals.join(","),
       needsProgressReview ? "prog" : "",
+      noFactBucket > 0 ? `nf:${noFactBucket}` : "",
     ].join("|");
 
     const wantsLlm =
@@ -298,9 +341,15 @@ export class SupervisorRuntime {
       try {
         const activeExecutionHints: Record<string, string> = {};
         for (const p of active) {
-          const hint = this.orchestrator.getActiveExecutionHint?.(taskId, p.id, nowMs);
-          if (hint) {
-            activeExecutionHints[p.id] = hint;
+          const hintParts: string[] = [];
+          const cmdHint = this.orchestrator.getActiveExecutionHint?.(taskId, p.id, nowMs);
+          if (cmdHint) hintParts.push(cmdHint);
+          const noFactMs = noFactDurationByPossibility.get(p.id);
+          if (noFactMs !== undefined && noFactMs > this.noFactReviewAfterMs) {
+            hintParts.push(`noNewFactFor=${Math.round(noFactMs / 1000)}s`);
+          }
+          if (hintParts.length > 0) {
+            activeExecutionHints[p.id] = hintParts.join(" | ");
           }
         }
         const verdict = await this.llmSupervisor.review({

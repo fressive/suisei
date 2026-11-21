@@ -8,7 +8,12 @@ import {
   buildInterruptedSummaryPrompt,
   hasInterruptedHistory,
   loadAgentToolReference,
+  selectSteppedTail,
+  sliceProgressTailStable,
 } from "../agent/prompts.ts";
+import { resolveRoleThinkingLevel } from "../agent/thinking-policy.ts";
+import { buildPlanPrompt } from "../orchestrator/planner.ts";
+import { buildSupervisorPrompt } from "../supervisor/llm-supervisor.ts";
 import type { AssembledContext } from "../context/context.ts";
 import type { AgentTranscriptMessage, Fact, Goal, Possibility } from "../types.ts";
 
@@ -428,5 +433,196 @@ describe("interrupted summary prompt", () => {
     expect(sysPrompt).toContain("严谨限定负结论边界");
     expect(sysPrompt).toContain("耗时操作前先报进度");
     expect(sysPrompt).toContain("onelistforall*.txt");
+  });
+
+  it("preserves stable KV-cache prefixes across tasks, sibling subagents, stepped fact windows, and supervisor ticks", () => {
+    const commonPrefixLen = (a: string, b: string): number => {
+      const limit = Math.min(a.length, b.length);
+      let i = 0;
+      while (i < limit && a[i] === b[i]) i += 1;
+      return i;
+    };
+
+    // 1. Stepped tail keeps identical prefix when crossing maxItems + stride additions.
+    const nums = Array.from({ length: 85 }, (_, i) => i);
+    const s81 = selectSteppedTail(nums.slice(0, 81), 80, 20);
+    const s85 = selectSteppedTail(nums.slice(0, 85), 80, 20);
+    expect(s81[0]).toBe(20);
+    expect(s85[0]).toBe(20);
+    expect(s85.slice(0, s81.length)).toEqual(s81);
+
+    // Stable progress slicing aligns on stepped boundaries instead of shifting on every byte.
+    const baseLog = Array.from(
+      { length: 24 },
+      (_, i) => `## line-${String(i).padStart(2, "0")} ${"x".repeat(35)}`,
+    ).join("\n");
+    const tail1 = sliceProgressTailStable(baseLog, 500);
+    const tail2 = sliceProgressTailStable(`${baseLog}\n## line-extra ${"y".repeat(30)}`, 500);
+    expect(tail1.truncated).toBe(true);
+    expect(tail2.truncated).toBe(true);
+    expect(tail2.text.startsWith(tail1.text)).toBe(true);
+
+    // 2. Discovery system prompt shares static rules + tools.txt prefix across different Tasks.
+    const sysA = buildDiscoverySystemPrompt({
+      taskId: "task_alpha",
+      containerEntrypoints: ["10.0.0.1:80"],
+      sharedArtifactsDir: "/data/task_alpha/artifacts",
+      toolReference: "SUISEI_TOOLS\n  ffuf\n  nmap",
+      webAccessEnabled: true,
+    });
+    const sysB = buildDiscoverySystemPrompt({
+      taskId: "task_beta",
+      containerEntrypoints: ["10.0.9.9:8080"],
+      sharedArtifactsDir: "/data/task_beta/artifacts",
+      toolReference: "SUISEI_TOOLS\n  ffuf\n  nmap",
+      webAccessEnabled: true,
+    });
+    const sysShared = commonPrefixLen(sysA, sysB);
+    expect(sysA.slice(0, sysShared)).toContain("SUISEI_TOOLS");
+    expect(sysB.slice(0, sysShared)).toContain("严禁检索本题题解");
+
+    // 3. Discovery user prompt shares Role + Format + Goals + Assets + Scope prefix across siblings.
+    const sharedScope: Fact = {
+      id: "fact_scope_1",
+      taskId: "task_1",
+      content: "开放 80 端口运行 nginx",
+      path: "recon/port",
+      assetId: null,
+      origin: "agent",
+      discoveredBy: "a1",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      seq: 2,
+    };
+    const subA = buildDiscoveryPrompt({
+      possibility: { ...possibility, id: "pos_a", description: "枚举 /admin 接口" },
+      taskId: "task_1",
+      context: { scope: [sharedScope], delta: [], pruned: emptyContext.pruned, seenFactIds: [] },
+      goals: [goal],
+      assets: [{ id: "asset_1", name: "10.0.0.1:80", kind: "host", state: "alive" }],
+      workspace: "/tmp/ws/agent_a",
+    });
+    const subB = buildDiscoveryPrompt({
+      possibility: { ...possibility, id: "pos_b", description: "测试 /api 上传漏洞" },
+      taskId: "task_1",
+      context: { scope: [sharedScope], delta: [], pruned: emptyContext.pruned, seenFactIds: [] },
+      goals: [goal],
+      assets: [{ id: "asset_1", name: "10.0.0.1:80", kind: "host", state: "alive" }],
+      workspace: "/tmp/ws/agent_b",
+    });
+    const subShared = commonPrefixLen(subA, subB);
+    expect(subA.slice(0, subShared)).toContain("开放 80 端口运行 nginx");
+    expect(subA.slice(0, subShared)).toContain("拿到 flag");
+
+    // 4. Planner prompt preserves prefix across stepped fact additions and volatile tail edits.
+    const manyFacts: Fact[] = Array.from({ length: 84 }, (_, i) => ({
+      id: `fact_${String(i).padStart(4, "0")}`,
+      taskId: "task_1",
+      content: `发现条目 ${i} ${"v".repeat(20)}`,
+      path: "recon/web",
+      assetId: null,
+      origin: "agent",
+      discoveredBy: "a1",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      seq: i + 1,
+    }));
+    const planR1 = buildPlanPrompt(
+      {
+        taskId: "task_1",
+        taskTitle: "b-01",
+        goals: [goal],
+        facts: manyFacts.slice(0, 81),
+        possibilities: [possibility],
+        assets: [{ id: "a1", name: "10.0.0.1:80", kind: "host", state: "alive" }],
+      },
+      80,
+    );
+    const planR2 = buildPlanPrompt(
+      {
+        taskId: "task_1",
+        taskTitle: "b-01",
+        goals: [{ ...goal, satisfied: true }],
+        facts: manyFacts,
+        possibilities: [{ ...possibility, owner: "agent_1" }],
+        assets: [{ id: "a1", name: "10.0.0.1:80", kind: "host", state: "alive" }],
+        supervisorFeedback: {
+          terminate: [],
+          stalled: [],
+          replan: true,
+          unaddressedGoals: ["goal_1"],
+          reasoning: "需要重规划",
+        },
+      },
+      80,
+    );
+    const planShared = commonPrefixLen(planR1, planR2);
+    expect(planR1.slice(0, planShared)).toContain("发现条目 20");
+    expect(planR1.slice(0, planShared)).toContain("发现条目 80");
+    expect(planShared / planR1.length).toBeGreaterThan(0.8);
+
+    // 5. Supervisor prompt preserves prefix across watchdog ticks when lastSeen/activeCmd change.
+    const supT1 = buildSupervisorPrompt(
+      {
+        taskId: "task_1",
+        taskTitle: "b-01",
+        goals: [goal],
+        active: [
+          { ...possibility, owner: "agent_1", lastSeenAt: "2026-01-01T00:01:00.000Z", sources: [] },
+        ],
+        openPossibilities: [],
+        facts: manyFacts.slice(0, 20),
+        activeExecutionHints: { [possibility.id]: 'bash("python3 scan.py", 30s)' },
+        ruleDecision: {
+          terminate: [],
+          stalled: [],
+          replan: false,
+          unaddressedGoals: [],
+          reasoning: "第1次巡检",
+        },
+      },
+      60,
+      4000,
+    );
+    const supT2 = buildSupervisorPrompt(
+      {
+        taskId: "task_1",
+        taskTitle: "b-01",
+        goals: [goal],
+        active: [
+          { ...possibility, owner: "agent_1", lastSeenAt: "2026-01-01T00:02:30.000Z", sources: [] },
+        ],
+        openPossibilities: [],
+        facts: manyFacts.slice(0, 20),
+        activeExecutionHints: { [possibility.id]: 'bash("python3 scan.py", 120s)' },
+        ruleDecision: {
+          terminate: [],
+          stalled: [],
+          replan: false,
+          unaddressedGoals: [],
+          reasoning: "第2次巡检",
+        },
+      },
+      60,
+      4000,
+    );
+    const supShared = commonPrefixLen(supT1, supT2);
+    expect(supT1.slice(0, supShared)).toContain("发现条目 19");
+    expect(supShared / supT1.length).toBeGreaterThan(0.75);
+  });
+
+  it("resolves role and round-adaptive thinking levels without exceeding configured ceiling", () => {
+    expect(resolveRoleThinkingLevel("high", "supervisor")).toBe("low");
+    expect(resolveRoleThinkingLevel("high", "judge")).toBe("low");
+    expect(resolveRoleThinkingLevel("high", "planner")).toBe("medium");
+    expect(resolveRoleThinkingLevel("high", "subagent", { round: 1 })).toBe("medium");
+    expect(resolveRoleThinkingLevel("high", "subagent", { round: 2 })).toBe("high");
+    expect(resolveRoleThinkingLevel("high", "summary")).toBe("off");
+
+    // Never raises lower operator settings upward.
+    expect(resolveRoleThinkingLevel("low", "planner")).toBe("low");
+    expect(resolveRoleThinkingLevel("off", "subagent", { round: 2 })).toBe("off");
+    expect(resolveRoleThinkingLevel("", "subagent", { round: 1 })).toBeUndefined();
+
+    const sys = buildDiscoverySystemPrompt({ taskId: "t1" });
+    expect(sys).toContain("双指纹查库与按需切片读源码");
   });
 });

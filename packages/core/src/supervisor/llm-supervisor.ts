@@ -1,7 +1,7 @@
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createSubagentSession, isAbortError, runAbortablePrompt } from "../agent/pi-runtime.ts";
 import { extractJsonObject } from "../agent/parse-submission.ts";
-import { serializeAgentMessages, trackSessionTranscript } from "../agent/transcript.ts";
+import { serializeAgentTranscript, trackSessionTranscript } from "../agent/transcript.ts";
 import { newId, now } from "../ids.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import type {
@@ -13,7 +13,11 @@ import type {
   Task,
   ThinkingLevel,
 } from "../types.ts";
+import { selectSteppedTail, sliceProgressTailStable } from "../agent/prompts.ts";
 import type { SupervisorDecision } from "./supervisor.ts";
+
+const SUPERVISOR_SYSTEM_PROMPT =
+  "你是 Suisei 的 supervisor-agent，专门监督活跃探索线是否重复、停滞或存在未覆盖 Goal，只输出严格 JSON，不使用任何工具。";
 
 /**
  * LlmSupervisor — semantic fallback for the supervisor-agent (spec §2, §10,
@@ -158,6 +162,7 @@ export class LlmSupervisor {
       }
       handle = await createSubagentSession({
         cwd: this.cwdFor(input.taskId),
+        systemPrompt: SUPERVISOR_SYSTEM_PROMPT,
         ...(model ? { model } : {}),
         ...(modelRuntime ? { modelRuntime } : {}),
         ...(thinkingLevel ? { thinkingLevel } : {}),
@@ -166,10 +171,14 @@ export class LlmSupervisor {
       });
 
       if (repos && shouldPersist) {
-        untrack = trackSessionTranscript(handle, (messages) => {
-          repos.agentRuns.update(agentId, { messages });
-          emitUpdate();
-        });
+        untrack = trackSessionTranscript(
+          handle,
+          (messages, tokenUsage) => {
+            repos.agentRuns.update(agentId, { messages, tokenUsage });
+            emitUpdate();
+          },
+          model,
+        );
       }
 
       // runAbortablePrompt delegates to runPrompt, which now throws LlmApiError
@@ -178,7 +187,7 @@ export class LlmSupervisor {
       // that looks like a real "no action" conclusion — while still honoring
       // the abort signal.
       const text = await runAbortablePrompt(handle, prompt, input.signal);
-      let serialized = serializeAgentMessages(handle.session.messages);
+      let snapshot = serializeAgentTranscript(handle.session.messages, model);
       let parsed = parseSupervisorOutput(text, input);
       const rawFirst = extractJsonObject(text);
       if ((!rawFirst || typeof rawFirst !== "object") && !input.signal?.aborted) {
@@ -187,7 +196,7 @@ export class LlmSupervisor {
           buildSupervisorRepairPrompt(),
           input.signal,
         );
-        serialized = serializeAgentMessages(handle.session.messages);
+        snapshot = serializeAgentTranscript(handle.session.messages, model);
         const rawRepaired = extractJsonObject(repaired);
         if (rawRepaired && typeof rawRepaired === "object") {
           parsed = parseSupervisorOutput(repaired, input);
@@ -197,19 +206,23 @@ export class LlmSupervisor {
       if (repos && shouldPersist) {
         repos.agentRuns.update(agentId, {
           ...(createdHere ? { status: "completed", finishedAt: now(), error: null } : {}),
-          messages: serialized,
+          messages: snapshot.messages,
+          tokenUsage: snapshot.tokenUsage,
         });
         emitUpdate();
       }
 
       return {
         ...parsed,
-        messages: serialized,
+        messages: snapshot.messages,
         model: model ?? null,
       };
     } catch (error) {
       const aborted = Boolean(input.signal?.aborted || isAbortError(error));
       if (repos && shouldPersist && createdHere) {
+        const snapshot = handle
+          ? serializeAgentTranscript(handle.session.messages, model)
+          : undefined;
         repos.agentRuns.update(agentId, {
           status: "failed",
           finishedAt: now(),
@@ -218,7 +231,7 @@ export class LlmSupervisor {
             : error instanceof Error
               ? error.message
               : String(error),
-          ...(handle ? { messages: serializeAgentMessages(handle.session.messages) } : {}),
+          ...(snapshot ? { messages: snapshot.messages, tokenUsage: snapshot.tokenUsage } : {}),
         });
         emitUpdate();
       }
@@ -235,24 +248,42 @@ export function buildSupervisorPrompt(
   maxFacts: number,
   maxProgressChars: number,
 ): string {
-  const facts = input.facts.slice(-maxFacts);
+  const facts = selectSteppedTail(input.facts, maxFacts, 15);
   const parts: string[] = [];
 
+  // Put static instructions and JSON schema first, followed by stepped Facts,
+  // and place volatile per-tick active status (`lastSeen`, `activeCmd`, `ruleDecision`)
+  // at the end so watchdog inspections share a stable prefix across ticks.
   parts.push(
     [
-      "你是 Suisei 的 supervisor-agent，负责监督正在运行的探索 Subagent。",
-      "你的关注点不是决定下一步图怎么走（那是 Planner 的职责），而是判断当前活跃探索线是否应当同时运行、是否停滞、以及是否有未满足的 Goal 被长期忽略。",
+      "你是 Suisei 的 supervisor-agent，负责判定活跃探索线是否重复、停滞或有未覆盖 Goal（不做具体图规划）。",
+      "## 判定要求",
+      "1. 两条活跃线实质重复且攻同一目标时，保留信息更充分者，其余 id 放入 `terminate`。",
+      "2. 结合 `lastSeen`/`activeCmd`/`progress.log`，原地打转无推进才放入 `stalled`；若带有 `activeCmd=...` 且 `lastSeen` 较新说明脚本正阻塞运行，勿误杀。",
+      "3. 仅当活跃线全停或未满足 Goal 长期无人推进时设 `replan: true`。所有 id 须精确来自下方列表；无问题返回空数组。",
       "",
-      `## 任务: ${input.taskTitle}`,
-      `## Task ID: ${input.taskId}`,
+      "只输出 JSON:",
+      "```json",
+      '{ "terminate": [], "stalled": [], "unaddressedGoals": [], "replan": false, "reasoning": "..." }',
+      "```",
     ].join("\n"),
   );
+
+  parts.push(`## 任务: ${input.taskTitle} (${input.taskId})`);
+
+  if (facts.length > 0) {
+    parts.push(
+      [
+        "## 最近事实",
+        ...facts.map((f) => `- \`${f.id.slice(0, 8)}\` (${f.path}): ${f.content}`),
+      ].join("\n"),
+    );
+  }
 
   if (input.goals.length > 0) {
     parts.push(
       [
         "## 目标 (Goal)",
-        "",
         ...input.goals.map(
           (g) => `- \`${g.id}\` ${g.description}${g.satisfied ? " ✓已满足" : " (未满足)"}`,
         ),
@@ -260,10 +291,26 @@ export function buildSupervisorPrompt(
     );
   }
 
+  if (input.openPossibilities.length > 0) {
+    parts.push(
+      [
+        "## 未认领方向 (open)",
+        ...input.openPossibilities.map(
+          (p) => `- \`${p.id}\` [${p.path || "未分类"}] ${p.description}`,
+        ),
+      ].join("\n"),
+    );
+  }
+
+  if (input.progressLog && input.progressLog.trim().length > 0) {
+    const sliced = sliceProgressTailStable(input.progressLog, maxProgressChars);
+    const body = sliced.truncated ? `…（已截断前部）\n${sliced.text}` : sliced.text;
+    parts.push(["## progress.log 尾部", body].join("\n"));
+  }
+
   parts.push(
     [
-      "## 正在运行的活跃探索线 (active)",
-      "",
+      "## 活跃探索线 (active)",
       ...(input.active.length > 0
         ? input.active.map((p) => {
             const activeCmd = input.activeExecutionHints?.[p.id];
@@ -272,77 +319,20 @@ export function buildSupervisorPrompt(
               (activeCmd ? ` | activeCmd=${activeCmd}` : "")
             );
           })
-        : ["（当前无活跃探索线）"]),
+        : ["（无）"]),
     ].join("\n"),
   );
 
-  if (input.openPossibilities.length > 0) {
-    parts.push(
-      [
-        "## 尚未认领的探索方向 (open)",
-        "",
-        ...input.openPossibilities.map(
-          (p) => `- \`${p.id}\` [${p.path || "未分类"}] ${p.description}`,
-        ),
-      ].join("\n"),
-    );
-  }
-
   parts.push(
     [
-      "## 结构规则初筛结果",
-      "",
-      `规则结论: ${input.ruleDecision.reasoning}`,
+      "## 规则初筛",
+      `- 结论: ${input.ruleDecision.reasoning}`,
       ...(input.ruleDecision.ambiguousPairs?.length
-        ? [
-            "灰色重叠对:",
-            ...input.ruleDecision.ambiguousPairs.map(
-              (pair) =>
-                `- ${pair.aId} vs ${pair.bId} (score=${pair.score.toFixed(2)}, signals=${pair.signals.join(",")})`,
-            ),
-          ]
+        ? input.ruleDecision.ambiguousPairs.map(
+            (pair) =>
+              `- 灰色重叠: ${pair.aId} vs ${pair.bId} (score=${pair.score.toFixed(2)}, ${pair.signals.join(",")})`,
+          )
         : []),
-    ].join("\n"),
-  );
-
-  if (facts.length > 0) {
-    parts.push(
-      [
-        "## 最近已知事实 (Fact)",
-        "",
-        ...facts.map((f) => `- \`${f.id.slice(0, 8)}\` (${f.path}): ${f.content}`),
-      ].join("\n"),
-    );
-  }
-
-  if (input.progressLog && input.progressLog.trim().length > 0) {
-    const trimmed =
-      input.progressLog.length > maxProgressChars
-        ? `…（已截断前部）\n${input.progressLog.slice(-maxProgressChars)}`
-        : input.progressLog;
-    parts.push(["## 过程记录 (progress.log 尾部)", "", trimmed].join("\n"));
-  }
-
-  parts.push(
-    [
-      "## 判定原则与输出要求",
-      "",
-      "1. 如果两条活跃探索线实质在攻同一个目标或做重复尝试，只保留信息更充分的一条，把多余的 id 放入 `terminate`。",
-      "2. 结合 `lastSeen`、`activeCmd` 和 `progress.log`，如果某条活跃线长时间原地打转或完全无推进，把它的 id 放入 `stalled`；若行内带有活跃的 `activeCmd=...` 且 `lastSeen` 较新，说明后台脚本正在阻塞运行中，切勿误判为停滞。",
-      "3. 只有当全部活跃线都需停止、或有明确未满足 Goal 无人推进时才把 `replan` 设为 `true`。",
-      "4. 所有 id 必须精确来自上面列出的列表；没有问题时数组返回空 `[]`。",
-      "",
-      "只输出 JSON:",
-      "",
-      "```json",
-      "{",
-      '  "terminate": ["pos_id"],',
-      '  "stalled": ["pos_id"],',
-      '  "unaddressedGoals": ["goal_id"],',
-      '  "replan": false,',
-      '  "reasoning": "简明说明判断依据"',
-      "}",
-      "```",
     ].join("\n"),
   );
 
@@ -351,17 +341,9 @@ export function buildSupervisorPrompt(
 
 function buildSupervisorRepairPrompt(): string {
   return [
-    "你上一条回复没有输出有效 JSON。",
-    "Supervisor 阶段没有任何可执行工具，请勿输出工具调用标签或冗余解释，请直接输出唯一一段符合格式要求的 JSON：",
-    "",
+    "你上一条回复没有输出有效 JSON。Supervisor 无任何工具，直接输出唯一一段 JSON：",
     "```json",
-    "{",
-    '  "terminate": [],',
-    '  "stalled": [],',
-    '  "unaddressedGoals": [],',
-    '  "replan": false,',
-    '  "reasoning": "简明说明判断依据"',
-    "}",
+    '{ "terminate": [], "stalled": [], "unaddressedGoals": [], "replan": false, "reasoning": "..." }',
     "```",
   ].join("\n");
 }

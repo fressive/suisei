@@ -122,6 +122,91 @@ export const SURFACE_FAMILIES: readonly SurfaceFamily[] = [
   },
 ];
 
+export const REVERSE_SURFACE_FAMILIES: readonly SurfaceFamily[] = [
+  {
+    id: "recon",
+    label: "样本与格式定位",
+    namespaces: ["recon", "sample"],
+    probes: ["文件格式与架构（ELF/PE/固件）", "段表虚拟地址与文件偏移映射", "字符串与导入符号"],
+  },
+  {
+    id: "control",
+    label: "校验与控制流",
+    namespaces: ["reverse", "control", "auth"],
+    probes: ["主控循环与入口参数校验", "关键分支比较条件", "常量表与跳转表索引"],
+  },
+  {
+    id: "mechanism",
+    label: "核心机制与数据流",
+    namespaces: ["vm", "bytecode", "crypto", "obfuscation", "binary"],
+    probes: [
+      "VM/解释器分派表与操作码置换",
+      "寄存器覆盖与死操作数/常量线索",
+      "密文与密钥表组合/旋转/仿射关系",
+    ],
+  },
+  {
+    id: "verify",
+    label: "求解与仿真验证",
+    namespaces: ["exploit", "solve", "patch", "dynamic"],
+    probes: [
+      "Python 静态等价表达式合成（含跨表组合+位旋转+常数）",
+      "gdb/qemu 动态断点或补丁仿真",
+      "全可打印 ASCII 与大小写无关前缀筛选",
+    ],
+  },
+  {
+    id: "harvest",
+    label: "目标收割",
+    namespaces: ["harvest", "flag", "validation"],
+    probes: ["核对凭据原文/编码及大小写格式", "向平台 checker 提交验证"],
+  },
+];
+
+export const PWN_SURFACE_FAMILIES: readonly SurfaceFamily[] = [
+  {
+    id: "recon",
+    label: "程序与保护检查",
+    namespaces: ["recon", "sample", "checksec"],
+    probes: ["架构与 RELRO/Canary/NX/PIE 保护", "libc 版本与交互入口"],
+  },
+  {
+    id: "protocol",
+    label: "解析逻辑逆向",
+    namespaces: ["reverse", "protocol"],
+    probes: ["输入解析/菜单分支", "缓冲区/堆块结构体布局"],
+  },
+  {
+    id: "vuln",
+    label: "内存与逻辑缺陷",
+    namespaces: ["vuln", "pwn", "overflow", "heap", "uaf", "fmt"],
+    probes: ["栈/堆溢出与越界读写", "UAF / Double Free", "格式化字符串 / 整数溢出"],
+  },
+  {
+    id: "exploit",
+    label: "利用链构造",
+    namespaces: ["exploit", "rop", "shell"],
+    probes: ["基址/Stack/Canary 泄露", "ROP/GOT/堆利用验证"],
+  },
+  {
+    id: "harvest",
+    label: "目标收割",
+    namespaces: ["harvest", "flag", "validation"],
+    probes: ["读取目标凭据或 flag 文件"],
+  },
+];
+
+export function selectSurfaceCatalogue(category?: string): readonly SurfaceFamily[] {
+  switch (category?.trim().toLowerCase()) {
+    case "reverse":
+      return REVERSE_SURFACE_FAMILIES;
+    case "pwn":
+      return PWN_SURFACE_FAMILIES;
+    default:
+      return SURFACE_FAMILIES;
+  }
+}
+
 export type CoverageState = "open" | "tried" | "untried";
 
 export interface FamilyCoverage {
@@ -134,6 +219,7 @@ export interface FamilyCoverage {
 }
 
 export interface CoverageReport {
+  category?: string;
   families: FamilyCoverage[];
   /** Families with nothing against them — the actionable shortlist. */
   untried: SurfaceFamily[];
@@ -161,14 +247,16 @@ export function computeCoverage(input: {
   facts: readonly Fact[];
   possibilities: readonly Possibility[];
   goals?: readonly Goal[];
+  category?: string;
 }): CoverageReport {
   const { facts, possibilities } = input;
+  const catalogue = selectSurfaceCatalogue(input.category);
   const allGoalsDone =
     (input.goals?.length ?? 0) > 0 && (input.goals ?? []).every((goal) => goal.satisfied);
 
   const families: FamilyCoverage[] = [];
 
-  for (const family of SURFACE_FAMILIES) {
+  for (const family of catalogue) {
     const familyFacts = facts.filter((fact) => pathInFamily(fact.path, family));
     const openPossibilities = possibilities.filter(
       (possibility) =>
@@ -203,6 +291,7 @@ export function computeCoverage(input: {
   }
 
   return {
+    ...(input.category ? { category: input.category } : {}),
     families,
     untried: families.filter((entry) => entry.state === "untried").map((entry) => entry.family),
     open: families.filter((entry) => entry.state === "open").map((entry) => entry.family),
@@ -264,21 +353,24 @@ export function renderCoverageSection(report: CoverageReport): string[] {
  * wanders.
  */
 export function renderCoverageDiscipline(report: CoverageReport): string[] {
+  const cat = report.category?.trim().toLowerCase();
+  const lead =
+    cat === "reverse"
+      ? "- 拿到访问码、字节码表或局部常量 **不是终点**，立即完整还原数据流/等价变换模型并验证凭据输出。"
+      : cat === "pwn"
+        ? "- 测出崩溃或部分泄露 **不是终点**，继续精确计算偏移并完成漏洞利用读写目标数据。"
+        : "- 拿到凭据/会话/RCE **不是终点**，立即用来推进后续枚举或读 flag。";
+
   const lines: string[] = [
     "## 推进纪律",
     "",
-    "你只负责当前这一条探索线。但请注意：",
-    "",
-    "- 拿到凭据、会话、执行权限**都不是终点** —— 立刻用它去访问下一步（登录 / 枚举 / 读 flag）。",
-    "- 拿到目标数据（flag / 凭据 / 配置）时要**明确汇报成 Fact**，不要只写在进度里。",
-    "- 你发现的新主机、新接口、新网段要汇报，供主 Agent 派生后续方向。",
+    lead,
+    "- 目标数据（flag/凭据/配置）必须写为 Fact，新结构/边界线索及时汇报供派生。",
   ];
 
   if (report.untried.length > 0) {
     lines.push(
-      "",
-      `全局尚未尝试的攻击面族：${report.untried.map((f) => f.label).join("、")}。` +
-        "如果当前线走死，这是换方向的依据（汇报给主 Agent，由它派发）。",
+      `- 尚未尝试的攻击面族：${report.untried.map((f) => f.label).join("、")}（当前路走死可据此换向）。`,
     );
   }
 

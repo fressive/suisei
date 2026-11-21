@@ -138,10 +138,63 @@ export interface VollectionServiceOptions {
   pythonBin?: string;
   /** Override unzip binary (defaults to unzip). */
   unzipBin?: string;
+  /** Optional OSV.dev-compatible HTTP query endpoint for package advisory fallback. */
+  osvApiUrl?: string;
   log?: (level: "info" | "warn" | "error", message: string) => void;
 }
 
+export interface VollectionOsvAdvisory {
+  id: string;
+  cveId?: string;
+  severity?: string;
+  summary: string;
+  references: string[];
+}
+
 const CVE_ID_RE = /^CVE-\d{4}-\d{4,}$/i;
+
+const OSV_PACKAGE_ALIASES: Record<string, string> = {
+  "next.js": "next",
+  nextjs: "next",
+  "react-server-dom": "react-server-dom-webpack",
+};
+
+function resolveOsvPackageCandidates(query: string): string[] {
+  const trimmed = query.trim().toLowerCase();
+  if (!trimmed) return [];
+  const candidates: string[] = [];
+  const alias = OSV_PACKAGE_ALIASES[trimmed];
+  if (alias) candidates.push(alias);
+  if (/^[a-z0-9._-]+$/.test(trimmed)) {
+    candidates.push(trimmed);
+  }
+  for (const token of extractQueryTokens(trimmed)) {
+    if (GENERIC_QUERY_STOP_TOKENS.has(token) || VERSION_LIKE_TOKEN_RE.test(token)) continue;
+    const tokAlias = OSV_PACKAGE_ALIASES[token] ?? token;
+    if (tokAlias.length >= 2) candidates.push(tokAlias);
+  }
+  return [...new Set(candidates)].slice(0, 2);
+}
+
+function scoreOsvAdvisory(v: { severity?: string; summary: string; aliases: string[] }): number {
+  const sevMap: Record<string, number> = {
+    CRITICAL: 400,
+    HIGH: 300,
+    MODERATE: 200,
+    MEDIUM: 200,
+    LOW: 100,
+  };
+  let score = sevMap[(v.severity ?? "").toUpperCase()] ?? 50;
+  const text = v.summary.toLowerCase();
+  if (/(remote code execution|arbitrary code|\brce\b|command execution)/.test(text)) score += 90;
+  if (/(arbitrary file|path traversal|directory traversal|file read|lfi)/.test(text)) score += 60;
+  if (/(auth|authentication|authorization|acl|bypass|unauthenticated)/.test(text)) score += 45;
+  if (/(ssrf|server-side request forgery|deserialization|prototype pollution)/.test(text)) {
+    score += 40;
+  }
+  if (v.aliases.some((a) => CVE_ID_RE.test(a))) score += 10;
+  return score;
+}
 
 function execFileAsync(
   command: string,
@@ -552,6 +605,7 @@ export class VollectionService {
   private readonly fetchFn: typeof fetch;
   private readonly pythonBin: string;
   private readonly unzipBin: string;
+  private readonly osvApiUrl: string | undefined;
   private readonly log: (level: "info" | "warn" | "error", message: string) => void;
 
   private downloadStatus: VollectionDownloadStatus = {
@@ -578,6 +632,7 @@ export class VollectionService {
     this.fetchFn = options.fetchFn ?? fetch;
     this.pythonBin = options.pythonBin ?? "python3";
     this.unzipBin = options.unzipBin ?? "unzip";
+    this.osvApiUrl = options.osvApiUrl?.trim() || undefined;
     this.log =
       options.log ??
       ((level, msg) => {
@@ -1140,6 +1195,97 @@ export class VollectionService {
     throw new Error("Vollection 未配置 Base URL 且未安装离线包");
   }
 
+  /**
+   * Query OSV.dev (when configured) as a fast version-aware advisory fallback
+   * for ecosystem packages (PyPI/npm/Maven/Go) when Vollection misses CVEs
+   * tracked primarily under GHSA/OSV IDs (e.g. `CVE-2024-1561` on `gradio 4.12.0`).
+   */
+  async searchOsvAdvisories(input: {
+    query: string;
+    version: string;
+    limit?: number;
+  }): Promise<VollectionOsvAdvisory[]> {
+    const endpoint = this.osvApiUrl;
+    const version = input.version.trim();
+    const trimmedQuery = input.query.trim();
+    if (!endpoint || !version || !trimmedQuery || CVE_ID_RE.test(trimmedQuery)) {
+      return [];
+    }
+
+    const candidates = resolveOsvPackageCandidates(trimmedQuery);
+    if (candidates.length === 0) return [];
+
+    const byId = new Map<string, VollectionOsvAdvisory & { _score: number }>();
+
+    for (const pkgName of candidates) {
+      try {
+        const res = await this.fetchFn(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ version, package: { name: pkgName } }),
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (!res.ok) continue;
+        const body = (await res.json()) as {
+          vulns?: Array<{
+            id?: string;
+            aliases?: string[];
+            summary?: string;
+            details?: string;
+            database_specific?: { severity?: string };
+            references?: Array<{ type?: string; url?: string }>;
+          }>;
+        };
+        for (const vuln of body.vulns ?? []) {
+          const id = typeof vuln.id === "string" ? vuln.id.trim() : "";
+          if (!id || byId.has(id)) continue;
+          const aliases = Array.isArray(vuln.aliases)
+            ? vuln.aliases.filter((a): a is string => typeof a === "string")
+            : [];
+          const cveId = aliases.find((a) => CVE_ID_RE.test(a))?.toUpperCase();
+          const severity =
+            typeof vuln.database_specific?.severity === "string"
+              ? vuln.database_specific.severity
+              : undefined;
+          const rawSummary =
+            (typeof vuln.summary === "string" && vuln.summary.trim()) ||
+            (typeof vuln.details === "string" && vuln.details.trim()) ||
+            "";
+          const cleanSummary = rawSummary.replace(/\s+/g, " ").trim();
+          const summary =
+            cleanSummary.length > 180 ? `${cleanSummary.slice(0, 177)}...` : cleanSummary;
+          const references = Array.isArray(vuln.references)
+            ? vuln.references
+                .map((r) => (typeof r?.url === "string" ? r.url : ""))
+                .filter(Boolean)
+                .slice(0, 2)
+            : [];
+          byId.set(id, {
+            id,
+            ...(cveId ? { cveId } : {}),
+            ...(severity ? { severity } : {}),
+            summary,
+            references,
+            _score: scoreOsvAdvisory({
+              ...(severity ? { severity } : {}),
+              summary: cleanSummary,
+              aliases,
+            }),
+          });
+        }
+        if (byId.size > 0) break;
+      } catch {
+        // Fallback is best-effort; never fail main Vollection search on OSV errors/timeouts.
+      }
+    }
+
+    const limit = Math.max(1, Math.min(12, input.limit ?? 6));
+    return [...byId.values()]
+      .sort((a, b) => b._score - a._score)
+      .slice(0, limit)
+      .map(({ _score: _ignored, ...rest }) => rest);
+  }
+
   private async runOfflineScriptSearch(
     scriptPath: string,
     query: string,
@@ -1637,9 +1783,8 @@ export function createVollectionPlugin(service: VollectionService): Vulnerabilit
             ? "离线包"
             : "在线 API";
       return (
-        `- **首选漏洞与 PoC 知识库（\`vollection\` 插件 · ${modeDesc}）**：一旦识别到目标组件名称/框架/版本号或疑似 CVE 编号，` +
-        "**应优先调用 `vollection` 工具（`search` -> `detail` -> `extract_poc`）检索并提取现成 PoC，再考虑通用 `web_search` 或手工盲测**；" +
-        "`query` 请传核心产品短名（如 `ofbiz`、`dify`、`hugegraph`，版本号单传 `version`），也可读取 `vollection-vuln-search` Skill；把提取的 PoC 解压至工作区后结合实测复现，再用 `record_fact` 沉淀确认结论。"
+        `- **首选漏洞库（\`vollection\` · ${modeDesc}）**：识别组件/版本/CVE 后先调 \`vollection\`（\`search\`->\`detail\`->\`extract_poc\`，可查 \`vollection-vuln-search\` Skill），` +
+        "`query` 传短名（如 `ofbiz`、`dify`），实测复现后调用 `record_fact`。"
       );
     },
     createAgentTool: ({ workspace }) => {

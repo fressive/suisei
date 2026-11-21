@@ -12,6 +12,7 @@ import {
   type SubmitResult,
   type Task,
   type TaskSpec,
+  inferTaskCategory,
 } from "@suisei/core";
 
 /**
@@ -60,6 +61,7 @@ export type ContainerStatus = "pending" | "available" | "stop_pending" | "stoppe
 export interface TsecChallenge {
   unique_code: string;
   description: string | null;
+  category?: string | null;
   difficulty: string;
   level: number;
   total_score: number;
@@ -450,6 +452,10 @@ export class TsecBenchmarkPlugin implements InputPlugin, OutputPlugin, PlatformC
    * every flag is accepted.
    */
   private toTaskSpec(challenge: TsecChallenge): TaskSpec {
+    const inferredCategory = inferTaskCategory({
+      ...(challenge.category ? { meta: { category: challenge.category } } : {}),
+      origin: challenge.description ?? undefined,
+    });
     return {
       externalId: challenge.unique_code,
       title: challenge.unique_code,
@@ -473,6 +479,7 @@ export class TsecBenchmarkPlugin implements InputPlugin, OutputPlugin, PlatformC
       assets: this.toAssets(challenge),
       meta: {
         requiresContainer: true,
+        ...(inferredCategory ? { category: inferredCategory } : {}),
         difficulty: challenge.difficulty,
         level: challenge.level,
         score: challenge.total_score,

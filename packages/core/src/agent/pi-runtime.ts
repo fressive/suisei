@@ -169,12 +169,24 @@ export async function createSubagentSession(
     resourceLoader = new DefaultResourceLoader({
       cwd: options.cwd,
       agentDir: getAgentDir(),
-      ...(disableTools ? { noExtensions: true, noSkills: true } : {}),
-      ...(extensionPaths.length > 0 ? { additionalExtensionPaths: extensionPaths } : {}),
-      ...(skillPaths.length > 0 ? { additionalSkillPaths: skillPaths } : {}),
-      ...(trimmedSystemPrompt
-        ? { appendSystemPromptOverride: (base) => [...base, trimmedSystemPrompt] }
-        : {}),
+      ...(disableTools
+        ? {
+            noExtensions: true,
+            noSkills: true,
+            // Tool-less reasoning sessions (Planner / Supervisor / Summarizer) never read files;
+            // replacing Pi's coding-harness preamble, SDK docs, and per-task `<cwd>` with a fixed
+            // system prompt keeps their system prefix 100% cacheable across tasks and turns.
+            systemPromptOverride: () =>
+              trimmedSystemPrompt ||
+              "You are a focused reasoning assistant. Follow the user instructions carefully and output strictly in the requested format.",
+          }
+        : {
+            ...(extensionPaths.length > 0 ? { additionalExtensionPaths: extensionPaths } : {}),
+            ...(skillPaths.length > 0 ? { additionalSkillPaths: skillPaths } : {}),
+            ...(trimmedSystemPrompt
+              ? { appendSystemPromptOverride: (base) => [...base, trimmedSystemPrompt] }
+              : {}),
+          }),
     });
     await resourceLoader.reload();
   }

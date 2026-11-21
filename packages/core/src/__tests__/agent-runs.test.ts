@@ -2,7 +2,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { serializeAgentMessages } from "../agent/transcript.ts";
+import { serializeAgentMessages, serializeAgentTranscript } from "../agent/transcript.ts";
+import { computeTaskMetrics } from "../metrics/task-metrics.ts";
 import {
   mergeTokenUsageSummaries,
   summarizeMessagesTokenUsage,
@@ -564,6 +565,68 @@ describe("agent runs and transcript serialization", () => {
         status: "failed",
         error: "进程异常中断",
       });
+
+      // Explicit untruncated tokenUsage persists independently of 128 KB message trimming.
+      const project2 = recovered.graph.createProject("trimmed-usage");
+      const task2 = recovered.graph.createTask({
+        projectId: project2.id,
+        title: "trimmed-usage",
+        origin: "ctf",
+        goals: [{ description: "flag", checkerKind: "manual" }],
+      });
+      const rawSessionMessages = Array.from({ length: 18 }, (_, i) => ({
+        role: "assistant",
+        timestamp: 1_700_000_000_000 + i,
+        content: [{ type: "thinking", thinking: "x".repeat(12_000) }],
+        model: "minimax/MiniMax-M3.1-Flash",
+        usage: {
+          input: 500,
+          output: 300,
+          cacheRead: 2_000,
+          reasoning: 250,
+          totalTokens: 2_800,
+        },
+      }));
+      const snap = serializeAgentTranscript(rawSessionMessages, "minimax/MiniMax-M3.1-Flash");
+      recovered.repos.agentRuns.create({
+        id: "run_trimmed_full_usage",
+        taskId: task2.id,
+        kind: "subagent",
+        parentAgentId: null,
+        possibilityId: null,
+        round: 1,
+        model: "minimax/MiniMax-M3.1-Flash",
+        status: "running",
+        startedAt: "2026-11-21T00:00:00.000Z",
+        finishedAt: null,
+        factIds: [],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [],
+        messages: [],
+      });
+      recovered.repos.agentRuns.update("run_trimmed_full_usage", {
+        status: "completed",
+        finishedAt: "2026-11-21T00:05:00.000Z",
+        messages: snap.messages,
+        tokenUsage: snap.tokenUsage,
+      });
+
+      const persistedRun = recovered.repos.agentRuns.get("run_trimmed_full_usage")!;
+      expect(persistedRun.messages.length).toBeLessThan(18);
+      expect(persistedRun.tokenUsage?.total.calls).toBe(18);
+      expect(persistedRun.tokenUsage?.total.totalTokens).toBe(50_400);
+      expect(summarizeAgentRun(persistedRun).tokenUsage.total.reasoning).toBe(4_500);
+      expect(recovered.repos.agentRuns.summarizeTokenUsageByTask(task2.id).total.totalTokens).toBe(
+        50_400,
+      );
+      const metrics = computeTaskMetrics({
+        task: task2,
+        goals: recovered.repos.goals.listByTask(task2.id),
+        facts: recovered.repos.facts.listByTask(task2.id),
+        possibilities: recovered.repos.possibilities.listByTask(task2.id),
+        runs: recovered.repos.agentRuns.listByTask(task2.id),
+      });
+      expect(metrics.tokenUsage.total.totalTokens).toBe(50_400);
       await recovered.close();
     } finally {
       rmSync(tempDir, { recursive: true, force: true });

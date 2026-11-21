@@ -3,15 +3,21 @@ import { createSubagentSession, isAbortError, runAbortablePrompt } from "../agen
 import { extractJsonObject } from "../agent/parse-submission.ts";
 import {
   renderAsset,
+  selectSteppedTail,
+  sliceProgressTailStable,
   sortPromptAssets,
   summarizeValidationProgress,
   type PromptAsset,
 } from "../agent/prompts.ts";
-import { serializeAgentMessages, trackSessionTranscript } from "../agent/transcript.ts";
+import { serializeAgentTranscript, trackSessionTranscript } from "../agent/transcript.ts";
 import { newId, now } from "../ids.ts";
+import { MAX_OPEN_POSSIBILITIES, listOpenPossibilities } from "../graph/open-possibilities.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import type { AgentRunRecord, Fact, Goal, Possibility, ThinkingLevel } from "../types.ts";
 import type { SupervisorDecision } from "../supervisor/supervisor.ts";
+
+const PLANNER_SYSTEM_PROMPT =
+  "你是 Suisei 的渗透测试规划 Agent，只负责根据任务图规划与调度探索方向，不使用任何工具，严格输出有效 JSON。";
 
 /**
  * Planner — the main agent's decision step (spec §4.1 step 2).
@@ -32,6 +38,10 @@ export interface PlanInput {
   possibilities: Possibility[];
   /** Task-scoped and shared Assets (with product/version & container_status). */
   assets?: PromptAsset[];
+  /** Challenge category when known or inferred (`reverse` / `pwn` / `web` / `pentest` / `cloud`). */
+  category?: string;
+  /** Pre-rendered category-aware surface coverage summary. */
+  coverageSection?: string;
   /** Prompt summaries of active vulnerability-intel plugins available to Subagents (e.g. Vollection). */
   intelHints?: string[];
   /** Container restart epoch (> 1 means prior dynamic state invalidated). */
@@ -169,6 +179,7 @@ export class LlmPlanner implements Planner {
       }
       handle = await createSubagentSession({
         cwd: this.cwdFor(input.taskId),
+        systemPrompt: PLANNER_SYSTEM_PROMPT,
         ...(model ? { model } : {}),
         ...(modelRuntime ? { modelRuntime } : {}),
         ...(thinkingLevel ? { thinkingLevel } : {}),
@@ -177,10 +188,14 @@ export class LlmPlanner implements Planner {
       });
 
       if (repos && shouldPersist) {
-        untrack = trackSessionTranscript(handle, (messages) => {
-          repos.agentRuns.update(agentId, { messages });
-          emitUpdate();
-        });
+        untrack = trackSessionTranscript(
+          handle,
+          (messages, tokenUsage) => {
+            repos.agentRuns.update(agentId, { messages, tokenUsage });
+            emitUpdate();
+          },
+          model,
+        );
       }
 
       const text = await runAbortablePrompt(handle, prompt, input.signal);
@@ -197,11 +212,13 @@ export class LlmPlanner implements Planner {
       }
 
       if (repos && shouldPersist) {
+        const snapshot = serializeAgentTranscript(handle.session.messages, model);
         repos.agentRuns.update(agentId, {
           status: "completed",
           finishedAt: now(),
           error: null,
-          messages: serializeAgentMessages(handle.session.messages),
+          messages: snapshot.messages,
+          tokenUsage: snapshot.tokenUsage,
         });
         emitUpdate();
       }
@@ -209,6 +226,9 @@ export class LlmPlanner implements Planner {
     } catch (error) {
       const aborted = Boolean(input.signal?.aborted || isAbortError(error));
       if (repos && shouldPersist) {
+        const snapshot = handle
+          ? serializeAgentTranscript(handle.session.messages, model)
+          : undefined;
         repos.agentRuns.update(agentId, {
           status: "failed",
           finishedAt: now(),
@@ -217,7 +237,7 @@ export class LlmPlanner implements Planner {
             : error instanceof Error
               ? error.message
               : String(error),
-          ...(handle ? { messages: serializeAgentMessages(handle.session.messages) } : {}),
+          ...(snapshot ? { messages: snapshot.messages, tokenUsage: snapshot.tokenUsage } : {}),
         });
         emitUpdate();
       }
@@ -233,35 +253,87 @@ export class LlmPlanner implements Planner {
 }
 
 export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
-  const facts = input.facts.slice(-maxFacts);
+  const facts = selectSteppedTail(input.facts, maxFacts, 20);
   const lines: string[] = [];
+  const cat = input.category?.trim().toLowerCase();
+  const canUseWebVulnIntel = cat !== "reverse" && cat !== "pwn";
+  const activeIntelHints = canUseWebVulnIntel
+    ? (input.intelHints ?? []).map((h) => h.trim()).filter(Boolean)
+    : [];
+
+  const roleHeader =
+    cat === "reverse"
+      ? "你是逆向分析主 Agent，负责调度可执行文件/固件的静态与动态逆向方向。"
+      : cat === "pwn"
+        ? "你是二进制漏洞利用主 Agent，负责调度二进制内存安全与利用链探索方向。"
+        : "你是渗透测试主 Agent，负责调度探索方向。";
+
+  const categoryRules =
+    cat === "reverse"
+      ? [
+          "- **围绕二进制本体逆向**：若入口 HTTP 仅用于静态下载样本且程序无网络交互，禁止再声明或派发 `vuln/known-cve`、Web 字典爆破（`ffuf`/`dirsearch`）或全端口/UDP 扫描。",
+          "- **约束建模优先于盲目猜解**：发现自研 VM/字节码、被裁减/死代码 handler 或多组常量表时，优先派发联合全部已知表与死操作数/常量的等价表达式与仿真求解，兼容大小写前缀（`FLAG{`/`flag{`）。",
+        ]
+      : cat === "pwn"
+        ? [
+            "- **围绕程序保护与内存缺陷突破**：优先派发 checksec/协议解析逆向、缺陷定位与泄露/利用验证；禁止派发 Web 漏洞扫描或大词表目录爆破。",
+          ]
+        : [
+            "- **禁止在无明显提示下规划爆破方向**：无源码/配置/页面明确依据时勿规划口令/密钥/Token 爆破，优先漏洞利用与认证绕过。",
+            "- **核验负结论的覆盖边界**：遇到“口令/爆破失败”Fact 先核查实际覆盖用户名与词表（如仅测 `admin` 或误用路径词表时，勿外推否决其他已枚举用户）。",
+            "- **过滤宿主网桥网关噪音**：除非配置明确指向，勿把 Docker 网桥网关 IP（如 `172.x.0.1` 宿主机 SSH/评测 `/api/v1/ranges`）当作待攻破靶机；横向优先同网段末段 `>= 2` 节点。",
+          ];
+
+  // Place static rules and output format at the very front, followed by
+  // append-only stepped Facts, and push mutable fields (Assets, Progress,
+  // Goals, Coverage, Possibilities, Supervisor feedback) to the tail to maximize KV cache hits.
+  const open = listOpenPossibilities(input.possibilities);
+  const openCapReached = open.length >= MAX_OPEN_POSSIBILITIES;
+  const taskSteps = openCapReached
+    ? [
+        `1. \`declare\`：**⛔ 当前已有至少 ${MAX_OPEN_POSSIBILITIES} 个 open possibility（上限已满），严禁本轮新增任何 possibility！\`declare\` 必须留空 \`[]\`。**`,
+        `2. \`dispatch\`：**必须从下方现有 open possibility 中按优先级挑出待探索项（优先 \`owner=无\`，最多 ${MAX_OPEN_POSSIBILITIES} 个）填入 \`dispatch\`，推进探索并结题（mark done）；若全已有活跃 \`owner\` 或全部 Goal 已满足则 \`dispatch\` 返回 \`[]\`。**`,
+      ]
+    : [
+        `1. \`declare\`：声明新方向（\`from\` 引用已存在的 fact id）；系统限制同一时间最多保留 ${MAX_OPEN_POSSIBILITIES} 个 open possibility（详见下方当前配额，达 ${MAX_OPEN_POSSIBILITIES} 个时禁止新增，必须先探索并完成现有方向）。**你的声明代表当前意图**，本轮未保留在 \`declare\`/\`dispatch\` 中的未认领旧方向会被系统替换出队列（想继续保留请原样重声明）。`,
+        "2. `dispatch`：按优先级选 <=3 个立即派发（写已有 id 前 8 位或 `@new:0/@new:1/@new:2`；不补满即尊重暂缓）；全部 Goal 满足时返回 `[]`。",
+      ];
+  const exampleJson = openCapReached
+    ? `{ "declare": [], "dispatch": ["open_possibility_id"], "reasoning": "..." }`
+    : `{ "declare": [{ "description": "...", "from": ["fact_id"], "path": "${cat === "reverse" ? "reverse/vm-semantics" : cat === "pwn" ? "vuln/overflow" : "cred/ssh"}" }], "dispatch": ["@new:0"], "reasoning": "..." }`;
 
   lines.push(
     [
-      "你是渗透测试任务的主 Agent，负责调度探索方向。",
+      roleHeader,
+      "## 你的任务",
+      ...taskSteps,
+      ...categoryRules,
       "",
-      `## 任务: ${input.taskTitle}`,
-      `## Task ID: ${input.taskId}`,
+      "Planner 无任何工具（禁输出工具标签或命令），只输出 JSON:",
+      "```json",
+      exampleJson,
+      "```",
     ].join("\n"),
   );
 
-  if (input.goals.length > 0) {
-    const validationSummary = summarizeValidationProgress(input.facts);
+  if (activeIntelHints.length > 0) {
     lines.push(
       [
-        "## 目标 (Goal)",
-        "",
-        ...input.goals.map(
-          (goal) => `- \`${goal.id}\` ${goal.description}${goal.satisfied ? " ✓已满足" : ""}`,
-        ),
-        ...(validationSummary.acceptedFlags.length > 0
-          ? [
-              `- 已通过平台验收的 flag（避免重复定位同源 flag）: ${validationSummary.acceptedFlags.join(", ")}`,
-            ]
-          : []),
+        "## 可用漏洞知识库插件（Subagent 工具）",
+        ...activeIntelHints,
+        "**规划优先**：已有组件/版本指纹且未系统排查时，优先声明并派发 `vuln/known-cve` 要求 Subagent 先用 `vollection` 查 PoC 实测（嵌套栈须同时查上层产品与底层框架，如 `dify` + `next.js`），再盲测/外搜。",
       ].join("\n"),
     );
   }
+
+  lines.push(`## 任务: ${input.taskTitle} (${input.taskId})`);
+
+  lines.push(
+    [
+      "## 已知事实",
+      ...facts.map((fact) => `- \`${fact.id.slice(0, 8)}\` (${fact.path}): ${fact.content}`),
+    ].join("\n"),
+  );
 
   if (input.assets && input.assets.length > 0) {
     lines.push(
@@ -269,53 +341,54 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
         "## 已知资产与指纹",
         ...(input.containerEpoch && input.containerEpoch > 1
           ? [
-              "",
-              `> 容器实例变更提醒: 当前为第 ${input.containerEpoch} 个容器实例，请优先基于 \`alive\` 入口规划探索，不要沿用已停用旧容器的动态内网 IP 或临时 webshell。`,
+              `> 容器实例变更: 当前第 ${input.containerEpoch} 个容器实例，优先 \`alive\` 入口，勿沿用停用容器内网 IP 或 webshell。`,
             ]
           : []),
-        "",
         ...sortPromptAssets(input.assets).map(renderAsset),
       ].join("\n"),
     );
   }
 
-  const activeIntelHints = (input.intelHints ?? []).map((h) => h.trim()).filter(Boolean);
-  if (activeIntelHints.length > 0) {
+  if (input.progressTail && input.progressTail.trim().length > 0) {
+    const sliced = sliceProgressTailStable(input.progressTail, 2_000);
+    const body = sliced.truncated ? `…（已截断前部）\n${sliced.text}` : sliced.text;
+    lines.push(["## 最近进展 (progress.log)", body].join("\n"));
+  }
+
+  if (input.goals.length > 0) {
+    const validationSummary = summarizeValidationProgress(input.facts);
     lines.push(
       [
-        "## 可用漏洞知识库插件（Subagent 工具）",
-        "",
-        ...activeIntelHints,
-        "",
-        "**规划优先级原则**：当已知事实或资产指纹中包含明确产品名/组件/版本号（如 Web 框架、AI 平台、CMS、中间件等）且尚未系统核查其历史漏洞时，应**优先声明并派发 `vuln/known-cve` 探索方向，要求 Subagent 先用 `vollection`（`search` -> `detail` -> `extract_poc`）检索并实测现成 PoC，再考虑通用 `web_search` 或盲测**。",
+        "## 目标 (Goal)",
+        ...input.goals.map(
+          (goal) => `- \`${goal.id}\` ${goal.description}${goal.satisfied ? " ✓已满足" : ""}`,
+        ),
+        ...(validationSummary.acceptedFlags.length > 0
+          ? [`- 已验收 flag（避免重复）: ${validationSummary.acceptedFlags.join(", ")}`]
+          : []),
       ].join("\n"),
     );
   }
 
-  lines.push(
-    [
-      "## 已知事实",
-      "",
-      ...facts.map((fact) => `- \`${fact.id.slice(0, 8)}\` (${fact.path}): ${fact.content}`),
-    ].join("\n"),
-  );
-
-  if (input.progressTail && input.progressTail.trim().length > 0) {
-    const trimmed =
-      input.progressTail.length > 2_500
-        ? `…（已截断前部）\n${input.progressTail.slice(-2_500)}`
-        : input.progressTail;
-    lines.push(["## 最近探索进展与已排除方向 (progress.log)", "", trimmed].join("\n"));
+  if (input.coverageSection && input.coverageSection.trim().length > 0) {
+    lines.push(input.coverageSection.trim());
   }
 
-  const open = input.possibilities.filter((p) => !p.toFactId && !p.toGoalId && !p.supersededAt);
+  const remainingNewSlots = Math.max(0, MAX_OPEN_POSSIBILITIES - open.length);
   lines.push(
     [
-      "## 当前探索方向 (Possibility)",
-      "",
+      `## 当前探索方向 (Possibility: ${open.length}/${MAX_OPEN_POSSIBILITIES}${openCapReached ? "，已达上限/禁止新增" : `，可再新增 ${remainingNewSlots} 个`})`,
       ...(open.length > 0
-        ? open.map((p) => `- \`${p.id.slice(0, 8)}\` ${p.description} (owner=${p.owner ?? "无"})`)
+        ? open.map(
+            (p) =>
+              `- \`${p.id.slice(0, 8)}\` (${p.path || "general"}) ${p.description} (owner=${p.owner ?? "无"})`,
+          )
         : ["（暂无）"]),
+      ...(openCapReached
+        ? [
+            `> ⛔ 当前已有 ${open.length} 个 open possibility（上限 ${MAX_OPEN_POSSIBILITIES}）：禁止新增 direction（\`declare\` 必须留空 \`[]\`），请立即从以上方向选派探索并促使其完成结题（mark done）。`,
+          ]
+        : []),
     ].join("\n"),
   );
 
@@ -330,71 +403,29 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
     lines.push(
       [
         "## Supervisor 反馈",
-        "",
-        `- 巡检结论: ${fb.reasoning}`,
-        ...(fb.replan ? ["- 需要调整/重新规划探索方向（原活跃线已走死或停滞）。"] : []),
+        `- 结论: ${fb.reasoning}`,
+        ...(fb.replan ? ["- 需要重新规划探索方向。"] : []),
         ...(fb.unaddressedGoals.length > 0
-          ? [`- 尚无人推进的目标 (Goal): ${fb.unaddressedGoals.join(", ")}`]
+          ? [`- 未推进 Goal: ${fb.unaddressedGoals.join(", ")}`]
           : []),
         ...(fb.terminate.length > 0
-          ? [`- 已终止的重复线: ${fb.terminate.map((id) => id.slice(0, 8)).join(", ")}`]
+          ? [`- 已终止重复线: ${fb.terminate.map((id) => id.slice(0, 8)).join(", ")}`]
           : []),
         ...(fb.stalled.length > 0
-          ? [`- 已回收的停滞线: ${fb.stalled.map((id) => id.slice(0, 8)).join(", ")}`]
+          ? [`- 已回收停滞线: ${fb.stalled.map((id) => id.slice(0, 8)).join(", ")}`]
           : []),
       ].join("\n"),
     );
   }
-
-  lines.push(
-    [
-      "## 你的任务",
-      "",
-      "1. 声明需要的新探索方向（每个方向必须引用已存在的 fact id 作为依据）。",
-      "2. 选择要立即派发的探索方向（按优先级，最多 3 个）：",
-      "   - 既可填写上方已存在的 `possibility_id`（前 8 位或完整 ID）；",
-      "   - 也可直接引用本轮 `declare` 数组中刚声明的方向，格式为 `@new:0`、`@new:1`、`@new:2`（对应 `declare` 数组下标），首轮即可按你指定的优先级直接派发。",
-      "   - 若你刻意决定本轮暂缓某些方向，只在 `dispatch` 中列出要立即派发的方向，系统会尊重你的选择，不再强行补满剩余槽位。",
-      "3. 如果所有 Goal 已满足，`dispatch` 返回空数组。",
-      "",
-      "**禁止在无明显提示下规划爆破方向**：除非已有源码、配置文件或页面注释明确提示存在弱口令或特定命名规律，否则不要声明大范围口令/密钥/Token 爆破方向，优先从漏洞利用、配置泄漏或认证绕过突破。",
-      "**核验负结论的覆盖边界**：看到“口令/爆破失败”Fact 时，先检查其实际覆盖的用户名与词表范围——若前序只测试了单个默认账户（如仅测 `admin`）或误用了 Web 路径词表，而未覆盖其他已枚举系统/应用用户，切勿笼统认定所有账户均无弱口令。",
-      "**过滤宿主网桥网关噪音**：不要将 Docker 默认网桥网关 IP（如 `172.x.0.1` 的宿主机管理 SSH 或 `/api/v1/ranges` 评测接口）误判为待攻破靶机容器，除非源码、环境变量或配置显式指向该网关地址；内网横向优先同网段其他业务节点（末段 `>= 2` 或 `/etc/hosts` 主机名）。",
-      "",
-      "**你的声明代表当前意图，不是待办清单**：本轮 `declare` 之外、且尚未开始探索的旧方向会被系统替换出候选队列。" +
-        "所以只声明你**现在**真正想做的方向；仍然值得做的旧方向，请原样重新声明一遍（描述与 path 保持一致即可），" +
-        "否则它们会被当作已被放弃。",
-      "",
-      "注意：Planner 阶段无任何可用工具（禁止输出 DSML/XML 工具调用标签或 bash 命令），请严格只输出 JSON:",
-      "",
-      "```json",
-      "{",
-      '  "declare": [',
-      '    { "description": "尝试 SSH 弱口令登录 host-B", "from": ["fact_id"], "path": "cred/ssh" }',
-      "  ],",
-      '  "dispatch": ["@new:0"],',
-      '  "reasoning": "为什么这样规划"',
-      "}",
-      "```",
-    ].join("\n"),
-  );
 
   return lines.join("\n\n");
 }
 
 function buildPlanRepairPrompt(): string {
   return [
-    "你上一条回复没有输出有效 JSON。",
-    "Planner 阶段没有任何可执行工具（没有 bash / read / write），请勿输出工具调用标签、伪代码或命令，请根据前面已给事实直接输出唯一一段符合格式要求的 JSON：",
-    "",
+    "你上一条回复没有输出有效 JSON。Planner 无任何工具，请直接输出唯一一段 JSON：",
     "```json",
-    "{",
-    '  "declare": [',
-    '    { "description": "尝试 SSH 弱口令登录 host-B", "from": ["fact_id"], "path": "cred/ssh" }',
-    "  ],",
-    '  "dispatch": ["possibility_id"],',
-    '  "reasoning": "为什么这样规划"',
-    "}",
+    '{ "declare": [{ "description": "...", "from": ["fact_id"], "path": "cred/ssh" }], "dispatch": ["possibility_id"], "reasoning": "..." }',
     "```",
   ].join("\n");
 }

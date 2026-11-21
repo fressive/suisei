@@ -225,6 +225,9 @@ export function toAgentRun(row: Row): AgentRunRecord {
     spawnedPossibilityIds: parseJsonArray<string>(row["spawned_possibility_ids"]),
     claimedGoalIds: parseJsonArray<string>(row["claimed_goal_ids"]),
     messages: parseJsonArray<AgentTranscriptMessage>(row["messages"]),
+    ...(typeof row["token_usage"] === "string" && row["token_usage"].length > 0
+      ? { tokenUsage: rowTokenUsageSummary(row) }
+      : {}),
   };
 }
 
@@ -253,7 +256,7 @@ export function summarizeAgentRun(run: AgentRunRecord): AgentRunSummary {
       else if (block.type === "toolCall") toolCallCount += 1;
     }
   }
-  const tokenUsage = summarizeMessagesTokenUsage(run.messages, run.model);
+  const tokenUsage = run.tokenUsage ?? summarizeMessagesTokenUsage(run.messages, run.model);
   const startMs = Date.parse(run.startedAt);
   const endMs = run.finishedAt ? Date.parse(run.finishedAt) : Number.NaN;
   const durationMs =

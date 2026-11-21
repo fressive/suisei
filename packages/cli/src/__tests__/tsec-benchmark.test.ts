@@ -700,5 +700,29 @@ describe("tsec benchmark plugin", () => {
       asset: "10.0.0.5:8080",
       origin: "external",
     });
+    expect(tasks[0]?.meta?.category).toBe("web");
+  });
+
+  it("infers binary/reverse category when platform payload omits category", async () => {
+    const plugin = makePlugin(async () =>
+      Promise.resolve(
+        jsonResponse([
+          {
+            unique_code: "bin_vm_01",
+            description: "分析该可执行文件与内部字节码执行机制并提取受保护凭据。",
+            difficulty: "hard",
+            level: 1,
+            total_score: 500,
+            flag_count: 1,
+            correct_flag_count: 0,
+            is_completed: false,
+            container_status: "stopped",
+            container_addr: [],
+          },
+        ]),
+      ),
+    );
+    const specs = await plugin.fetchTasks();
+    expect(specs[0]?.meta?.category).toBe("reverse");
   });
 });

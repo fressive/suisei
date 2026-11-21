@@ -288,18 +288,21 @@ export function assembleContext(input: AssembleContextInput): AssembledContext {
     },
     { directIds },
   );
+  // Normalize kept scope facts to chronological insertion order so sibling
+  // subagents sharing overlapping scope facts emit an identical KV prefix.
+  const orderedScope = [...pruned.kept].sort((a, b) => a.seq - b.seq);
 
   // The delta is capped independently of the scope budget.
   const cappedDelta = delta.slice(0, budget.maxDeltaFacts);
 
   return {
-    scope: pruned.kept,
+    scope: orderedScope,
     delta: cappedDelta,
-    pruned,
+    pruned: { ...pruned, kept: orderedScope },
     seenFactIds: [
       ...new Set([
         ...seenFactIds,
-        ...pruned.kept.map((f) => f.id),
+        ...orderedScope.map((f) => f.id),
         ...cappedDelta.map((f) => f.id),
       ]),
     ],

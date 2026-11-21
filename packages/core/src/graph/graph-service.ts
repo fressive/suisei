@@ -1,6 +1,7 @@
 import type { Repositories } from "../repositories/interfaces.ts";
 import { computeFactId, newId, now } from "../ids.ts";
 import { isReservedFactPath, type FactDeduplicator } from "./fact-dedup.ts";
+import { countOpenPossibilities, listOpenPossibilities } from "./open-possibilities.ts";
 import {
   RESERVED_PATHS,
   validationPath,
@@ -981,6 +982,14 @@ export class GraphService {
 
   listUnclaimedPossibilities(taskId: string): Possibility[] {
     return this.repos.possibilities.listUnclaimed(taskId);
+  }
+
+  listOpenPossibilities(taskId: string): PossibilityWithSources[] {
+    return listOpenPossibilities(this.listPossibilities(taskId));
+  }
+
+  countOpenPossibilities(taskId: string): number {
+    return countOpenPossibilities(this.repos.possibilities.listByTask(taskId));
   }
 
   /**

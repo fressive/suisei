@@ -1445,13 +1445,86 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
 
       await runner.run(task.id);
 
-      // The abandoned direction leaves the candidate pool.
+      // The abandoned direction leaves the candidate pool before dispatch.
       expect(repos.possibilities.get(pAbandoned.id)?.supersededAt).toBeTruthy();
-      // The one the planner re-declared stays open.
-      expect(repos.possibilities.get(pWanted.id)?.supersededAt).toBeNull();
-      // And it is still dispatchable.
-      expect(repos.possibilities.listUnclaimed(task.id).map((p) => p.id)).toContain(pWanted.id);
+      // The one the planner re-declared was not superseded and was explored to completion (marked done).
+      const storedWanted = repos.possibilities.get(pWanted.id);
+      expect(storedWanted?.supersededAt).toBeNull();
+      expect(storedWanted?.toFactId).toBeTruthy();
+      expect(storedWanted?.concludedAt).toBeTruthy();
+      const subRuns = repos.agentRuns.listByTask(task.id).filter((r) => r.kind === "subagent");
+      expect(subRuns.map((r) => r.possibilityId)).toEqual([pWanted.id]);
       expect(logs.some((l) => l.message.includes("替换"))).toBe(true);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("escalates single-line exploration to LLM supervisor when no new Fact is committed within noFactReviewAfterMs despite fresh heartbeats", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-sup-nofact-"));
+    try {
+      const { repos, graph, workspaces, task, orchestrator } = setupEnv(tempDir);
+      const origin = graph.listFacts(task.id)[0]!;
+      const pSingle = graph.declarePossibility({
+        taskId: task.id,
+        description: "Single line downloading large package sources",
+        from: [origin.id],
+        path: "recon/product",
+      });
+      graph.claimPossibility(pSingle.id, "agent_nofact_loop");
+
+      const seenPrompts: string[] = [];
+      let llmReviewCount = 0;
+      runPromptHook = async (_tools, prompt) => {
+        if (prompt.includes("你是 Suisei 的 supervisor-agent")) {
+          llmReviewCount += 1;
+          seenPrompts.push(prompt);
+          return JSON.stringify({
+            terminate: [],
+            keep: [pSingle.id],
+            stalled: llmReviewCount >= 2 ? [pSingle.id] : [],
+            replan: llmReviewCount >= 2,
+            unaddressedGoals: [],
+            reasoning: "长期无新 Fact 产出，回收重规划",
+          });
+        }
+        return JSON.stringify({ facts: [], possibilities: [] });
+      };
+      const llmSup = new LlmSupervisor({ repos });
+
+      const supervisor = new SupervisorRuntime({
+        graph,
+        orchestrator,
+        repos,
+        workspaces,
+        llmSupervisor: llmSup,
+        stallThresholdMs: 10 * 60 * 1000,
+        progressReviewAfterMs: 60_000,
+        noFactReviewAfterMs: 300_000,
+        log: () => undefined,
+      });
+
+      const claimedAt = Date.parse(graph.getPossibility(pSingle.id)!.claimedAt!);
+      // Fresh lastSeenAt (heartbeat 5s ago), but 6 minutes without any Fact triggers LLM review.
+      graph.touchPossibility(pSingle.id);
+      const first = await supervisor.inspect(task.id, {
+        trigger: "watchdog",
+        round: 1,
+        nowMs: claimedAt + 360_000,
+      });
+      expect(first.escalatedToLlm).toBe(true);
+      expect(seenPrompts[0]).toContain("noNewFactFor=360s");
+      expect(first.decision.stalled).toEqual([]);
+
+      // Another bucket (~2 min later) still without Fact triggers second LLM review and recycles.
+      const second = await supervisor.inspect(task.id, {
+        trigger: "watchdog",
+        round: 1,
+        nowMs: claimedAt + 480_000,
+      });
+      expect(second.escalatedToLlm).toBe(true);
+      expect(second.decision.stalled).toEqual([pSingle.id]);
+      expect(second.decision.replan).toBe(true);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

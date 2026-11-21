@@ -16,6 +16,7 @@ import { SupervisorRuntime } from "./orchestrator/supervisor-runtime.ts";
 import { WorkspaceManager } from "./orchestrator/workspace.ts";
 import { LlmSupervisor } from "./supervisor/llm-supervisor.ts";
 import { detectRepoRoot } from "./agent/sandbox-tools.ts";
+import { resolveRoleThinkingLevel } from "./agent/thinking-policy.ts";
 import { ApiServer } from "./api/server.ts";
 import { ModelService } from "./models/model-service.ts";
 import { closeTaskContainerIfActive, prepareTaskContainer } from "./plugins/sync.ts";
@@ -110,6 +111,8 @@ export interface SuiseiOptions {
   vollectionBaseUrl?: string;
   /** Default Vollection lookup mode (`"auto" | "online" | "offline"`). */
   vollectionMode?: VollectionLookupMode;
+  /** Optional OSV advisory API endpoint for package fallback lookups (set `null` to disable). */
+  osvApiUrl?: string | null;
   log?: (level: "info" | "warn" | "error", message: string) => void;
 }
 
@@ -187,12 +190,17 @@ export class Suisei {
       this.api?.emit({ type: "log", level, message });
     };
 
+    const osvApiUrl =
+      options.osvApiUrl !== undefined
+        ? options.osvApiUrl
+        : (process.env.SUISEI_OSV_API_URL ?? "https://api.osv.dev/v1/query");
     this.vollection = new VollectionService({
       dataRoot: options.dataRoot,
       getConfig: () => ({
         baseUrl: this.runtimeSettings.vollectionBaseUrl ?? "",
         mode: this.runtimeSettings.vollectionMode ?? "auto",
       }),
+      ...(osvApiUrl ? { osvApiUrl } : {}),
       log: emitLog,
     });
     registerIntelPlugin(this.plugins, createVollectionPlugin(this.vollection));
@@ -245,7 +253,10 @@ export class Suisei {
           return project?.settings.judgeModel || this.runtimeSettings.judgeModel || undefined;
         },
         resolveThinkingLevel: () =>
-          (this.runtimeSettings.thinkingLevel || undefined) as ThinkingLevel | undefined,
+          resolveRoleThinkingLevel(
+            (this.runtimeSettings.thinkingLevel || undefined) as ThinkingLevel | undefined,
+            "judge",
+          ),
       }),
     );
 
@@ -288,11 +299,13 @@ export class Suisei {
       log: emitLog,
     });
 
+    const plannerThinking = resolveRoleThinkingLevel(
+      (this.runtimeSettings.thinkingLevel || undefined) as ThinkingLevel | undefined,
+      "planner",
+    );
     this.planner = new LlmPlanner({
       ...(this.runtimeSettings.plannerModel ? { model: this.runtimeSettings.plannerModel } : {}),
-      ...(this.runtimeSettings.thinkingLevel
-        ? { thinkingLevel: this.runtimeSettings.thinkingLevel }
-        : {}),
+      ...(plannerThinking ? { thinkingLevel: plannerThinking } : {}),
       getModelRuntime: () => this.models.getRuntime(),
       repos: this.repos,
       onAgentUpdate: emitAgentUpdate,
@@ -313,7 +326,10 @@ export class Suisei {
         );
       },
       resolveThinkingLevel: () =>
-        (this.runtimeSettings.thinkingLevel || undefined) as ThinkingLevel | undefined,
+        resolveRoleThinkingLevel(
+          (this.runtimeSettings.thinkingLevel || undefined) as ThinkingLevel | undefined,
+          "supervisor",
+        ),
       getModelRuntime: () => this.models.getRuntime(),
       repos: this.repos,
       onAgentUpdate: emitAgentUpdate,
@@ -482,11 +498,17 @@ export class Suisei {
     });
     this.planner.updateOptions({
       model: updated.plannerModel || undefined,
-      thinkingLevel: (updated.thinkingLevel || undefined) as ThinkingLevel | undefined,
+      thinkingLevel: resolveRoleThinkingLevel(
+        (updated.thinkingLevel || undefined) as ThinkingLevel | undefined,
+        "planner",
+      ),
     });
     this.llmSupervisor.updateOptions({
       model: updated.supervisorModel || undefined,
-      thinkingLevel: (updated.thinkingLevel || undefined) as ThinkingLevel | undefined,
+      thinkingLevel: resolveRoleThinkingLevel(
+        (updated.thinkingLevel || undefined) as ThinkingLevel | undefined,
+        "supervisor",
+      ),
     });
     this.taskRunner.updateOptions({
       maxRounds: updated.maxRounds,

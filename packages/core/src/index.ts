@@ -16,6 +16,14 @@ export { SCHEMA_VERSION } from "./db/schema.ts";
 export { GraphService } from "./graph/graph-service.ts";
 export type { GraphEventLike } from "./graph/graph-service.ts";
 export {
+  MAX_OPEN_POSSIBILITIES,
+  countOpenPossibilities,
+  isOpenPossibility,
+  listOpenPossibilities,
+  remainingOpenPossibilitySlots,
+  type PossibilityOpenState,
+} from "./graph/open-possibilities.ts";
+export {
   buildFactDedupPrompt,
   createLlmFactDeduplicator,
   isReservedFactPath,
@@ -66,11 +74,13 @@ export {
 
 export {
   createSubagentSession,
+  isAbortError,
   resolvePiWebAccessExtensionPath,
   runPrompt,
-  type PiSessionOptions,
   type AgentSessionHandle,
+  type PiSessionOptions,
 } from "./agent/pi-runtime.ts";
+export { resolveRoleThinkingLevel, type AgentThinkingRole } from "./agent/thinking-policy.ts";
 export {
   WEB_ACCESS_SECRET_CATALOG,
   loadWebAccessConfigView,
@@ -126,7 +136,11 @@ export {
   type ScopeAssetLike,
   type TaskContainerScope,
 } from "./agent/network-scope.ts";
-export { serializeAgentMessages, trackSessionTranscript } from "./agent/transcript.ts";
+export {
+  serializeAgentMessages,
+  serializeAgentTranscript,
+  trackSessionTranscript,
+} from "./agent/transcript.ts";
 export {
   createEmptyTokenUsageCounters,
   createEmptyTokenUsageSummary,
@@ -312,14 +326,18 @@ export {
 } from "./orchestrator/chain-rules.ts";
 export {
   computeCoverage,
+  PWN_SURFACE_FAMILIES,
   renderCoverageSection,
   renderCoverageDiscipline,
+  REVERSE_SURFACE_FAMILIES,
+  selectSurfaceCatalogue,
   SURFACE_FAMILIES,
   type CoverageReport,
   type CoverageState,
   type FamilyCoverage,
   type SurfaceFamily,
 } from "./orchestrator/coverage.ts";
+export { inferTaskCategory } from "./orchestrator/category.ts";
 export {
   extractJudgedFlags,
   extractAcceptedFlags,

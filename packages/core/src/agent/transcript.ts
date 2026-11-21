@@ -1,5 +1,6 @@
 import type { AgentSessionHandle } from "./pi-runtime.ts";
-import type { AgentMessageBlock, AgentTranscriptMessage } from "../types.ts";
+import { summarizeMessagesTokenUsage } from "./usage.ts";
+import type { AgentMessageBlock, AgentTranscriptMessage, TokenUsageSummary } from "../types.ts";
 
 const MAX_BLOCK_CHARS = 65_536;
 const MAX_IMAGE_DATA_CHARS = 65_536;
@@ -127,11 +128,10 @@ function extractUsage(raw: unknown): AgentTranscriptMessage["usage"] | undefined
 }
 
 /**
- * Convert Pi SDK `AgentSession.messages` into Suisei's persisted transcript format.
- * Preserves thinking blocks, tool calls, tool results, usage, timings, and errors
- * while capping oversized outputs so SQLite storage remains bounded.
+ * Convert Pi SDK `AgentSession.messages` into Suisei's persisted transcript format
+ * without applying the 128 KB storage trim, so cumulative usage accounting sees every turn.
  */
-export function serializeAgentMessages(messages: readonly unknown[]): AgentTranscriptMessage[] {
+function serializeAgentMessagesRaw(messages: readonly unknown[]): AgentTranscriptMessage[] {
   const out: AgentTranscriptMessage[] = [];
 
   for (const msg of messages) {
@@ -176,7 +176,32 @@ export function serializeAgentMessages(messages: readonly unknown[]): AgentTrans
     out.push(entry);
   }
 
-  return trimToBudget(out);
+  return out;
+}
+
+/**
+ * Convert Pi SDK `AgentSession.messages` into Suisei's persisted transcript format.
+ * Preserves thinking blocks, tool calls, tool results, usage, timings, and errors
+ * while capping oversized outputs so SQLite storage remains bounded.
+ */
+export function serializeAgentMessages(messages: readonly unknown[]): AgentTranscriptMessage[] {
+  return trimToBudget(serializeAgentMessagesRaw(messages));
+}
+
+/**
+ * Serialize a Pi session transcript for persistence together with the untruncated
+ * `TokenUsageSummary` computed prior to `trimToBudget` (so long runs >128 KB do not
+ * lose early turn token counts).
+ */
+export function serializeAgentTranscript(
+  messages: readonly unknown[],
+  model?: string | null,
+): { messages: AgentTranscriptMessage[]; tokenUsage: TokenUsageSummary } {
+  const raw = serializeAgentMessagesRaw(messages);
+  return {
+    messages: trimToBudget(raw),
+    tokenUsage: summarizeMessagesTokenUsage(raw, model ?? null),
+  };
 }
 
 /** Merge primary and follow-up transcripts while staying within the storage budget. */
@@ -190,12 +215,12 @@ export function mergeAgentTranscripts(
 
 /**
  * Subscribe to Pi session turn/tool boundaries and emit the latest serialized
- * transcript so UI observers can inspect conversation history, thinking blocks,
- * and tool calls while an agent is actively running.
+ * transcript (plus untruncated token usage) so UI observers and metrics stay accurate.
  */
 export function trackSessionTranscript(
   handle: AgentSessionHandle,
-  onMessages: (messages: AgentTranscriptMessage[]) => void,
+  onMessages: (messages: AgentTranscriptMessage[], tokenUsage: TokenUsageSummary) => void,
+  model?: string | null,
 ): () => void {
   return handle.session.subscribe((event) => {
     if (
@@ -203,7 +228,8 @@ export function trackSessionTranscript(
       event.type === "tool_execution_end" ||
       event.type === "agent_end"
     ) {
-      onMessages(serializeAgentMessages(handle.session.messages));
+      const snapshot = serializeAgentTranscript(handle.session.messages, model);
+      onMessages(snapshot.messages, snapshot.tokenUsage);
     }
   });
 }

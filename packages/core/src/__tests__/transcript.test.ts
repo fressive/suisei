@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { serializeAgentMessages } from "../agent/transcript.ts";
+import { serializeAgentMessages, serializeAgentTranscript } from "../agent/transcript.ts";
 
 /**
  * Transcript size.
@@ -67,5 +67,35 @@ describe("transcript budget", () => {
     const text = serialized[0]?.blocks[0]?.text ?? "";
     expect(text.length).toBeLessThan(100_000);
     expect(text).toContain("truncated");
+  });
+
+  it("computes cumulative tokenUsage before trimming transcripts exceeding 128 KB", () => {
+    const messages = [
+      message("system", 20),
+      ...Array.from({ length: 20 }, (_, i) => ({
+        role: "assistant",
+        timestamp: 1_700_000_000_000 + i,
+        content: [{ type: "thinking", thinking: "t".repeat(12_000) }],
+        model: "minimax/MiniMax-M3.1-Flash",
+        usage: {
+          input: 100,
+          output: 200,
+          cacheRead: 1_000,
+          reasoning: 150,
+          totalTokens: 1_300,
+        },
+      })),
+    ];
+
+    const snapshot = serializeAgentTranscript(messages, "minimax/MiniMax-M3.1-Flash");
+    // Trimmed stored transcript drops oldest turns to stay within 128 KB budget.
+    expect(snapshot.messages.length).toBeLessThan(messages.length);
+    // Token usage reflects all 20 turns rather than shrinking with trimmed messages.
+    expect(snapshot.tokenUsage.total.calls).toBe(20);
+    expect(snapshot.tokenUsage.total.input).toBe(2_000);
+    expect(snapshot.tokenUsage.total.output).toBe(4_000);
+    expect(snapshot.tokenUsage.total.cacheRead).toBe(20_000);
+    expect(snapshot.tokenUsage.total.reasoning).toBe(3_000);
+    expect(snapshot.tokenUsage.total.totalTokens).toBe(26_000);
   });
 });

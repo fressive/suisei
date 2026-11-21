@@ -1,4 +1,9 @@
 import type { GraphService } from "../graph/graph-service.ts";
+import {
+  MAX_OPEN_POSSIBILITIES,
+  countOpenPossibilities,
+  isOpenPossibility,
+} from "../graph/open-possibilities.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import type { Fact, PossibilityWithSources } from "../types.ts";
 
@@ -219,10 +224,15 @@ export function applyChainRules(input: ChainRulesInput): DerivedDirection[] {
   // with the same path and near-identical meaning. Content addresses the
   // Fact, but two different Facts can license the same next step (e.g. two
   // credential Facts), and the planner does not need both.
+  const existingPossibilities = repos.possibilities.listByTask(taskId);
+  let openCount = countOpenPossibilities(existingPossibilities);
+  if (openCount >= MAX_OPEN_POSSIBILITIES) {
+    return derived;
+  }
+
   const declaredPaths = new Set(
-    repos.possibilities
-      .listByTask(taskId)
-      .filter((possibility) => !possibility.toFactId && !possibility.toGoalId)
+    existingPossibilities
+      .filter((possibility) => isOpenPossibility(possibility))
       .map((possibility) => possibility.path),
   );
 
@@ -230,7 +240,7 @@ export function applyChainRules(input: ChainRulesInput): DerivedDirection[] {
   const ordered = [...facts].sort((a, b) => b.seq - a.seq);
 
   for (const fact of ordered) {
-    if (derived.length >= maxPerBatch) break;
+    if (derived.length >= maxPerBatch || openCount >= MAX_OPEN_POSSIBILITIES) break;
     if (cited.has(fact.id)) continue;
 
     const kind = classifyFact(fact);
@@ -252,6 +262,7 @@ export function applyChainRules(input: ChainRulesInput): DerivedDirection[] {
         path,
         creator,
       });
+      openCount += 1;
       declaredPaths.add(path);
       derived.push({
         kind,

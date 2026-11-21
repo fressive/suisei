@@ -2186,6 +2186,8 @@ describe("causal graph connectivity & multi-target integration", () => {
         path: "recon/early-fact",
       });
       let earlySteeredCount = -1;
+      let spinSteeredCount = -1;
+      let spinMessages: string[] = [];
       runPromptHook = async (tools, _prompt, ctx) => {
         if (ctx.sessionTools === undefined) {
           const factTool = tools.find((t) => t.name === "record_fact")!;
@@ -2200,6 +2202,11 @@ describe("causal graph connectivity & multi-target integration", () => {
             ctx.emitEvent?.({ type: "tool_execution_end" });
           }
           earlySteeredCount = ctx.steeredMessages?.length ?? -1;
+          for (let i = 0; i < 8; i += 1) {
+            ctx.emitEvent?.({ type: "tool_execution_end" });
+          }
+          spinSteeredCount = ctx.steeredMessages?.length ?? -1;
+          spinMessages = [...(ctx.steeredMessages ?? [])];
           return JSON.stringify({ facts: [], possibilities: [] });
         }
         return JSON.stringify({ facts: [], possibilities: [] });
@@ -2211,6 +2218,8 @@ describe("causal graph connectivity & multi-target integration", () => {
         agentKey: "agent-early-fact",
       });
       expect(earlySteeredCount).toBe(0);
+      expect(spinSteeredCount).toBe(1);
+      expect(spinMessages[0]).toContain("收敛提醒");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -2550,6 +2559,100 @@ describe("causal graph connectivity & multi-target integration", () => {
       expect(joinedB).toContain("平台接受提交的 flag: flag{real}");
       expect(joinedB).toContain("靶场容器已就绪，入口地址 10.0.0.1:8080");
       expect(joinedB).toContain("[人工广播] 请优先验证 /admin");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("adapts subagent thinkingLevel per round and triggers convergence abort on unproductive tool loops", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-orch-think-conv-"));
+    try {
+      const db = new Database(":memory:");
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const checker = new CheckerService(graph, repos, new CheckerRegistry());
+      const workspaces = new WorkspaceManager(tempDir);
+
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        thinkingLevel: "high",
+        maxToolCallsWithoutFact: 5,
+        timeoutMs: 10_000,
+        summaryTimeoutMs: 1_000,
+        log: () => undefined,
+      });
+
+      const project = graph.createProject("RoundThinking");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "Round thinking & convergence",
+        origin: "ctf",
+        goals: [{ description: "get flag", checkerKind: "manual" }],
+      });
+      const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+      const p1 = graph.declarePossibility({
+        taskId: task.id,
+        description: "Round 1 probe",
+        from: [origin.id],
+        path: "recon/r1",
+      });
+      const p2 = graph.declarePossibility({
+        taskId: task.id,
+        description: "Round 2 probe",
+        from: [origin.id],
+        path: "recon/r2",
+      });
+
+      const observedSubagentThinking: Array<{ round: number; thinking?: string }> = [];
+      runPromptHook = async (_tools, _prompt, ctx) => {
+        if (ctx.sessionTools === undefined) {
+          if (observedSubagentThinking.length === 0) {
+            observedSubagentThinking.push({ round: 1, thinking: ctx.thinkingLevel });
+            for (let i = 0; i < 5; i += 1) {
+              ctx.emitEvent?.({ type: "tool_execution_end" });
+            }
+            ctx.messages.push({
+              role: "toolResult",
+              timestamp: 1,
+              toolName: "bash",
+              content: [{ type: "text", text: "still looping" }],
+            });
+            await ctx.aborted;
+            return "";
+          }
+          observedSubagentThinking.push({ round: 2, thinking: ctx.thinkingLevel });
+          return JSON.stringify({ facts: [], possibilities: [] });
+        }
+        return JSON.stringify({
+          facts: [{ content: "从无产出循环中抢救的阶段发现", path: "recon/salvage" }],
+          possibilities: [],
+        });
+      };
+
+      const res1 = await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: p1,
+        round: 1,
+        agentKey: "agent-r1-loop",
+      });
+      const res2 = await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: p2,
+        round: 2,
+        agentKey: "agent-r2-full",
+      });
+
+      expect(observedSubagentThinking).toEqual([
+        { round: 1, thinking: "medium" },
+        { round: 2, thinking: "high" },
+      ]);
+      expect(res1.error).toContain("连续多步未产出新 Fact");
+      expect(res1.committed.map((f) => f.content)).toContain("从无产出循环中抢救的阶段发现");
+      expect(repos.agentRuns.get("agent-r1-loop")?.status).toBe("failed");
+      expect(res2.error).toBeUndefined();
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

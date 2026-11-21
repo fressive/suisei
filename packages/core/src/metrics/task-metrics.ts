@@ -1,4 +1,5 @@
 import { mergeTokenUsageSummaries, summarizeMessagesTokenUsage } from "../agent/usage.ts";
+import { inferTaskCategory } from "../orchestrator/category.ts";
 import { extractFlagTokens } from "../orchestrator/flag-candidates.ts";
 import {
   computeCausalDifficulty,
@@ -272,7 +273,7 @@ export function computeTaskMetrics(input: ComputeTaskMetricsInput): TaskMetrics 
   const toolFlagSubmissions: FlagSubmitEvent[] = [];
 
   for (const run of runs) {
-    const usage = summarizeMessagesTokenUsage(run.messages, run.model);
+    const usage = run.tokenUsage ?? summarizeMessagesTokenUsage(run.messages, run.model);
     runTokenSummaries.push(usage);
     const runCost = usage.total.cost;
     const runTokens = usage.total.totalTokens;
@@ -493,7 +494,7 @@ export function computeTaskMetrics(input: ComputeTaskMetricsInput): TaskMetrics 
     projectId: task.projectId,
     title: task.title,
     externalId: task.externalId ?? null,
-    category: task.meta?.category?.trim().toLowerCase() || "general",
+    category: inferTaskCategory({ meta: task.meta, facts }) ?? "general",
     status: task.status,
     solved,
     usedHint,

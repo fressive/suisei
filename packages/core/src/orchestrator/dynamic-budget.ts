@@ -6,6 +6,8 @@ export interface DynamicSubagentBudgetInput {
   baseMaxDispatch: number;
   minDispatch?: number;
   taskCategory?: string;
+  taskDifficulty?: string;
+  taskScore?: number;
   initialServiceAssetsCount?: number;
   taskMetrics: Pick<
     TaskMetrics,
@@ -76,16 +78,19 @@ export function resolveRoundSubagentBudget(
   const clamp = (value: number, ceiling = hardMax): number =>
     Math.max(hardMin, Math.min(ceiling, Math.floor(value)));
 
-  // Round 1: conservative baseline unless strong prior multi-target signals exist.
+  // Round 1: conservative baseline unless strong prior complexity signals exist.
   if (round <= 1) {
+    const normalizedDiff = (input.taskDifficulty ?? "").trim().toLowerCase();
     const hasPriorComplexity =
       taskMetrics.expectedFlagCount > 1 ||
       (input.initialServiceAssetsCount ?? 0) >= 2 ||
-      input.taskCategory === "pentest";
+      input.taskCategory === "pentest" ||
+      normalizedDiff === "hard" ||
+      (input.taskScore !== undefined && input.taskScore >= 300);
     if (hasPriorComplexity && hardMax >= 2) {
       return {
         maxDispatch: clamp(2),
-        reason: "第 1 轮先验多目标/多阶段任务，起步并发设为 2",
+        reason: "第 1 轮先验高难度/多目标任务，起步并发设为 2",
         signals,
       };
     }

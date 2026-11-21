@@ -27,6 +27,8 @@ import {
   type RemoveTasksResult,
 } from "../orchestrator/scheduler.ts";
 import { ProgressLog } from "../agent/progress-log.ts";
+import { probeIsolationLayer, supportsBwrap } from "../agent/sandbox-tools.ts";
+import { supportsLandlock } from "../agent/landlock/binary.ts";
 import { createEmptyTokenUsageSummary, mergeTokenUsageSummaries } from "../agent/usage.ts";
 import { ModelService, type CustomProviderInput } from "../models/model-service.ts";
 import {
@@ -1642,6 +1644,13 @@ export class ApiServer {
         environment: {
           ...this.options.runtime?.getEnvironment(),
           ...(this.boundAddress ? { listen: this.boundAddress } : {}),
+        },
+        // Which filesystem isolation layer Subagent shell commands run under.
+        // Reported so a degraded environment is visible instead of silent.
+        sandbox: {
+          isolationLayer: probeIsolationLayer(),
+          bwrapAvailable: supportsBwrap(),
+          landlockAvailable: supportsLandlock(),
         },
       };
     });

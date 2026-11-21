@@ -18,6 +18,16 @@ services:
     volumes:
       - suisei-data:/data
       - suisei-pi:/root/.pi
+    # Required for the Subagent sandbox's bubblewrap layer. Without these the
+    # container cannot create the user/mount namespace bwrap needs, and the
+    # kernel isolation layer silently degrades (see packages/core/src/agent/
+    # sandbox-tools.ts). `systempaths=unconfined` additionally lets bwrap mount
+    # a private procfs, so a Subagent cannot read the platform's own
+    # /proc/1/environ.
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+      - systempaths=unconfined
     restart: unless-stopped
 
 volumes:

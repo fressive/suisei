@@ -21,22 +21,42 @@ import {
   type ToolDefinition,
   type WriteOperations,
 } from "@earendil-works/pi-coding-agent";
+import { buildLandlockArgs, supportsLandlock } from "./landlock/binary.ts";
 
 /**
  * Sandboxed built-in tools (`read`, `write`, `edit`, `bash`) for Subagents.
  *
- * Defenses operate in two layers:
+ * Defenses operate in three layers:
  *  1. Always-on Node preflight & canonical realpath guards that keep Subagents
  *     inside their assigned Task workspace / shared artifacts and enforce hard
  *     per-command timeouts + background-daemon prevention.
- *  2. Linux kernel VFS + PID namespace isolation via `bubblewrap` (`bwrap`)
- *     when available, hiding `suisei.db`, logs, framework source, and sibling
- *     Task/Subagent directories at the OS level and binding process lifetimes
- *     with `--die-with-parent`.
+ *  2. Kernel filesystem isolation via `bubblewrap` (`bwrap`) when it can create
+ *     a mount namespace, hiding `suisei.db`, logs, framework source, and sibling
+ *     Task/Subagent directories at the OS level.
+ *  3. Kernel filesystem isolation via Landlock (`landlock-exec`) when bwrap is
+ *     unavailable. Landlock needs no namespace, so it still works inside
+ *     restricted containers, and it denies unlisted paths in the kernel — which
+ *     covers globbing, relative paths and symlinks that a command-string
+ *     blocklist cannot.
+ *
+ * Layers 2 and 3 are probed at runtime. When neither is available the shell
+ * falls back to a restricted command whitelist rather than running unwrapped,
+ * and the active layer is reported so the degradation is never silent.
  */
 
 export const DEFAULT_BASH_TIMEOUT_SEC = 120;
 export const MAX_BASH_TIMEOUT_SEC = 300;
+
+/**
+ * Which filesystem isolation layer the shell commands run under.
+ *
+ * - `bwrap` — mount namespace isolation via bubblewrap (strongest).
+ * - `landlock` — Landlock LSM allowlist (survives restricted containers).
+ * - `restricted-fallback` — no kernel isolation available; only a vetted
+ *   subset of commands may run, and only against the agent's own workspace.
+ * - `none` — nothing usable; shell commands are refused outright.
+ */
+export type IsolationLayer = "bwrap" | "landlock" | "restricted-fallback" | "none";
 
 export interface SubagentSandboxOptions {
   /** Root data directory (`<data_root>`). Protected except inside `taskRoot`. */
@@ -63,6 +83,12 @@ export interface SubagentSandboxOptions {
   shouldStopExploring?: () => boolean;
   /** Disable or force kernel `bwrap` wrapping; defaults to auto-detect on Linux. */
   enableBwrap?: boolean;
+  /**
+   * Force a specific isolation layer instead of probing. `none` refuses shell
+   * commands outright; `restricted-fallback` runs them under a vetted command
+   * whitelist without kernel isolation.
+   */
+  isolationLayer?: IsolationLayer;
 }
 
 let cachedBwrapSupport: boolean | undefined;
@@ -78,9 +104,13 @@ export function supportsBwrap(): boolean {
     execFileSync(
       "bwrap",
       [
+        "--unshare-user",
         "--bind",
         "/",
         "/",
+        // Mount a fresh procfs rather than binding the host one. Binding the
+        // host procfs would expose /proc/1/environ — the platform's own
+        // environment, including model credentials — to every Subagent.
         "--proc",
         "/proc",
         "--dev",
@@ -97,6 +127,19 @@ export function supportsBwrap(): boolean {
     cachedBwrapSupport = false;
   }
   return cachedBwrapSupport;
+}
+
+/**
+ * Determine which isolation layer to run shell commands under.
+ *
+ * Probed in order of strength. `bwrap` and `landlock` both confine the
+ * filesystem in the kernel; `landlock` is the fallback because it does not
+ * need namespaces and therefore survives restricted container runtimes.
+ */
+export function probeIsolationLayer(): IsolationLayer {
+  if (supportsBwrap()) return "bwrap";
+  if (supportsLandlock()) return "landlock";
+  return "restricted-fallback";
 }
 
 /** Resolve the Suisei repository root when running from a source checkout or `/app`. */
@@ -170,6 +213,10 @@ function buildResolvedPolicy(cwd: string, sandbox: SubagentSandboxOptions) {
   const hostSensitiveDirs = [
     join(home, ".suisei"),
     join(home, ".config", "suisei"),
+    // The Pi agent directory holds provider credentials (auth.json) and session
+    // state. It is mounted into the runtime container, so it must be masked
+    // explicitly — otherwise `--bind / /` exposes it to every Subagent.
+    join(home, ".pi"),
     join(home, ".ctf-agent"),
     join(home, "Code", "ctf-agent"),
     ...(realRepoRoot
@@ -317,6 +364,14 @@ export function detectUnsafeBashCommand(
   if (/\bsuisei\.db(?:-wal|-shm|-journal)?\b/i.test(command)) {
     return "安全策略：禁止访问平台 SQLite 数据库文件。";
   }
+  // Globs and shell expansion dodge a literal-name check, so match the
+  // credential-bearing filenames by stem as well.
+  if (/\bcredentials\.json\b/i.test(command)) {
+    return "安全策略：禁止访问平台凭据文件。";
+  }
+  if (/\bauth\.json\b/i.test(command)) {
+    return "安全策略：禁止访问模型凭据文件。";
+  }
   if (/(?:\.suisei\/(?:server|crash)\.log|\/\.ctf-agent(?:\/|\b))/i.test(command)) {
     return "安全策略：禁止读取平台日志或外部项目工作区。";
   }
@@ -324,6 +379,16 @@ export function detectUnsafeBashCommand(
     const pkgPath = join(policy.realRepoRoot, "packages");
     const docPath = join(policy.realRepoRoot, "docs");
     if (command.includes(pkgPath) || command.includes(docPath)) {
+      return "安全策略：禁止读取框架源码与开发者文档。";
+    }
+    // A relative path after `cd <repoRoot>` reaches the same files without ever
+    // spelling out the absolute path, so block the relative spellings too.
+    if (
+      /(^|[\s;&|])cd\s+[^\s;&|]*(suisei|ctf-agent)[\s;&|]/.test(command) ||
+      /(^|[\s;&|])(cat|ls|head|tail|grep|find|sed|awk|cp|tar|xxd|strings)\s+(\.\/)?(packages|docs)\b/.test(
+        command,
+      )
+    ) {
       return "安全策略：禁止读取框架源码与开发者文档。";
     }
   }
@@ -348,9 +413,50 @@ export function detectUnsafeBashCommand(
     if (rootListPattern.test(command)) {
       return "安全策略：禁止列举或访问平台数据根目录，请在当前任务工作区内操作。";
     }
+    // Listing the Task directory itself reaches every sibling Task, even though
+    // no individual Task id is named. Block that directory outright — but only
+    // when it is addressed directly, not as a prefix of this Task's own paths.
+    const escapedTasksDirEnd = tasksDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const tasksDirDirectPattern = new RegExp(
+      `(?:^|[\\s"'])cd\\s+${escapedTasksDirEnd}(?:\\s|$|[;&|])`,
+    );
+    const tasksDirRecursivePattern = new RegExp(
+      `(?:^|[\\s"'])(?:find|ls|tree|du)\\s+(?:-[^\\s]+\\s+)*${escapedTasksDirEnd}(?:\\s|$|[;&|])`,
+    );
+    if (tasksDirDirectPattern.test(command) || tasksDirRecursivePattern.test(command)) {
+      return "安全策略：禁止列举或访问平台任务目录，请在当前任务工作区内操作。";
+    }
+  }
+
+  // Any absolute path that resolves inside the platform data root but outside
+  // this Task's own directories is off limits. Checking the resolved path — not
+  // the literal text — also catches glob forms such as `/data/sui*.db`, which a
+  // literal-name check would miss.
+  for (const token of extractPathLikeTokens(command)) {
+    if (!token.startsWith("/")) continue;
+    // A glob cannot be resolved to a single path; compare its literal prefix.
+    const globIndex = token.search(/[*?[\]]/);
+    const prefix = globIndex >= 0 ? token.slice(0, globIndex) : token;
+    if (!policy.realDataRoot) continue;
+    const resolvedPrefix = resolveCanonicalPath(prefix, cwd);
+    if (!isPathInside(resolvedPrefix, policy.realDataRoot)) continue;
+    if (policy.realTaskRoot && isPathInside(resolvedPrefix, policy.realTaskRoot)) continue;
+    return `安全策略：禁止跨任务/越界访问平台数据目录: ${token}`;
   }
 
   return null;
+}
+
+/**
+ * Extract absolute path-like tokens from a shell command.
+ *
+ * Deliberately simple: it looks for slash-prefixed words and strips trailing
+ * punctuation, which is enough to spot the paths a command would open.
+ */
+function extractPathLikeTokens(command: string): string[] {
+  const matches = command.match(/\/[^\s"';|&<>()]+/g);
+  if (!matches) return [];
+  return matches.map((token) => token.replace(/[.,:;]+$/, ""));
 }
 
 function shellQuote(arg: string): string {
@@ -360,9 +466,12 @@ function shellQuote(arg: string): string {
 function buildBwrapArgs(cwd: string, sandbox: SubagentSandboxOptions): string[] {
   const policy = buildResolvedPolicy(cwd, sandbox);
   const args: string[] = [
+    "--unshare-user",
     "--bind",
     "/",
     "/",
+    // A fresh procfs, so the Subagent sees only its own PID namespace and
+    // cannot read the platform process environment.
     "--proc",
     "/proc",
     "--dev",
@@ -425,6 +534,176 @@ function buildBwrapArgs(cwd: string, sandbox: SubagentSandboxOptions): string[] 
 
   args.push("--chdir", policy.realCwd);
   return args;
+}
+
+/**
+ * Whether a directory may be granted to the Landlock allowlist.
+ *
+ * Landlock rules are additive, so granting a directory grants everything below
+ * it. A directory that *contains* protected content must therefore never be
+ * granted — otherwise the protection is void. This happens in practice when
+ * the data root lives under the temp directory (`/tmp`), which is the default
+ * for a locally hosted runtime.
+ */
+function isLandlockGrantable(dir: string, policy: ReturnType<typeof buildResolvedPolicy>): boolean {
+  if (policy.realDataRoot && isPathInside(policy.realDataRoot, dir)) return false;
+  if (policy.realDbPath && isPathInside(policy.realDbPath, dir)) return false;
+  for (const blocked of policy.hostSensitiveDirs) {
+    if (isPathInside(blocked, dir)) return false;
+  }
+  return true;
+}
+
+/**
+ * Directories the shell may read (system tooling, this Task's own files).
+ *
+ * Landlock rules are additive, so granting a directory grants everything below
+ * it. Only the directories that genuinely need to be reachable are listed —
+ * notably the platform data root is never granted, which is what keeps sibling
+ * Task workspaces, the platform database and the credential store out of reach.
+ */
+function buildLandlockReadOnlyDirs(cwd: string, sandbox: SubagentSandboxOptions): string[] {
+  const policy = buildResolvedPolicy(cwd, sandbox);
+  const dirs = new Set<string>();
+
+  // System tooling and shared runtime data.
+  for (const dir of ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt"]) {
+    if (existsSync(dir) && isLandlockGrantable(dir, policy)) dirs.add(dir);
+  }
+  // The agent needs to see its own process metadata (tools commonly read
+  // /proc/self/*), but not other processes: /proc/1/environ would leak the
+  // platform's environment, including model credentials.
+  for (const dir of ["/proc/self", "/proc/thread-self"]) {
+    if (existsSync(dir) && isLandlockGrantable(dir, policy)) dirs.add(dir);
+  }
+  // The agent's own working directory and its Task's shared artifacts.
+  if (policy.realCwd) dirs.add(policy.realCwd);
+  if (policy.realSharedArtifacts && existsSync(policy.realSharedArtifacts)) {
+    dirs.add(policy.realSharedArtifacts);
+  }
+  // Explicitly permitted shared read-only bundles (e.g. the Vollection corpus).
+  for (const roPath of policy.extraReadOnlyPaths) {
+    if (existsSync(roPath) && isLandlockGrantable(roPath, policy)) dirs.add(roPath);
+  }
+  return [...dirs];
+}
+
+/** Directories the shell may write to. */
+function buildLandlockReadWriteDirs(cwd: string, sandbox: SubagentSandboxOptions): string[] {
+  const policy = buildResolvedPolicy(cwd, sandbox);
+  const dirs = new Set<string>();
+  if (policy.realCwd) dirs.add(policy.realCwd);
+  if (policy.realSharedArtifacts && existsSync(policy.realSharedArtifacts)) {
+    dirs.add(policy.realSharedArtifacts);
+  }
+  // The temp directory is a normal scratch space — but only when it does not
+  // contain the platform data root, in which case granting it would hand out
+  // the whole data tree.
+  if (policy.realTmp && existsSync(policy.realTmp) && isLandlockGrantable(policy.realTmp, policy)) {
+    dirs.add(policy.realTmp);
+  }
+  return [...dirs];
+}
+
+/**
+ * Commands that may run when no kernel isolation is available.
+ *
+ * This is a last-resort fallback, not a security boundary: it exists so a
+ * misconfigured runtime degrades to "much less capable" rather than
+ * "no isolation at all". Every entry is a tool whose usefulness does not
+ * depend on reaching outside the agent's workspace.
+ */
+const RESTRICTED_FALLBACK_COMMANDS = new Set([
+  "awk",
+  "bash",
+  "cat",
+  "chmod",
+  "cksum",
+  "cp",
+  "cut",
+  "diff",
+  "dirname",
+  "du",
+  "echo",
+  "file",
+  "find",
+  "grep",
+  "head",
+  "jq",
+  "ls",
+  "mkdir",
+  "mv",
+  "nl",
+  "od",
+  "printf",
+  "python3",
+  "readelf",
+  "realpath",
+  "rm",
+  "sed",
+  "sha1sum",
+  "sha256sum",
+  "sort",
+  "stat",
+  "strings",
+  "tail",
+  "tee",
+  "touch",
+  "tr",
+  "uniq",
+  "wc",
+  "which",
+  "xxd",
+]);
+
+/** Shell metacharacters that can chain a command past a first-token check. */
+const SHELL_CONTROL_PATTERN = /[;&|`$(){}<>]|\$\(|\|\|/;
+
+/**
+ * Decide whether a command is safe to run without kernel isolation.
+ *
+ * Conservative by design: anything with shell control syntax, a redirect
+ * outside the workspace, or a path that leaves the agent's own directories is
+ * refused. Absolute paths are only allowed when they point inside the agent's
+ * workspace, its shared artifacts or the temp directory.
+ */
+export function isRestrictedFallbackCommandAllowed(
+  command: string,
+  cwd: string,
+  sandbox: SubagentSandboxOptions,
+): string | null {
+  const policy = buildResolvedPolicy(cwd, sandbox);
+  const trimmed = command.trim();
+  if (!trimmed) return "降级模式禁止执行空命令。";
+
+  // Split on the separators we allow (&& / || / ;) and inspect each segment.
+  const segments = trimmed.split(/\s*(?:&&|\|\||;)\s*/).filter(Boolean);
+  for (const segment of segments) {
+    // Shell control syntax can smuggle in commands the token check never sees.
+    if (SHELL_CONTROL_PATTERN.test(segment)) {
+      return "降级模式禁止使用管道、重定向或命令替换等 Shell 控制语法。";
+    }
+    const tokens = segment.trim().split(/\s+/);
+    const head = tokens[0] ?? "";
+    const base = head.split("/").pop() ?? head;
+    if (!RESTRICTED_FALLBACK_COMMANDS.has(base)) {
+      return `降级模式仅允许受限命令清单内的程序，拒绝执行 ${base}。`;
+    }
+    // Reject arguments that reach outside the agent's own directories.
+    for (const token of tokens.slice(1)) {
+      if (!token.startsWith("/")) continue;
+      const resolved = resolveCanonicalPath(token, cwd);
+      const insideCwd = isPathInside(resolved, policy.realCwd);
+      const insideArtifacts =
+        policy.realSharedArtifacts !== undefined &&
+        isPathInside(resolved, policy.realSharedArtifacts);
+      const insideTmp = isPathInside(resolved, policy.realTmp);
+      if (!insideCwd && !insideArtifacts && !insideTmp) {
+        return `降级模式禁止访问工作区之外的路径: ${token}`;
+      }
+    }
+  }
+  return null;
 }
 
 function clampTimeoutSeconds(
@@ -564,7 +843,21 @@ export function createSandboxedBuiltinTools(
   };
 
   const localBashOps = createLocalBashOperations();
-  const useBwrap = sandbox.enableBwrap ?? supportsBwrap();
+  /**
+   * Resolve the isolation layer once per session. `enableBwrap` keeps working
+   * as an explicit override for tests and for operators who want to force the
+   * bwrap path; otherwise we probe for the strongest available layer.
+   */
+  const resolveLayer = (): IsolationLayer => {
+    if (sandbox.isolationLayer) return sandbox.isolationLayer;
+    if (sandbox.enableBwrap === true) return "bwrap";
+    if (sandbox.enableBwrap === false) {
+      return supportsLandlock() ? "landlock" : "restricted-fallback";
+    }
+    return probeIsolationLayer();
+  };
+  const activeLayer = resolveLayer();
+
   const guardedBashOps: BashOperations = {
     exec: async (command, execCwd, opts) => {
       const effectiveCwd = execCwd || cwd;
@@ -572,8 +865,19 @@ export function createSandboxedBuiltinTools(
       if (unsafeReason) {
         throw new Error(unsafeReason);
       }
-      if (!useBwrap) {
+      if (activeLayer === "restricted-fallback") {
+        const fallbackReason = isRestrictedFallbackCommandAllowed(command, effectiveCwd, sandbox);
+        if (fallbackReason) throw new Error(fallbackReason);
         return localBashOps.exec(command, effectiveCwd, opts);
+      }
+      if (activeLayer === "landlock") {
+        const landlockArgs = buildLandlockArgs(
+          command,
+          buildLandlockReadOnlyDirs(effectiveCwd, sandbox),
+          buildLandlockReadWriteDirs(effectiveCwd, sandbox),
+        );
+        const wrappedCommand = `exec ${landlockArgs.map(shellQuote).join(" ")}`;
+        return localBashOps.exec(wrappedCommand, effectiveCwd, opts);
       }
       const bwrapArgs = buildBwrapArgs(effectiveCwd, sandbox);
       const wrappedCommand = `exec ${["bwrap", ...bwrapArgs, "--", "bash", "-c", command].map(shellQuote).join(" ")}`;
@@ -602,6 +906,20 @@ export function createSandboxedBuiltinTools(
       const unsafeReason = detectUnsafeBashCommand(params.command, ctx?.cwd || cwd, sandbox);
       if (unsafeReason) {
         return failTool(unsafeReason);
+      }
+      if (activeLayer === "none") {
+        return failTool(
+          "安全策略：当前运行环境没有可用的文件系统隔离层，已拒绝执行 Shell 命令。" +
+            "请检查 bubblewrap / landlock-exec 是否可用。",
+        );
+      }
+      if (activeLayer === "restricted-fallback") {
+        const fallbackReason = isRestrictedFallbackCommandAllowed(
+          params.command,
+          ctx?.cwd || cwd,
+          sandbox,
+        );
+        if (fallbackReason) return failTool(fallbackReason);
       }
       const timeout = clampTimeoutSeconds(params.timeout, sandbox);
       return baseBash.execute(

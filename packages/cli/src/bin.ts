@@ -7,6 +7,7 @@ import {
   compareProjectMetrics,
   formatComparisonMarkdown,
   formatProjectMetricsMarkdown,
+  probeIsolationLayer,
   recordContainerAddresses,
   serializeProjectBundle,
   Suisei,
@@ -811,6 +812,16 @@ async function main(): Promise<number> {
         console.log(`Suisei 已启动: http://${host}:${actual}`);
         console.log(`  数据库: ${config.databasePath}`);
         console.log(`  数据目录: ${config.dataRoot}`);
+        // Report the Subagent sandbox's isolation layer so a degraded runtime
+        // is visible at startup rather than discovered mid-scoring-run.
+        const layer = probeIsolationLayer();
+        console.log(`  Subagent 沙箱隔离层: ${layer}`);
+        if (layer === "restricted-fallback") {
+          console.warn(
+            "  ▲ 警告: bwrap 与 landlock-exec 均不可用，Shell 命令将退化为受限命令白名单。" +
+              "请为容器配置 security_opt (seccomp/apparmor/systempaths=unconfined) 以启用完整隔离。",
+          );
+        }
         // Keep the process alive.
         await new Promise(() => undefined);
         return 0;

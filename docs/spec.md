@@ -240,12 +240,18 @@ id = sha256(task_id + "\0" + content)
 <data_root>/
   tasks/
     <task-id>/
-      workspace/     ← Pi 的 cwd，Subagent 的家
-      progress.log   ← 进度文件（实时追加）
-      artifacts/     ← 大结果：扫描输出、dump 文件
+      workspace/            ← Task 级工作区
+        <agent-key>/        ← 每个 Subagent 独立的 cwd
+          artifacts/        ← 该 Subagent 自己的产物目录
+      progress.log          ← 进度文件（实时追加）
+      artifacts/            ← Task 级共享产物：大结果、扫描输出、dump 文件
 ```
 
-不同 Task 的 workspace 互不可见。共享资产通过 `assets` 表引用，不通过文件系统共享。
+不同 Task 的 workspace 互不可见，同一 Task 内的并发 Subagent 也各有独立 cwd，
+只有 `artifacts/` 是 Task 内共享的。共享资产通过 `assets` 表引用，不通过文件系统共享。
+
+沙箱在内核层强制这一边界：兄弟 Task 的目录、平台数据库与模型凭据都不在 Subagent
+的可见路径内（见 §4.2）。
 
 ## 4. 执行模型
 
@@ -275,17 +281,29 @@ id = sha256(task_id + "\0" + content)
 
 ### 4.2 隔离与并发
 
-Pi 的容器化文档（`docs/containerization.md`）给了四种隔离方式。Suisei 的选择：
+Subagent 的 Shell 命令在三层防护下运行，实现见 `packages/core/src/agent/sandbox-tools.ts`：
 
-| 场景                       | 隔离方式                                                         |
-| -------------------------- | ---------------------------------------------------------------- |
-| 默认（本地开发、托管环境） | **无隔离**，Subagent 在宿主进程内跑，用 Pi 的 `cwd` 限定工作目录 |
-| 需要隔离时                 | **Plain Docker**：整个 Pi 进程进容器，只挂载工作目录             |
+| 层 | 机制 | 作用 |
+| --- | ---- | ---- |
+| 1 | Node 路径与命令前置检查 | 始终生效：把 Subagent 限制在自己的 Task 工作区 / 共享 artifacts 内；强制命令超时；禁止后台常驻进程 |
+| 2 | `bubblewrap` 挂载命名空间 | 内核级遮蔽 `suisei.db`、日志、框架源码与**兄弟 Task / 并发 Subagent 目录** |
+| 3 | `landlock-exec`（Landlock LSM） | 不依赖命名空间，在受限容器里仍可用的内核级白名单；未列出的路径一律拒绝 |
+
+第 2、3 层在运行时探测，按强度顺序选择 `bwrap` → `landlock`。两层都不可用时**不会静默裸跑**：
+Shell 命令退化为「受限命令白名单 + 仅限工作区内路径」，并在服务日志中记录当前生效的隔离层。
+
+Landlock 规则是**并集**语义，因此白名单只精确授予 Subagent 自己的
+`workspace/<agentKey>` 与 `artifacts`；平台数据根、兄弟 Task、平台数据库、模型凭据
+一律不授予。未被任何规则覆盖的路径由内核直接拒绝，所以 glob、相对路径、符号链接
+都无法绕过——这是命令字符串黑名单做不到的。
+
+**容器部署需要 `bwrap` 的命名空间权限**（`compose.yml` 的 `security_opt`），否则
+第 2 层不可用、只剩第 3 层兜底。详见 `docs/deployment.md` §7。
 
 **不做 Docker Sandboxes / OpenShell / Gondolin**：那三种需要常驻守护进程或 micro-VM，与 `intent.md`
 的"轻量化、不引入常驻中间件"冲突。
 
-**任务间隔离**通过 §3.4 的工作目录实现。
+**任务间隔离**由工作目录布局（§3.4）与上述内核层共同保证。
 
 **并发上限**（三层）：
 

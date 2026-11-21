@@ -97,10 +97,13 @@ export {
   DEFAULT_BASH_TIMEOUT_SEC,
   detectRepoRoot,
   detectUnsafeBashCommand,
+  isRestrictedFallbackCommandAllowed,
   MAX_BASH_TIMEOUT_SEC,
+  probeIsolationLayer,
   resolveCanonicalPath,
   scrubSandboxEnv,
   supportsBwrap,
+  type IsolationLayer,
   type SubagentSandboxOptions,
 } from "./agent/sandbox-tools.ts";
 

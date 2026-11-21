@@ -304,8 +304,36 @@ agent 要执行渗透命令（nmap、curl、python），所以：
 
 - 基础镜像里需要相应工具。`node:22-alpine` 没有，建议换 `debian:bookworm-slim` 并自行安装
 - **不要用 `--privileged`** —— 需要的是普通容器 + 必要的工具，不是特权
-- 任务间隔离已经由 Suisei 保证（每个 Task 独立 workspace），不需要额外的容器隔离
+- 任务间隔离由 Suisei 在内核层保证（每个 Task 独立 workspace，见 spec §4.2），不需要额外的容器隔离
 - spec §4.2 明确不做 Docker Sandboxes / OpenShell / Gondolin —— 那些需要常驻守护进程
+
+#### Subagent 沙箱需要的容器权限
+
+Subagent 的 Shell 命令跑在内核隔离层里（spec §4.2）。两层防护按强度依次探测：
+`bubblewrap`（挂载命名空间）→ `landlock-exec`（Landlock LSM）。要让第一层可用，容器需要：
+
+```yaml
+security_opt:
+  - seccomp=unconfined
+  - apparmor=unconfined
+  - systempaths=unconfined
+```
+
+- `seccomp` / `apparmor`：`bwrap` 需要创建 user + mount 命名空间，默认的 Docker seccomp 与
+  AppArmor profile 会拦掉 `clone(CLONE_NEWUSER)`
+- `systempaths=unconfined`：让 `bwrap` 能挂载**私有** procfs。缺这一项时只能绑定宿主
+  `/proc`，那样 Subagent 能读到平台进程的 `/proc/1/environ`（含模型凭据），不可接受
+
+`compose.yml` 已包含以上配置。镜像里同时预装了 `landlock-exec`，作为受限容器下的兜底：
+它不需要命名空间，因此在这三项权限缺失时仍能保证跨 Task 与凭据不可读。
+
+验证当前生效的隔离层：
+
+```bash
+docker exec suisei bwrap --unshare-user --bind / / --proc /proc --dev /dev \
+  --unshare-pid --die-with-parent -- true && echo "bwrap 可用"
+docker exec suisei /usr/local/bin/landlock-exec --selftest
+```
 
 ---
 

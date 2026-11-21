@@ -221,6 +221,15 @@ COPY --from=deps /app/packages/cli/node_modules ./packages/cli/node_modules
 COPY tools.txt /tools.txt
 ENV SUISEI_TOOLS_FILE=/tools.txt
 
+# Landlock fallback for the Subagent sandbox. Landlock is an LSM and needs no
+# namespace, so it keeps the filesystem confined even in a container where
+# bubblewrap cannot create a mount namespace. Statically linked so it does not
+# depend on the image's glibc version.
+COPY packages/core/src/agent/landlock/landlock-exec.c /tmp/landlock-exec.c
+RUN gcc -O2 -static -o /usr/local/bin/landlock-exec /tmp/landlock-exec.c \
+    && rm -f /tmp/landlock-exec.c \
+    && /usr/local/bin/landlock-exec --selftest
+
 RUN install -d -m 700 /data /root/.pi/agent \
     && node --version \
     && node -e 'import("node:sqlite")' \

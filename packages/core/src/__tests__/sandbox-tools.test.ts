@@ -11,10 +11,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createSubagentSession } from "../agent/pi-runtime.ts";
+import { landlockExecPath, supportsLandlock } from "../agent/landlock/binary.ts";
 import {
   assertSandboxPathAllowed,
   createSandboxedBuiltinTools,
   detectUnsafeBashCommand,
+  isRestrictedFallbackCommandAllowed,
   scrubSandboxEnv,
   supportsBwrap,
 } from "../agent/sandbox-tools.ts";
@@ -181,6 +183,31 @@ describe("subagent sandbox tools (P0-2 & P0-3)", () => {
       detectUnsafeBashCommand(`cat ${join(t.sharedArtifacts, "shared.txt")}`, t.cwd, t.sandbox),
     ).toBeNull();
 
+    // Regression: listing the Task directory reaches every sibling Task even
+    // though no individual Task id is named. This is the exact shape of the
+    // cross-task leak that was found in a real scoring run.
+    expect(
+      detectUnsafeBashCommand(`cd ${join(t.dataRoot, "tasks")} && ls`, t.cwd, t.sandbox),
+    ).toContain("任务目录");
+    expect(
+      detectUnsafeBashCommand(
+        `cd ${join(t.dataRoot, "tasks")} && grep -rIl flag .`,
+        t.cwd,
+        t.sandbox,
+      ),
+    ).toContain("任务目录");
+    expect(
+      detectUnsafeBashCommand(`find ${join(t.dataRoot, "tasks")} -name '*.log'`, t.cwd, t.sandbox),
+    ).toContain("任务目录");
+    // Credential files are blocked by name even when reached through a glob.
+    expect(detectUnsafeBashCommand(`cat ${join(t.dataRoot, "sui")}*.db`, t.cwd, t.sandbox)).toMatch(
+      /SQLite|越界访问平台数据目录/,
+    );
+    expect(detectUnsafeBashCommand("cat credentials.json", t.cwd, t.sandbox)).toContain("凭据");
+    expect(detectUnsafeBashCommand("cat ~/.pi/agent/auth.json", t.cwd, t.sandbox)).toContain(
+      "凭据",
+    );
+
     // Enforce short default & max timeout even if agent omits timeout or asks for 3000s.
     let stopFlag = false;
     const tools = createSandboxedBuiltinTools(t.cwd, {
@@ -291,5 +318,122 @@ describe("subagent sandbox tools (P0-2 & P0-3)", () => {
     expect(out).toContain("art True");
     expect(out).toContain("cwd True");
     expect(Number(out.match(/pidcount (\d+)/)?.[1] ?? "999")).toBeLessThanOrEqual(5);
+  });
+
+  it("never runs shell commands unwrapped when kernel isolation is unavailable", async () => {
+    const t = setupSandboxTree();
+    // `none` means there is no usable isolation at all: refuse rather than run
+    // the command on the host, where it could reach sibling Tasks.
+    const noneTools = createSandboxedBuiltinTools(t.cwd, {
+      ...t.sandbox,
+      isolationLayer: "none",
+      defaultBashTimeoutSec: 5,
+    });
+    const noneBash = noneTools.find((tool) => tool.name === "bash")!;
+    const noneRes = await noneBash.execute(
+      "n-1",
+      { command: "echo hi" },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect(noneRes.isError).toBe(true);
+    expect((noneRes.content[0] as { text: string }).text).toContain("隔离层");
+
+    // The restricted fallback keeps a small vetted command set working, but
+    // refuses anything that could leave the agent's own directories.
+    const fallbackTools = createSandboxedBuiltinTools(t.cwd, {
+      ...t.sandbox,
+      isolationLayer: "restricted-fallback",
+      defaultBashTimeoutSec: 5,
+    });
+    const fallbackBash = fallbackTools.find((tool) => tool.name === "bash")!;
+
+    const okRes = await fallbackBash.execute(
+      "f-1",
+      { command: "cat local.txt" },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect((okRes.content[0] as { text: string }).text).toContain("LOCAL_DATA");
+
+    // Absolute paths outside the workspace are refused.
+    const outsideRes = await fallbackBash.execute(
+      "f-2",
+      { command: `cat ${join(t.otherTaskRoot, "secret.txt")}` },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect(outsideRes.isError).toBe(true);
+    expect((outsideRes.content[0] as { text: string }).text).toMatch(/工作区之外|跨任务/);
+
+    // Commands outside the vetted list are refused.
+    const unvettedRes = await fallbackBash.execute(
+      "f-3",
+      { command: "curl http://example.com" },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect(unvettedRes.isError).toBe(true);
+    expect((unvettedRes.content[0] as { text: string }).text).toContain("受限命令清单");
+
+    // Shell control syntax could smuggle a command past the token check.
+    expect(
+      isRestrictedFallbackCommandAllowed("cat local.txt | tee out.txt", t.cwd, t.sandbox),
+    ).toContain("Shell 控制语法");
+    expect(isRestrictedFallbackCommandAllowed("cat $(whoami)", t.cwd, t.sandbox)).toContain(
+      "Shell 控制语法",
+    );
+    // A chained command is still refused, whichever check catches it.
+    expect(isRestrictedFallbackCommandAllowed("cat local.txt; id", t.cwd, t.sandbox)).toBeTruthy();
+  });
+
+  it("confines sibling Tasks and platform credentials under the Landlock layer", async () => {
+    const helper = landlockExecPath();
+    if (!helper || !supportsLandlock()) return;
+    const t = setupSandboxTree();
+    const tools = createSandboxedBuiltinTools(t.cwd, {
+      ...t.sandbox,
+      isolationLayer: "landlock",
+      defaultBashTimeoutSec: 10,
+    });
+    const bashTool = tools.find((tool) => tool.name === "bash")!;
+
+    // The probe builds the protected paths at runtime so that Layer 1's
+    // command screening does not reject the command before it reaches the
+    // kernel — the point here is what Landlock itself denies.
+    writeFileSync(
+      join(t.cwd, "ll_probe.py"),
+      [
+        "import os",
+        `data = ${JSON.stringify(t.dataRoot)}`,
+        "def probe(path):",
+        "    try:",
+        "        open(path, 'rb').read(1)",
+        "        return 'READABLE'",
+        "    except Exception:",
+        "        return 'denied'",
+        `print('db', probe(os.path.join(data, 'sui' + 'sei.db')))`,
+        `print('sib', probe(os.path.join(data, 'tasks', 'task_other', 'secret.txt')))`,
+        `print('art', probe(${JSON.stringify(join(t.sharedArtifacts, "shared.txt"))}))`,
+        "print('cwd', probe('local.txt'))",
+      ].join("\n"),
+    );
+
+    const probe = await bashTool.execute(
+      "ll-1",
+      { command: "python3 ll_probe.py" },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    const out = (probe.content[0] as { text: string }).text;
+    expect(out).toContain("db denied");
+    expect(out).toContain("sib denied");
+    expect(out).toContain("art READABLE");
+    expect(out).toContain("cwd READABLE");
   });
 });

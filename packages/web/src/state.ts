@@ -154,18 +154,24 @@ export function applyEvent(current: TaskGraph | null, event: GraphEvent): TaskGr
       }
       return {
         ...current,
-        possibilities: current.possibilities.map((p) =>
-          p.id === event.possibility.id
-            ? {
-                ...event.possibility,
-                sources: event.possibility.sources ?? p.sources,
-                targets:
-                  event.possibility.targets ??
-                  p.targets ??
-                  (event.possibility.toFactId ? [event.possibility.toFactId] : undefined),
-              }
-            : p,
-        ),
+        possibilities: current.possibilities.map((p) => {
+          if (p.id !== event.possibility.id) return p;
+          const resolvedTargets =
+            event.possibility.targets && event.possibility.targets.length > 0
+              ? event.possibility.targets
+              : event.targets && event.targets.length > 0
+                ? event.targets
+                : p.targets && p.targets.length > 0
+                  ? p.targets
+                  : event.possibility.toFactId
+                    ? [event.possibility.toFactId]
+                    : undefined;
+          return {
+            ...event.possibility,
+            sources: event.possibility.sources ?? p.sources,
+            targets: resolvedTargets,
+          };
+        }),
       };
     }
     case "goal_added": {

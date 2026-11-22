@@ -43,8 +43,9 @@ describe("layout classes", () => {
 
   it("hides the rightmost task inspector panel and expands center column in project view", () => {
     expect(app).toContain(
-      'isProjectView ? "grid-cols-[270px_1fr]" : "grid-cols-[270px_1fr_360px]"',
+      'isProjectView ? "grid-cols-[296px_1fr]" : "grid-cols-[296px_1fr_360px]"',
     );
+    expect(app).toContain('max-h-[34vh] space-y-1 overflow-y-auto');
     expect(app).toMatch(/\{!isProjectView && \(\s*<aside/);
   });
 });

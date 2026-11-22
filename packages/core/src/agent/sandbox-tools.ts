@@ -364,10 +364,6 @@ export function detectUnsafeBashCommand(
   cwd: string,
   sandbox: SubagentSandboxOptions,
 ): string | null {
-  if (/(?:^|[;&|(\n])\s*(?:nohup|setsid|disown)(?=$|[;&|\s)])/m.test(command)) {
-    return "稳定性限制：禁止使用 `nohup`、`setsid` 或 `disown` 创建脱离控制的后台驻留进程；请直接运行带 timeout 的前台命令。";
-  }
-
   if (
     /(?:^|[;&|(\s])(?:docker|podman)(?:\s+(?:ps|images|inspect|exec|logs|run|cp|network|volume|stats|top|rm|stop|start|kill|build|pull|save))(?=$|[;&|\s)])/m.test(
       command,

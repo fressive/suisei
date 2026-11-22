@@ -2648,8 +2648,8 @@ describe("causal graph connectivity & multi-target integration", () => {
       });
 
       expect(observedSubagentThinking).toEqual([
-        { round: 1, thinking: "medium" },
-        { round: 2, thinking: "medium" },
+        { round: 1, thinking: "high" },
+        { round: 2, thinking: "high" },
       ]);
       expect(res1.stopReason).toBe("turn_budget_exhausted");
       expect(res1.error).toContain("连续多步未产出新 Fact");

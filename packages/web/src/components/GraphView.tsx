@@ -98,10 +98,6 @@ export function buildPossibilityElements(params: {
   const edges: GraphEdge[] = [];
 
   for (const possibility of possibilities) {
-    if (pathFilter && possibility.path !== pathFilter) {
-      continue;
-    }
-
     const rawTargets: string[] = [];
     const factTargets =
       possibility.targets && possibility.targets.length > 0
@@ -126,6 +122,16 @@ export function buildPossibilityElements(params: {
     if (isConcluded) {
       const visibleTargets = rawTargets.filter((targetId) => nodeIds.has(targetId));
       if (visibleTargets.length === 0) continue;
+
+      if (pathFilter && possibility.path !== pathFilter) {
+        // Under a Fact path filter, keep a cross-path Possibility when it bridges
+        // visible nodes (source -> target or multi-target sibling hub), instead of
+        // stranding filtered Facts as disconnected dots.
+        const bridgesVisible =
+          visibleTargets.length > 1 ||
+          (visibleTargets.length === 1 && visibleSources.length > 0);
+        if (!bridgesVisible) continue;
+      }
 
       if (visibleTargets.length === 1) {
         const target = visibleTargets[0];
@@ -190,6 +196,22 @@ export function buildPossibilityElements(params: {
     if (!showUnclaimed && !possibility.owner) {
       continue;
     }
+    const sourceIds = new Set(possibility.sources ?? []);
+    const liveFacts =
+      possibility.owner && facts?.length
+        ? facts.filter((fact) => {
+            if (sourceIds.has(fact.id) || fact.discoveredBy !== possibility.owner) return false;
+            return nodeIds.has(`fact:${fact.id}`);
+          })
+        : [];
+    if (
+      pathFilter &&
+      possibility.path !== pathFilter &&
+      visibleSources.length === 0 &&
+      liveFacts.length === 0
+    ) {
+      continue;
+    }
     const posId = `pos:${possibility.id}`;
     nodeIds.add(posId);
     nodes.push({
@@ -215,23 +237,17 @@ export function buildPossibilityElements(params: {
         },
       });
     }
-    if (possibility.owner && facts?.length) {
-      const sourceIds = new Set(possibility.sources ?? []);
-      for (const fact of facts) {
-        if (sourceIds.has(fact.id) || fact.discoveredBy !== possibility.owner) continue;
-        const factCy = `fact:${fact.id}`;
-        if (!nodeIds.has(factCy)) continue;
-        edges.push({
-          group: "edges",
-          data: {
-            id: `edge:${possibility.id}:live:${fact.id}`,
-            source: posId,
-            target: factCy,
-            label: "",
-            path: possibility.path,
-          },
-        });
-      }
+    for (const fact of liveFacts) {
+      edges.push({
+        group: "edges",
+        data: {
+          id: `edge:${possibility.id}:live:${fact.id}`,
+          source: posId,
+          target: `fact:${fact.id}`,
+          label: "",
+          path: possibility.path,
+        },
+      });
     }
   }
 

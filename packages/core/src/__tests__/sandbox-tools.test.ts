@@ -161,7 +161,7 @@ describe("subagent sandbox tools (P0-2 & P0-3)", () => {
     expect(readFileSync(join(t.cwd, "poc.py"), "utf8")).toBe("print('ok')\n");
   });
 
-  it("scrubs sensitive env vars, blocks nohup/docker/db commands, and enforces bounded bash timeouts", async () => {
+  it("scrubs sensitive env vars, blocks docker/db commands, allows nohup/setsid/disown, and enforces bounded bash timeouts", async () => {
     const t = setupSandboxTree();
 
     const cleanEnv = scrubSandboxEnv({
@@ -179,9 +179,9 @@ describe("subagent sandbox tools (P0-2 & P0-3)", () => {
     expect(cleanEnv.MINIMAX_API_KEY).toBeUndefined();
     expect(cleanEnv.CUSTOM_SECRET_KEY).toBeUndefined();
 
-    expect(detectUnsafeBashCommand("nohup python3 brute.py &", t.cwd, t.sandbox)).toContain(
-      "nohup",
-    );
+    expect(detectUnsafeBashCommand("nohup python3 brute.py &", t.cwd, t.sandbox)).toBeNull();
+    expect(detectUnsafeBashCommand("setsid socat TCP-LISTEN:9000 TCP:1.2.3.4:22 &", t.cwd, t.sandbox)).toBeNull();
+    expect(detectUnsafeBashCommand("python3 relay.py & disown", t.cwd, t.sandbox)).toBeNull();
     expect(detectUnsafeBashCommand("podman images", t.cwd, t.sandbox)).toContain("docker/podman");
     expect(detectUnsafeBashCommand(`sqlite3 ${t.dbPath} .tables`, t.cwd, t.sandbox)).toContain(
       "SQLite",
@@ -262,17 +262,17 @@ describe("subagent sandbox tools (P0-2 & P0-3)", () => {
     expect(stoppedRes.isError).toBe(true);
     expect((stoppedRes.content[0] as { text: string }).text).toContain("全部 Goal 已达成");
 
-    // Even a rejected `bash` invocation for `nohup` returns a structured error quickly.
+    // Even a rejected `bash` invocation returns a structured error quickly.
     stopFlag = false;
-    const nohupRes = await bashTool.execute(
+    const blockedRes = await bashTool.execute(
       "b4",
-      { command: "nohup sleep 1 &" },
+      { command: "podman images" },
       undefined,
       undefined,
       undefined as never,
     );
-    expect(nohupRes.isError).toBe(true);
-    expect((nohupRes.content[0] as { text: string }).text).toContain("nohup");
+    expect(blockedRes.isError).toBe(true);
+    expect((blockedRes.content[0] as { text: string }).text).toContain("docker/podman");
     expect(existsSync(join(t.cwd, "local.txt"))).toBe(true);
   });
 

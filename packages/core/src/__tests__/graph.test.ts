@@ -7,6 +7,7 @@ import { Database } from "../db/database.ts";
 import { MIGRATIONS, SCHEMA_VERSION } from "../db/schema.ts";
 import { createSqliteRepositories } from "../repositories/sqlite/index.ts";
 import { GraphService, resolveReferences } from "../graph/graph-service.ts";
+import { recordAgentFact } from "../agent/fact-tool.ts";
 import { extractHttpTitle, normalizeAssetBanner } from "../graph/asset-meta.ts";
 import { syncPlatformTasks } from "../plugins/sync.ts";
 
@@ -570,5 +571,64 @@ describe("graph invariants", () => {
       meta: { ...cleared.meta, banner: "SSH-2.0-OpenSSH_8.9p1\n" },
     });
     expect(withTcpBanner.meta.banner).toBe("SSH-2.0-OpenSSH_8.9p1");
+  });
+
+  it("links progressive facts via basedOn causal-link edges without duplicating edges", async () => {
+    const task = makeTask();
+    const resolveAsset = (name: string) =>
+      graph.createAsset({ projectId: task.projectId, taskId: task.id, kind: "host", name });
+
+    const first = await recordAgentFact({
+      graph,
+      taskId: task.id,
+      agentKey: "agent_1",
+      content: "LFI 确认：/services.php?lang= 存在包含",
+      path: "vuln/lfi",
+      resolveAsset,
+    });
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+
+    const second = await recordAgentFact({
+      graph,
+      taskId: task.id,
+      agentKey: "agent_1",
+      content: "LFI 已可利用：....// 读取 /etc/passwd",
+      path: "vuln/lfi",
+      basedOn: [first.fact.id.slice(0, 8)],
+      resolveAsset,
+    });
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+
+    const third = await recordAgentFact({
+      graph,
+      taskId: task.id,
+      agentKey: "agent_2",
+      content: "通过 LFI 读取 /challenge/flag1.txt",
+      path: "exploit/lfi",
+      basedOn: [second.fact.id.slice(0, 8)],
+      resolveAsset,
+    });
+    expect(third.ok).toBe(true);
+    if (!third.ok) return;
+
+    // Duplicate causal link from the same prerequisite is ignored.
+    expect(
+      graph.linkFactsCausal({
+        taskId: task.id,
+        from: [second.fact.id],
+        toFactId: third.fact.id,
+        path: "exploit/lfi",
+      }),
+    ).toBeUndefined();
+
+    const fullGraph = graph.getGraph(task.id);
+    const causalEdges = fullGraph.possibilities.filter((p) => p.creator === "causal-link");
+    expect(causalEdges).toHaveLength(2);
+    expect(causalEdges[0]?.sources).toEqual([first.fact.id]);
+    expect(causalEdges[0]?.targets).toEqual([second.fact.id]);
+    expect(causalEdges[1]?.sources).toEqual([second.fact.id]);
+    expect(causalEdges[1]?.targets).toEqual([third.fact.id]);
   });
 });

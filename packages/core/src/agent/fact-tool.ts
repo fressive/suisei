@@ -31,6 +31,12 @@ const factSchema = Type.Object({
       description: "关联的 Asset id 或目标地址/名称（可选，如 asset_xxx 或 10.0.0.5:8080）。",
     }),
   ),
+  basedOn: Type.Optional(
+    Type.Array(Type.String(), {
+      description:
+        "可选：得出该新事实所直接依赖的前置 Fact id 列表（短 id 或完整 id，如上一步刚记录的漏洞确认 Fact id 或广播收到的 Fact id），用于串联递进因果边（如 LFI 确认 → 绕过利用 → 读 flag）。",
+    }),
+  ),
   product: Type.Optional(
     Type.String({
       description:
@@ -63,6 +69,7 @@ export interface RecordFactInput {
   content: string;
   path: string;
   asset?: string | null;
+  basedOn?: readonly string[];
   product?: string | null;
   version?: string | null;
   banner?: string | null;
@@ -121,6 +128,19 @@ export async function recordAgentFact(input: RecordFactInput): Promise<RecordFac
     assetId = input.resolveAsset(assetRef, details).id;
   }
 
+  const linkBasedOn = (fact: Fact): void => {
+    const refs = (input.basedOn ?? []).map((id) => id.trim()).filter(Boolean);
+    if (refs.length === 0) return;
+    input.graph.linkFactsCausal({
+      taskId: input.taskId,
+      from: refs,
+      toFactId: fact.id,
+      path: fact.path,
+      description: `递进推导 (${fact.path})`,
+      creator: "causal-link",
+    });
+  };
+
   const outcome = await input.graph.addFactDetailedAsync({
     taskId: input.taskId,
     content,
@@ -130,6 +150,7 @@ export async function recordAgentFact(input: RecordFactInput): Promise<RecordFac
     discoveredBy: input.agentKey,
   });
   if (outcome.created && outcome.fact) {
+    linkBasedOn(outcome.fact);
     return { ok: true, fact: outcome.fact, created: true };
   }
 
@@ -138,6 +159,7 @@ export async function recordAgentFact(input: RecordFactInput): Promise<RecordFac
     outcome.fact ??
     input.graph.getFact(input.graph.factId(input.taskId, content));
   if (existing) {
+    linkBasedOn(existing);
     return { ok: true, fact: existing, created: false };
   }
   return { ok: false, reason: "写入 Fact 失败" };
@@ -164,8 +186,8 @@ export function createFactTool(options: FactToolOptions): ToolDefinition<typeof 
     name: "record_fact",
     label: "Record Fact",
     description:
-      "每确认一条可独立复核的客观新发现时立即调用，将单个 Fact 实时写入事实图谱并返回短 id（可用于后续 possibilities 引用）。不要把所有发现攒到最后才写；已在上下文已知的凭据、漏洞、指纹或同一接口的等价复测不要重复记录，只写增量差异。",
-    promptSnippet: "record_fact(content, path, asset?, product?, version?, banner?)",
+      "每确认一条可独立复核的客观新发现时立即调用，将单个 Fact 实时写入事实图谱并返回短 id（可用于后续 basedOn 或 possibilities 引用）。不要把所有发现攒到最后才写；已在上下文已知的凭据、漏洞、指纹或同一接口的等价复测不要重复记录，只写增量差异。",
+    promptSnippet: "record_fact(content, path, asset?, basedOn?, product?, version?, banner?)",
     parameters: factSchema,
     async execute(_toolCallId, params, signal) {
       if (options.signal?.aborted || signal?.aborted) {
@@ -191,6 +213,7 @@ export function createFactTool(options: FactToolOptions): ToolDefinition<typeof 
         content: params.content,
         path: params.path,
         ...(params.asset !== undefined ? { asset: params.asset } : {}),
+        ...(params.basedOn !== undefined ? { basedOn: params.basedOn } : {}),
         ...(params.product !== undefined ? { product: params.product } : {}),
         ...(params.version !== undefined ? { version: params.version } : {}),
         ...(params.banner !== undefined ? { banner: params.banner } : {}),
@@ -216,7 +239,7 @@ export function createFactTool(options: FactToolOptions): ToolDefinition<typeof 
         content: [
           {
             type: "text",
-            text: `${statusText}\n如需据此衍生下一步探索方向 (possibilities)，直接在 from 中引用 \`${shortId}\` 即可。`,
+            text: `${statusText}\n如需基于此发现继续验证/利用并记录下一跳事实，可在 record_fact 的 basedOn 中引用 \`${shortId}\`（或写入 possibilities 的 from）。`,
           },
         ],
         details: {

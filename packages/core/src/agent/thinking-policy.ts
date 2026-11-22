@@ -13,8 +13,6 @@ const THINKING_RANK: Record<string, number> = {
   max: 4,
 };
 
-export const SUBAGENT_THINKING_CAP: ThinkingLevel = "medium";
-
 export function capThinkingLevel(configured: string, cap: ThinkingLevel): ThinkingLevel {
   const rank = THINKING_RANK[configured];
   if (rank === undefined) return cap;
@@ -25,8 +23,9 @@ export function capThinkingLevel(configured: string, cap: ThinkingLevel): Thinki
  * Resolve effective thinking depth per agent role without ever raising above
  * the operator's configured `thinkingLevel` ceiling.
  *
- * Subagents are capped at `medium` across all rounds so multi-turn thinking
- * blocks do not grow O(N^2) in long cached prompt prefixes.
+ * `planner` and `subagent` pass through the operator's configured level
+ * directly (including `high`, `xhigh`, `max`), `supervisor` and `judge` stay
+ * capped at `low`, and `summary` uses `off`.
  *
  * Kept in its own module (separate from `pi-runtime.ts`) so tests that mock
  * `pi-runtime.ts` still preserve `resolveRoleThinkingLevel`.
@@ -44,6 +43,6 @@ export function resolveRoleThinkingLevel(
       return capThinkingLevel(configured, "low");
     case "planner":
     case "subagent":
-      return capThinkingLevel(configured, SUBAGENT_THINKING_CAP);
+      return configured;
   }
 }

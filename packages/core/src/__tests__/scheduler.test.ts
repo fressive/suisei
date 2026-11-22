@@ -82,6 +82,12 @@ describe("scheduler runtime settings validation", () => {
         timeoutMs: 45 * 60 * 1000,
       }),
     ).toThrow(/<= 1800000/);
+
+    expect(saveRuntimeSettings(repos.settings, { thinkingLevel: "xhigh" }).thinkingLevel).toBe(
+      "xhigh",
+    );
+    expect(saveRuntimeSettings(repos.settings, { thinkingLevel: "max" }).thinkingLevel).toBe("max");
+    expect(loadRuntimeSettings(repos.settings).thinkingLevel).toBe("max");
   });
 });
 

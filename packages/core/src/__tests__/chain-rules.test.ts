@@ -334,4 +334,36 @@ describe("chain rule application", () => {
     const internalLfi = addFact("内网主机 172.18.0.3:8080 存在任意文件读取", "lateral/lfi");
     expect(applyChainRules({ graph, repos, taskId, facts: [internalLfi] })).toHaveLength(1);
   });
+
+  it("does not suppress chain rules when facts are linked via causal-link edges", () => {
+    const project = graph.createProject("CausalProject");
+    const task = graph.createTask({ projectId: project.id, title: "CausalLink", origin: "test" });
+    const lfiConfirm = graph.addFact({
+      taskId: task.id,
+      content: "LFI 确认：/services.php?lang= 存在本地文件包含",
+      path: "vuln/lfi",
+      origin: "agent",
+    })!;
+    const lfiExploit = graph.addFact({
+      taskId: task.id,
+      content: "LFI 已可利用：/services.php?lang=....//etc/passwd 可读取任意文件",
+      path: "vuln/lfi",
+      origin: "agent",
+    })!;
+
+    graph.linkFactsCausal({
+      taskId: task.id,
+      from: [lfiConfirm.id.slice(0, 8)],
+      toFactId: lfiExploit.id,
+      path: "vuln/lfi",
+    });
+
+    const spawned = applyChainRules({
+      graph,
+      repos,
+      taskId: task.id,
+      facts: [lfiConfirm, lfiExploit],
+    });
+    expect(spawned.length).toBeGreaterThanOrEqual(1);
+  });
 });

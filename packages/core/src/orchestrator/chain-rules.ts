@@ -232,6 +232,7 @@ export function applyChainRules(input: ChainRulesInput): DerivedDirection[] {
   // implication is on the board and a second copy is noise.
   const cited = new Set<string>();
   for (const possibility of repos.possibilities.listByTaskWithSources(taskId)) {
+    if (possibility.creator === "causal-link") continue;
     for (const sourceId of possibility.sources ?? []) cited.add(sourceId);
   }
 

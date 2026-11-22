@@ -12,6 +12,7 @@ import { Orchestrator } from "./orchestrator/orchestrator.ts";
 import { classifyRemoteTask, TaskScheduler } from "./orchestrator/scheduler.ts";
 import { TaskRunner, type RunSummary } from "./orchestrator/task-runner.ts";
 import { LlmPlanner } from "./orchestrator/planner.ts";
+import { LlmFactSummarizer } from "./orchestrator/fact-summarizer.ts";
 import { SupervisorRuntime } from "./orchestrator/supervisor-runtime.ts";
 import { WorkspaceManager } from "./orchestrator/workspace.ts";
 import { LlmSupervisor } from "./supervisor/llm-supervisor.ts";
@@ -132,6 +133,7 @@ export class Suisei {
   readonly models: ModelService;
   readonly scheduler: TaskScheduler;
   private readonly planner: LlmPlanner;
+  private readonly factSummarizer: LlmFactSummarizer;
   private readonly llmSupervisor: LlmSupervisor;
   private readonly api: ApiServer | undefined;
   private readonly runningTasks = new Map<string, Promise<RunSummary>>();
@@ -315,6 +317,14 @@ export class Suisei {
       resolveCwd: (taskId) => this.workspaces.workspace(taskId),
     });
 
+    this.factSummarizer = new LlmFactSummarizer({
+      ...(this.runtimeSettings.plannerModel ? { model: this.runtimeSettings.plannerModel } : {}),
+      getModelRuntime: () => this.models.getRuntime(),
+      repos: this.repos,
+      onAgentUpdate: emitAgentUpdate,
+      resolveCwd: (taskId) => this.workspaces.workspace(taskId),
+    });
+
     this.llmSupervisor = new LlmSupervisor({
       resolveModel: (task) => {
         const project = this.graph.getProject(task.projectId);
@@ -353,6 +363,7 @@ export class Suisei {
       checker: this.checker,
       orchestrator: this.orchestrator,
       planner: this.planner,
+      factSummarizer: this.factSummarizer,
       supervisor: this.supervisor,
       workspaces: this.workspaces,
       maxRounds: this.runtimeSettings.maxRounds,
@@ -508,6 +519,9 @@ export class Suisei {
         (updated.thinkingLevel || undefined) as ThinkingLevel | undefined,
         "planner",
       ),
+    });
+    this.factSummarizer.updateOptions({
+      model: updated.plannerModel || undefined,
     });
     this.llmSupervisor.updateOptions({
       model: updated.supervisorModel || undefined,

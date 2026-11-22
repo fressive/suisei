@@ -6,7 +6,7 @@ import { normalizeAssetBanner } from "../graph/asset-meta.ts";
 import { assembleContext, type AssembledContext } from "../context/context.ts";
 import { CheckerService } from "../checker/checker-service.ts";
 import { createSubagentSession, runPrompt, type AgentSessionHandle } from "../agent/pi-runtime.ts";
-import { resolveRoleThinkingLevel, SUBAGENT_THINKING_CAP } from "../agent/thinking-policy.ts";
+import { resolveRoleThinkingLevel } from "../agent/thinking-policy.ts";
 import { DEFAULT_SUBAGENT_TIMEOUT_MS, MAX_SUBAGENT_TIMEOUT_MS } from "../settings.ts";
 import {
   isLlmApiError,
@@ -632,8 +632,9 @@ export class Orchestrator {
             fact.content.length > 320 ? `${fact.content.slice(0, 317)}...` : fact.content;
           return `- [${sourceLabel}] \`${shortId}\` (${fact.path}): ${preview}`;
         });
+        const firstShortId = visible[0]!.fact.id.slice(0, 8);
         const message = [
-          `[广播通知] 同任务并发探索新增 ${visible.length} 条事实（请结合新情报避免重复劳动或及时调整方向；若为已验收 flag 或容器地址变更请立即避重/切换目标）：`,
+          `[广播通知] 同任务并发探索新增 ${visible.length} 条事实（请结合新情报避免重复劳动或及时调整方向；若沿此新情报继续验证/利用并写出新事实，请在 record_fact 的 basedOn 中引用对应短 id，如 ["${firstShortId}"]；若为已验收 flag 或容器地址变更请立即避重/切换目标）：`,
           ...lines,
         ].join("\n");
         void Promise.resolve(entry.steer(message)).catch(() => undefined);
@@ -1182,7 +1183,6 @@ export class Orchestrator {
         cwd: workspace,
         systemPrompt,
         enableWebAccess: webAccessEnabled,
-        maxThinkingLevel: SUBAGENT_THINKING_CAP,
         ...(additionalSkillPaths.length > 0 ? { additionalSkillPaths } : {}),
         sandbox: sandboxOptions,
         ...(model ? { model } : {}),

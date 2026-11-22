@@ -117,6 +117,7 @@ export function App(): React.ReactElement {
   const [taskPlatform, setTaskPlatform] = useState<TaskPlatformInfo | null>(null);
   const [taskTokenSnapshot, setTaskTokenSnapshot] = useState<TokenUsageSummary | null>(null);
   const [showTaskTokens, setShowTaskTokens] = useState(false);
+  const [projectsCollapsed, setProjectsCollapsed] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
   const [graph, setGraph] = useState<TaskGraph | null>(null);
   const [taskAgents, setTaskAgents] = useState<AgentRunSummary[]>([]);
@@ -947,46 +948,61 @@ export function App(): React.ReactElement {
       {/* Main layout (2 columns in project view, 3 columns with task inspector in task view) */}
       <div
         className={`grid min-h-0 flex-1 ${
-          isProjectView ? "grid-cols-[270px_1fr]" : "grid-cols-[270px_1fr_360px]"
+          isProjectView ? "grid-cols-[296px_1fr]" : "grid-cols-[296px_1fr_360px]"
         }`}
       >
         {/* Left sidebar: Projects + Tasks + Docked Live logs */}
         <aside className="flex min-h-0 flex-col border-r border-[var(--color-border)] bg-[var(--color-panel)]">
-          <div className="min-h-0 flex-1 overflow-y-auto">
-            {/* Projects */}
-            <div className="border-b border-[var(--color-border)] p-3">
-              <div className="flex items-center justify-between">
+          {/* Projects (independently scrollable & collapsible so long project lists never obscure tasks) */}
+          <div className="flex shrink-0 flex-col border-b border-[var(--color-border)]">
+            <div className="flex items-center justify-between px-3 pt-2.5 pb-2">
+              <button
+                type="button"
+                onClick={() => setProjectsCollapsed((collapsed) => !collapsed)}
+                className="flex min-w-0 cursor-pointer items-center gap-1 text-left text-[var(--color-muted)] transition-colors hover:text-[var(--color-text)]"
+                title={projectsCollapsed ? "展开项目列表" : "折叠项目列表"}
+              >
+                {projectsCollapsed ? <IconChevronRight size={11} /> : <IconChevronDown size={11} />}
                 <SectionTitle>项目 ({projects.length})</SectionTitle>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setImportProjectModalOpen(true)}
-                    className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-[var(--color-muted)] transition-colors hover:text-[var(--color-text)]"
-                    title="从 .suisei.json / .suisei.json.gz 导入项目备份"
-                  >
-                    <IconUpload size={11} />
-                    <span>导入</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setProjectModal({ open: true, project: null })}
-                    className="inline-flex cursor-pointer items-center gap-0.5 text-[11px] font-medium text-[var(--color-accent)] hover:underline"
-                  >
-                    <IconPlus size={11} />
-                    <span>新建</span>
-                  </button>
-                </div>
+                {projectsCollapsed && (
+                  <span className="ml-1 truncate font-mono text-[10px] text-[var(--color-accent)]">
+                    {selectedProjectId
+                      ? (projectById.get(selectedProjectId)?.title ?? "")
+                      : "全部项目"}
+                  </span>
+                )}
+              </button>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setImportProjectModalOpen(true)}
+                  className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-[var(--color-muted)] transition-colors hover:text-[var(--color-text)]"
+                  title="从 .suisei.json / .suisei.json.gz 导入项目备份"
+                >
+                  <IconUpload size={11} />
+                  <span>导入</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setProjectModal({ open: true, project: null })}
+                  className="inline-flex cursor-pointer items-center gap-0.5 text-[11px] font-medium text-[var(--color-accent)] hover:underline"
+                >
+                  <IconPlus size={11} />
+                  <span>新建</span>
+                </button>
               </div>
+            </div>
 
-              <ul className="mt-2 space-y-1">
+            {!projectsCollapsed && (
+              <ul className="max-h-[34vh] space-y-1 overflow-y-auto px-2.5 pb-2.5">
                 <li>
                   <button
                     type="button"
                     onClick={() => handleSelectProject(null)}
-                    className={`flex w-full cursor-pointer items-center justify-between rounded-md border px-2.5 py-1.5 text-left text-xs transition-all ${
+                    className={`flex w-full cursor-pointer items-center justify-between rounded-lg border px-2.5 py-1.5 text-left text-xs transition-all ${
                       selectedProjectId === null
                         ? "border-[var(--color-accent)]/55 bg-[var(--color-panel-2)] text-[var(--color-text)] ring-1 ring-[var(--color-accent)]/20"
-                        : "border-transparent text-[var(--color-muted)] hover:bg-[var(--color-panel-2)]/65 hover:text-[var(--color-text)]"
+                        : "border-transparent text-[var(--color-muted)] hover:border-[var(--color-border)]/70 hover:bg-[var(--color-panel-2)]/60 hover:text-[var(--color-text)]"
                     }`}
                   >
                     <span className="flex items-center gap-1.5 font-medium">
@@ -995,7 +1011,7 @@ export function App(): React.ReactElement {
                       )}
                       <span>全部项目</span>
                     </span>
-                    <span className="rounded bg-[var(--color-bg)]/70 px-1.5 py-0.5 font-mono text-[10px] tabular-nums opacity-85">
+                    <span className="rounded bg-[var(--color-bg)]/75 px-1.5 py-0.5 font-mono text-[10px] tabular-nums opacity-85">
                       {tasks.length}
                     </span>
                   </button>
@@ -1006,76 +1022,111 @@ export function App(): React.ReactElement {
                   const count = taskCountsByProject.get(project.id) ?? 0;
                   const runningCount = runningCountsByProject.get(project.id) ?? 0;
                   const projectTip =
-                    [project.settings.platform?.kind, project.settings.scope, project.description]
+                    [
+                      project.title,
+                      project.settings.platform?.kind,
+                      project.settings.scope,
+                      project.description,
+                    ]
                       .filter(Boolean)
                       .join(" · ") || undefined;
                   return (
-                    <li key={project.id} className="group flex items-stretch gap-0.5">
+                    <li
+                      key={project.id}
+                      className={`group rounded-lg border px-2.5 py-1.5 transition-all ${
+                        selected
+                          ? "border-[var(--color-accent)]/55 bg-[var(--color-panel-2)] ring-1 ring-[var(--color-accent)]/20"
+                          : "border-transparent hover:border-[var(--color-border)]/70 hover:bg-[var(--color-panel-2)]/60"
+                      }`}
+                    >
                       <button
                         type="button"
                         title={projectTip}
                         onClick={() => handleSelectProject(project.id)}
-                        className={`min-w-0 flex-1 cursor-pointer rounded-md border px-2.5 py-1.5 text-left text-xs transition-all ${
-                          selected
-                            ? "border-[var(--color-accent)]/55 bg-[var(--color-panel-2)] text-[var(--color-text)] ring-1 ring-[var(--color-accent)]/20"
-                            : "border-transparent text-[var(--color-text)]/85 hover:bg-[var(--color-panel-2)]/65"
-                        }`}
+                        className="flex w-full cursor-pointer items-center justify-between gap-2 text-left text-xs"
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="flex min-w-0 items-center gap-1.5">
-                            {selected && (
-                              <span className="h-3 w-0.5 shrink-0 rounded-full bg-[var(--color-accent)]" />
-                            )}
-                            {runningCount > 0 && (
-                              <span
-                                title={`${runningCount} 个任务运行中`}
-                                className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--color-ok)]"
-                              />
-                            )}
-                            <span className="truncate font-medium">{project.title}</span>
-                            {project.settings.platform?.kind && (
-                              <span className="shrink-0 rounded bg-[var(--color-accent)]/12 px-1.5 py-0.5 font-mono text-[9px] text-[var(--color-accent)]">
-                                {project.settings.platform.kind}
-                              </span>
-                            )}
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          {selected && (
+                            <span className="h-3.5 w-0.5 shrink-0 rounded-full bg-[var(--color-accent)]" />
+                          )}
+                          {runningCount > 0 && (
+                            <span
+                              title={`${runningCount} 个任务运行中`}
+                              className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--color-ok)]"
+                            />
+                          )}
+                          <span
+                            className={`truncate font-medium ${
+                              selected ? "text-[var(--color-text)]" : "text-[var(--color-text)]/90"
+                            }`}
+                          >
+                            {project.title}
                           </span>
-                          <span className="shrink-0 font-mono text-[10px] text-[var(--color-muted)] tabular-nums">
-                            {count}
-                          </span>
-                        </div>
+                        </span>
+                        <span className="shrink-0 rounded bg-[var(--color-bg)]/75 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-muted)] tabular-nums">
+                          {count}
+                        </span>
                       </button>
-                      <div className="flex shrink-0 items-center opacity-55 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-                        {project.settings.platform?.kind && (
+
+                      <div className="mt-1 flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1.5 font-mono text-[10px]">
+                          {project.settings.platform?.kind ? (
+                            <span className="truncate rounded bg-[var(--color-accent)]/12 px-1.5 py-0.5 text-[9px] text-[var(--color-accent)]">
+                              {project.settings.platform.kind}
+                            </span>
+                          ) : (
+                            <span className="text-[10px] text-[var(--color-muted)]/75">
+                              本地项目
+                            </span>
+                          )}
+                          {runningCount > 0 && (
+                            <span className="shrink-0 text-[var(--color-ok)]">
+                              {runningCount} 运行中
+                            </span>
+                          )}
+                        </div>
+
+                        <div
+                          className={`flex shrink-0 items-center gap-0.5 transition-opacity ${
+                            selected || syncingProjectId === project.id
+                              ? "opacity-90"
+                              : "opacity-45 group-hover:opacity-100 focus-within:opacity-100"
+                          }`}
+                        >
+                          {project.settings.platform?.kind && (
+                            <button
+                              type="button"
+                              title="同步平台题目"
+                              disabled={syncingProjectId === project.id}
+                              onClick={() => void handleQuickSyncProject(project)}
+                              className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded text-[var(--color-accent)] hover:bg-[var(--color-bg)]/70 disabled:opacity-30"
+                            >
+                              <IconRefresh
+                                size={11}
+                                className={syncingProjectId === project.id ? "animate-spin" : ""}
+                              />
+                            </button>
+                          )}
                           <button
                             type="button"
-                            title="同步平台题目"
-                            disabled={syncingProjectId === project.id}
-                            onClick={() => void handleQuickSyncProject(project)}
-                            className="inline-flex h-7 w-6 cursor-pointer items-center justify-center rounded text-[var(--color-accent)] hover:bg-[var(--color-panel-2)] disabled:opacity-30"
+                            title="项目设置"
+                            onClick={() => setProjectModal({ open: true, project })}
+                            className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded text-[var(--color-muted)] hover:bg-[var(--color-bg)]/70 hover:text-[var(--color-text)]"
                           >
-                            <IconRefresh
-                              size={12}
-                              className={syncingProjectId === project.id ? "animate-spin" : ""}
-                            />
+                            <IconSettings size={11} />
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          title="项目设置"
-                          onClick={() => setProjectModal({ open: true, project })}
-                          className="inline-flex h-7 w-6 cursor-pointer items-center justify-center rounded text-[var(--color-muted)] hover:bg-[var(--color-panel-2)] hover:text-[var(--color-text)]"
-                        >
-                          <IconSettings size={12} />
-                        </button>
+                        </div>
                       </div>
                     </li>
                   );
                 })}
               </ul>
-            </div>
+            )}
+          </div>
 
-            {/* Tasks */}
-            <div className="p-3">
+          {/* Tasks (pinned filter header + independently scrollable task list) */}
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className="shrink-0 border-b border-[var(--color-border)]/60 px-3 pt-2.5 pb-2">
               <div className="flex items-center justify-between">
                 <SectionTitle>
                   任务 (
@@ -1099,15 +1150,15 @@ export function App(): React.ReactElement {
                   <div className="relative">
                     <IconSearch
                       size={11}
-                      className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-[var(--color-muted)]"
+                      className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[var(--color-muted)]"
                     />
                     <input
                       type="text"
                       value={sidebarTaskQuery}
                       onChange={(e) => setSidebarTaskQuery(e.target.value)}
-                      placeholder="过滤任务（名称 / 分类 / ID）…"
+                      placeholder="搜索任务 / 分类 / ID…"
                       aria-label="过滤侧边栏任务"
-                      className="w-full rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] py-1 pr-6 pl-6 text-[11px] text-[var(--color-text)] placeholder:text-[var(--color-muted)]/70 focus:border-[var(--color-accent)] focus:outline-none"
+                      className="w-full rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] py-1 pr-6 pl-7 text-[11px] text-[var(--color-text)] placeholder:text-[var(--color-muted)]/70 focus:border-[var(--color-accent)] focus:outline-none"
                     />
                     {sidebarTaskQuery && (
                       <button
@@ -1120,12 +1171,12 @@ export function App(): React.ReactElement {
                       </button>
                     )}
                   </div>
-                  <div className="flex items-center gap-1">
+                  <div className="flex items-center gap-1.5">
                     <select
                       aria-label="侧边栏按状态过滤任务"
                       value={sidebarStatusFilter}
                       onChange={(e) => setSidebarStatusFilter(e.target.value as TaskStatusFilter)}
-                      className="min-w-0 flex-1 rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-1.5 py-0.5 text-[10px] text-[var(--color-text)] focus:border-[var(--color-accent)] focus:outline-none"
+                      className="h-6 min-w-0 flex-1 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-1.5 text-[10px] text-[var(--color-text)] focus:border-[var(--color-accent)] focus:outline-none"
                     >
                       <option value="all">全部状态</option>
                       <option value="running">运行中</option>
@@ -1139,7 +1190,7 @@ export function App(): React.ReactElement {
                         aria-label="侧边栏按分类过滤任务"
                         value={effectiveSidebarCategory}
                         onChange={(e) => setSidebarCategoryFilter(e.target.value)}
-                        className="min-w-0 flex-1 rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-1.5 py-0.5 text-[10px] text-[var(--color-text)] focus:border-[var(--color-accent)] focus:outline-none"
+                        className="h-6 min-w-0 flex-1 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-1.5 text-[10px] text-[var(--color-text)] focus:border-[var(--color-accent)] focus:outline-none"
                       >
                         <option value="all">全部分类</option>
                         {sidebarCategories.categories.map((cat) => (
@@ -1156,7 +1207,7 @@ export function App(): React.ReactElement {
                       <button
                         type="button"
                         onClick={clearSidebarTaskFilters}
-                        className="shrink-0 cursor-pointer rounded px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-muted)] hover:bg-[var(--color-panel-2)] hover:text-[var(--color-text)]"
+                        className="h-6 shrink-0 cursor-pointer rounded-md border border-[var(--color-border)]/70 px-1.5 font-mono text-[10px] text-[var(--color-muted)] transition-colors hover:bg-[var(--color-panel-2)] hover:text-[var(--color-text)]"
                         title="重置任务过滤条件"
                       >
                         重置
@@ -1165,9 +1216,11 @@ export function App(): React.ReactElement {
                   </div>
                 </div>
               )}
+            </div>
 
+            <div className="min-h-0 flex-1 overflow-y-auto px-2.5 py-2">
               {visibleTasks.length === 0 ? (
-                <div className="mt-2.5 rounded-lg border border-dashed border-[var(--color-border)] bg-[var(--color-bg)]/35 p-3 text-center text-[11px] text-[var(--color-muted)]">
+                <div className="rounded-lg border border-dashed border-[var(--color-border)] bg-[var(--color-bg)]/35 p-3 text-center text-[11px] text-[var(--color-muted)]">
                   {projectScopedTasks.length > 0 && hasSidebarTaskFilters ? (
                     <>
                       <p>没有符合过滤条件的任务</p>
@@ -1198,7 +1251,7 @@ export function App(): React.ReactElement {
                   )}
                 </div>
               ) : (
-                <ul className="mt-2 space-y-1">
+                <ul className="space-y-1">
                   {visibleTasks.map((task) => {
                     const selected = task.id === selectedTaskId;
                     const proj = projectById.get(task.projectId);
@@ -1212,10 +1265,10 @@ export function App(): React.ReactElement {
                           type="button"
                           title={task.id}
                           onClick={() => handleSelectTask(task.id)}
-                          className={`w-full cursor-pointer rounded-md border px-2.5 py-2 text-left text-xs transition-all ${
+                          className={`w-full cursor-pointer rounded-lg border px-2.5 py-1.5 text-left text-xs transition-all ${
                             selected
                               ? "border-[var(--color-accent)]/55 bg-[var(--color-panel-2)] text-[var(--color-text)] ring-1 ring-[var(--color-accent)]/20"
-                              : "border-transparent hover:bg-[var(--color-panel-2)]/60"
+                              : "border-transparent hover:border-[var(--color-border)]/60 hover:bg-[var(--color-panel-2)]/60"
                           }`}
                         >
                           <div className="flex items-center justify-between gap-1.5">

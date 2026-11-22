@@ -814,9 +814,7 @@ export class ModelService {
     const mappedThinking: ThinkingLevel | undefined = res.thinkingLevel
       ? res.thinkingLevel === "minimal"
         ? "low"
-        : res.thinkingLevel === "xhigh" || res.thinkingLevel === "max"
-          ? "high"
-          : res.thinkingLevel
+        : res.thinkingLevel
       : undefined;
     return {
       ...(res.model ? { model: res.model } : {}),

@@ -274,7 +274,7 @@ const backgroundProcessSchema = Type.Object({
   command: Type.Optional(
     Type.String({
       description:
-        "action='start' 时要常驻运行的沙箱命令（例如 `python3 relay.py`、`socat`、`chisel`），禁止使用 nohup/setsid。",
+        "action='start' 时要常驻运行的沙箱命令（例如 `python3 relay.py`、`socat`、`chisel`）。",
     }),
   ),
   label: Type.Optional(

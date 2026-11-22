@@ -61,9 +61,11 @@ function formatAgentSourceLabel(source: FactSourceLink): string {
       ? "Subagent"
       : source.agentKind === "planner"
         ? "Planner"
-        : source.agentKind === "supervisor"
-          ? "Supervisor"
-          : "Judge";
+        : source.agentKind === "summarizer"
+          ? "Summarizer"
+          : source.agentKind === "supervisor"
+            ? "Supervisor"
+            : "Judge";
   const roundSuffix = source.round !== null ? ` R${source.round}` : "";
   return `${kindLabel}${roundSuffix} · ${source.agentId.slice(0, 12)}`;
 }

@@ -1058,6 +1058,47 @@ export class GraphService {
     return possibility;
   }
 
+  /**
+   * Link prerequisite Facts (`from`) to an existing target Fact (`toFactId`) via a
+   * concluded `causal-link` Possibility edge, deduplicating sources already wired
+   * to `toFactId`.
+   */
+  linkFactsCausal(input: {
+    taskId: string;
+    from: readonly string[];
+    toFactId: string;
+    path?: string;
+    description?: string;
+    creator?: string;
+  }): Possibility | undefined {
+    const resolved = Array.from(new Set(this.resolveFactIds(input.taskId, [...input.from]))).filter(
+      (id) => id !== input.toFactId,
+    );
+    if (resolved.length === 0) return undefined;
+
+    const existingConcluding = this.repos.possibilities.listConcluding(input.toFactId);
+    const coveredSources = new Set<string>();
+    for (const possibility of existingConcluding) {
+      for (const src of this.repos.possibilities.listSources(possibility.id)) {
+        coveredSources.add(src);
+      }
+    }
+    const freshSources = resolved.filter((src) => !coveredSources.has(src));
+    if (freshSources.length === 0) return undefined;
+
+    const edge = this.declarePossibility({
+      taskId: input.taskId,
+      description: input.description ?? `基于前置发现推导 (${input.path ?? "fact"})`,
+      from: freshSources,
+      path: input.path ?? "",
+      creator: input.creator ?? "causal-link",
+    });
+    return this.concludePossibility({
+      possibilityId: edge.id,
+      factId: input.toFactId,
+    });
+  }
+
   // -------------------------------------------------------------------------
   // Branches / Refs
   // -------------------------------------------------------------------------

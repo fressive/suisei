@@ -59,6 +59,7 @@ const VALID_AGENT_KINDS = new Set<AgentRunRecord["kind"]>([
   "subagent",
   "judge",
   "supervisor",
+  "summarizer",
 ]);
 const VALID_AGENT_STATUSES = new Set<AgentRunStatus>(["running", "completed", "failed", "timeout"]);
 

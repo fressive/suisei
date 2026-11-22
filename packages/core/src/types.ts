@@ -22,7 +22,7 @@
  */
 export type TaskStatus = "pending" | "active" | "running" | "stopped" | "completed" | "finished";
 
-export type AgentKind = "planner" | "subagent" | "judge" | "supervisor";
+export type AgentKind = "planner" | "subagent" | "judge" | "supervisor" | "summarizer";
 export type AgentRunStatus = "running" | "completed" | "failed" | "timeout";
 
 export type AgentMessageBlock =
@@ -184,7 +184,7 @@ export type AssetState = "unknown" | "alive" | "suspicious" | "compromised";
 export type BranchState = "active" | "abandoned" | "done";
 
 /** Thinking level passed to Pi sessions. */
-export type ThinkingLevel = "off" | "low" | "medium" | "high";
+export type ThinkingLevel = "off" | "low" | "medium" | "high" | "xhigh" | "max";
 
 /** Platform plugin binding saved inside Project settings. */
 export interface ProjectPlatformConfig {

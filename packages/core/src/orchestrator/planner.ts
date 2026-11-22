@@ -62,6 +62,12 @@ export interface PlanInput {
   agentId?: string;
   /** Optional parent agent id for lineage tracking. */
   parentAgentId?: string | null;
+  /** Pre-summarized Fact digest covering earlier rounds/facts (replaces verbose full Fact list). */
+  factSummary?: {
+    summary: string;
+    coveredUpToSeq: number;
+    coveredCount: number;
+  };
   /** Optional supervision feedback from the previous round / watchdog. */
   supervisorFeedback?: SupervisorDecision;
   /** Optional signal used to abort an in-flight planning call on pause/stop. */
@@ -99,7 +105,7 @@ export interface LlmPlannerOptions {
   resolveCwd?: (taskId: string) => string;
   /** Shared Pi ModelRuntime resolver for custom providers and credentials. */
   getModelRuntime?: () => Promise<ModelRuntime>;
-  thinkingLevel?: "off" | "low" | "medium" | "high";
+  thinkingLevel?: ThinkingLevel;
   maxFacts?: number;
   /** Optional repository bundle for persisting planner runs and transcripts. */
   repos?: Repositories;
@@ -313,12 +319,31 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
 
   lines.push(`## 任务: ${input.taskTitle} (${input.taskId})`);
 
-  lines.push(
-    [
-      "## 已知事实",
-      ...facts.map((fact) => `- \`${fact.id.slice(0, 8)}\` (${fact.path}): ${fact.content}`),
-    ].join("\n"),
-  );
+  const digest = input.factSummary?.summary.trim();
+  if (digest) {
+    lines.push(
+      [`## 已知事实摘要 (覆盖 ${input.factSummary!.coveredCount} 条事实)`, digest].join("\n"),
+    );
+    const uncovered = input.facts.filter((fact) => fact.seq > input.factSummary!.coveredUpToSeq);
+    if (uncovered.length > 0) {
+      const tailUncovered = selectSteppedTail(uncovered, maxFacts, 20);
+      lines.push(
+        [
+          `## 最新未摘要事实 (${uncovered.length})`,
+          ...tailUncovered.map(
+            (fact) => `- \`${fact.id.slice(0, 8)}\` (${fact.path}): ${fact.content}`,
+          ),
+        ].join("\n"),
+      );
+    }
+  } else {
+    lines.push(
+      [
+        "## 已知事实",
+        ...facts.map((fact) => `- \`${fact.id.slice(0, 8)}\` (${fact.path}): ${fact.content}`),
+      ].join("\n"),
+    );
+  }
 
   const epochWarning =
     input.containerEpoch && input.containerEpoch > 1

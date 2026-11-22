@@ -59,7 +59,7 @@ export interface PiSessionOptions {
   /** Shared Pi ModelRuntime (with persisted custom providers & API keys). */
   modelRuntime?: ModelRuntime;
   /** Override the thinking level. */
-  thinkingLevel?: "off" | "low" | "medium" | "high";
+  thinkingLevel?: ThinkingLevel;
   /** Optional ceiling applied even when thinkingLevel falls back to Pi/model defaults. */
   maxThinkingLevel?: ThinkingLevel;
   /** Extra system prompt appended to Pi's default. */

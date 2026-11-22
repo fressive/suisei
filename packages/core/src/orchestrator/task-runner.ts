@@ -22,6 +22,7 @@ import { isBinaryCategory } from "./category.ts";
 import { computeCoverage, renderCoverageSection } from "./coverage.ts";
 import { resolveRoundSubagentBudget } from "./dynamic-budget.ts";
 import { inferExpectedFlagCount } from "./flag-candidates.ts";
+import type { FactSummarizer, FactSummaryResult } from "./fact-summarizer.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { LlmPlanner, resolvePlanDispatchIds, type Planner } from "./planner.ts";
 import { SupervisorRuntime } from "./supervisor-runtime.ts";
@@ -45,6 +46,8 @@ export interface TaskRunnerOptions {
   checker: CheckerService;
   orchestrator: Orchestrator;
   planner?: Planner;
+  /** Optional per-round Fact summarizer used to keep Planner prompts compact. */
+  factSummarizer?: FactSummarizer;
   /** Runs the supervisor between rounds and as an in-round watchdog. */
   supervisor?: SupervisorRuntime;
   /** Task workspaces, used to surface recent `progress.log` context into the Planner. */
@@ -222,6 +225,7 @@ export class TaskRunner {
     let consecutivePlannerErrors = 0;
     let prevRoundRuns = 0;
     let prevRoundEffectiveRuns = 0;
+    let lastFactSummary: FactSummaryResult | undefined;
 
     while (rounds < maxRounds) {
       if (signal.aborted) {
@@ -289,6 +293,33 @@ export class TaskRunner {
         }),
       ).join("\n");
       try {
+        if (this.options.factSummarizer) {
+          try {
+            const summarized = await this.options.factSummarizer.summarize({
+              taskId,
+              taskTitle: task.title,
+              facts: state.facts,
+              goals: state.goals,
+              round: rounds,
+              ...(lastFactSummary ? { previousSummary: lastFactSummary } : {}),
+              ...(project?.settings.plannerModel ? { model: project.settings.plannerModel } : {}),
+              signal,
+            });
+            if (summarized) {
+              lastFactSummary = summarized;
+            }
+          } catch (sumErr) {
+            if (isLlmDeferrableError(sumErr) || isLlmAuthError(sumErr)) {
+              throw sumErr;
+            }
+            this.log(
+              "warn",
+              `fact summarizer failed (falling back to raw facts): ${
+                sumErr instanceof Error ? sumErr.message : String(sumErr)
+              }`,
+            );
+          }
+        }
         const assets = orchestrator.readTaskAssets(taskId);
         const progressTail = this.options.workspaces
           ? new ProgressLog(this.options.workspaces.taskRoot(taskId)).read()
@@ -307,6 +338,7 @@ export class TaskRunner {
             ? { containerEpoch: task.meta.containerEpoch }
             : {}),
           ...(progressTail.trim().length > 0 ? { progressTail } : {}),
+          ...(lastFactSummary ? { factSummary: lastFactSummary } : {}),
           round: rounds,
           agentId: plannerAgentId,
           signal,

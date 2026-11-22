@@ -9,7 +9,7 @@ import type {
 } from "./types.ts";
 
 const SETTINGS_PREFIX = "runtime.";
-const VALID_THINKING_LEVELS = new Set<string>(["", "off", "low", "medium", "high"]);
+const VALID_THINKING_LEVELS = new Set<string>(["", "off", "low", "medium", "high", "xhigh", "max"]);
 const VALID_VOLLECTION_MODES = new Set<string>(["auto", "online", "offline"]);
 const VALID_SCHEDULE_POLICIES = new Set<string>([
   "fifo",
@@ -267,7 +267,9 @@ export function saveRuntimeSettings(
       typeof patch.thinkingLevel !== "string" ||
       !VALID_THINKING_LEVELS.has(patch.thinkingLevel)
     ) {
-      throw new Error("thinkingLevel must be one of '', 'off', 'low', 'medium', 'high'");
+      throw new Error(
+        "thinkingLevel must be one of '', 'off', 'low', 'medium', 'high', 'xhigh', 'max'",
+      );
     }
     candidate.thinkingLevel = patch.thinkingLevel;
     writes.push([keyFor("thinkingLevel"), patch.thinkingLevel]);

@@ -354,6 +354,14 @@ export {
   type DerivedDirection,
 } from "./orchestrator/chain-rules.ts";
 export {
+  buildFactSummaryPrompt,
+  LlmFactSummarizer,
+  type FactSummarizer,
+  type FactSummaryResult,
+  type LlmFactSummarizerOptions,
+  type SummarizeFactsInput,
+} from "./orchestrator/fact-summarizer.ts";
+export {
   BINARY_SURFACE_FAMILIES,
   computeCoverage,
   renderCoverageSection,

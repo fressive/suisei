@@ -122,7 +122,7 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
     // so every Task and Subagent shares the static system prefix in KV cache.
     "- 严禁读写或执行框架自身源码、配置及 SQLite 数据库。",
     "- **常用词表与凭据测试**：口令词表位于 `/usr/share/wordlists/passwords/`（按 `common-100.txt` → `common-1k.txt` → `chinese-top10k.txt`/`common-10k.txt` → `ncsc-100k.txt`/`common-100k.txt` 逐级扩大），用户名词表位于 `/usr/share/wordlists/usernames/`，默认凭据位于 `/usr/share/wordlists/default-creds/all.txt`（`user:pass`）；Web 路径词表用 `onelistforall*.txt`。已枚举出少量用户名（`<= 10` 个）时须覆盖全量已枚举用户名（防单一诱饵账号）；批量试错脚本须静默失败输出，仅打印命中与总计数。",
-    "- **耗时操作前先报进度**：启动 >30s 枚举/扫描/爆破脚本前先调用 `record_progress` 注明目标与范围；扫描/爆破并发 `<= 10`，命令带超时（如 `--max-time 8`）；hydra 并发 `<= 8`（`-t 8 -f`，仅明确限速/封锁时加 `-W`）。需跨 `bash` 保留本地隧道/中继/SOCKS 代理或监听服务时使用 `background_process` 工具（任务结束自动清理，禁写 `nohup`/`setsid`）；经 HTTP/PHP 中继测试内网 SSH 时优先用单连接 `paramiko` 脚本并发试错。",
+    "- **耗时操作前先报进度**：启动 >30s 枚举/扫描/爆破脚本前先调用 `record_progress` 注明目标与范围；扫描/爆破并发 `<= 10`，命令带超时（如 `--max-time 8`）；hydra 并发 `<= 8`（`-t 8 -f`，仅明确限速/封锁时加 `-W`）。需跨 `bash` 保留本地隧道/中继/SOCKS 代理或监听服务时优先使用 `background_process` 工具（任务结束自动清理）；经 HTTP/PHP 中继测试内网 SSH 时优先用单连接 `paramiko` 脚本并发试错。",
     "- **过滤宿主机网关诱饵**：容器内网 `.1` 网关（如 `172.x.0.1` 返回纯文本 `404 page not found`、`/api/v1/ranges` 或 `/dashboard` 401）通常是宿主基础设施而非靶机，禁止耗费轮次穷举其令牌，优先探测并推进 `.2+` 业务与跳板节点。",
     "- **防自毁与实时沉淀**：LFI 优先只读协议（`php://filter`）；勿向共享 `access.log` 写残缺可执行代码（如未闭合 PHP）。每确认一条结论立即 `record_fact`（已知凭据/漏洞/指纹只写增量新发现，禁止复测同接口或与前情打包重写），方向推进调用 `record_progress`。",
     "- **LFI 收获与枚举收敛**：拿到任意文件读后先查 `/flag*`、`/challenge/flag*`、`/root/`，常规未命中立即读 `/proc/self/mountinfo`、`/proc/1/environ`（遇 `Content-Length: 0` 用 raw socket 或忽略长度头）；目录枚举持续全 404 或空目录时及时结合运行时/挂载/配置信息排查。",

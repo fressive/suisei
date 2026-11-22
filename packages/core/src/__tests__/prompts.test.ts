@@ -631,12 +631,16 @@ describe("interrupted summary prompt", () => {
     expect(supShared / supT1.length).toBeGreaterThan(0.75);
   });
 
-  it("resolves role and round-adaptive thinking levels without exceeding configured ceiling", () => {
+  it("resolves role thinking levels with full passthrough for planner/subagent", () => {
     expect(resolveRoleThinkingLevel("high", "supervisor")).toBe("low");
-    expect(resolveRoleThinkingLevel("high", "judge")).toBe("low");
-    expect(resolveRoleThinkingLevel("high", "planner")).toBe("medium");
-    expect(resolveRoleThinkingLevel("high", "subagent", { round: 1 })).toBe("medium");
-    expect(resolveRoleThinkingLevel("high", "subagent", { round: 2 })).toBe("medium");
+    expect(resolveRoleThinkingLevel("xhigh", "supervisor")).toBe("low");
+    expect(resolveRoleThinkingLevel("max", "judge")).toBe("low");
+    expect(resolveRoleThinkingLevel("high", "planner")).toBe("high");
+    expect(resolveRoleThinkingLevel("xhigh", "planner")).toBe("xhigh");
+    expect(resolveRoleThinkingLevel("max", "planner")).toBe("max");
+    expect(resolveRoleThinkingLevel("high", "subagent", { round: 1 })).toBe("high");
+    expect(resolveRoleThinkingLevel("xhigh", "subagent", { round: 2 })).toBe("xhigh");
+    expect(resolveRoleThinkingLevel("max", "subagent", { round: 2 })).toBe("max");
     expect(resolveRoleThinkingLevel("high", "summary")).toBe("off");
 
     // Never raises lower operator settings upward.

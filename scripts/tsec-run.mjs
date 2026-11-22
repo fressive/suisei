@@ -34,6 +34,7 @@ function printHelp() {
 选项:
   --enqueue <pattern>     需要入队的题目匹配模式（支持通配符 * ?，如 b-* 或 a-01；可重复传参或逗号分隔）
   --front                 将匹配到的题目插队到调度队列最前
+  --no-auto-schedule      仅入队不自动开启 Suisei 自动调度（默认入队后自动开启调度）
   --skip-completed        同步平台题目时跳过平台已完成的题目
   --ssh <user@host>       远程部署 Suisei 的主机（支持 ~/.ssh/config 别名）
   --ssh-port <port>       SSH 端口
@@ -51,6 +52,7 @@ function printHelp() {
   --project-title <title> 自定义 Suisei 项目名 (默认: "TSec v1 YYYY-MM-DD")
   --out-dir <dir>         本地保存凭据与 .ovpn 的目录 (默认: ${DEFAULT_OUT_DIR})
   --state-file <path>     TSec 登录态缓存文件 (默认: ${DEFAULT_STATE_FILE})
+  --reuse-latest          跳过 TSec 建任务步骤，直接复用 ${DEFAULT_OUT_DIR}/latest.env 中的凭据与 .ovpn
   --login                 强制重新登录并更新缓存的 TSec Token
   --playwright            改用带持久化 Profile 的 Playwright 浏览器自动抓取 Token（部分网络可能触发风控）
   -h, --help              显示帮助
@@ -61,6 +63,7 @@ function parseArgs(argv) {
   const opts = {
     enqueue: [],
     front: false,
+    autoSchedule: true,
     skipCompleted: false,
     sshTarget: process.env.SUISEI_SSH || "",
     sshPort: process.env.SUISEI_SSH_PORT || "",
@@ -78,6 +81,7 @@ function parseArgs(argv) {
     projectTitle: "",
     outDir: process.env.TSEC_OUT_DIR || DEFAULT_OUT_DIR,
     stateFile: process.env.TSEC_STATE_FILE || DEFAULT_STATE_FILE,
+    reuseLatest: false,
     forceLogin: false,
     usePlaywright: false,
   };
@@ -107,6 +111,8 @@ function parseArgs(argv) {
       }
     } else if (arg === "--front") {
       opts.front = true;
+    } else if (arg === "--no-auto-schedule") {
+      opts.autoSchedule = false;
     } else if (arg === "--skip-completed") {
       opts.skipCompleted = true;
     } else if (arg === "--ssh") {
@@ -156,6 +162,8 @@ function parseArgs(argv) {
       opts.outDir = next();
     } else if (arg === "--state-file") {
       opts.stateFile = next();
+    } else if (arg === "--reuse-latest") {
+      opts.reuseLatest = true;
     } else if (arg === "--login") {
       opts.forceLogin = true;
     } else if (arg === "--playwright") {
@@ -244,10 +252,16 @@ if [ -f ${qPid} ]; then
   OLD_PID=$(cat ${qPid} 2>/dev/null || true)
   if [ -n "$OLD_PID" ]; then
     $SUDO kill "$OLD_PID" 2>/dev/null || true
-    sleep 1
   fi
 fi
-$SUDO pkill -f "openvpn.*tsec-active\\.ovpn" 2>/dev/null || true
+# Use -x (exact process comm name) instead of -f so bash -c never matches itself.
+for p in $(pgrep -x openvpn 2>/dev/null || true); do
+  $SUDO kill "$p" 2>/dev/null || true
+done
+sleep 1
+for p in $(pgrep -x openvpn 2>/dev/null || true); do
+  $SUDO kill -9 "$p" 2>/dev/null || true
+done
 $SUDO rm -f ${qLog} ${qPid}
 $SUDO openvpn --config ${qOvpn} --daemon tsec-vpn --writepid ${qPid} --log ${qLog}
 for i in $(seq 1 30); do
@@ -798,6 +812,8 @@ async function setupSuiseiProject({
     body: {
       title: projectTitle,
       settings: {
+        defaultCheckerKind: "programmatic",
+        defaultCheckerName: "tsec-submit",
         platform: {
           kind: "tsec-benchmark",
           baseUrl: benchmarkBaseUrl,
@@ -827,6 +843,7 @@ async function setupSuiseiProject({
   );
   const toEnqueue = selectTasksToEnqueue(tasks, opts.enqueue);
   let enqueueResult = null;
+  let schedulerResult = null;
   if (opts.enqueue.length > 0) {
     if (toEnqueue.length === 0) {
       console.warn(
@@ -845,10 +862,42 @@ async function setupSuiseiProject({
           ...(opts.front ? { front: true } : {}),
         },
       });
+      if (opts.autoSchedule) {
+        console.log("[suisei] 正在开启自动调度 (autoScheduleEnabled=true)...");
+        schedulerResult = await requestJson(`${suiseiUrl}/api/scheduler/config`, {
+          method: "PATCH",
+          body: { autoScheduleEnabled: true },
+        });
+      }
     }
   }
 
-  return { project, syncSummary, tasks, toEnqueue, enqueueResult };
+  return { project, syncSummary, tasks, toEnqueue, enqueueResult, schedulerResult };
+}
+
+function loadLatestLocalRun(outDir) {
+  const latestEnvPath = join(outDir, "latest.env");
+  if (!existsSync(latestEnvPath)) {
+    throw new Error(`未找到 ${latestEnvPath}，无法使用 --reuse-latest`);
+  }
+  const envMap = {};
+  for (const line of readFileSync(latestEnvPath, "utf-8").split(/\r?\n/)) {
+    const idx = line.indexOf("=");
+    if (idx > 0) {
+      envMap[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+    }
+  }
+  if (!envMap.BENCHMARK_TOKEN || !envMap.TSEC_OVPN_PATH || !existsSync(envMap.TSEC_OVPN_PATH)) {
+    throw new Error(`${latestEnvPath} 内容不完整或缺少 .ovpn 文件`);
+  }
+  return {
+    runId: envMap.TSEC_RUN_ID || "reused",
+    runCode: envMap.TSEC_UNIQUE_CODE || "reused",
+    benchmarkBaseUrl: envMap.BENCHMARK_BASE_URL || DEFAULT_TSEC_URL,
+    benchmarkToken: envMap.BENCHMARK_TOKEN,
+    ovpnPath: envMap.TSEC_OVPN_PATH,
+    vpnConfig: readFileSync(envMap.TSEC_OVPN_PATH, "utf-8"),
+  };
 }
 
 async function main() {
@@ -857,70 +906,88 @@ async function main() {
   const shouldConnectVpn =
     opts.vpnMode === "on" || (opts.vpnMode === "auto" && Boolean(opts.sshTarget));
 
-  const auth = await ensureTsecAuth(opts);
-  await stopActiveRunsIfAny(opts.tsecUrl, auth);
+  let runId;
+  let runCode;
+  let benchmarkToken;
+  let benchmarkBaseUrl;
+  let ovpnPath;
+  let vpnConfig;
 
-  const { set, agent } = await resolveSetAndAgent(opts.tsecUrl, auth, opts);
-  console.log(`[tsec] 题集: ${set.name} (id=${set.id}) | Agent: ${agent.agent_tag} (${agent.id})`);
+  if (opts.reuseLatest) {
+    const reused = loadLatestLocalRun(opts.outDir);
+    ({ runId, runCode, benchmarkToken, benchmarkBaseUrl, ovpnPath, vpnConfig } = reused);
+    console.log(`[tsec] 已复用本地评测凭据: ${runCode} (id=${runId})`);
+  } else {
+    const auth = await ensureTsecAuth(opts);
+    await stopActiveRunsIfAny(opts.tsecUrl, auth);
 
-  const { runId, status } = await createAndWaitForLocalRun(
-    opts.tsecUrl,
-    auth,
-    set.id,
-    agent.id,
-    opts.baseModels,
-  );
+    const { set, agent } = await resolveSetAndAgent(opts.tsecUrl, auth, opts);
+    console.log(
+      `[tsec] 题集: ${set.name} (id=${set.id}) | Agent: ${agent.agent_tag} (${agent.id})`,
+    );
 
-  const runCode = status.unique_code || `run_${runId}`;
-  const benchmarkToken = status.token;
-  const benchmarkBaseUrl = (status.base_url || status.benchmark_base_url || opts.tsecUrl).replace(
-    /\/+$/,
-    "",
-  );
-  const ovpnPath = join(opts.outDir, `${runCode}_vpn_config.ovpn`);
-  const credPath = join(opts.outDir, `${runCode}_credentials.json`);
-  const latestEnvPath = join(opts.outDir, "latest.env");
+    const created = await createAndWaitForLocalRun(
+      opts.tsecUrl,
+      auth,
+      set.id,
+      agent.id,
+      opts.baseModels,
+    );
+    runId = created.runId;
+    const status = created.status;
 
-  ensureSecureFile(ovpnPath, status.vpn_config);
-  ensureSecureFile(
-    credPath,
-    JSON.stringify(
-      {
-        runId,
-        uniqueCode: runCode,
-        setId: set.id,
-        setName: set.name,
-        agentId: agent.id,
-        agentTag: agent.agent_tag,
-        benchmarkBaseUrl,
-        benchmarkToken,
-        ovpnPath,
-        createdAt: new Date().toISOString(),
-      },
-      null,
-      2,
-    ),
-  );
-  ensureSecureFile(
-    latestEnvPath,
-    [
-      `BENCHMARK_BASE_URL=${benchmarkBaseUrl}`,
-      `BENCHMARK_TOKEN=${benchmarkToken}`,
-      `TSEC_RUN_ID=${runId}`,
-      `TSEC_UNIQUE_CODE=${runCode}`,
-      `TSEC_OVPN_PATH=${ovpnPath}`,
+    runCode = status.unique_code || `run_${runId}`;
+    benchmarkToken = status.token;
+    benchmarkBaseUrl = (status.base_url || status.benchmark_base_url || opts.tsecUrl).replace(
+      /\/+$/,
       "",
-    ].join("\n"),
-  );
+    );
+    vpnConfig = status.vpn_config;
+    ovpnPath = join(opts.outDir, `${runCode}_vpn_config.ovpn`);
+    const credPath = join(opts.outDir, `${runCode}_credentials.json`);
+    const latestEnvPath = join(opts.outDir, "latest.env");
 
-  console.log(`[tsec] 凭据与 VPN 配置已保存到本地:`);
-  console.log(`  - OVPN: ${ovpnPath}`);
-  console.log(`  - 凭据: ${credPath}`);
-  console.log(`  - 环境变量: ${latestEnvPath}`);
+    ensureSecureFile(ovpnPath, vpnConfig);
+    ensureSecureFile(
+      credPath,
+      JSON.stringify(
+        {
+          runId,
+          uniqueCode: runCode,
+          setId: set.id,
+          setName: set.name,
+          agentId: agent.id,
+          agentTag: agent.agent_tag,
+          benchmarkBaseUrl,
+          benchmarkToken,
+          ovpnPath,
+          createdAt: new Date().toISOString(),
+        },
+        null,
+        2,
+      ),
+    );
+    ensureSecureFile(
+      latestEnvPath,
+      [
+        `BENCHMARK_BASE_URL=${benchmarkBaseUrl}`,
+        `BENCHMARK_TOKEN=${benchmarkToken}`,
+        `TSEC_RUN_ID=${runId}`,
+        `TSEC_UNIQUE_CODE=${runCode}`,
+        `TSEC_OVPN_PATH=${ovpnPath}`,
+        "",
+      ].join("\n"),
+    );
+
+    console.log(`[tsec] 凭据与 VPN 配置已保存到本地:`);
+    console.log(`  - OVPN: ${ovpnPath}`);
+    console.log(`  - 凭据: ${credPath}`);
+    console.log(`  - 环境变量: ${latestEnvPath}`);
+  }
 
   if (shouldConnectVpn) {
     if (opts.sshTarget) {
-      connectRemoteOpenVpn(opts, status.vpn_config);
+      connectRemoteOpenVpn(opts, vpnConfig);
     } else {
       connectLocalOpenVpn(ovpnPath);
     }
@@ -958,6 +1025,9 @@ async function main() {
       console.log(
         `已入队 (${suisei.toEnqueue.length}):  ${suisei.toEnqueue.map((t) => t.externalId || t.id).join(", ") || "无"}`,
       );
+      if (suisei.toEnqueue.length > 0 && opts.autoSchedule) {
+        console.log(`自动调度:        已开启`);
+      }
     }
   } finally {
     tunnel?.close();

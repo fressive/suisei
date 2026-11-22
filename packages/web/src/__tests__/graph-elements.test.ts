@@ -262,4 +262,57 @@ describe("buildPossibilityElements", () => {
     expect(nodes[0]?.data.detail).toBe("url / alive / nginx 1.24.0 / Welcome to nginx!");
     expect(nodes[1]?.data.detail).toBe("service / alive / SSH-2.0-OpenSSH_8.9p1");
   });
+
+  it("retains cross-path bridging possibilities under pathFilter and recovers from empty targets[] on possibility_concluded", () => {
+    const nodeIds = new Set(["fact:7ad866d8", "fact:b3f311f4"]);
+    const crossPathHub = makePossibility({
+      id: "pos_d0a7",
+      path: "recon/web",
+      description: "Web 指纹与攻击面映射",
+      sources: ["f454ddd8"],
+      targets: ["dc8ef01e", "7ad866d8", "b3f311f4"],
+      toFactId: "dc8ef01e",
+      concludedAt: "2026-01-01T00:01:00Z",
+    });
+    const unrelatedPos = makePossibility({
+      id: "pos_other",
+      path: "auth/web",
+      description: "其他分支",
+      sources: ["f454ddd8"],
+      targets: ["other_fact"],
+      toFactId: "other_fact",
+      concludedAt: "2026-01-01T00:01:00Z",
+    });
+
+    const filtered = buildPossibilityElements({
+      possibilities: [crossPathHub, unrelatedPos],
+      nodeIds,
+      pathFilter: "vuln/lfi",
+      showUnclaimed: true,
+    });
+    expect(filtered.nodes.map((n) => n.data.id)).toEqual(["pos:pos_d0a7"]);
+    expect(filtered.edges.map((e) => `${e.data.source}->${e.data.target}`)).toEqual([
+      "pos:pos_d0a7->fact:7ad866d8",
+      "pos:pos_d0a7->fact:b3f311f4",
+    ]);
+
+    const initialWithEmptyTargets: TaskGraph = {
+      facts: [makeFact("f0"), makeFact("f1")],
+      possibilities: [makePossibility({ id: "p1", sources: ["f0"], targets: [] })],
+      goals: [],
+      assets: [],
+      branches: [],
+      refs: [],
+    };
+    const concluded = applyEvent(initialWithEmptyTargets, {
+      type: "possibility_concluded",
+      possibility: makePossibility({
+        id: "p1",
+        toFactId: "f1",
+        concludedAt: "2026-01-01T00:01:00Z",
+      }),
+      fact: makeFact("f1"),
+    });
+    expect(concluded?.possibilities[0]?.targets).toEqual(["f1"]);
+  });
 });

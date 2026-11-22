@@ -5,7 +5,7 @@
  */
 
 export type CheckerKind = "programmatic" | "llm" | "manual";
-export type ThinkingLevel = "off" | "low" | "medium" | "high";
+export type ThinkingLevel = "off" | "low" | "medium" | "high" | "xhigh" | "max";
 export type SchedulePolicy =
   | "fifo"
   | "solves_desc"
@@ -113,7 +113,7 @@ export interface ImportProjectResult {
 
 export type TaskStatus = "pending" | "active" | "running" | "stopped" | "completed" | "finished";
 
-export type AgentKind = "planner" | "subagent" | "judge" | "supervisor";
+export type AgentKind = "planner" | "subagent" | "judge" | "supervisor" | "summarizer";
 export type AgentRunStatus = "running" | "completed" | "failed" | "timeout";
 
 export type AgentMessageBlock =

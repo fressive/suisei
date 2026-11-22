@@ -222,9 +222,13 @@ ARG SECLISTS_COMMIT=64e7d0b910015fa4e8dffa9fed7aba7d73e4673d
 # lists already cover realistic weak passwords, and a 14M-entry list works
 # against the platform's "no brute force without evidence" rule.
 ARG WITH_FULL_ROCKYOU=0
+# Optional local mirror of the SecLists tree, for build hosts that cannot reach
+# raw.githubusercontent.com. Point it at a directory laid out like SecLists
+# (e.g. /opt/seclists); the sha256 gate is unchanged either way.
+ARG WORDLIST_MIRROR=""
 COPY scripts/install-wordlists.sh /usr/local/bin/install-wordlists.sh
 RUN chmod 0755 /usr/local/bin/install-wordlists.sh \
-    && install-wordlists.sh \
+    && WORDLIST_MIRROR="${WORDLIST_MIRROR}" install-wordlists.sh \
     && test -s /usr/share/wordlists/passwords/common-100k.txt \
     && test -s /usr/share/wordlists/usernames/honeypot-ssh-1000.txt \
     && test -s /usr/share/wordlists/default-creds/all.txt

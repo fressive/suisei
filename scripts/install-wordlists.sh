@@ -67,16 +67,31 @@ pairs avaya_defaultpasslist.txt Passwords/Default-Credentials/avaya_defaultpassl
 
 ROCKYOU_SHA256=47c070a029bcdb4cbd0e02c69fed136ef46dce4048ddbadf177daa5e885b8172
 
+# Optional local mirror of the SecLists tree.
+#
+# Some build hosts cannot reach raw.githubusercontent.com (e.g. an IPv6-only DNS
+# answer on a host without IPv6 egress, or 443 blocked to the GitHub CDN).
+# When WORDLIST_MIRROR points at a directory laid out like SecLists — i.e.
+# `<mirror>/Passwords/Common-Credentials/...` — the files are read from there
+# instead of being fetched. The sha256 gate is unchanged, so a mirror serving
+# different content still fails the build.
+WORDLIST_MIRROR="${WORDLIST_MIRROR:-}"
+
 # Fetch one SecLists file and install it only if its digest matches.
 # $1 = SecLists-relative path, $2 = expected sha256, $3 = destination file
 fetch() {
-  wget -q --tries=5 "$SECLISTS_RAW/$1" -O "$WORK/dl"
+  src="$1"; want="$2"; dst="$3"
+  if [ -n "$WORDLIST_MIRROR" ] && [ -f "$WORDLIST_MIRROR/$src" ]; then
+    cp "$WORDLIST_MIRROR/$src" "$WORK/dl"
+  else
+    wget -q --tries=5 "$SECLISTS_RAW/$src" -O "$WORK/dl"
+  fi
   got="$(sha256sum "$WORK/dl" | cut -d' ' -f1)"
-  if [ "$got" != "$2" ]; then
-    echo "sha256 mismatch for $1: expected $2, got $got" >&2
+  if [ "$got" != "$want" ]; then
+    echo "sha256 mismatch for $src: expected $want, got $got" >&2
     exit 1
   fi
-  install -D -m 0644 "$WORK/dl" "$3"
+  install -D -m 0644 "$WORK/dl" "$dst"
 }
 
 if [ "${1:-}" = "--refresh" ]; then
@@ -129,7 +144,12 @@ check_count "$DEST/default-creds/passwords.txt" 1155
 # Optional: the full rockyou dump. hashcat and hydra both read .gz wordlists
 # natively, so it ships gzip-only.
 if [ "${WITH_FULL_ROCKYOU:-0}" = "1" ]; then
-  wget -q --tries=5 "$SECLISTS_RAW/Passwords/Leaked-Databases/rockyou.txt.tar.gz" -O "$WORK/rockyou.tar.gz"
+  rockyou_rel="Passwords/Leaked-Databases/rockyou.txt.tar.gz"
+  if [ -n "$WORDLIST_MIRROR" ] && [ -f "$WORDLIST_MIRROR/$rockyou_rel" ]; then
+    cp "$WORDLIST_MIRROR/$rockyou_rel" "$WORK/rockyou.tar.gz"
+  else
+    wget -q --tries=5 "$SECLISTS_RAW/$rockyou_rel" -O "$WORK/rockyou.tar.gz"
+  fi
   echo "$ROCKYOU_SHA256  $WORK/rockyou.tar.gz" | sha256sum -c -
   tar -xzOf "$WORK/rockyou.tar.gz" rockyou.txt | gzip -9 > "$DEST/passwords/rockyou.txt.gz"
 fi

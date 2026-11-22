@@ -220,6 +220,14 @@ export class TsecBenchmarkPlugin implements InputPlugin, OutputPlugin, PlatformC
       const completed =
         result.correct === true && (result.total_flag_count > 0 ? remaining === 0 : true);
       const progress = remaining > 0 ? `，还剩 ${remaining} 个 flag` : "，本题已全部通关";
+      const slotLabel =
+        result.correct &&
+        typeof result.matched_flag_index === "number" &&
+        Number.isInteger(result.matched_flag_index) &&
+        result.matched_flag_index >= 0 &&
+        result.total_flag_count > 1
+          ? `第 ${result.matched_flag_index + 1} 个 `
+          : "";
 
       return {
         submitted: true,
@@ -227,8 +235,9 @@ export class TsecBenchmarkPlugin implements InputPlugin, OutputPlugin, PlatformC
         completed,
         correctFlagCount: result.correct_flag_count,
         totalFlagCount: result.total_flag_count,
+        matchedFlagIndex: result.matched_flag_index ?? null,
         message: result.correct
-          ? `flag 正确，获得 ${result.awarded} 分，累计 ${result.cumulative_score} 分${progress}`
+          ? `${slotLabel}flag 正确，获得 ${result.awarded} 分，累计 ${result.cumulative_score} 分${progress}`
           : `flag 错误${progress}`,
       };
     } catch (error) {
@@ -408,6 +417,18 @@ export class TsecBenchmarkPlugin implements InputPlugin, OutputPlugin, PlatformC
           };
         }
 
+        const slotPrefix =
+          typeof result.matchedFlagIndex === "number" &&
+          Number.isInteger(result.matchedFlagIndex) &&
+          result.matchedFlagIndex >= 0 &&
+          (result.totalFlagCount ?? 0) > 1
+            ? `第 ${result.matchedFlagIndex + 1} 个 `
+            : "";
+        const cleanDetail = ctx.detail?.trim().replace(/\s+/g, " ") ?? "";
+        const sourceNote = cleanDetail
+          ? `（来源: ${cleanDetail.length > 120 ? `${cleanDetail.slice(0, 117)}...` : cleanDetail}）`
+          : "";
+
         // A multi-flag challenge is only satisfied when every required flag
         // has been accepted (`completed === true`), never on the first partial
         // flag.
@@ -416,7 +437,7 @@ export class TsecBenchmarkPlugin implements InputPlugin, OutputPlugin, PlatformC
             passed: false,
             accepted: true,
             reason: result.message ?? "该 flag 已被平台接受，但仍有未提交的 flag。",
-            factContent: `平台接受提交的 flag: ${candidate}`,
+            factContent: `平台接受提交的 ${slotPrefix}flag: ${candidate}${sourceNote}`,
           };
         }
 
@@ -427,14 +448,14 @@ export class TsecBenchmarkPlugin implements InputPlugin, OutputPlugin, PlatformC
             passed: false,
             accepted: true,
             reason: `${result.message ?? "该 flag 已提交过。"} 无法从平台确认剩余 flag 数量，暂不判定 Goal 完成。`,
-            factContent: `平台已接收过该 flag: ${candidate}`,
+            factContent: `平台已接收过该 ${slotPrefix}flag: ${candidate}${sourceNote}`,
           };
         }
 
         return {
           passed: true,
           reason: result.message ?? "平台接受。",
-          factContent: `平台接受提交的 flag: ${candidate}`,
+          factContent: `平台接受提交的 ${slotPrefix}flag: ${candidate}${sourceNote}`,
         };
       },
     };

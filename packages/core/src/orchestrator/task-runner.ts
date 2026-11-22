@@ -1,10 +1,14 @@
 import type { Repositories } from "../repositories/interfaces.ts";
 import { GraphService } from "../graph/graph-service.ts";
-import { MAX_OPEN_POSSIBILITIES, countOpenPossibilities } from "../graph/open-possibilities.ts";
 import { CheckerService } from "../checker/checker-service.ts";
 import { newId, now } from "../ids.ts";
-import type { AgentRunRecord, TaskRunPhase } from "../types.ts";
-import type { SupervisorDecision } from "../supervisor/supervisor.ts";
+import type { AgentRunRecord, PossibilityWithSources, TaskRunPhase } from "../types.ts";
+import {
+  descriptionSimilarity,
+  originFactIds,
+  shouldSkipDuplicateAtDispatch,
+  type SupervisorDecision,
+} from "../supervisor/supervisor.ts";
 import {
   isLlmAuthError,
   isLlmDeferrableError,
@@ -134,8 +138,10 @@ export class TaskRunner {
     const controller = new AbortController();
     const externalSignal = runOptions?.signal;
     const onExternalAbort = (): void => {
-      controller.abort(externalSignal?.reason ?? "task_paused");
-      this.options.orchestrator.stopTaskAgents(taskId, "task_paused");
+      const reason =
+        externalSignal?.reason === "task_stopped" ? "task_stopped" : "task_paused";
+      controller.abort(reason);
+      this.options.orchestrator.stopTaskAgents(taskId, reason);
     };
     if (externalSignal) {
       if (externalSignal.aborted) {
@@ -348,32 +354,27 @@ export class TaskRunner {
       // path; matching on that reuses the original Possibility instead of
       // creating a second one, so the original is not retired as "replaced" and
       // the direction keeps its identity across rounds.
-      const openByPath = new Map<string, string>();
-      for (const possibility of this.options.repos.possibilities.listUnclaimed(taskId)) {
+      // Deduplicate planner declarations against both unclaimed open AND active lines.
+      const ignoredSourceIds = originFactIds(taskFacts);
+      const liveOrOpen = this.options.repos.possibilities
+        .listByTaskWithSources(taskId)
+        .filter((p) => !p.toFactId && !p.toGoalId && !p.supersededAt);
+      const openOrActiveByPath = new Map<string, PossibilityWithSources>();
+      for (const possibility of liveOrOpen) {
         const key = possibility.path.trim().toLowerCase();
-        if (key && !openByPath.has(key)) openByPath.set(key, possibility.id);
+        if (key && !openOrActiveByPath.has(key)) openOrActiveByPath.set(key, possibility);
       }
-      const openBeforeDeclare = countOpenPossibilities(
-        this.options.repos.possibilities.listByTask(taskId),
-      );
-      let openCount = openBeforeDeclare;
-      let blockedNewDeclarations = 0;
 
       for (const declaration of plan.declare) {
         const declPathKey = declaration.path.trim().toLowerCase();
-        const existingId = declPathKey ? openByPath.get(declPathKey) : undefined;
-        if (existingId) {
-          declaredIds.push(existingId);
-          declareIndexToId.push(existingId);
-          continue;
-        }
-        if (openCount >= MAX_OPEN_POSSIBILITIES) {
-          blockedNewDeclarations += 1;
-          declareIndexToId.push(undefined);
-          this.log(
-            "warn",
-            `task ${taskId} 第 ${rounds} 轮已有 ${openCount} 个 open possibility（上限 ${MAX_OPEN_POSSIBILITIES}），禁止新增方向 "${declaration.description}"，请先探索并完成现有方向`,
-          );
+        const existingByPath = declPathKey ? openOrActiveByPath.get(declPathKey) : undefined;
+        if (existingByPath) {
+          if (!existingByPath.owner) {
+            declaredIds.push(existingByPath.id);
+            declareIndexToId.push(existingByPath.id);
+          } else {
+            declareIndexToId.push(undefined);
+          }
           continue;
         }
         try {
@@ -400,6 +401,47 @@ export class TaskRunner {
               `方向 "${declaration.description}" 有 ${unresolved.length} 个来源 Fact 引用无效，已忽略: ${unresolved.join(", ")}`,
             );
           }
+          const syntheticDecl = {
+            id: "__planner_decl__",
+            taskId,
+            description: declaration.description,
+            creator: "main-agent",
+            owner: null,
+            claimedAt: null,
+            lastSeenAt: null,
+            toFactId: null,
+            toGoalId: null,
+            path: declaration.path,
+            createdAt: "",
+            concludedAt: null,
+            supersededAt: null,
+            seq: 0,
+            sources,
+          };
+          const dupMatch = liveOrOpen.find((existing) => {
+            if (existing.description.trim().toLowerCase() === declaration.description.trim().toLowerCase()) {
+              return true;
+            }
+            const sim = descriptionSimilarity(declaration.description, existing.description);
+            if (sim.minSize >= 6 && sim.jaccard >= 0.45) {
+              return true;
+            }
+            if (!declPathKey) {
+              return shouldSkipDuplicateAtDispatch(syntheticDecl, existing, 0.5, {
+                ignoredSourceIds,
+              }).skip;
+            }
+            return false;
+          });
+          if (dupMatch) {
+            if (!dupMatch.owner) {
+              declaredIds.push(dupMatch.id);
+              declareIndexToId.push(dupMatch.id);
+            } else {
+              declareIndexToId.push(undefined);
+            }
+            continue;
+          }
           const created = graph.declarePossibility({
             taskId,
             description: declaration.description,
@@ -407,10 +449,11 @@ export class TaskRunner {
             path: declaration.path,
             creator: "main-agent",
           });
-          openCount += 1;
-          if (declPathKey && !openByPath.has(declPathKey)) {
-            openByPath.set(declPathKey, created.id);
+          const createdWithSources = { ...created, sources };
+          if (declPathKey && !openOrActiveByPath.has(declPathKey)) {
+            openOrActiveByPath.set(declPathKey, createdWithSources);
           }
+          liveOrOpen.push(createdWithSources);
           declaredIds.push(created.id);
           declareIndexToId.push(created.id);
           possibilitiesDeclared++;
@@ -433,15 +476,12 @@ export class TaskRunner {
       const preferredDispatch = resolvePlanDispatchIds(plan, declareIndexToId);
 
       /*
-       * Replace, don't accumulate — before this round's dispatch when below the
-       * open-possibility cap and the planner supplied a replacement set.
+       * Replace, don't accumulate — before this round's dispatch when the
+       * planner supplied a declaration set.
        *
-       * The planner's declaration represents its current intent when open count
-       * is under `MAX_OPEN_POSSIBILITIES`: unclaimed older directions omitted
-       * from both `declare` and `dispatch` leave the candidate pool rather than
-       * consuming dispatch budget. When `openBeforeDeclare >= MAX_OPEN_POSSIBILITIES`
-       * (or when `plan.declare` is empty), existing open directions are kept so
-       * explorers must finish and mark them done.
+       * The planner's declaration represents its current intent: unclaimed older
+       * directions omitted from both `declare` and `dispatch` leave the
+       * candidate pool rather than consuming dispatch budget.
        */
       const resolveKeepIds = (): Set<string> => {
         const keep = new Set<string>(declaredIds);
@@ -460,7 +500,7 @@ export class TaskRunner {
         }
         return keep;
       };
-      if (openBeforeDeclare < MAX_OPEN_POSSIBILITIES && plan.declare.length > 0) {
+      if (plan.declare.length > 0) {
         const supersededIds = this.options.repos.possibilities.supersedeUnclaimed(
           taskId,
           [...resolveKeepIds()],
@@ -510,10 +550,7 @@ export class TaskRunner {
         round: rounds,
         parentAgentId: plannerAgentId,
         preferredDispatch,
-        respectPreferredDispatch:
-          plan.dispatch.length > 0 &&
-          blockedNewDeclarations === 0 &&
-          openBeforeDeclare < MAX_OPEN_POSSIBILITIES,
+        respectPreferredDispatch: plan.dispatch.length > 0,
         maxDispatch: roundMaxDispatch,
         signal,
       });

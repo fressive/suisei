@@ -464,6 +464,9 @@ describe("tsec benchmark plugin", () => {
     expect(submitRes.correctFlagCount).toBe(1);
     expect(submitRes.totalFlagCount).toBe(6);
 
+    expect(submitRes.matchedFlagIndex).toBe(0);
+    expect(submitRes.message).toContain("第 1 个 flag");
+
     const checkRes = await plugin.asChecker().verify({
       task: taskSpec,
       goal: {
@@ -481,13 +484,15 @@ describe("tsec benchmark plugin", () => {
       facts: [],
       assets: [],
       result: "flag{part-1}",
-      detail: null,
+      detail: "Web 容器 /challenge/flag1.txt via LFI",
       candidate: "flag{part-1}",
     });
 
     expect(checkRes.passed).toBe(false);
     expect(checkRes.accepted).toBe(true);
     expect(checkRes.reason).toContain("还剩 5 个 flag");
+    expect(checkRes.factContent).toContain("第 1 个 flag: flag{part-1}");
+    expect(checkRes.factContent).toContain("（来源: Web 容器 /challenge/flag1.txt via LFI）");
   });
 
   it("passes checker only when all flags on a multi-flag challenge are completed", async () => {

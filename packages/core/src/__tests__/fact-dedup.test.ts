@@ -92,6 +92,9 @@ describe("fact semantic deduplication", () => {
     expect(prompt).toContain(f1.content);
     expect(prompt).toContain(f2.content);
 
+    expect(prompt).toContain("等价复测");
+    expect(prompt).toContain("旧结论打包重述");
+
     // Exact match inside fenced JSON
     expect(
       parseFactDedupResponse(
@@ -122,6 +125,7 @@ describe("fact semantic deduplication", () => {
     });
     expect(parseFactDedupResponse("not valid json at all", [f1, f2])).toEqual({
       duplicateOfFactId: null,
+      parseError: true,
     });
   });
 
@@ -250,6 +254,9 @@ describe("fact semantic deduplication", () => {
               if (cand.includes("trigger error")) {
                 throw new Error("upstream 503 overloaded");
               }
+              if (cand.includes("trigger malformed")) {
+                return "Here is my analysis without JSON";
+              }
               if (holdNextCall && callCount === 1) {
                 resolve();
                 await new Promise<void>((r) => {
@@ -284,6 +291,17 @@ describe("fact semantic deduplication", () => {
       });
       expect(failOpenRes.created).toBe(true);
       expect(warnings.some((w) => w.includes("已回退保留写入") && w.includes("503"))).toBe(true);
+
+      // Fail-open with warning when model returns non-JSON text
+      const malformedRes = await graph.addFactDetailedAsync({
+        taskId: task.id,
+        content: "trigger malformed response /sitemap.xml",
+        path: "recon/web",
+      });
+      expect(malformedRes.created).toBe(true);
+      expect(warnings.some((w) => w.includes("响应解析失败") && w.includes("Here is my analysis"))).toBe(
+        true,
+      );
 
       callCount = 0;
       holdNextCall = true;

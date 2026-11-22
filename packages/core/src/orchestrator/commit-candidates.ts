@@ -1,9 +1,13 @@
 import type { GraphService } from "../graph/graph-service.ts";
-import { MAX_OPEN_POSSIBILITIES, countOpenPossibilities } from "../graph/open-possibilities.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import { recordAgentFact, type AssetResolveDetails } from "../agent/fact-tool.ts";
 import { parseSubmission, type AgentSubmission } from "../agent/parse-submission.ts";
-import type { Asset, Fact } from "../types.ts";
+import {
+  descriptionSimilarity,
+  originFactIds,
+  shouldSkipDuplicateAtDispatch,
+} from "../supervisor/supervisor.ts";
+import type { Asset, Fact, PossibilityWithSources } from "../types.ts";
 
 /**
  * Committing a Subagent's candidates.
@@ -88,20 +92,18 @@ export async function commitCandidates(options: CommitOptions): Promise<CommitRe
 
   options.onFactsCommitted?.(result.written);
 
-  // --- Validate the possibilities --------------------------------------------
+  // --- Validate & deduplicate the possibilities ------------------------------
   // Now that this turn's facts are in the graph, the agent's references to
-  // them resolve.
-  let openCount = countOpenPossibilities(options.repos.possibilities.listByTask(taskId));
+  // them resolve. Skip directions that replicate an already open/active line.
+  const { repos } = options;
+  const ignoredSourceIds = originFactIds(graph.listFacts(taskId));
+  const activeOrOpen: PossibilityWithSources[] = repos.possibilities
+    .listByTaskWithSources(taskId)
+    .filter((p) => !p.toFactId && !p.toGoalId && !p.supersededAt);
+
   for (const candidate of submission.possibilities) {
     if (!candidate.description.trim()) {
       result.rejections.push({ content: candidate.description, reason: "描述为空" });
-      continue;
-    }
-    if (openCount >= MAX_OPEN_POSSIBILITIES) {
-      result.rejections.push({
-        content: candidate.description,
-        reason: `当前已有 ${openCount} 个 open possibility（上限 ${MAX_OPEN_POSSIBILITIES}），禁止新增，请先探索并完成当前方向`,
-      });
       continue;
     }
     const { resolved: from, unresolved } = graph.resolveFactReferences(taskId, candidate.from);
@@ -119,16 +121,58 @@ export async function commitCandidates(options: CommitOptions): Promise<CommitRe
       });
       continue;
     }
+    const candPath = candidate.path?.trim() ?? "";
+    const candPathKey = candPath.toLowerCase();
+    const syntheticCand: PossibilityWithSources = {
+      id: "__candidate__",
+      taskId,
+      description: candidate.description.trim(),
+      creator: agentKey,
+      owner: null,
+      claimedAt: null,
+      lastSeenAt: null,
+      toFactId: null,
+      toGoalId: null,
+      path: candPath,
+      createdAt: "",
+      concludedAt: null,
+      supersededAt: null,
+      seq: 0,
+      sources: from,
+    };
+    const candDesc = candidate.description.trim();
+    const isDuplicate = activeOrOpen.some((existing) => {
+      const existingPathKey = existing.path.trim().toLowerCase();
+      if (candPathKey && existingPathKey === candPathKey) {
+        return true;
+      }
+      if (existing.description.trim().toLowerCase() === candDesc.toLowerCase()) {
+        return true;
+      }
+      const sim = descriptionSimilarity(candDesc, existing.description);
+      if (sim.minSize >= 6 && sim.jaccard >= 0.45) {
+        return true;
+      }
+      if (!candPathKey) {
+        return shouldSkipDuplicateAtDispatch(syntheticCand, existing, 0.5, {
+          ignoredSourceIds,
+        }).skip;
+      }
+      return false;
+    });
+    if (isDuplicate) {
+      continue;
+    }
     try {
       const declared = graph.declarePossibility({
         taskId,
         description: candidate.description.trim(),
         from,
-        path: candidate.path?.trim() ?? "",
+        path: candPath,
         creator: agentKey,
       });
-      openCount += 1;
       result.possibilities.push(declared.id);
+      activeOrOpen.push({ ...declared, sources: from });
     } catch (error) {
       result.rejections.push({
         content: candidate.description,

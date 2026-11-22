@@ -86,16 +86,12 @@ describe("subagent sandbox tools (P0-2 & P0-3)", () => {
     };
   }
 
-  it("keeps the per-domain tool reference files readable under /usr/share", () => {
+  it("keeps wordlists under /usr/share readable but read-only", () => {
     const t = setupSandboxTree();
 
-    // The per-domain tool reference lives at /usr/share/suisei-tools/ so that
-    // the Landlock allowlist (which grants /usr) can reach it. The policy
-    // layer must therefore permit reading it — no sandbox code change needed.
-    const toolRef = "/usr/share/suisei-tools/web-enum.txt";
-    expect(assertSandboxPathAllowed(toolRef, "read", t.cwd, t.sandbox)).toBe(toolRef);
-    // Reading is allowed, but the reference stays read-only.
-    expect(() => assertSandboxPathAllowed(toolRef, "write", t.cwd, t.sandbox)).toThrow(
+    const wordlist = "/usr/share/wordlists/onelistforallmicro.txt";
+    expect(assertSandboxPathAllowed(wordlist, "read", t.cwd, t.sandbox)).toBe(wordlist);
+    expect(() => assertSandboxPathAllowed(wordlist, "write", t.cwd, t.sandbox)).toThrow(
       /工作区外路径/,
     );
   });

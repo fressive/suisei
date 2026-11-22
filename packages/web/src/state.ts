@@ -344,3 +344,132 @@ export function sortSidebarTasks(tasks: readonly Task[]): Task[] {
       (SIDEBAR_TASK_STATUS_ORDER[a.status] ?? 99) - (SIDEBAR_TASK_STATUS_ORDER[b.status] ?? 99),
   );
 }
+
+export type TaskStatusFilter = "all" | TaskStatus;
+export type TaskExecutionFilter = "all" | "remote" | "local";
+export type TaskQueueFilter = "all" | "queued" | "unqueued";
+
+export const UNCATEGORIZED_TASK_CATEGORY = "__uncategorized__";
+
+export interface TaskFilterCriteria {
+  query?: string;
+  status?: TaskStatusFilter;
+  category?: string;
+  execution?: TaskExecutionFilter;
+  queue?: TaskQueueFilter;
+}
+
+export interface TaskFilterCandidate {
+  task: Task;
+  running?: boolean;
+  requiresRemote?: boolean;
+  queueStatus?: "queued" | "dispatched" | null;
+  extraSearchText?: string;
+}
+
+/**
+ * Collect distinct trimmed task categories from `tasks` plus whether any tasks
+ * lack a category, so project task selectors can expose category filters only
+ * when useful.
+ */
+export function collectTaskCategories(tasks: readonly Task[]): {
+  categories: string[];
+  hasUncategorized: boolean;
+} {
+  const byLower = new Map<string, string>();
+  let hasUncategorized = false;
+  for (const task of tasks) {
+    const raw = task.meta?.category?.trim();
+    if (!raw) {
+      hasUncategorized = true;
+      continue;
+    }
+    const key = raw.toLowerCase();
+    if (!byLower.has(key)) {
+      byLower.set(key, raw);
+    }
+  }
+  const categories = Array.from(byLower.values()).sort((a, b) =>
+    a.localeCompare(b, undefined, { sensitivity: "base" }),
+  );
+  return { categories, hasUncategorized };
+}
+
+/**
+ * Check whether a task (plus optional overview/queue runtime metadata) satisfies
+ * the project task filter criteria.
+ */
+export function matchesTaskFilter(
+  candidate: TaskFilterCandidate,
+  criteria: TaskFilterCriteria,
+): boolean {
+  const { task } = candidate;
+  const status = criteria.status ?? "all";
+  if (status !== "all") {
+    if (status === "running") {
+      if (!(candidate.running || task.status === "running")) return false;
+    } else if (status === "finished") {
+      if (task.status !== "finished" && task.status !== "completed") return false;
+    } else if (task.status !== status) {
+      return false;
+    }
+  }
+
+  const category = criteria.category?.trim();
+  if (category && category !== "all") {
+    const taskCategory = task.meta?.category?.trim() ?? "";
+    if (category === UNCATEGORIZED_TASK_CATEGORY) {
+      if (taskCategory.length > 0) return false;
+    } else if (taskCategory.toLowerCase() !== category.toLowerCase()) {
+      return false;
+    }
+  }
+
+  const execution = criteria.execution ?? "all";
+  if (execution !== "all") {
+    const isRemote = Boolean(candidate.requiresRemote ?? task.meta?.requiresContainer);
+    if (execution === "remote" && !isRemote) return false;
+    if (execution === "local" && isRemote) return false;
+  }
+
+  const queue = criteria.queue ?? "all";
+  if (queue !== "all") {
+    const inQueue = candidate.queueStatus === "queued" || candidate.queueStatus === "dispatched";
+    if (queue === "queued" && !inQueue) return false;
+    if (queue === "unqueued" && inQueue) return false;
+  }
+
+  const normalizedQuery = criteria.query?.trim().toLowerCase() ?? "";
+  if (normalizedQuery.length > 0) {
+    const tokens = normalizedQuery.split(/\s+/).filter(Boolean);
+    if (tokens.length > 0) {
+      const haystack = [
+        task.title,
+        task.id,
+        task.externalId ?? "",
+        task.meta?.category ?? "",
+        task.meta?.difficulty ?? "",
+        candidate.extraSearchText ?? "",
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      if (!tokens.every((token) => haystack.includes(token))) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Filter a list of task entries using a shared `TaskFilterCriteria`.
+ */
+export function filterTaskItems<T>(
+  items: readonly T[],
+  toCandidate: (item: T) => TaskFilterCandidate,
+  criteria: TaskFilterCriteria,
+): T[] {
+  return items.filter((item) => matchesTaskFilter(toCandidate(item), criteria));
+}

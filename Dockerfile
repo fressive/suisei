@@ -248,13 +248,9 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY --from=deps /app/packages/core/node_modules ./packages/core/node_modules
 COPY --from=deps /app/packages/cli/node_modules ./packages/cli/node_modules
 
-# Per-domain tool reference files, read on demand by Subagents.
-#
-# They must live under /usr/share (not the filesystem root): the Subagent
-# Landlock read-only allowlist grants /usr, /bin, /sbin, /lib, /lib64, /etc
-# and /opt, but NOT / — a file at / is unreadable inside the sandbox.
-COPY tools/ /usr/share/suisei-tools/
-ENV SUISEI_TOOLS_DIR=/usr/share/suisei-tools
+# Concise single-file tool reference injected directly into Subagent system prompts.
+COPY tools.txt /tools.txt
+ENV SUISEI_TOOLS_FILE=/tools.txt
 
 # Landlock fallback for the Subagent sandbox. Landlock is an LSM and needs no
 # namespace, so it keeps the filesystem confined even in a container where

@@ -164,7 +164,7 @@ export function createFactTool(options: FactToolOptions): ToolDefinition<typeof 
     name: "record_fact",
     label: "Record Fact",
     description:
-      "每确认一条可独立复核的客观发现时立即调用，将单个 Fact 实时写入事实图谱并返回短 id（可用于后续 possibilities 引用）。不要把所有发现攒到最后才写。",
+      "每确认一条可独立复核的客观新发现时立即调用，将单个 Fact 实时写入事实图谱并返回短 id（可用于后续 possibilities 引用）。不要把所有发现攒到最后才写；已在上下文已知的凭据、漏洞、指纹或同一接口的等价复测不要重复记录，只写增量差异。",
     promptSnippet: "record_fact(content, path, asset?, product?, version?, banner?)",
     parameters: factSchema,
     async execute(_toolCallId, params, signal) {

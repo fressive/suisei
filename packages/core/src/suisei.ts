@@ -38,6 +38,7 @@ import type {
   ImportProjectResult,
   ProjectExportBundle,
   RuntimeSettings,
+  SchedulerState,
   TaskRunInfo,
   TaskRunPhase,
   ThinkingLevel,
@@ -231,7 +232,7 @@ export class Suisei {
           const res = await this.models.completePromptText({
             ...(model ? { model } : {}),
             prompt,
-            maxTokens: 256,
+            maxTokens: 512,
             timeoutMs: 15_000,
           });
           return res.text;
@@ -412,6 +413,10 @@ export class Suisei {
     this.graph.onEvent((event) => {
       if (event.type === "task_status" && event.taskId && event.status) {
         if (event.status === "stopped") {
+          const controller = this.runControllers.get(event.taskId);
+          if (controller && !controller.signal.aborted) {
+            controller.abort("task_stopped");
+          }
           this.orchestrator.stopTaskAgents(event.taskId, "task_stopped");
           this.terminalCloseStates.delete(event.taskId);
           // A stopped task is not running, so its container must go back to
@@ -463,6 +468,7 @@ export class Suisei {
         notifyContainerReleased: (taskId, released) =>
           this.scheduler.notifyContainerReleased(taskId, released),
         getBroadcastStats: (taskId) => this.orchestrator.getBroadcastStats(taskId),
+        stopProjectTasks: (projectId) => this.stopAllProjectTasks(projectId),
       },
       ...(options.webRoot ? { webRoot: options.webRoot } : {}),
       ...(options.webAccessConfigPath ? { webAccessConfigPath: options.webAccessConfigPath } : {}),
@@ -955,6 +961,60 @@ export class Suisei {
         this.scheduler.notifyContainerReleased(taskId, !releaseFailed);
       }
     }
+  }
+
+  /**
+   * Pause global auto-scheduling (preserving queue order) and stop every running
+   * task in `projectId`, aborting in-flight runs/agents and reclaiming containers.
+   */
+  stopAllProjectTasks(projectId: string): {
+    projectId: string;
+    stoppedTaskIds: string[];
+    stoppedCount: number;
+    autoScheduleEnabled: false;
+    state: SchedulerState;
+  } {
+    const project = this.graph.getProject(projectId);
+    if (!project) {
+      throw new Error(`project ${projectId} does not exist`);
+    }
+
+    // Pause auto-scheduling before stopping tasks so status/run-finish callbacks
+    // cannot pump queued tasks into execution during teardown.
+    this.updateRuntimeSettings({ autoScheduleEnabled: false });
+
+    const runningTasks = this.graph
+      .listTasks(projectId)
+      .filter((task) => task.status === "running" || this.isTaskRunning(task.id));
+    const stoppedTaskIds: string[] = [];
+    for (const task of runningTasks) {
+      if (task.status !== "stopped") {
+        this.graph.setTaskStatus(task.id, "stopped");
+      } else {
+        const controller = this.runControllers.get(task.id);
+        if (controller && !controller.signal.aborted) {
+          controller.abort("task_stopped");
+        }
+        this.orchestrator.stopTaskAgents(task.id, "task_stopped");
+        void this.closeTaskContainer(task.id, { force: false });
+      }
+      stoppedTaskIds.push(task.id);
+    }
+
+    this.api?.emit({
+      type: "log",
+      level: "info",
+      projectId,
+      message: `已停止项目 "${project.title}" 的 ${stoppedTaskIds.length} 个运行中任务，并暂停自动调度`,
+    });
+
+    return {
+      projectId,
+      stoppedTaskIds,
+      stoppedCount: stoppedTaskIds.length,
+      autoScheduleEnabled: false,
+      state: this.scheduler.getState(projectId),
+    };
   }
 
   /**

@@ -1,85 +1,63 @@
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
-  CONTAINER_TOOLS_DIR,
-  REPO_TOOLS_DIR,
-  TOOL_REFERENCE_MANIFEST,
-  loadToolReferenceIndex,
+  CONTAINER_TOOLS_FILE,
+  MAX_TOOL_REFERENCE_CHARS,
+  REPO_TOOLS_FILE,
+  loadAgentToolReference,
   renderToolReferenceIndex,
   resolveToolReferenceBlock,
-  resolveToolReferenceRoot,
 } from "../agent/tool-reference.ts";
 
-describe("per-domain tool reference", () => {
-  it("keeps a 1:1 manifest <-> file mapping in the repo", () => {
-    for (const entry of TOOL_REFERENCE_MANIFEST) {
-      expect(existsSync(join(REPO_TOOLS_DIR, entry.file))).toBe(true);
+describe("merged single-file tool reference", () => {
+  it("keeps a concise single tools.txt in the repo well under the truncation cap", () => {
+    expect(existsSync(REPO_TOOLS_FILE)).toBe(true);
+    const content = readFileSync(REPO_TOOLS_FILE, "utf-8");
+    expect(content.length).toBeLessThan(6_000);
+    expect(content.length).toBeLessThan(MAX_TOOL_REFERENCE_CHARS);
+
+    expect(content).toContain("ffuf");
+    expect(content).toContain("NO BLIND ESCALATION");
+    expect(content).toContain("passwords/common-100.txt");
+    expect(content).toContain("/usr/share/wordlists/passwords/common-100.txt");
+    expect(content).toContain("hydra");
+    expect(content).toContain("hashcat");
+    expect(content).toContain("tesseract");
+    expect(content).toContain("nmap");
+    expect(content).toContain("binwalk");
+    expect(content).toContain("checksec");
+    expect(content).toContain("pwntools");
+    expect(content).toContain("Non-interactive");
+  });
+
+  it("loads tools.txt directly as a single block by default", () => {
+    if (existsSync(CONTAINER_TOOLS_FILE)) return;
+    const loaded = loadAgentToolReference();
+    expect(loaded).toBeDefined();
+    expect(loaded).toContain("SUISEI AGENT TOOL REFERENCE");
+
+    const block = resolveToolReferenceBlock();
+    expect(block?.kind).toBe("legacy");
+    expect(block?.text).toBe(loaded);
+  });
+
+  it("prefers an explicit toolsFile override and falls back to explicit toolsDir", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-tools-override-"));
+    try {
+      const customFile = join(tempDir, "custom-tools.txt");
+      writeFileSync(customFile, "CUSTOM_SINGLE_FILE foo", "utf8");
+      const fileBlock = resolveToolReferenceBlock({ toolsFile: customFile });
+      expect(fileBlock).toEqual({ kind: "legacy", text: "CUSTOM_SINGLE_FILE foo" });
+
+      const customDir = join(tempDir, "dir");
+      const blockFromDir = resolveToolReferenceBlock({ toolsDir: customDir });
+      // Empty dir falls back cleanly to repo tools.txt.
+      expect(blockFromDir?.kind).toBe("legacy");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
     }
-    const onDisk = readdirSync(REPO_TOOLS_DIR).filter((f) => f.endsWith(".txt"));
-    expect(onDisk.sort()).toEqual(TOOL_REFERENCE_MANIFEST.map((e) => e.file).sort());
-  });
-
-  it("keeps the resident routing table small and free of command details", () => {
-    const index = loadToolReferenceIndex();
-    expect(index).toBeDefined();
-    // The whole point of the split: the resident index stays tiny.
-    expect(index!.text.length).toBeLessThan(1600);
-    expect(index!.text).toContain("可用环境与工具参考");
-    expect(index!.text).toContain("read");
-    for (const leak of [
-      "ffuf",
-      "hydra",
-      "hashcat",
-      "tesseract",
-      "nmap",
-      "/usr/share/wordlists/passwords/",
-    ]) {
-      expect(index!.text).not.toContain(leak);
-    }
-  });
-
-  it("moves the command details into the per-domain files", () => {
-    const read = (file: string) => readFileSync(join(REPO_TOOLS_DIR, file), "utf-8");
-    expect(read("web-enum.txt")).toContain("ffuf");
-    expect(read("web-enum.txt")).toContain("NO BLIND ESCALATION");
-    // The wordlist catalogue lists paths relative to /usr/share/wordlists/
-    // (stated in its own header); the absolute form appears where a command
-    // actually consumes one.
-    expect(read("wordlists.txt")).toContain("passwords/common-100.txt");
-    expect(read("cred-testing.txt")).toContain("/usr/share/wordlists/passwords/common-100.txt");
-    expect(read("cred-testing.txt")).toContain("hydra");
-    expect(read("hash-recovery.txt")).toContain("hashcat");
-    expect(read("ocr-stego.txt")).toContain("tesseract");
-    expect(read("network.txt")).toContain("nmap");
-    expect(read("archives-text.txt")).toContain("binwalk");
-    expect(read("binary-triage.txt")).toContain("checksec");
-    expect(read("python-automation.txt")).toContain("pwntools");
-    expect(read("core.txt")).toContain("non-interactive");
-  });
-
-  it("lists every manifest entry in the rendered index", () => {
-    const index = loadToolReferenceIndex()!;
-    for (const entry of index.entries) {
-      expect(entry.path).toBe(join(index.root, entry.file));
-      expect(index.text).toContain(entry.path);
-      expect(index.text).toContain(entry.scenario);
-    }
-    expect(index.entries.length).toBe(TOOL_REFERENCE_MANIFEST.length);
-  });
-
-  it("resolves the repo directory when the container directory is absent", () => {
-    if (existsSync(CONTAINER_TOOLS_DIR)) return; // inside the image the container dir wins
-    expect(resolveToolReferenceRoot()).toBe(REPO_TOOLS_DIR);
-  });
-
-  it("prefers an explicit directory and ignores an empty one", () => {
-    const index = loadToolReferenceIndex(REPO_TOOLS_DIR);
-    expect(index).toBeDefined();
-    expect(index!.root).toBe(REPO_TOOLS_DIR);
-
-    const block = resolveToolReferenceBlock({ toolsDir: REPO_TOOLS_DIR });
-    expect(block?.kind).toBe("index");
   });
 
   it("renders an empty index without throwing", () => {

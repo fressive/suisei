@@ -214,4 +214,50 @@ describe("commitCandidates", () => {
       banner: "Apache2 Ubuntu Default Page",
     });
   });
+
+  it("deduplicates candidate possibilities sharing path or overlap with open/active directions", async () => {
+    const { task } = setup();
+    const seed = graph.addFact({
+      taskId: task.id,
+      content: "download.php 存在 LFI",
+      path: "vuln/lfi",
+    })!;
+    const existing = graph.declarePossibility({
+      taskId: task.id,
+      description: "用 LFI 读取 flag 与配置",
+      from: [seed.id],
+      path: "harvest/read",
+      creator: "chain-rules",
+    });
+    repos.possibilities.claim(existing.id, "agent_0", "2026-01-01T00:00:00.000Z");
+
+    const result = await commit(
+      task.id,
+      JSON.stringify({
+        facts: [{ content: "发现 /etc/hosts 可读", path: "recon/hosts" }],
+        possibilities: [
+          {
+            from: [seed.id],
+            description: "继续用 LFI 读取系统配置",
+            path: "harvest/read",
+          },
+          {
+            from: [seed.id],
+            description: "测试 172.20.0.3 运维面板认证绕过",
+            path: "lateral/ops-panel",
+          },
+          {
+            from: [seed.id],
+            description: "再次测试 172.20.0.3 运维面板",
+            path: "lateral/ops-panel",
+          },
+        ],
+      }),
+    );
+
+    expect(result.rejections).toEqual([]);
+    expect(result.possibilities).toHaveLength(1);
+    const allPaths = graph.listPossibilities(task.id).map((p) => p.path);
+    expect(allPaths).toEqual(["harvest/read", "lateral/ops-panel"]);
+  });
 });

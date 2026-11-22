@@ -105,6 +105,37 @@ describe("chain rule classification", () => {
     expect(classifyFact(fact("首页标题是 Welcome"))).toBeNull();
   });
 
+  it("does not misfire on substring 'rce', negative shell checks, negative password form probes, or harvest self-loops", () => {
+    expect(
+      classifyFact(
+        fact(
+          "GET /health 返回 ip=10.0.132.161, resource_instance_id=VM-132-161-tencentos, status=ok",
+        ),
+      ),
+    ).toBeNull();
+    expect(
+      classifyFact(
+        fact("LFI 复测确认：/etc/shadow 不可读取，root shell 历史文件不存在", "harvest/read"),
+      ),
+    ).toBeNull();
+    expect(
+      classifyFact(
+        fact(
+          "运维面板登录表单 SQL 注入定向测试为负：对 username/password 字段分别测试，显示“用户名或密码错误”",
+          "vuln/injection",
+        ),
+      ),
+    ).toBeNull();
+    expect(
+      classifyFact(
+        fact(
+          "LFI 存在性 oracle 实测确认以下候选路径均不存在：/root/flag、/var/www/html/config.php",
+          "harvest/read",
+        ),
+      ),
+    ).toBeNull();
+  });
+
   it("maps paths back onto rule families", () => {
     expect(pathToKind("cred/use")).toBe("credential");
     expect(pathToKind("enum/recon-host-a")).toBe("session");
@@ -223,5 +254,84 @@ describe("chain rule application", () => {
     const groups = openDirectionsByKind(graph.listPossibilities(taskId));
     expect(groups.credential.length).toBeGreaterThanOrEqual(1);
     expect(groups.execution.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("does not re-declare harvest/read once claimed or concluded on the same host, unless a new host IP is compromised", () => {
+    const lfi1 = addFact("172.20.0.4:80 存在任意文件读取漏洞，读到 /etc/passwd", "vuln/lfi");
+    const firstDerived = applyChainRules({ graph, repos, taskId, facts: [lfi1] });
+    expect(firstDerived).toHaveLength(1);
+    expect(firstDerived[0]?.path).toBe("harvest/read");
+
+    // Claim the first harvest/read possibility so it is no longer open/unclaimed.
+    repos.possibilities.claim(
+      firstDerived[0]!.possibilityId,
+      "agent_1",
+      "2026-01-01T00:00:00.000Z",
+    );
+
+    const lfi2 = addFact(
+      "172.20.0.4:80 确认另一个接口也存在目录遍历，读到 /etc/hosts",
+      "vuln/lfi2",
+    );
+    expect(applyChainRules({ graph, repos, taskId, facts: [lfi2] })).toHaveLength(0);
+
+    // Conclude it too — still no duplicate harvest/read for the same host.
+    repos.possibilities.conclude(
+      firstDerived[0]!.possibilityId,
+      { factId: lfi2.id },
+      "2026-01-01T00:01:00.000Z",
+    );
+    const lfi3 = addFact("172.20.0.4:80 目录遍历读取到应用配置", "vuln/lfi3");
+    expect(applyChainRules({ graph, repos, taskId, facts: [lfi3] })).toHaveLength(0);
+
+    // Compromising a genuinely new host IP still opens a new harvest/read direction.
+    const lfiNewHost = addFact(
+      "内网新主机 172.20.0.3:8080 存在任意文件读取，读到 /etc/passwd",
+      "lateral/lfi",
+    );
+    const newHostDerived = applyChainRules({ graph, repos, taskId, facts: [lfiNewHost] });
+    expect(newHostDerived).toHaveLength(1);
+    expect(newHostDerived[0]?.path).toBe("harvest/read");
+  });
+
+  it("does not re-trigger harvest/read on restarted container entrypoint IPs once harvested", () => {
+    const task = repos.tasks.listByProject(repos.tasks.get(taskId)!.projectId)[0]!;
+    graph.createAsset({
+      projectId: task.projectId,
+      taskId,
+      kind: "host",
+      name: "10.0.170.146:80",
+      state: "unknown",
+      meta: { container_status: "stopped" },
+    });
+    graph.createAsset({
+      projectId: task.projectId,
+      taskId,
+      kind: "host",
+      name: "10.0.170.144:80",
+      state: "alive",
+      meta: { container_status: "available" },
+    });
+
+    const lfiFirst = addFact("10.0.170.146:80 /services.php 存在任意文件读取", "vuln/lfi");
+    const first = applyChainRules({ graph, repos, taskId, facts: [lfiFirst] });
+    expect(first).toHaveLength(1);
+    repos.possibilities.claim(first[0]!.possibilityId, "agent_1", "2026-01-01T00:00:00.000Z");
+    repos.possibilities.conclude(
+      first[0]!.possibilityId,
+      { factId: lfiFirst.id },
+      "2026-01-01T00:01:00.000Z",
+    );
+
+    // After container restart, a Fact mentioning the new entrypoint IP must NOT re-trigger harvest/read.
+    const lfiRestarted = addFact(
+      "第 2 实例 10.0.170.144:80 /services.php 存在任意文件读取",
+      "vuln/lfi2",
+    );
+    expect(applyChainRules({ graph, repos, taskId, facts: [lfiRestarted] })).toHaveLength(0);
+
+    // A genuinely new internal IP still triggers harvest/read.
+    const internalLfi = addFact("内网主机 172.18.0.3:8080 存在任意文件读取", "lateral/lfi");
+    expect(applyChainRules({ graph, repos, taskId, facts: [internalLfi] })).toHaveLength(1);
   });
 });

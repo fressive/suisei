@@ -23,11 +23,9 @@ export { GraphService } from "./graph/graph-service.ts";
 export type { GraphEventLike } from "./graph/graph-service.ts";
 export { extractHttpTitle, normalizeAssetBanner } from "./graph/asset-meta.ts";
 export {
-  MAX_OPEN_POSSIBILITIES,
   countOpenPossibilities,
   isOpenPossibility,
   listOpenPossibilities,
-  remainingOpenPossibilitySlots,
   type PossibilityOpenState,
 } from "./graph/open-possibilities.ts";
 export {
@@ -128,8 +126,10 @@ export {
 export {
   buildDiscoveryPrompt,
   buildDiscoverySystemPrompt,
+  renderAcceptedFlagRecord,
   renderAsset,
   summarizeValidationProgress,
+  type AcceptedFlagRecord,
   type DiscoverySystemPromptInput,
   type PromptAsset,
   type PromptInput,

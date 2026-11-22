@@ -112,6 +112,8 @@ interface PendingJudgment {
   accepted?: boolean;
   reason: string;
   factContent?: string;
+  committed?: boolean;
+  commitPromise?: Promise<void>;
 }
 
 interface ActiveSubagent {
@@ -169,19 +171,14 @@ export interface OrchestratorOptions {
    */
   factBroadcastDebounceMs?: number;
   /**
-   * Directory holding the per-domain tool reference files (`web-enum.txt`,
-   * `wordlists.txt`, …). The Subagent system prompt receives only a routing
-   * table and reads the relevant file on demand.
-   *
-   * Defaults to `$SUISEI_TOOLS_DIR`, then `/usr/share/suisei-tools` inside the
-   * Docker runtime, then the repository `tools/` directory.
+   * Optional directory holding per-domain tool reference files (for explicit
+   * on-demand routing overrides).
    */
   toolsDir?: string;
   /**
-   * Legacy: a single monolithic tool reference file injected verbatim.
-   *
-   * @deprecated Prefer `toolsDir`; this keeps the whole file resident in every
-   * Subagent system prompt.
+   * Path to a single concise `tools.txt` reference file injected directly into
+   * the Subagent system prompt. Defaults to `$SUISEI_TOOLS_FILE`, `/tools.txt`,
+   * then the repository `tools.txt`.
    */
   toolsFile?: string;
   /** Database path protected by Subagent file/bash sandboxes. */
@@ -1058,11 +1055,24 @@ export class Orchestrator {
       const taskRecord = graph.getTask(possibility.taskId);
 
       // Build scoped context and durable guardrails before launching session.
+      const taskFactsForScope = graph.listFacts(possibility.taskId);
+      const pinnedFactIds = [
+        ...taskFactsForScope.filter((fact) => fact.path.startsWith("validation/")).map((f) => f.id),
+        ...taskFactsForScope
+          .filter(
+            (fact) =>
+              fact.path.startsWith("container/") ||
+              (taskRecord?.externalId ? fact.path === `recon/${taskRecord.externalId}` : false),
+          )
+          .slice(-3)
+          .map((f) => f.id),
+      ];
       context = assembleContext({
         repos,
         taskId: possibility.taskId,
         possibility,
         agentKey,
+        ...(pinnedFactIds.length > 0 ? { includeFactIds: pinnedFactIds } : {}),
       });
       goals = this.openGoals(possibility.taskId);
       assets = this.taskAssets(possibility.taskId);
@@ -1204,11 +1214,46 @@ export class Orchestrator {
             goals,
             signal: entry.controller.signal,
             onVerdict: (verdict) => {
-              pendingJudgments.push(verdict);
+              const entryVerdict: PendingJudgment = { ...verdict };
+              pendingJudgments.push(entryVerdict);
               if (!entry.stopReason && !entry.controller.signal.aborted) {
                 graph.touchPossibility(possibility.id);
               }
-              if (!verdict.passed) return;
+              if (!verdict.passed) {
+                if (verdict.accepted) {
+                  entryVerdict.commitPromise = checker
+                    .commitVerdict({
+                      taskId: possibility.taskId,
+                      goalId: verdict.goalId,
+                      passed: false,
+                      accepted: true,
+                      reason: verdict.reason,
+                      ...(verdict.factContent ? { factContent: verdict.factContent } : {}),
+                      possibilityId: possibility.id,
+                      checkedBy: agentKey,
+                    })
+                    .then((outcome) => {
+                      entryVerdict.committed = true;
+                      this.log(
+                        "info",
+                        `goal ${verdict.goalId} 阶段成果已实时记录（Goal 尚未全部满足）: ${outcome.reason}`,
+                      );
+                      if (outcome.fact) {
+                        this.markFactBroadcastOrigin(outcome.fact.id, agentKey);
+                        this.queueFactBroadcast(outcome.fact);
+                      }
+                    })
+                    .catch((err) => {
+                      this.log(
+                        "warn",
+                        `goal ${verdict.goalId} 阶段成果实时记录失败，将在结束时重试: ${
+                          err instanceof Error ? err.message : String(err)
+                        }`,
+                      );
+                    });
+                }
+                return;
+              }
               const allPassed = this.markGoalPassedInFlight(possibility.taskId, verdict.goalId);
               if (!allPassed) return;
               this.log(
@@ -1241,7 +1286,6 @@ export class Orchestrator {
       const validationFacts = graph
         .listFacts(possibility.taskId)
         .filter((fact) => fact.path.startsWith("validation/"));
-      const openPossibilityCount = graph.countOpenPossibilities(possibility.taskId);
       const prompt = buildDiscoveryPrompt({
         possibility,
         taskId: possibility.taskId,
@@ -1252,7 +1296,6 @@ export class Orchestrator {
         sharedArtifactsDir,
         progressLogPath: progress.path,
         checkerHints: this.checkerHints(possibility.taskId),
-        openPossibilityCount,
         ...(category ? { category } : {}),
         coverageDiscipline: this.coverageDiscipline(possibility.taskId),
         budgetHint: this.budgetHint(),
@@ -1797,6 +1840,11 @@ export class Orchestrator {
     const taskId = possibility.taskId;
 
     for (const verdict of pending) {
+      if (verdict.commitPromise) {
+        await verdict.commitPromise;
+      }
+      if (verdict.committed) continue;
+
       const goal = graph.getGoal(verdict.goalId);
       if (!goal || goal.satisfied) continue;
 

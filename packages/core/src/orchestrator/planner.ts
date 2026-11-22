@@ -2,6 +2,7 @@ import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createSubagentSession, isAbortError, runAbortablePrompt } from "../agent/pi-runtime.ts";
 import { extractJsonObject } from "../agent/parse-submission.ts";
 import {
+  renderAcceptedFlagRecord,
   renderAsset,
   selectSteppedTail,
   sliceProgressTailStable,
@@ -11,15 +12,12 @@ import {
 } from "../agent/prompts.ts";
 import { serializeAgentTranscript, trackSessionTranscript } from "../agent/transcript.ts";
 import { newId, now } from "../ids.ts";
-import { MAX_OPEN_POSSIBILITIES, listOpenPossibilities } from "../graph/open-possibilities.ts";
+import { listOpenPossibilities } from "../graph/open-possibilities.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import type { AgentRunRecord, Fact, Goal, Possibility, ThinkingLevel } from "../types.ts";
 import type { SupervisorDecision } from "../supervisor/supervisor.ts";
 import { isBinaryCategory } from "./category.ts";
-import {
-  BRUTE_FORCE_NEGATIVE_CHECK_RULE,
-  BRUTE_FORCE_PLANNER_RULE,
-} from "./brute-force.ts";
+import { BRUTE_FORCE_NEGATIVE_CHECK_RULE, BRUTE_FORCE_PLANNER_RULE } from "./brute-force.ts";
 
 const PLANNER_SYSTEM_PROMPT =
   "你是 Suisei 的渗透测试规划 Agent，只负责根据任务图规划与调度探索方向，不使用任何工具，严格输出有效 JSON。";
@@ -285,19 +283,11 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
   // append-only stepped Facts, and push mutable fields (Assets, Progress,
   // Goals, Coverage, Possibilities, Supervisor feedback) to the tail to maximize KV cache hits.
   const open = listOpenPossibilities(input.possibilities);
-  const openCapReached = open.length >= MAX_OPEN_POSSIBILITIES;
-  const taskSteps = openCapReached
-    ? [
-        `1. \`declare\`：**⛔ 当前已有至少 ${MAX_OPEN_POSSIBILITIES} 个 open possibility（上限已满），严禁本轮新增任何 possibility！\`declare\` 必须留空 \`[]\`。**`,
-        `2. \`dispatch\`：**必须从下方现有 open possibility 中按优先级挑出待探索项（优先 \`owner=无\`，最多 ${MAX_OPEN_POSSIBILITIES} 个）填入 \`dispatch\`，推进探索并结题（mark done）；若全已有活跃 \`owner\` 或全部 Goal 已满足则 \`dispatch\` 返回 \`[]\`。**`,
-      ]
-    : [
-        `1. \`declare\`：声明新方向（\`from\` 引用已存在的 fact id）；系统限制同一时间最多保留 ${MAX_OPEN_POSSIBILITIES} 个 open possibility（详见下方当前配额，达 ${MAX_OPEN_POSSIBILITIES} 个时禁止新增，必须先探索并完成现有方向）。**你的声明代表当前意图**，本轮未保留在 \`declare\`/\`dispatch\` 中的未认领旧方向会被系统替换出队列（想继续保留请原样重声明）。`,
-        "2. `dispatch`：按优先级选 <=3 个立即派发（写已有 id 前 8 位或 `@new:0/@new:1/@new:2`；不补满即尊重暂缓）；全部 Goal 满足时返回 `[]`。",
-      ];
-  const exampleJson = openCapReached
-    ? `{ "declare": [], "dispatch": ["open_possibility_id"], "reasoning": "..." }`
-    : `{ "declare": [{ "description": "...", "from": ["fact_id"], "path": "${isBinary ? "binary/analysis" : "cred/ssh"}" }], "dispatch": ["@new:0"], "reasoning": "..." }`;
+  const taskSteps = [
+    "1. `declare`：声明新方向（`from` 引用已存在的 fact id）。**你的声明代表当前意图**，本轮未保留在 `declare`/`dispatch` 中的未认领旧方向会被系统替换出队列（想继续保留请原样重声明）。",
+    "2. `dispatch`：按优先级选 <=3 个立即派发（写已有 id 前 8 位或 `@new:0/@new:1/@new:2`；不补满即尊重暂缓）；全部 Goal 满足时返回 `[]`。",
+  ];
+  const exampleJson = `{ "declare": [{ "description": "...", "from": ["fact_id"], "path": "${isBinary ? "binary/analysis" : "cred/ssh"}" }], "dispatch": ["@new:0"], "reasoning": "..." }`;
 
   lines.push(
     [
@@ -360,8 +350,10 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
         ...input.goals.map(
           (goal) => `- \`${goal.id}\` ${goal.description}${goal.satisfied ? " ✓已满足" : ""}`,
         ),
-        ...(validationSummary.acceptedFlags.length > 0
-          ? [`- 已验收 flag（避免重复）: ${validationSummary.acceptedFlags.join(", ")}`]
+        ...(validationSummary.acceptedRecords.length > 0
+          ? [
+              `- 已验收 flag 与来源（避免重复派发这些位置）: ${validationSummary.acceptedRecords.map(renderAcceptedFlagRecord).join("；")}`,
+            ]
           : []),
       ].join("\n"),
     );
@@ -371,21 +363,15 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
     lines.push(input.coverageSection.trim());
   }
 
-  const remainingNewSlots = Math.max(0, MAX_OPEN_POSSIBILITIES - open.length);
   lines.push(
     [
-      `## 当前探索方向 (Possibility: ${open.length}/${MAX_OPEN_POSSIBILITIES}${openCapReached ? "，已达上限/禁止新增" : `，可再新增 ${remainingNewSlots} 个`})`,
+      `## 当前探索方向 (Possibility: ${open.length})`,
       ...(open.length > 0
         ? open.map(
             (p) =>
               `- \`${p.id.slice(0, 8)}\` (${p.path || "general"}) ${p.description} (owner=${p.owner ?? "无"})`,
           )
         : ["（暂无）"]),
-      ...(openCapReached
-        ? [
-            `> ⛔ 当前已有 ${open.length} 个 open possibility（上限 ${MAX_OPEN_POSSIBILITIES}）：禁止新增 direction（\`declare\` 必须留空 \`[]\`），请立即从以上方向选派探索并促使其完成结题（mark done）。`,
-          ]
-        : []),
     ].join("\n"),
   );
 

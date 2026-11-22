@@ -12,7 +12,6 @@ import {
   selectSteppedTail,
   sliceProgressTailStable,
 } from "../agent/prompts.ts";
-import { loadToolReferenceIndex } from "../agent/tool-reference.ts";
 import { resolveRoleThinkingLevel } from "../agent/thinking-policy.ts";
 import { buildPlanPrompt } from "../orchestrator/planner.ts";
 import { buildSupervisorPrompt } from "../supervisor/llm-supervisor.ts";
@@ -195,28 +194,12 @@ describe("discovery prompt", () => {
     // Alive asset must appear before stopped historical asset.
     expect(prompt.indexOf("asset_new")).toBeLessThan(prompt.indexOf("asset_old"));
 
-    // The per-domain tool reference is loaded as a routing index; the command
-    // details live in the individual files and are read on demand.
-    const toolIndex = loadToolReferenceIndex();
-    expect(toolIndex).toBeDefined();
-    expect(toolIndex!.entries.length).toBeGreaterThan(0);
-    // The resident index stays small — the whole point of the split.
-    expect(toolIndex!.text.length).toBeLessThan(1600);
-    expect(toolIndex!.text).toContain("可用环境与工具参考");
-    expect(toolIndex!.text).toContain("read");
-    for (const entry of toolIndex!.entries) {
-      expect(toolIndex!.text).toContain(entry.path);
-    }
-    // No command details leak into the resident index.
-    for (const leak of [
-      "ffuf",
-      "hydra",
-      "hashcat",
-      "tesseract",
-      "/usr/share/wordlists/passwords/",
-    ]) {
-      expect(toolIndex!.text).not.toContain(leak);
-    }
+    // The merged single-file tool reference stays concise and is injected directly.
+    const toolRef = loadAgentToolReference();
+    expect(toolRef).toBeDefined();
+    expect(toolRef!.length).toBeLessThan(6_000);
+    expect(toolRef).toContain("ffuf");
+    expect(toolRef).toContain("hydra");
 
     const customDir = mkdtempSync(join(tmpdir(), "suisei-tools-ref-"));
     try {
@@ -231,7 +214,7 @@ describe("discovery prompt", () => {
       taskId: "task_1",
       containerEntrypoints: ["10.0.165.2:80"],
       sharedArtifactsDir: "/tmp/artifacts",
-      toolReferenceIndex: toolIndex!.text,
+      toolReference: toolRef!,
     });
     expect(sysPrompt).toContain("10.0.165.2:80");
     expect(sysPrompt).toContain("严禁从攻击机侧扫描入口所在 /24");
@@ -240,12 +223,11 @@ describe("discovery prompt", () => {
     expect(sysPrompt).toContain("/tmp/artifacts");
     expect(sysPrompt).toContain("控制单步思考长度");
     expect(sysPrompt).toContain("脚本落盘防截断");
+    expect(sysPrompt).toContain("禁止复测同接口或与前情打包重写");
     expect(sysPrompt).toContain("LFI 收获与枚举收敛");
     expect(sysPrompt).toContain("/proc/self/mountinfo");
     expect(sysPrompt).toContain("可用环境与工具参考");
-    expect(sysPrompt).toContain("按需读取");
-    // The per-domain file paths are what the agent reads on demand.
-    expect(sysPrompt).toContain(toolIndex!.entries[0]!.path);
+    expect(sysPrompt).toContain("SUISEI AGENT TOOL REFERENCE");
 
     const revPrompt = buildDiscoveryPrompt({
       possibility,
@@ -490,30 +472,28 @@ describe("interrupted summary prompt", () => {
     expect(tail2.truncated).toBe(true);
     expect(tail2.text.startsWith(tail1.text)).toBe(true);
 
-    // 2. Discovery system prompt shares static rules + tool routing prefix across different Tasks.
-    const toolIndexText = loadToolReferenceIndex()!.text;
+    // 2. Discovery system prompt shares static rules + tool reference prefix across different Tasks.
+    const toolRefText = loadAgentToolReference()!;
     const sysA = buildDiscoverySystemPrompt({
       taskId: "task_alpha",
       containerEntrypoints: ["10.0.0.1:80"],
       sharedArtifactsDir: "/data/task_alpha/artifacts",
-      toolReferenceIndex: toolIndexText,
+      toolReference: toolRefText,
       webAccessEnabled: true,
     });
     const sysB = buildDiscoverySystemPrompt({
       taskId: "task_beta",
       containerEntrypoints: ["10.0.9.9:8080"],
       sharedArtifactsDir: "/data/task_beta/artifacts",
-      toolReferenceIndex: toolIndexText,
+      toolReference: toolRefText,
       webAccessEnabled: true,
     });
     const sysShared = commonPrefixLen(sysA, sysB);
     expect(sysA.slice(0, sysShared)).toContain("可用环境与工具参考");
     expect(sysB.slice(0, sysShared)).toContain("严禁检索本题题解");
-    // The routing table is task-independent and must sit BEFORE the
+    // The tool reference is task-independent and must sit BEFORE the
     // task-scoped block, so it stays in the shared KV-cache prefix.
-    expect(sysA.indexOf("可用环境与工具参考")).toBeLessThan(
-      sysA.indexOf("## 当前任务上下文"),
-    );
+    expect(sysA.indexOf("可用环境与工具参考")).toBeLessThan(sysA.indexOf("## 当前任务上下文"));
 
     // 3. Discovery user prompt shares Role + Format + Goals + Assets + Scope prefix across siblings.
     const sharedScope: Fact = {
@@ -706,5 +686,46 @@ describe("interrupted summary prompt", () => {
     });
     expect(prompt).toContain("[banner: Admin Portal]");
     expect(prompt).toContain("HTTP 服务取页面 `<title>`");
+  });
+
+  it("preserves accepted flag slot and source location across discovery and planner prompts", () => {
+    const valFact1: Fact = {
+      id: "val_flag_1",
+      taskId: "task_1",
+      content:
+        "checker 确认 goal goal_1 部分成果已提交（Goal 尚未全部满足）：平台接受提交的 第 1 个 flag: flag{aaa111}（来源: Web /challenge/flag1.txt）；第 1 个 flag 正确，还剩 3 个 flag",
+      path: "validation/goal_1",
+      assetId: null,
+      origin: "system",
+      discoveredBy: "agent_1",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      seq: 1,
+    };
+    const subPrompt = buildDiscoveryPrompt({
+      possibility,
+      taskId: "task_1",
+      context: emptyContext,
+      goals: [goal],
+      assets: [],
+      workspace: "/tmp/ws/agent_2",
+      containerEpoch: 2,
+      validationFacts: [valFact1],
+    });
+    expect(subPrompt).toContain("#1 `flag{aaa111}`（来源: Web /challenge/flag1.txt）");
+    expect(subPrompt).toContain("禁止再去以下已验收位置找新 flag");
+    expect(subPrompt).toContain("禁止重复读取或提交");
+
+    const planPrompt = buildPlanPrompt(
+      {
+        taskId: "task_1",
+        taskTitle: "b-01",
+        goals: [goal],
+        facts: [valFact1],
+        possibilities: [],
+      },
+      80,
+    );
+    expect(planPrompt).toContain("#1 `flag{aaa111}`（来源: Web /challenge/flag1.txt）");
+    expect(planPrompt).toContain("避免重复派发这些位置");
   });
 });

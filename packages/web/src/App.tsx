@@ -45,6 +45,7 @@ import {
   IconPlay,
   IconPlus,
   IconRefresh,
+  IconSearch,
   IconSettings,
   IconStop,
   IconTrash,
@@ -53,11 +54,15 @@ import {
 import {
   applyEvent,
   applyTaskEventToList,
+  collectTaskCategories,
+  filterTaskItems,
   loadUiPreferences,
   mergeProjectTasks,
   saveUiPreferences,
   sortSidebarTasks,
   type FocusedToolCall,
+  type TaskStatusFilter,
+  UNCATEGORIZED_TASK_CATEGORY,
   type SelectedNode,
   type UiPreferences,
 } from "./state.ts";
@@ -102,6 +107,9 @@ export function App(): React.ReactElement {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [sidebarTaskQuery, setSidebarTaskQuery] = useState("");
+  const [sidebarStatusFilter, setSidebarStatusFilter] = useState<TaskStatusFilter>("all");
+  const [sidebarCategoryFilter, setSidebarCategoryFilter] = useState("all");
   const [mainView, setMainView] = useState<"project" | "task">("task");
   const [taskCenterTab, setTaskCenterTab] = useState<"graph" | "agents">("graph");
   const [taskRunning, setTaskRunning] = useState(false);
@@ -413,12 +421,61 @@ export function App(): React.ReactElement {
     };
   }, [scheduleFactSourcesRefresh, selectedTaskId]);
 
+  const projectById = useMemo(() => {
+    return new Map(projects.map((p) => [p.id, p]));
+  }, [projects]);
+
+  const projectScopedTasks = useMemo(
+    () => (selectedProjectId ? tasks.filter((t) => t.projectId === selectedProjectId) : tasks),
+    [selectedProjectId, tasks],
+  );
+
+  const sidebarCategories = useMemo(
+    () => collectTaskCategories(projectScopedTasks),
+    [projectScopedTasks],
+  );
+
+  const effectiveSidebarCategory =
+    sidebarCategoryFilter === "all" ||
+    sidebarCategoryFilter === UNCATEGORIZED_TASK_CATEGORY ||
+    sidebarCategories.categories.some(
+      (cat) => cat.toLowerCase() === sidebarCategoryFilter.toLowerCase(),
+    )
+      ? sidebarCategoryFilter
+      : "all";
+
+  const hasSidebarTaskFilters =
+    sidebarTaskQuery.trim().length > 0 ||
+    sidebarStatusFilter !== "all" ||
+    effectiveSidebarCategory !== "all";
+
+  const clearSidebarTaskFilters = (): void => {
+    setSidebarTaskQuery("");
+    setSidebarStatusFilter("all");
+    setSidebarCategoryFilter("all");
+  };
+
   const visibleTasks = useMemo(() => {
-    const filtered = selectedProjectId
-      ? tasks.filter((t) => t.projectId === selectedProjectId)
-      : tasks;
+    const filtered = filterTaskItems(
+      projectScopedTasks,
+      (task) => ({
+        task,
+        extraSearchText: projectById.get(task.projectId)?.title,
+      }),
+      {
+        query: sidebarTaskQuery,
+        status: sidebarStatusFilter,
+        category: effectiveSidebarCategory,
+      },
+    );
     return sortSidebarTasks(filtered);
-  }, [selectedProjectId, tasks]);
+  }, [
+    effectiveSidebarCategory,
+    projectById,
+    projectScopedTasks,
+    sidebarStatusFilter,
+    sidebarTaskQuery,
+  ]);
 
   const taskCountsByProject = useMemo(() => {
     const counts = new Map<string, number>();
@@ -438,10 +495,6 @@ export function App(): React.ReactElement {
     return counts;
   }, [tasks]);
 
-  const projectById = useMemo(() => {
-    return new Map(projects.map((p) => [p.id, p]));
-  }, [projects]);
-
   const activeTask = tasks.find((t) => t.id === selectedTaskId) ?? null;
   const activeProject =
     (activeTask ? projectById.get(activeTask.projectId) : null) ??
@@ -452,6 +505,7 @@ export function App(): React.ReactElement {
 
   const handleSelectProject = (projectId: string | null): void => {
     setSelectedProjectId(projectId);
+    clearSidebarTaskFilters();
     if (!projectId) {
       setMainView("task");
       if (!selectedTaskId && tasks[0]) {
@@ -1023,7 +1077,13 @@ export function App(): React.ReactElement {
             {/* Tasks */}
             <div className="p-3">
               <div className="flex items-center justify-between">
-                <SectionTitle>任务 ({visibleTasks.length})</SectionTitle>
+                <SectionTitle>
+                  任务 (
+                  {hasSidebarTaskFilters
+                    ? `${visibleTasks.length}/${projectScopedTasks.length}`
+                    : visibleTasks.length}
+                  )
+                </SectionTitle>
                 <button
                   type="button"
                   onClick={() => setTaskModalOpen(true)}
@@ -1034,27 +1094,118 @@ export function App(): React.ReactElement {
                 </button>
               </div>
 
+              {projectScopedTasks.length > 0 && (
+                <div className="mt-2 space-y-1.5">
+                  <div className="relative">
+                    <IconSearch
+                      size={11}
+                      className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-[var(--color-muted)]"
+                    />
+                    <input
+                      type="text"
+                      value={sidebarTaskQuery}
+                      onChange={(e) => setSidebarTaskQuery(e.target.value)}
+                      placeholder="过滤任务（名称 / 分类 / ID）…"
+                      aria-label="过滤侧边栏任务"
+                      className="w-full rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] py-1 pr-6 pl-6 text-[11px] text-[var(--color-text)] placeholder:text-[var(--color-muted)]/70 focus:border-[var(--color-accent)] focus:outline-none"
+                    />
+                    {sidebarTaskQuery && (
+                      <button
+                        type="button"
+                        aria-label="清空侧边栏过滤"
+                        onClick={() => setSidebarTaskQuery("")}
+                        className="absolute top-1/2 right-1.5 -translate-y-1/2 cursor-pointer rounded p-0.5 text-[var(--color-muted)] hover:text-[var(--color-text)]"
+                      >
+                        <IconClose size={10} />
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <select
+                      aria-label="侧边栏按状态过滤任务"
+                      value={sidebarStatusFilter}
+                      onChange={(e) => setSidebarStatusFilter(e.target.value as TaskStatusFilter)}
+                      className="min-w-0 flex-1 rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-1.5 py-0.5 text-[10px] text-[var(--color-text)] focus:border-[var(--color-accent)] focus:outline-none"
+                    >
+                      <option value="all">全部状态</option>
+                      <option value="running">运行中</option>
+                      <option value="pending">pending</option>
+                      <option value="active">active</option>
+                      <option value="stopped">stopped</option>
+                      <option value="finished">已完成</option>
+                    </select>
+                    {sidebarCategories.categories.length > 0 && (
+                      <select
+                        aria-label="侧边栏按分类过滤任务"
+                        value={effectiveSidebarCategory}
+                        onChange={(e) => setSidebarCategoryFilter(e.target.value)}
+                        className="min-w-0 flex-1 rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-1.5 py-0.5 text-[10px] text-[var(--color-text)] focus:border-[var(--color-accent)] focus:outline-none"
+                      >
+                        <option value="all">全部分类</option>
+                        {sidebarCategories.categories.map((cat) => (
+                          <option key={cat} value={cat}>
+                            {cat}
+                          </option>
+                        ))}
+                        {sidebarCategories.hasUncategorized && (
+                          <option value={UNCATEGORIZED_TASK_CATEGORY}>未分类</option>
+                        )}
+                      </select>
+                    )}
+                    {hasSidebarTaskFilters && (
+                      <button
+                        type="button"
+                        onClick={clearSidebarTaskFilters}
+                        className="shrink-0 cursor-pointer rounded px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-muted)] hover:bg-[var(--color-panel-2)] hover:text-[var(--color-text)]"
+                        title="重置任务过滤条件"
+                      >
+                        重置
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {visibleTasks.length === 0 ? (
                 <div className="mt-2.5 rounded-lg border border-dashed border-[var(--color-border)] bg-[var(--color-bg)]/35 p-3 text-center text-[11px] text-[var(--color-muted)]">
-                  <p>{projects.length === 0 ? "先创建一个项目再添加任务" : "当前项目下暂无任务"}</p>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      projects.length === 0
-                        ? setProjectModal({ open: true, project: null })
-                        : setTaskModalOpen(true)
-                    }
-                    className="mt-1.5 inline-flex cursor-pointer items-center gap-1 font-medium text-[var(--color-accent)] hover:underline"
-                  >
-                    <IconPlus size={11} />
-                    <span>{projects.length === 0 ? "创建项目" : "新建任务"}</span>
-                  </button>
+                  {projectScopedTasks.length > 0 && hasSidebarTaskFilters ? (
+                    <>
+                      <p>没有符合过滤条件的任务</p>
+                      <button
+                        type="button"
+                        onClick={clearSidebarTaskFilters}
+                        className="mt-1.5 inline-flex cursor-pointer items-center gap-1 font-medium text-[var(--color-accent)] hover:underline"
+                      >
+                        <span>重置过滤条件</span>
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <p>{projects.length === 0 ? "先创建一个项目再添加任务" : "当前项目下暂无任务"}</p>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          projects.length === 0
+                            ? setProjectModal({ open: true, project: null })
+                            : setTaskModalOpen(true)
+                        }
+                        className="mt-1.5 inline-flex cursor-pointer items-center gap-1 font-medium text-[var(--color-accent)] hover:underline"
+                      >
+                        <IconPlus size={11} />
+                        <span>{projects.length === 0 ? "创建项目" : "新建任务"}</span>
+                      </button>
+                    </>
+                  )}
                 </div>
               ) : (
                 <ul className="mt-2 space-y-1">
                   {visibleTasks.map((task) => {
                     const selected = task.id === selectedTaskId;
                     const proj = projectById.get(task.projectId);
+                    const metaTags = [
+                      selectedProjectId === null && proj ? proj.title : null,
+                      task.meta?.category?.trim() || null,
+                    ].filter(Boolean);
                     return (
                       <li key={task.id}>
                         <button
@@ -1076,9 +1227,9 @@ export function App(): React.ReactElement {
                             </span>
                             <StatusBadge status={task.status} />
                           </div>
-                          {selectedProjectId === null && proj && (
+                          {metaTags.length > 0 && (
                             <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--color-muted)]">
-                              {proj.title}
+                              {metaTags.join(" · ")}
                             </div>
                           )}
                         </button>

@@ -2806,4 +2806,120 @@ describe("causal graph connectivity & multi-target integration", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("commits and broadcasts partial accepted submit_result verdicts immediately to sibling agents without duplicate writes", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-partial-broadcast-"));
+    try {
+      const db = new Database(":memory:");
+      db.migrate(MIGRATIONS);
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const registry = new CheckerRegistry();
+      registry.register({
+        name: "multi-flag",
+        verify: async (ctx) => ({
+          passed: false,
+          accepted: true,
+          reason: `第 1 个 flag 正确，还剩 3 个 flag`,
+          factContent: `平台接受提交的 第 1 个 flag: ${ctx.result}（来源: ${ctx.detail ?? "unknown"}）`,
+        }),
+      });
+      const checker = new CheckerService(graph, repos, registry);
+      const workspaces = new WorkspaceManager(tempDir);
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        factBroadcastDebounceMs: 0,
+        concurrency: { total: 4 },
+        timeoutMs: 10_000,
+        log: () => undefined,
+      });
+
+      const project = graph.createProject("PartialBroadcast");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "b-01",
+        origin: "ctf",
+        goals: [
+          {
+            description: "取得全部 4 个 flag",
+            checkerKind: "programmatic",
+            checkerName: "multi-flag",
+          },
+        ],
+      });
+      const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+      const goal = graph.listGoals(task.id)[0]!;
+      const p1 = graph.declarePossibility({
+        taskId: task.id,
+        description: "agent 1",
+        from: [origin.id],
+        path: "recon/1",
+      });
+      const p2 = graph.declarePossibility({
+        taskId: task.id,
+        description: "agent 2",
+        from: [origin.id],
+        path: "recon/2",
+      });
+
+      let steeredSibling: string[] = [];
+      let notifySiblingReady!: () => void;
+      const siblingReady = new Promise<void>((resolve) => {
+        notifySiblingReady = resolve;
+      });
+      let releaseSibling!: () => void;
+      const siblingWait = new Promise<void>((resolve) => {
+        releaseSibling = resolve;
+      });
+
+      runPromptHook = async (tools, prompt, ctx) => {
+        if (ctx.sessionTools !== undefined) {
+          return JSON.stringify({ facts: [], possibilities: [] });
+        }
+        if (prompt.includes("agent 2")) {
+          steeredSibling = ctx.steeredMessages ?? [];
+          notifySiblingReady();
+          await siblingWait;
+          return JSON.stringify({ facts: [], possibilities: [] });
+        }
+        try {
+          await siblingReady;
+          const submitResult = tools.find((t) => t.name === "submit_result")!;
+          await submitResult.execute(
+            "call_submit_1",
+            {
+              goal_id: goal.id,
+              result: "flag{first-one}",
+              detail: "Web /challenge/flag1.txt",
+            },
+            new AbortController().signal,
+          );
+          await new Promise((r) => setTimeout(r, 40));
+          expect(steeredSibling.some((m) => m.includes("flag{first-one}"))).toBe(true);
+          expect(steeredSibling.some((m) => m.includes("Web /challenge/flag1.txt"))).toBe(true);
+          return JSON.stringify({ facts: [], possibilities: [] });
+        } finally {
+          releaseSibling();
+        }
+      };
+
+      await Promise.all([
+        orchestrator.dispatch({ taskId: task.id, possibility: p1, round: 1, agentKey: "ag-1" }),
+        orchestrator.dispatch({ taskId: task.id, possibility: p2, round: 1, agentKey: "ag-2" }),
+      ]);
+
+      const validationFacts = graph
+        .listFacts(task.id)
+        .filter((f) => f.path.startsWith("validation/"));
+      // Committed once immediately, not duplicated at commitPendingJudgments.
+      expect(validationFacts).toHaveLength(1);
+      expect(validationFacts[0]?.content).toContain("第 1 个 flag: flag{first-one}");
+      expect(validationFacts[0]?.content).toContain("（来源: Web /challenge/flag1.txt）");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

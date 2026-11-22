@@ -74,6 +74,8 @@ export interface SubmitResult {
   correctFlagCount?: number;
   /** Total number of flags required by the challenge, when known. */
   totalFlagCount?: number;
+  /** Zero-based flag slot index matched by the platform, when known. */
+  matchedFlagIndex?: number | null;
   message?: string;
 }
 

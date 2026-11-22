@@ -28,7 +28,7 @@ const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 export const CONTAINER_TOOLS_DIR = "/usr/share/suisei-tools";
 /** Repository checkout fallback, for bare-host development. */
 export const REPO_TOOLS_DIR = resolve(MODULE_DIR, "../../../../tools");
-/** Legacy monolithic reference, kept for operators who point at a single file. */
+/** Single merged tool reference file inside the Docker runtime. */
 export const CONTAINER_TOOLS_FILE = "/tools.txt";
 export const REPO_TOOLS_FILE = resolve(MODULE_DIR, "../../../../tools.txt");
 export const MAX_TOOL_REFERENCE_CHARS = 12_000;
@@ -53,8 +53,7 @@ export interface ToolReferenceEntry {
  */
 export const TOOL_REFERENCE_MANIFEST: readonly ToolReferenceEntry[] = [
   {
-    scenario:
-      "通用命令规范（确定性/非交互、输出格式、超时与并发上限；不确定用哪个工具时先读这份）",
+    scenario: "通用命令规范（确定性/非交互、输出格式、超时与并发上限；不确定用哪个工具时先读这份）",
     file: "core.txt",
   },
   {
@@ -144,12 +143,9 @@ function hasManifestFiles(root: string): boolean {
  */
 export function resolveToolReferenceRoot(explicitDir?: string): string | undefined {
   const envDir = process.env["SUISEI_TOOLS_DIR"]?.trim();
-  const candidates = [
-    explicitDir?.trim(),
-    envDir,
-    CONTAINER_TOOLS_DIR,
-    REPO_TOOLS_DIR,
-  ].filter((candidate): candidate is string => Boolean(candidate));
+  const candidates = [explicitDir?.trim(), envDir, CONTAINER_TOOLS_DIR, REPO_TOOLS_DIR].filter(
+    (candidate): candidate is string => Boolean(candidate),
+  );
 
   for (const candidate of candidates) {
     try {
@@ -167,9 +163,9 @@ export function loadToolReferenceIndex(explicitDir?: string): ResolvedToolRefere
   const root = resolveToolReferenceRoot(explicitDir);
   if (!root) return undefined;
 
-  const entries = TOOL_REFERENCE_MANIFEST.filter((entry) =>
-    existsSync(join(root, entry.file)),
-  ).map((entry) => ({ ...entry, path: join(root, entry.file) }));
+  const entries = TOOL_REFERENCE_MANIFEST.filter((entry) => existsSync(join(root, entry.file))).map(
+    (entry) => ({ ...entry, path: join(root, entry.file) }),
+  );
   if (entries.length === 0) return undefined;
 
   return { root, entries, text: renderToolReferenceIndex(entries) };
@@ -203,20 +199,17 @@ export function loadAgentToolReference(filePath?: string): string | undefined {
   return undefined;
 }
 
-export type ToolReferenceBlock =
-  | { kind: "index"; text: string }
-  | { kind: "legacy"; text: string };
+export type ToolReferenceBlock = { kind: "index"; text: string } | { kind: "legacy"; text: string };
 
 /**
  * Decide what the system prompt carries about the runtime toolchain.
  *
  * Precedence:
- *   1. `options.toolsDir`  → on-demand routing index
- *   2. `options.toolsFile` → legacy monolithic blob (explicit opt-in)
- *   3. `SUISEI_TOOLS_FILE` → legacy monolithic blob, but only when the file
- *      actually exists. A stale pointer to the removed `/tools.txt` is ignored
- *      instead of silently re-inflating the prompt.
- *   4. auto-detect: container dir → repo dir → legacy file
+ *   1. `options.toolsFile` → single tool reference file
+ *   2. `options.toolsDir`  → explicit per-domain routing index
+ *   3. `SUISEI_TOOLS_FILE` → single tool reference file (when it exists)
+ *   4. auto-detect single file (`/tools.txt` → repo `tools.txt`)
+ *   5. fallback: per-domain directory (`/usr/share/suisei-tools` → repo `tools/`)
  */
 export function resolveToolReferenceBlock(
   options: {
@@ -225,18 +218,18 @@ export function resolveToolReferenceBlock(
     onWarn?: (message: string) => void;
   } = {},
 ): ToolReferenceBlock | undefined {
-  const explicitDir = options.toolsDir?.trim();
-  if (explicitDir) {
-    const index = loadToolReferenceIndex(explicitDir);
-    if (index) return { kind: "index", text: index.text };
-    options.onWarn?.(`工具参考目录不可用，已回退: ${explicitDir}`);
-  }
-
   const explicitFile = options.toolsFile?.trim();
   if (explicitFile) {
     const blob = loadAgentToolReference(explicitFile);
     if (blob) return { kind: "legacy", text: blob };
     options.onWarn?.(`工具参考文件不可用，已回退: ${explicitFile}`);
+  }
+
+  const explicitDir = options.toolsDir?.trim();
+  if (explicitDir) {
+    const index = loadToolReferenceIndex(explicitDir);
+    if (index) return { kind: "index", text: index.text };
+    options.onWarn?.(`工具参考目录不可用，已回退: ${explicitDir}`);
   }
 
   const envFile = process.env["SUISEI_TOOLS_FILE"]?.trim();
@@ -245,9 +238,9 @@ export function resolveToolReferenceBlock(
     if (blob) return { kind: "legacy", text: blob };
   }
 
-  const index = loadToolReferenceIndex();
-  if (index) return { kind: "index", text: index.text };
-
   const blob = loadAgentToolReference();
-  return blob ? { kind: "legacy", text: blob } : undefined;
+  if (blob) return { kind: "legacy", text: blob };
+
+  const index = loadToolReferenceIndex();
+  return index ? { kind: "index", text: index.text } : undefined;
 }

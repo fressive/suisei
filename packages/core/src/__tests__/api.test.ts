@@ -2455,4 +2455,195 @@ describe("api server", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("stops all running tasks in a project, aborts agents with task_stopped, closes containers, and pauses auto-scheduling while preserving queue", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-stop-all-"));
+    const app = new Suisei({
+      databasePath: join(tempDir, "test.db"),
+      dataRoot: join(tempDir, "data"),
+      log: () => undefined,
+    });
+
+    const closedExternalIds: string[] = [];
+    const provider: PlatformProvider = {
+      kind: "stop-all-mock",
+      label: "StopAll Mock",
+      supportsContainer: true,
+      createPlugin: () => ({
+        kind: "stop-all-mock",
+        fetchTasks: async () => [],
+        getChallengeStatus: async (externalId) => ({
+          externalId,
+          containerStatus: "available",
+          addresses: ["http://10.0.0.1:8080"],
+        }),
+        closeContainer: async (externalId) => {
+          closedExternalIds.push(externalId);
+          return { closed: true };
+        },
+      }),
+    };
+    app.registerPlatformProvider(provider);
+
+    try {
+      const { port } = await app.serve(0, "127.0.0.1");
+      const base = `http://127.0.0.1:${port}`;
+
+      const projA = app.graph.createProject("Target Project", {
+        settings: {
+          platform: { kind: "stop-all-mock", baseUrl: "https://mock.local", token: "tok" },
+        },
+      });
+      const projB = app.graph.createProject("Other Project", {
+        settings: {
+          platform: { kind: "stop-all-mock", baseUrl: "https://mock.local", token: "tok" },
+        },
+      });
+
+      const runningA1 = app.graph.createTask({
+        projectId: projA.id,
+        title: "A running 1",
+        origin: "a-run-1",
+        externalId: "ext_a_1",
+        goals: [{ description: "flag", checkerKind: "manual" }],
+      });
+      const runningA2 = app.graph.createTask({
+        projectId: projA.id,
+        title: "A running 2",
+        origin: "a-run-2",
+        externalId: "ext_a_2",
+        goals: [{ description: "flag", checkerKind: "manual" }],
+      });
+      const pendingA1 = app.graph.createTask({
+        projectId: projA.id,
+        title: "A queued 1",
+        origin: "a-queue-1",
+        goals: [{ description: "flag", checkerKind: "manual" }],
+      });
+      app.graph.setTaskStatus(pendingA1.id, "pending");
+      const pendingA2 = app.graph.createTask({
+        projectId: projA.id,
+        title: "A queued 2",
+        origin: "a-queue-2",
+        goals: [{ description: "flag", checkerKind: "manual" }],
+      });
+      app.graph.setTaskStatus(pendingA2.id, "pending");
+      const runningB1 = app.graph.createTask({
+        projectId: projB.id,
+        title: "B running 1",
+        origin: "b-run-1",
+        externalId: "ext_b_1",
+        goals: [{ description: "flag", checkerKind: "manual" }],
+      });
+
+      // Limit total concurrency to 1 so queued tasks remain in queue while runningA1 runs.
+      const cfgRes = await fetch(`${base}/api/scheduler/config`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          autoScheduleEnabled: true,
+          platformMaxContainers: 1,
+          maxConcurrentTasks: 1,
+          maxConcurrentRemoteTasks: 1,
+          maxConcurrentLocalTasks: 1,
+        }),
+      });
+      expect(cfgRes.status).toBe(200);
+
+      let markPlannerStarted!: () => void;
+      const plannerStarted = new Promise<void>((resolve) => {
+        markPlannerStarted = resolve;
+      });
+      const plannerSpy = vi
+        .spyOn(
+          (app as unknown as {
+            planner: { plan: (input: { signal?: AbortSignal }) => Promise<unknown> };
+          }).planner,
+          "plan",
+        )
+        .mockImplementation(
+          (input) =>
+            new Promise((resolve) => {
+              markPlannerStarted();
+              if (input.signal?.aborted) {
+                resolve({ declare: [], dispatch: [], reasoning: "" });
+                return;
+              }
+              input.signal?.addEventListener(
+                "abort",
+                () => resolve({ declare: [], dispatch: [], reasoning: "" }),
+                { once: true },
+              );
+            }),
+        );
+      const stopAgentsSpy = vi.spyOn(app.orchestrator, "stopTaskAgents");
+
+      app.startTaskRun(runningA1.id);
+      await plannerStarted;
+
+      const enqRes = await fetch(`${base}/api/scheduler/queue/enqueue`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ taskIds: [pendingA1.id, pendingA2.id] }),
+      });
+      expect(enqRes.status).toBe(200);
+
+      app.graph.setTaskStatus(runningA2.id, "running");
+      app.graph.setTaskStatus(runningB1.id, "running");
+
+      const stopAllRes = await fetch(`${base}/api/projects/${projA.id}/stop-all`, {
+        method: "POST",
+      });
+      expect(stopAllRes.status).toBe(200);
+      const stopAllJson = (await stopAllRes.json()) as {
+        projectId: string;
+        stoppedTaskIds: string[];
+        stoppedCount: number;
+        autoScheduleEnabled: boolean;
+        state: {
+          enabled: boolean;
+          queue: Array<{ taskId: string; position: number }>;
+        };
+      };
+
+      expect(stopAllJson.projectId).toBe(projA.id);
+      expect(stopAllJson.stoppedCount).toBe(2);
+      expect(new Set(stopAllJson.stoppedTaskIds)).toEqual(new Set([runningA1.id, runningA2.id]));
+      expect(stopAllJson.autoScheduleEnabled).toBe(false);
+      expect(stopAllJson.state.enabled).toBe(false);
+      expect(stopAllJson.state.queue.map((q) => q.taskId)).toEqual([pendingA1.id, pendingA2.id]);
+      expect(app.getRuntimeSettings().autoScheduleEnabled).toBe(false);
+
+      // Give async container reclamation and TaskRunner shutdown a moment to settle.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      expect(app.graph.getTask(runningA1.id)?.status).toBe("stopped");
+      expect(app.graph.getTask(runningA2.id)?.status).toBe("stopped");
+      expect(app.graph.getTask(pendingA1.id)?.status).toBe("pending");
+      expect(app.graph.getTask(pendingA2.id)?.status).toBe("pending");
+      // Other project's running task is untouched.
+      expect(app.graph.getTask(runningB1.id)?.status).toBe("running");
+
+      // Both TaskRunner abort path and graph_status handler use "task_stopped", never "task_paused".
+      const stopReasonsA1 = stopAgentsSpy.mock.calls
+        .filter(([tid]) => tid === runningA1.id)
+        .map(([, reason]) => reason);
+      expect(stopReasonsA1.length).toBeGreaterThanOrEqual(1);
+      expect(stopReasonsA1.every((r) => r === "task_stopped")).toBe(true);
+      expect(stopAgentsSpy).toHaveBeenCalledWith(runningA2.id, "task_stopped");
+
+      expect(new Set(closedExternalIds)).toEqual(new Set(["ext_a_1", "ext_a_2"]));
+
+      const missingRes = await fetch(`${base}/api/projects/no_such_project/stop-all`, {
+        method: "POST",
+      });
+      expect(missingRes.status).toBe(404);
+
+      plannerSpy.mockRestore();
+      stopAgentsSpy.mockRestore();
+    } finally {
+      await app.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

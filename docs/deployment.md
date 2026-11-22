@@ -112,8 +112,8 @@ agent 用同一个 model 时，judge 倾向于附和。不同 provider 更稳妥
 | `SUISEI_PROVIDER`               | —                         | provider 级并发限制的分组键    |
 | `SUISEI_PORT`                   | `4317`                    | API 端口                       |
 | `SUISEI_HOST`                   | `127.0.0.1`               | 监听地址                       |
-| `SUISEI_TOOLS_DIR`              | `/usr/share/suisei-tools` | 分场景工具手册目录（按需读取） |
-| `SUISEI_TOOLS_FILE`             | —                         | 旧版单文件工具手册（整体注入） |
+| `SUISEI_TOOLS_FILE`             | `/tools.txt`              | 单文件工具参考手册（注入系统提示词） |
+| `SUISEI_TOOLS_DIR`              | —                         | 可选：分场景工具手册目录覆盖   |
 | `CTF_API_URL` / `CTF_API_TOKEN` | —                         | 平台插件（示例实现）           |
 
 ---
@@ -369,42 +369,14 @@ SECLISTS_COMMIT=<new-sha> sh scripts/install-wordlists.sh --refresh
 # 把输出的 manifest 贴回 scripts/install-wordlists.sh 的 MANIFEST
 ```
 
-### 分场景工具手册（按需读取）
+### 工具参考手册（`tools.txt`）
 
-工具手册按领域拆成多个小文件，放在 `/usr/share/suisei-tools/`：
+运行时内置工具与词表清单合并保存在仓库根目录的 `tools.txt` 中，容器构建时通过
+`COPY tools.txt /tools.txt` 拷入并设置 `SUISEI_TOOLS_FILE=/tools.txt`。
 
-```
-/usr/share/suisei-tools/
-├── core.txt                 通用命令规范
-├── web-enum.txt             Web 路径枚举
-├── wordlists.txt            凭据词表清单
-├── cred-testing.txt         凭据定向验证
-├── network.txt              网络与服务客户端
-├── hash-recovery.txt        哈希破解
-├── ocr-stego.txt            OCR / 隐写
-├── archives-text.txt        解包与文本
-├── binary-triage.txt        二进制分诊
-└── python-automation.txt    Python 模块清单
-```
-
-系统提示词里**只常驻一张路由表**（场景 → 文件路径，约 0.9KB），agent 动手前用 `read`
-或 `cat` 打开对应文件。这样每个 agent 不必背着全部领域的命令，提示词也不会因为
-内容增长而被截断。
-
-> 这些文件**必须放在 `/usr/share` 下**，不能放在 `/` 根目录：Subagent 的 Landlock
-> 只读白名单含 `/usr` 但不含 `/`，根目录下的文件在沙箱里读不到。
-
-仓库里对应的源文件在 `tools/`，镜像通过 `COPY tools/ /usr/share/suisei-tools/` 拷入。
-
-想改用旧版单文件模式（整份注入提示词），把 `SUISEI_TOOLS_FILE` 指向一个真实存在的
-文件即可；该变量指向的文件不存在时会被忽略并回落到路由表模式。
-
-裸机开发时（不用 Docker），仓库根的 `tools/` 会被自动使用，`read` 工具可正常读取；
-若要在 `cat` 时也能读到，拷到 `/usr/share/suisei-tools/` 即可：
-
-```bash
-sudo mkdir -p /usr/share/suisei-tools && sudo cp -r tools/. /usr/share/suisei-tools/
-```
+主进程在启动 Subagent 时直接将其注入静态 System Prompt 前缀（走跨任务 KV 缓存），
+Subagent 无需额外花费 `read` 工具调用轮次去按需读取手册。如需自定义，可通过
+`SUISEI_TOOLS_FILE` 指向替换文件。
 
 ---
 

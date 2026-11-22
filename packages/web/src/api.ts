@@ -1731,6 +1731,17 @@ export const api = {
       body: JSON.stringify(projectId ? { projectId } : {}),
     }),
 
+  stopAllProjectTasks: (projectId: string) =>
+    request<{
+      projectId: string;
+      stoppedTaskIds: string[];
+      stoppedCount: number;
+      autoScheduleEnabled: boolean;
+      state: SchedulerState;
+    }>(`/api/projects/${encodeURIComponent(projectId)}/stop-all`, {
+      method: "POST",
+    }),
+
   /**
    * Subscribe to the graph event stream.
    *

@@ -1,9 +1,5 @@
 import type { GraphService } from "../graph/graph-service.ts";
-import {
-  MAX_OPEN_POSSIBILITIES,
-  countOpenPossibilities,
-  isOpenPossibility,
-} from "../graph/open-possibilities.ts";
+import { isOpenPossibility } from "../graph/open-possibilities.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import type { Fact, PossibilityWithSources } from "../types.ts";
 import { isBruteForceFailure } from "./brute-force.ts";
@@ -77,6 +73,8 @@ export interface ChainRule {
  */
 const CREDENTIAL_HINT =
   /(凭据|凭证|口令|密码|弱口令|password|credential|hash|ntlm|用户名[:：]|账号[:：]|admin[:：]|爆破成功|爆破得到|猜解)/i;
+const CREDENTIAL_NEGATIVE_HINT =
+  /(?:定向)?测试为负|用户名或密码错误|未出现.{0,24}认证绕过|(?:username|password|密码|口令)\s*(?:字段|参数|表单|输入框)|login failed|invalid (?:username|password|credentials)/i;
 /**
  * A *possessed* session, not a discovered login form.
  *
@@ -98,18 +96,22 @@ const SESSION_HINT =
 const SESSION_NEGATIVE_HINT =
   /(登录页|登录界面|登录框|登录表单|登录入口|登录失败|尝试登录|准备登录|登录成功(?:后|则|跳转))/;
 const EXECUTION_HINT =
-  /(命令执行|代码执行|rce|getshell|shell|反弹|reverse shell|webshell|写马|上传.*(成功|webshell)|whoami|uid=|系统权限|命令回显)/i;
+  /(命令执行|代码执行|\brce\b|\bgetshell\b|\bshell\b|反弹|\breverse shell\b|\bwebshell\b|写马|上传.{0,12}(?:成功|webshell)|\bwhoami\b|\buid=\d+|\b系统权限|命令回显)/i;
+const EXECUTION_NEGATIVE_HINT =
+  /(?:定向)?测试为负|(?:shell\s*历史文件|bash_history)[^，。;；]{0,12}不存在|未(?:发现|实现|取得)[^，。;；]{0,16}(?:命令执行|代码执行|rce|shell)/i;
 const READ_HINT =
-  /(任意文件读|文件读取|目录遍历|path traversal|\.\.\/|lfi|读取到|内容为|文件内容|数据库.*(读出|读取))/i;
+  /(任意文件读|文件读取|目录遍历|path traversal|\.\.\/|\blfi\b|读取到|内容为|文件内容|数据库.*(读出|读取))/i;
+const READ_NEGATIVE_HINT =
+  /(?:定向)?测试为负|均不存在|均未读取到|未读取到|全部\s*404|不可读取|不包含可回显内容/i;
 const HOST_HINT = /(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})/;
 
 /** Does the Fact describe something that *is* a secret to be used? */
 function looksLikeCredential(content: string): boolean {
-  // A failed brute force is the *absence* of a credential, not a credential.
-  // Without this veto the chain rules derive "use this credential to log in"
-  // from a failed attempt — precisely the wrong next step, and the opposite
-  // of what the Fact says.
+  // A failed brute force or negative auth-injection test is the *absence* of a credential,
+  // not a credential. Without this veto the chain rules derive "use this credential to log in"
+  // from a negative check — precisely the wrong next step.
   if (isBruteForceFailure(content)) return false;
+  if (CREDENTIAL_NEGATIVE_HINT.test(content)) return false;
   return CREDENTIAL_HINT.test(content);
 }
 
@@ -137,14 +139,21 @@ export const CHAIN_RULES: readonly ChainRule[] = [
   },
   {
     kind: "execution",
-    matches: (fact) => EXECUTION_HINT.test(fact.content),
+    matches: (fact) =>
+      !fact.path.startsWith("negative/") &&
+      EXECUTION_HINT.test(fact.content) &&
+      !EXECUTION_NEGATIVE_HINT.test(fact.content),
     path: () => "harvest/exec",
     describe: () =>
       "已获得命令/代码执行 —— 立即在目标上定位并读取 flag（常见位置：根目录、/flag*、网站根目录、环境变量、数据库），并检查网卡与内网段准备横向",
   },
   {
     kind: "read",
-    matches: (fact) => READ_HINT.test(fact.content),
+    matches: (fact) =>
+      !fact.path.startsWith("negative/") &&
+      !fact.path.startsWith("harvest/") &&
+      READ_HINT.test(fact.content) &&
+      !READ_NEGATIVE_HINT.test(fact.content),
     path: () => "harvest/read",
     describe: () =>
       "已获得任意文件读取/数据库读取 —— 用同一手法直接读取 flag 与凭据（先查 /flag*、/challenge/flag*、/root/、应用配置与 /etc/shadow；若常规路径未命中，立即读取 /proc/self/mountinfo、/proc/1/environ、/proc/self/cmdline 定位挂载与启动路径，读 /proc 返回 0 字节时用 raw socket 或忽略 Content-Length），不要另起无关路线",
@@ -230,23 +239,78 @@ export function applyChainRules(input: ChainRulesInput): DerivedDirection[] {
   // with the same path and near-identical meaning. Content addresses the
   // Fact, but two different Facts can license the same next step (e.g. two
   // credential Facts), and the planner does not need both.
-  const existingPossibilities = repos.possibilities.listByTask(taskId);
-  let openCount = countOpenPossibilities(existingPossibilities);
-  if (openCount >= MAX_OPEN_POSSIBILITIES) {
-    return derived;
+  const existingPossibilities = repos.possibilities.listByTaskWithSources(taskId);
+  const taskFactsById = new Map(repos.facts.listByTask(taskId).map((f) => [f.id, f]));
+  const extractIps = (text: string): string[] => text.match(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g) ?? [];
+
+  const task = repos.tasks.get(taskId);
+  const containerEntryIps = new Set<string>();
+  for (const asset of repos.assets.listByTask(taskId)) {
+    const isEntryAsset =
+      typeof asset.meta["container_status"] === "string" ||
+      Boolean(task?.externalId && asset.meta["unique_code"] === task.externalId);
+    if (!isEntryAsset) continue;
+    for (const ip of extractIps(asset.name)) {
+      containerEntryIps.add(ip);
+    }
   }
 
-  const declaredPaths = new Set(
-    existingPossibilities
-      .filter((possibility) => isOpenPossibility(possibility))
-      .map((possibility) => possibility.path),
-  );
+  // Suppress re-declaring any path that is already open OR currently active.
+  // Also suppress re-declaring generic `harvest/read` / `harvest/exec` when one
+  // already ran on the same host (or on the task's container entrypoint across
+  // restarts), so multi-round discoveries do not spawn duplicate harvest loops.
+  const declaredPaths = new Set<string>();
+  const harvestedIpsByPath = new Map<string, Set<string>>();
+  for (const possibility of existingPossibilities) {
+    if (
+      isOpenPossibility(possibility) ||
+      (possibility.owner &&
+        !possibility.toFactId &&
+        !possibility.toGoalId &&
+        !possibility.supersededAt)
+    ) {
+      declaredPaths.add(possibility.path);
+    }
+    if (possibility.path === "harvest/read" || possibility.path === "harvest/exec") {
+      let ips = harvestedIpsByPath.get(possibility.path);
+      if (!ips) {
+        ips = new Set<string>();
+        harvestedIpsByPath.set(possibility.path, ips);
+      }
+      const relatedFactIds = new Set<string>(possibility.sources ?? []);
+      if (possibility.toFactId) relatedFactIds.add(possibility.toFactId);
+      for (const targetId of repos.possibilities.listTargets(possibility.id)) {
+        relatedFactIds.add(targetId);
+      }
+      let sawAnyIp = false;
+      let touchedEntryIp = false;
+      for (const srcId of relatedFactIds) {
+        const srcFact = taskFactsById.get(srcId);
+        if (!srcFact) continue;
+        for (const ip of extractIps(srcFact.content)) {
+          sawAnyIp = true;
+          ips.add(ip);
+          if (containerEntryIps.has(ip)) touchedEntryIp = true;
+        }
+      }
+      if (touchedEntryIp || !sawAnyIp) {
+        for (const entryIp of containerEntryIps) ips.add(entryIp);
+      }
+    }
+  }
 
   // Newest first: the most recent finding is the most actionable.
   const ordered = [...facts].sort((a, b) => b.seq - a.seq);
 
   for (const fact of ordered) {
-    if (derived.length >= maxPerBatch || openCount >= MAX_OPEN_POSSIBILITIES) break;
+    if (derived.length >= maxPerBatch) break;
+    if (
+      fact.path.startsWith("__") ||
+      fact.path.startsWith("validation/") ||
+      fact.path.startsWith("negative/")
+    ) {
+      continue;
+    }
     if (cited.has(fact.id)) continue;
 
     const kind = classifyFact(fact);
@@ -257,6 +321,12 @@ export function applyChainRules(input: ChainRulesInput): DerivedDirection[] {
 
     const path = rule.path(fact);
     if (declaredPaths.has(path)) continue;
+    const priorIps = harvestedIpsByPath.get(path);
+    if (priorIps !== undefined) {
+      const factIps = extractIps(fact.content);
+      const hasNewHostIp = factIps.some((ip) => !priorIps.has(ip));
+      if (!hasNewHostIp) continue;
+    }
 
     // A rule's `from` is the Fact that licensed it — never empty, which is
     // the invariant `declarePossibility` enforces.
@@ -268,7 +338,6 @@ export function applyChainRules(input: ChainRulesInput): DerivedDirection[] {
         path,
         creator,
       });
-      openCount += 1;
       declaredPaths.add(path);
       derived.push({
         kind,

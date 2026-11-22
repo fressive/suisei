@@ -1,7 +1,6 @@
 import type { AgentTranscriptMessage, Fact, Goal, Possibility } from "../types.ts";
 import type { AssembledContext } from "../context/context.ts";
 import type { ProgressEntry } from "./progress-log.ts";
-import { MAX_OPEN_POSSIBILITIES } from "../graph/open-possibilities.ts";
 import { normalizeAssetBanner } from "../graph/asset-meta.ts";
 import { isBinaryCategory } from "../orchestrator/category.ts";
 import { BRUTE_FORCE_AGENT_RULE, BRUTE_FORCE_NEGATIVE_RULE } from "../orchestrator/brute-force.ts";
@@ -25,8 +24,15 @@ export interface PromptAsset {
   meta?: Record<string, unknown>;
 }
 
+export interface AcceptedFlagRecord {
+  flag: string;
+  slot: number | null;
+  source: string | null;
+}
+
 export interface ValidationProgressSummary {
   acceptedFlags: string[];
+  acceptedRecords: AcceptedFlagRecord[];
   rejectedFlags: string[];
   notes: string[];
 }
@@ -34,10 +40,20 @@ export interface ValidationProgressSummary {
 const FLAG_TOKEN_RE = /flag\{[^}]+\}/gi;
 const ACCEPTED_FACT_RE = /(平台接受|平台已接收|部分成果已提交|已满足)/;
 const REJECTED_FACT_RE = /(平台拒绝|未满足|flag 错误)/;
+const FLAG_SLOT_RE = /(?:第\s*(\d+)\s*个\s*flag|flag\s*#\s*(\d+))/i;
+const FLAG_SOURCE_RE = /（来源[:：]\s*([^）]+)）/;
+
+/** Format one accepted flag record with its optional stage slot and source location. */
+export function renderAcceptedFlagRecord(record: AcceptedFlagRecord): string {
+  const slot = record.slot !== null ? `#${record.slot} ` : "";
+  const source = record.source ? `（来源: ${record.source}）` : "";
+  return `${slot}\`${record.flag}\`${source}`;
+}
 
 /** Collect accepted/rejected flag verdicts from recorded `validation/*` Facts. */
 export function summarizeValidationProgress(facts: readonly Fact[]): ValidationProgressSummary {
   const acceptedFlags = new Set<string>();
+  const recordByFlag = new Map<string, AcceptedFlagRecord>();
   const rejectedFlags = new Set<string>();
   const notes = new Set<string>();
 
@@ -50,7 +66,24 @@ export function summarizeValidationProgress(facts: readonly Fact[]): ValidationP
       !fact.content.includes("平台拒绝");
     const tokens = fact.content.match(FLAG_TOKEN_RE) ?? [];
     if (isAccepted) {
-      for (const token of tokens) acceptedFlags.add(token);
+      const slotMatch = FLAG_SLOT_RE.exec(fact.content);
+      const rawSlot = slotMatch?.[1] ?? slotMatch?.[2];
+      const parsedSlot = rawSlot ? Number(rawSlot) : null;
+      const slot =
+        parsedSlot !== null && Number.isInteger(parsedSlot) && parsedSlot > 0 ? parsedSlot : null;
+      const sourceMatch = FLAG_SOURCE_RE.exec(fact.content);
+      const source = sourceMatch?.[1]?.trim() || null;
+
+      for (const token of tokens) {
+        acceptedFlags.add(token);
+        const existing = recordByFlag.get(token);
+        if (!existing) {
+          recordByFlag.set(token, { flag: token, slot, source });
+        } else {
+          if (existing.slot === null && slot !== null) existing.slot = slot;
+          if (!existing.source && source) existing.source = source;
+        }
+      }
       notes.add(fact.content);
     } else if (isRejected) {
       for (const token of tokens) rejectedFlags.add(token);
@@ -60,6 +93,7 @@ export function summarizeValidationProgress(facts: readonly Fact[]): ValidationP
 
   return {
     acceptedFlags: Array.from(acceptedFlags),
+    acceptedRecords: Array.from(recordByFlag.values()),
     rejectedFlags: Array.from(rejectedFlags),
     notes: Array.from(notes),
   };
@@ -69,19 +103,9 @@ export interface DiscoverySystemPromptInput {
   taskId: string;
   containerEntrypoints?: string[];
   sharedArtifactsDir?: string;
-  /**
-   * Legacy monolithic tool reference blob, injected verbatim.
-   *
-   * Superseded by {@link DiscoverySystemPromptInput.toolReferenceIndex}; kept
-   * for operators who point at a single custom file.
-   */
+  /** Concise single-file tool reference injected verbatim into the system prompt. */
   toolReference?: string;
-  /**
-   * Routing table for the per-domain tool reference files.
-   *
-   * The agent reads the relevant file on demand instead of carrying every
-   * domain's commands in its system prompt.
-   */
+  /** Optional routing table when an operator explicitly configures `toolsDir`. */
   toolReferenceIndex?: string;
   webAccessEnabled?: boolean;
   intelHints?: string[];
@@ -101,7 +125,7 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
     BRUTE_FORCE_AGENT_RULE,
     BRUTE_FORCE_NEGATIVE_RULE,
     "- **耗时操作前先报进度**：启动 >30s 枚举/扫描/爆破脚本前先调用 `record_progress` 注明目标与范围；扫描/爆破并发 `<= 10`，命令带超时（如 `--max-time 8`）；hydra 用 `-t 4 -W 3` 控制并发与请求间隔。",
-    "- **防自毁与实时沉淀**：LFI 优先只读协议（`php://filter`）；勿向共享 `access.log` 写残缺可执行代码（如未闭合 PHP）。每确认一条结论立即 `record_fact`，方向推进调用 `record_progress`。",
+    "- **防自毁与实时沉淀**：LFI 优先只读协议（`php://filter`）；勿向共享 `access.log` 写残缺可执行代码（如未闭合 PHP）。每确认一条结论立即 `record_fact`（已知凭据/漏洞/指纹只写增量新发现，禁止复测同接口或与前情打包重写），方向推进调用 `record_progress`。",
     "- **LFI 收获与枚举收敛**：拿到任意文件读后先查 `/flag*`、`/challenge/flag*`、`/root/`，常规未命中立即读 `/proc/self/mountinfo`、`/proc/1/environ`（遇 `Content-Length: 0` 用 raw socket 或忽略长度头）；目录经 `onelistforallmicro`/源码确认全 404 或空目录后，严禁再套用百万词表反复爆破。",
     "- **脚本落盘防截断** / **控制单步思考长度**：多行脚本先 `write` 再 `bash`（避免长 heredoc/思考超限），每 1–2 个假设即实测；脚本报错或超时不得当作负结论，须先修复确认真实输出。",
     "- **双指纹查库与按需切片读源码**：检索历史漏洞时须同时用**上层产品名**与**底层运行时/框架名**（如 `dify` 与 `next.js`/`react-server-dom`）；`vollection` 未命中时先查版本安全公告（如 OSV/GHSA）或精准端点，禁止先下载整包 `.whl/.tar.gz` 盲看，读大型源码/JS chunk 须先 `rg -n` 定位后局部读（`<=100` 行）。",
@@ -216,8 +240,6 @@ export interface PromptInput {
   validationFacts?: Fact[];
   /** Prompt summaries of active vulnerability-intel plugins (e.g. Vollection) for prioritization. */
   intelHints?: string[];
-  /** Current number of open (unconcluded, un-superseded) Possibilities in this Task. */
-  openPossibilityCount?: number;
 }
 
 /**
@@ -276,20 +298,7 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
     ].join("\n"),
   );
 
-  parts.push(renderDiscoverySubmissionRules(input.taskId, input.openPossibilityCount));
-
-  if (
-    input.openPossibilityCount !== undefined &&
-    input.openPossibilityCount >= MAX_OPEN_POSSIBILITIES
-  ) {
-    parts.push(
-      [
-        `## 探索配额限制 (${input.openPossibilityCount}/${MAX_OPEN_POSSIBILITIES})`,
-        `- 当前任务 open possibility 已达上限（${input.openPossibilityCount}/${MAX_OPEN_POSSIBILITIES}），**系统禁止新增 possibility**。`,
-        "- 请专注探索当前指派的 possibility 并通过 `record_fact` 写入正/负结论使其结题（mark done）；最终 JSON 中 `possibilities` 必须留空 `[]`。",
-      ].join("\n"),
-    );
-  }
+  parts.push(renderDiscoverySubmissionRules(input.taskId));
 
   if (input.budgetHint && input.budgetHint.trim().length > 0) {
     parts.push(["## 时间预算", input.budgetHint.trim()].join("\n"));
@@ -326,9 +335,9 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
           (goal) =>
             `- [${goal.id}] ${goal.description}${goal.criteria ? `（判定标准: ${goal.criteria}）` : ""}`,
         ),
-        ...(validationSummary.acceptedFlags.length > 0
+        ...(validationSummary.acceptedRecords.length > 0
           ? [
-              `- 已通过平台验收的 flag（勿重复提交；同源位置再生的新 flag 对应同一关卡）: ${validationSummary.acceptedFlags.join(", ")}`,
+              `- 已通过平台验收的 flag（勿重复提交；**禁止再去以下已验收位置找新 flag，同源位置再生新 UUID 仍对应同一关卡**）: ${validationSummary.acceptedRecords.map(renderAcceptedFlagRecord).join("；")}`,
             ]
           : []),
         ...(validationSummary.rejectedFlags.length > 0
@@ -369,7 +378,7 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
         `第 ${input.containerEpoch ?? 2} 次容器实例` +
           `${entrypoints.length > 0 ? `（可用入口: ${entrypoints.join(", ")}）` : ""}` +
           `${taskContainerScope.stoppedEntrypoints.length > 0 ? `；旧入口 ${taskContainerScope.stoppedEntrypoints.join(", ")} 已停用` : ""}。` +
-          "旧内网 IP（如 172.x）、内存 webshell 与动态 flag 可能失效，须在新实例重新核验。",
+          "旧内网 IP（如 172.x）与内存 webshell 可能失效，须在新实例重建通道；但**已验收关卡对应的同源位置若再生出新随机 flag 仍属同一关卡，禁止重复读取或提交**，请直接推进剩余未解关卡。",
       ].join("\n"),
     );
   }
@@ -455,7 +464,7 @@ export function buildInterruptedSummaryPrompt(input: InterruptedSummaryPromptInp
   parts.push(
     [
       "## 提炼规则 (宁可少一条，不可脏一条)",
-      `- 仅写命令/文件/响应中明确证实的结论（未验证猜测、失败尝试与计划勿写）；不重复已知事实；\`path\` 默认沿用 \`${input.possibility.path || "recon"}\`。`,
+      `- 仅写命令/文件/响应中明确证实的新发现（未验证猜测、失败尝试与计划勿写）；已在「已知事实」中记录过的凭据、漏洞、指纹或同接口等价复测（如换 \`../\` 层级或换已知账号重测同一漏洞）严禁换措辞或打包重写；\`path\` 默认沿用 \`${input.possibility.path || "recon"}\`。`,
       "- 仅在有确切切入点时声明 `possibilities`；无新验证事实时 `facts`/`possibilities` 均返回 `[]`（禁虚构）。",
     ].join("\n"),
   );
@@ -504,15 +513,10 @@ export function buildInterruptedSummaryPrompt(input: InterruptedSummaryPromptInp
   return parts.join("\n\n");
 }
 
-function renderDiscoverySubmissionRules(taskId: string, openPossibilityCount?: number): string {
-  const capReached =
-    openPossibilityCount !== undefined && openPossibilityCount >= MAX_OPEN_POSSIBILITIES;
+function renderDiscoverySubmissionRules(taskId: string): string {
   return [
     "## 输出格式",
-    `- 当前任务 \`task_id\`: \`${taskId}\`；\`possibilities.from\` 引用上下文前 8 位 fact id 或 \`record_fact\` 返回的 id。`,
-    capReached
-      ? `- ⚠️ 当前 open possibility 已达上限（${openPossibilityCount}/${MAX_OPEN_POSSIBILITIES}），禁止新增，\`possibilities\` 必须留空 \`[]\`。`
-      : `- 系统限制单任务同时最多保留 ${MAX_OPEN_POSSIBILITIES} 个 open possibility（超限将被拒绝），仅在确有关键下一步时写入 \`possibilities\`。`,
+    `- 当前任务 \`task_id\`: \`${taskId}\`；\`possibilities.from\` 引用上下文前 8 位 fact id 或 \`record_fact\` 返回的 id，仅在确有关键下一步时写入 \`possibilities\`。`,
     "- 发现应已通过 `record_fact` 实时落库；最终回复**只包含 JSON**（无新内容则数组留空）：",
     "```json",
     '{ "facts": [], "possibilities": [{ "from": ["fact_id"], "description": "...", "path": "lateral/host-b" }] }',
@@ -523,7 +527,7 @@ function renderDiscoverySubmissionRules(taskId: string, openPossibilityCount?: n
 function renderSubmissionRules(taskId: string): string {
   return [
     "## 输出格式",
-    `- task_id: \`${taskId}\`；\`facts\` 仅放可独立复核的客观结论（\`path\` 显式分类，如 \`recon/host-a\`）；\`possibilities.from\` 引用前 8 位 fact id 或 \`sha256(task_id + "\\0" + content)\`；系统上限为 ${MAX_OPEN_POSSIBILITIES} 个 open possibility，超限禁止新增。`,
+    `- task_id: \`${taskId}\`；\`facts\` 仅放可独立复核的客观结论（\`path\` 显式分类，如 \`recon/host-a\`）；\`possibilities.from\` 引用前 8 位 fact id 或 \`sha256(task_id + "\\0" + content)\`。`,
     "- 最终回复**只包含 JSON**（无新结论均返回空数组）：",
     "```json",
     '{ "facts": [{ "content": "...", "path": "recon/host-a", "asset": "asset_id", "product": "nginx", "version": "1.24.0", "banner": "Welcome to nginx!" }], "possibilities": [{ "from": ["fact_id"], "description": "...", "path": "lateral/host-b" }] }',

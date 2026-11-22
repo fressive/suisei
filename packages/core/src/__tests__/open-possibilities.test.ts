@@ -10,10 +10,9 @@ import { CheckerRegistry } from "../checker/types.ts";
 import { Database } from "../db/database.ts";
 import { GraphService } from "../graph/graph-service.ts";
 import {
-  MAX_OPEN_POSSIBILITIES,
   countOpenPossibilities,
   isOpenPossibility,
-  remainingOpenPossibilitySlots,
+  listOpenPossibilities,
 } from "../graph/open-possibilities.ts";
 import { applyChainRules } from "../orchestrator/chain-rules.ts";
 import { commitCandidates } from "../orchestrator/commit-candidates.ts";
@@ -128,14 +127,12 @@ function makePossibility(overrides: Partial<Possibility> = {}): Possibility {
   };
 }
 
-describe("MAX_OPEN_POSSIBILITIES (3) enforcement and explore-and-mark-done lifecycle", () => {
+describe("open-possibilities helpers and unbounded explore-and-mark-done lifecycle", () => {
   afterEach(() => {
     runPromptHook = undefined;
   });
 
   it("counts open possibilities accurately across unclaimed, claimed, concluded, and superseded states", () => {
-    expect(MAX_OPEN_POSSIBILITIES).toBe(3);
-
     const openUnclaimed = makePossibility({ id: "p_open_1" });
     const openClaimed = makePossibility({ id: "p_open_2", owner: "agent-1" });
     const concludedByFact = makePossibility({
@@ -161,19 +158,17 @@ describe("MAX_OPEN_POSSIBILITIES (3) enforcement and explore-and-mark-done lifec
 
     const list = [openUnclaimed, openClaimed, concludedByFact, concludedByGoal, superseded];
     expect(countOpenPossibilities(list)).toBe(2);
-    expect(remainingOpenPossibilitySlots(list)).toBe(1);
-    expect(remainingOpenPossibilitySlots([...list, makePossibility({ id: "p_open_3" })])).toBe(0);
+    expect(listOpenPossibilities(list).map((p) => p.id)).toEqual(["p_open_1", "p_open_2"]);
   });
 
-  it("instructs Planner and Discovery Subagent prompts to forbid declaring when 3 open possibilities exist", () => {
+  it("renders open possibilities in Planner and Discovery prompts without cap restrictions", () => {
     const threeOpen = [
       makePossibility({ id: "pos_aaaa1111", path: "recon/a", description: "方向 A" }),
       makePossibility({ id: "pos_bbbb2222", path: "recon/b", description: "方向 B", owner: "ag1" }),
       makePossibility({ id: "pos_cccc3333", path: "recon/c", description: "方向 C" }),
     ];
-    const twoOpen = threeOpen.slice(0, 2);
 
-    const planCapped = buildPlanPrompt(
+    const planPrompt = buildPlanPrompt(
       {
         taskId: "t1",
         taskTitle: "Web Test",
@@ -183,24 +178,10 @@ describe("MAX_OPEN_POSSIBILITIES (3) enforcement and explore-and-mark-done lifec
       },
       80,
     );
-    expect(planCapped).toContain("3/3");
-    expect(planCapped).toContain("禁止新增");
-    expect(planCapped).toContain("mark done");
+    expect(planPrompt).toContain("## 当前探索方向 (Possibility: 3)");
+    expect(planPrompt).not.toContain("禁止新增");
 
-    const planBelow = buildPlanPrompt(
-      {
-        taskId: "t1",
-        taskTitle: "Web Test",
-        goals: [],
-        facts: [],
-        possibilities: twoOpen,
-      },
-      80,
-    );
-    expect(planBelow).toContain("2/3");
-    expect(planBelow).toContain("可再新增 1 个");
-
-    const subPromptCapped = buildDiscoveryPrompt({
+    const subPrompt = buildDiscoveryPrompt({
       possibility: threeOpen[0]!,
       taskId: "t1",
       context: {
@@ -212,18 +193,17 @@ describe("MAX_OPEN_POSSIBILITIES (3) enforcement and explore-and-mark-done lifec
       goals: [],
       assets: [],
       workspace: "/tmp/ws",
-      openPossibilityCount: 3,
     });
-    expect(subPromptCapped).toContain("mark done");
-    expect(subPromptCapped).toContain("探索配额限制 (3/3)");
-    expect(subPromptCapped).toContain("`possibilities` 必须留空 `[]`");
+    expect(subPrompt).toContain("mark done");
+    expect(subPrompt).not.toContain("探索配额限制");
+    expect(subPrompt).not.toContain("系统限制单任务同时最多保留");
   });
 
-  it("enforces the 3-open-possibility cap in commitCandidates and frees slots via onFactsCommitted", async () => {
+  it("allows commitCandidates to declare new possibilities even when 3+ open exist and triggers onFactsCommitted", async () => {
     const db = new Database(":memory:");
     const repos = createSqliteRepositories(db);
     const graph = new GraphService(repos);
-    const project = graph.createProject("CommitCap");
+    const project = graph.createProject("CommitUnbounded");
     const task = graph.createTask({
       projectId: project.id,
       title: "T",
@@ -252,25 +232,23 @@ describe("MAX_OPEN_POSSIBILITIES (3) enforcement and explore-and-mark-done lifec
     });
     expect(graph.countOpenPossibilities(task.id)).toBe(3);
 
-    // Without concluding p1, candidate possibility must be rejected while fact lands.
-    const blocked = await commitCandidates({
+    const committed = await commitCandidates({
       graph,
       repos,
       taskId: task.id,
       agentKey: "agent-1",
       text: JSON.stringify({
         facts: [{ content: "found /api/debug", path: "recon/api" }],
-        possibilities: [{ from: [origin.id], description: "blocked #4", path: "recon/4" }],
+        possibilities: [{ from: [origin.id], description: "allowed #4", path: "recon/4" }],
       }),
       resolveAsset: (ref) => graph.createAsset({ projectId: project.id, kind: "host", name: ref }),
     });
-    expect(blocked.written).toHaveLength(1);
-    expect(blocked.possibilities).toEqual([]);
-    expect(blocked.rejections[0]?.reason).toContain("上限 3");
-    expect(graph.countOpenPossibilities(task.id)).toBe(3);
+    expect(committed.written).toHaveLength(1);
+    expect(committed.possibilities).toHaveLength(1);
+    expect(committed.rejections).toEqual([]);
+    expect(graph.countOpenPossibilities(task.id)).toBe(4);
 
-    // When onFactsCommitted concludes p1 (3 -> 2 open), 1 new possibility fits and #4 is rejected.
-    const partial = await commitCandidates({
+    const withHook = await commitCandidates({
       graph,
       repos,
       taskId: task.id,
@@ -278,8 +256,8 @@ describe("MAX_OPEN_POSSIBILITIES (3) enforcement and explore-and-mark-done lifec
       text: JSON.stringify({
         facts: [{ content: "found admin cred admin:123", path: "cred/admin" }],
         possibilities: [
-          { from: [blocked.written[0]!.id], description: "allowed #3", path: "exploit/3" },
-          { from: [blocked.written[0]!.id], description: "blocked extra #4", path: "exploit/4" },
+          { from: [committed.written[0]!.id], description: "allowed #5", path: "exploit/5" },
+          { from: [committed.written[0]!.id], description: "allowed #6", path: "exploit/6" },
         ],
       }),
       resolveAsset: (ref) => graph.createAsset({ projectId: project.id, kind: "host", name: ref }),
@@ -292,19 +270,18 @@ describe("MAX_OPEN_POSSIBILITIES (3) enforcement and explore-and-mark-done lifec
         }
       },
     });
-    expect(partial.possibilities).toHaveLength(1);
-    expect(partial.rejections).toHaveLength(1);
-    expect(partial.rejections[0]?.reason).toContain("禁止新增");
-    expect(graph.countOpenPossibilities(task.id)).toBe(3);
-    expect(graph.getPossibility(p1.id)?.toFactId).toBe(partial.written[0]?.id);
+    expect(withHook.possibilities).toHaveLength(2);
+    expect(withHook.rejections).toEqual([]);
+    expect(graph.countOpenPossibilities(task.id)).toBe(5);
+    expect(graph.getPossibility(p1.id)?.toFactId).toBe(withHook.written[0]?.id);
     expect(graph.getPossibility(p2.id)?.toFactId).toBeNull();
   });
 
-  it("caps applyChainRules to remaining open-possibility capacity (max 3)", () => {
+  it("allows applyChainRules to derive directions beyond 3 open possibilities", () => {
     const db = new Database(":memory:");
     const repos = createSqliteRepositories(db);
     const graph = new GraphService(repos);
-    const project = graph.createProject("ChainCap");
+    const project = graph.createProject("ChainUnbounded");
     const task = graph.createTask({
       projectId: project.id,
       title: "T",
@@ -317,28 +294,6 @@ describe("MAX_OPEN_POSSIBILITIES (3) enforcement and explore-and-mark-done lifec
 
     graph.declarePossibility({
       taskId: task.id,
-      description: "open 1",
-      from: [origin.id],
-      path: "a",
-    });
-    graph.declarePossibility({
-      taskId: task.id,
-      description: "open 2",
-      from: [origin.id],
-      path: "b",
-    });
-    const superseded = graph.declarePossibility({
-      taskId: task.id,
-      description: "superseded 0",
-      from: [origin.id],
-      path: "s",
-    });
-    repos.possibilities.supersedeUnclaimed(task.id, [], "2026-01-01T00:00:00.000Z");
-    expect(repos.possibilities.get(superseded.id)?.supersededAt).toBeTruthy();
-
-    // Seed 2 real open lines cleanly (after superseding old test batch, open = 0; declare 2 open).
-    graph.declarePossibility({
-      taskId: task.id,
       description: "open A",
       from: [origin.id],
       path: "o/a",
@@ -349,7 +304,13 @@ describe("MAX_OPEN_POSSIBILITIES (3) enforcement and explore-and-mark-done lifec
       from: [origin.id],
       path: "o/b",
     });
-    expect(graph.countOpenPossibilities(task.id)).toBe(2);
+    graph.declarePossibility({
+      taskId: task.id,
+      description: "open C",
+      from: [origin.id],
+      path: "o/c",
+    });
+    expect(graph.countOpenPossibilities(task.id)).toBe(3);
 
     const credFact = addFact("爆破得到弱口令 admin:ofbiz", "recon/cred");
     const execFact = addFact("发现命令执行 RCE，id 返回 uid=0", "recon/rce");
@@ -360,17 +321,12 @@ describe("MAX_OPEN_POSSIBILITIES (3) enforcement and explore-and-mark-done lifec
       facts: [credFact, execFact],
       maxPerBatch: 3,
     });
-    // Only 1 slot remained (3 - 2 = 1), so only 1 direction may be added.
-    expect(derived).toHaveLength(1);
-    expect(graph.countOpenPossibilities(task.id)).toBe(3);
-
-    // At 3 open possibilities, subsequent facts derive 0 directions.
-    const lfiFact = addFact("利用任意文件读取拿到 /etc/passwd", "recon/lfi");
-    expect(applyChainRules({ graph, repos, taskId: task.id, facts: [lfiFact] })).toEqual([]);
+    expect(derived).toHaveLength(2);
+    expect(graph.countOpenPossibilities(task.id)).toBe(5);
   });
 
-  it("blocks new declarations at 3 open in TaskRunner, explores & marks all 3 done, and unlocks round 2", async () => {
-    const tempDir = mkdtempSync(join(tmpdir(), "suisei-open-cap-"));
+  it("allows new declarations alongside existing open possibilities in TaskRunner and marks explored ones done", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-open-unbounded-"));
     try {
       const db = new Database(":memory:");
       const repos = createSqliteRepositories(db);
@@ -386,10 +342,10 @@ describe("MAX_OPEN_POSSIBILITIES (3) enforcement and explore-and-mark-done lifec
         log: () => undefined,
       });
 
-      const project = graph.createProject("OpenCapIntegration");
+      const project = graph.createProject("OpenUnboundedIntegration");
       const task = graph.createTask({
         projectId: project.id,
-        title: "cap-task",
+        title: "unbounded-task",
         origin: "ctf challenge",
         goals: [{ description: "get flag", checkerKind: "manual" }],
       });
@@ -414,7 +370,6 @@ describe("MAX_OPEN_POSSIBILITIES (3) enforcement and explore-and-mark-done lifec
         path: "recon/js",
       });
 
-      const seenOpenInSubagent: string[] = [];
       let roundSeen = 0;
       const planner: Planner = {
         async plan(input): Promise<Plan> {
@@ -423,33 +378,26 @@ describe("MAX_OPEN_POSSIBILITIES (3) enforcement and explore-and-mark-done lifec
             expect(input.possibilities).toHaveLength(3);
             return {
               declare: [
-                { description: "非法第 4 个方向 A", from: [origin.id], path: "vuln/extra-a" },
-                { description: "非法第 4 个方向 B", from: [origin.id], path: "vuln/extra-b" },
+                { description: "新增第 4 个方向 A", from: [origin.id], path: "vuln/extra-a" },
+                { description: "探测 /login 认证接口", from: [origin.id], path: "recon/login" },
+                { description: "审计静态 JS 中的隐藏路由", from: [origin.id], path: "recon/js" },
               ],
-              dispatch: ["@new:0", p1.id],
-              reasoning: "尝试在已有 3 个 open 时越界新增",
+              dispatch: ["@new:0", p1.id, p3.id],
+              reasoning: "保留需要的方向并补充新方向",
             };
           }
-          // Round 2: all 3 should now be marked done -> openCount === 0 -> new declare allowed.
-          expect(input.possibilities.filter(isOpenPossibility)).toHaveLength(0);
           return {
             declare: [{ description: "Round 2 新方向", from: [origin.id], path: "exploit/round2" }],
             dispatch: ["@new:0"],
-            reasoning: "前 3 个已结题，新增下一步",
+            reasoning: "继续下一轮",
           };
         },
       };
 
       runPromptHook = async (_tools, prompt) => {
-        if (prompt.includes("探索配额限制 (3/3)")) {
-          seenOpenInSubagent.push(prompt);
-        }
         if (prompt.includes("探测 /login 认证接口")) {
           return JSON.stringify({
             facts: [{ content: "/login 存在登录口但需验证码", path: "recon/login" }],
-            // Also try sneaking in another direction while open count was 3 -> slots depend on conclusion:
-            // once p1 concludes (3 -> 2? wait p2/p3 still unclaimed), let's keep possibilities [] here
-            // and test empty-return mark-done on p2 and prose-return mark-done on p3.
             possibilities: [],
           });
         }
@@ -467,11 +415,9 @@ describe("MAX_OPEN_POSSIBILITIES (3) enforcement and explore-and-mark-done lifec
             possibilities: [],
           });
         }
-        // p2 finishes normally with empty facts/possibilities -> orchestrator must still mark it done.
         return JSON.stringify({ facts: [], possibilities: [] });
       };
 
-      const logs: Array<{ level: string; message: string }> = [];
       const runner = new TaskRunner({
         graph,
         repos,
@@ -482,31 +428,30 @@ describe("MAX_OPEN_POSSIBILITIES (3) enforcement and explore-and-mark-done lifec
         maxRounds: 2,
         maxDispatchPerRound: 3,
         watchdogIntervalMs: 0,
-        log: (level, message) => logs.push({ level, message }),
+        log: () => undefined,
       });
 
       await runner.run(task.id);
 
-      // Illegal round-1 declarations were blocked and logged.
       const allPoss = graph.listPossibilities(task.id);
-      expect(allPoss.some((p) => p.path === "vuln/extra-a")).toBe(false);
-      expect(allPoss.some((p) => p.path === "vuln/extra-b")).toBe(false);
-      expect(logs.some((l) => l.level === "warn" && l.message.includes("禁止新增方向"))).toBe(true);
-      expect(seenOpenInSubagent).toHaveLength(3);
+      const extraA = allPoss.find((p) => p.path === "vuln/extra-a");
+      expect(extraA).toBeDefined();
+      expect(extraA?.toFactId).toBeTruthy();
 
-      // None of p1/p2/p3 were discarded via supersede; all 3 were explored & marked done.
-      for (const id of [p1.id, p2.id, p3.id]) {
+      // p2 was omitted from round-1 declare/dispatch, so it was superseded as replaced.
+      expect(graph.getPossibility(p2.id)?.supersededAt).toBeTruthy();
+
+      // p1 and p3 were kept and explored -> marked done.
+      for (const id of [p1.id, p3.id]) {
         const stored = graph.getPossibility(id)!;
         expect(stored.supersededAt).toBeNull();
         expect(stored.toFactId).toBeTruthy();
         expect(stored.concludedAt).toBeTruthy();
       }
 
-      // p3's completion fact carries its summary prose rather than raw JSON.
       const p3Conclusion = graph.getFact(graph.getPossibility(p3.id)!.toFactId!);
       expect(p3Conclusion?.content).toContain("未发现隐藏敏感接口");
 
-      // Round 2 new direction WAS allowed and concluded after round 1 marked all 3 done.
       const r2Poss = allPoss.find((p) => p.path === "exploit/round2");
       expect(r2Poss).toBeDefined();
       expect(r2Poss?.toFactId).toBeTruthy();

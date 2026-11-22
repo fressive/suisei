@@ -34,9 +34,18 @@ import {
   IconPlay,
   IconPlus,
   IconRefresh,
+  IconSearch,
   IconSettings,
   IconStop,
 } from "./icons.tsx";
+import {
+  collectTaskCategories,
+  filterTaskItems,
+  type TaskExecutionFilter,
+  type TaskQueueFilter,
+  type TaskStatusFilter,
+  UNCATEGORIZED_TASK_CATEGORY,
+} from "../state.ts";
 
 interface ProjectViewProps {
   project: Project;
@@ -61,7 +70,7 @@ const POLICY_LABELS: Record<SchedulePolicy, string> = {
   difficulty_desc: "难度 ↓",
 };
 
-type StatusFilter = "all" | TaskStatus;
+type StatusFilter = TaskStatusFilter;
 type ActivityFilter = "all" | "logs_progress" | "discovery" | "goals_refs";
 
 const PHASE_LABELS: Record<TaskRunPhase, string> = {
@@ -227,6 +236,10 @@ export function ProjectView({
   const [refreshingContainers, setRefreshingContainers] = useState(false);
   const [activeTab, setActiveTab] = useState<ProjectTab>("tasks");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [taskSearchQuery, setTaskSearchQuery] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState("all");
+  const [executionFilter, setExecutionFilter] = useState<TaskExecutionFilter>("all");
+  const [queueFilter, setQueueFilter] = useState<TaskQueueFilter>("all");
   const [activityFilter, setActivityFilter] = useState<ActivityFilter>("all");
   const [busyTaskAction, setBusyTaskAction] = useState<Record<string, string>>({});
   const [busyContainerAction, setBusyContainerAction] = useState<Record<string, string>>({});
@@ -316,6 +329,10 @@ export function ProjectView({
     setSelectedTaskIds(new Set());
     setActiveTab("tasks");
     setStatusFilter("all");
+    setTaskSearchQuery("");
+    setCategoryFilter("all");
+    setExecutionFilter("all");
+    setQueueFilter("all");
     void loadOverview({ includeContainers: true });
   }, [loadOverview]);
 
@@ -574,18 +591,61 @@ export function ProjectView({
     [selectedTaskIds, taskSummaryById],
   );
 
-  const filteredTasks = useMemo(() => {
-    if (statusFilter === "all") return tasks;
-    if (statusFilter === "running") {
-      return tasks.filter((item) => item.running || item.task.status === "running");
-    }
-    if (statusFilter === "finished") {
-      return tasks.filter(
-        (item) => item.task.status === "finished" || item.task.status === "completed",
-      );
-    }
-    return tasks.filter((item) => item.task.status === statusFilter);
-  }, [statusFilter, tasks]);
+  const availableCategories = useMemo(
+    () => collectTaskCategories(tasks.map((item) => item.task)),
+    [tasks],
+  );
+
+  const effectiveCategoryFilter =
+    categoryFilter === "all" ||
+    categoryFilter === UNCATEGORIZED_TASK_CATEGORY ||
+    availableCategories.categories.some((c) => c.toLowerCase() === categoryFilter.toLowerCase())
+      ? categoryFilter
+      : "all";
+
+  const hasActiveTaskFilters =
+    statusFilter !== "all" ||
+    taskSearchQuery.trim().length > 0 ||
+    effectiveCategoryFilter !== "all" ||
+    executionFilter !== "all" ||
+    queueFilter !== "all";
+
+  const resetTaskFilters = (): void => {
+    setStatusFilter("all");
+    setTaskSearchQuery("");
+    setCategoryFilter("all");
+    setExecutionFilter("all");
+    setQueueFilter("all");
+  };
+
+  const filteredTasks = useMemo(
+    () =>
+      filterTaskItems(
+        tasks,
+        (summary) => ({
+          task: summary.task,
+          running: summary.running,
+          requiresRemote: summary.requiresRemote,
+          queueStatus: summary.queueStatus,
+          extraSearchText: summary.latestProgress?.goal,
+        }),
+        {
+          query: taskSearchQuery,
+          status: statusFilter,
+          category: effectiveCategoryFilter,
+          execution: executionFilter,
+          queue: queueFilter,
+        },
+      ),
+    [
+      effectiveCategoryFilter,
+      executionFilter,
+      queueFilter,
+      statusFilter,
+      taskSearchQuery,
+      tasks,
+    ],
+  );
 
   const syncOverviewQueueFields = useCallback((nextState: SchedulerState) => {
     const byTaskId = new Map(nextState.queue.map((item) => [item.taskId, item]));
@@ -688,6 +748,28 @@ export function ProjectView({
       syncOverviewQueueFields(res.state);
       onLog("info", `已清空本项目 ${res.removedCount} 个排队任务`);
       await loadOverview({ includeContainers: false, silent: true });
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSchedulerBusy(false);
+    }
+  };
+
+  const handleStopAllAndPause = async (): Promise<void> => {
+    setSchedulerBusy(true);
+    onError(null);
+    try {
+      const res = await api.stopAllProjectTasks(project.id);
+      setSchedulerState(res.state);
+      syncOverviewQueueFields(res.state);
+      onLog(
+        "info",
+        `已停止 ${res.stoppedCount} 个运行中任务，并暂停自动调度（排队顺序已保留）`,
+      );
+      await Promise.all([
+        loadOverview({ includeContainers: true, silent: true }),
+        onTaskStateChanged(),
+      ]);
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -917,6 +999,19 @@ export function ProjectView({
               <Button size="sm" variant="primary" onClick={onCreateTask}>
                 <IconPlus size={12} />
                 <span>任务</span>
+              </Button>
+              <Button
+                size="sm"
+                variant="danger"
+                disabled={
+                  schedulerBusy ||
+                  (runningTasks.length === 0 && schedulerState?.enabled === false)
+                }
+                onClick={() => void handleStopAllAndPause()}
+                title="一键停止当前项目所有运行中任务，并暂停自动调度（保留排队顺序）"
+              >
+                <IconStop size={12} />
+                <span>停止任务并暂停调度</span>
               </Button>
               {project.settings.platform?.kind && (
                 <Button
@@ -1203,7 +1298,13 @@ export function ProjectView({
                 {/* Task List & Status Controls */}
                 <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <SectionTitle>任务 ({filteredTasks.length})</SectionTitle>
+                    <SectionTitle>
+                      任务 (
+                      {hasActiveTaskFilters
+                        ? `${filteredTasks.length}/${tasks.length}`
+                        : filteredTasks.length}
+                      )
+                    </SectionTitle>
                     <div className="flex flex-wrap items-center gap-1">
                       {statusTabs.map((tab) => (
                         <button
@@ -1222,6 +1323,82 @@ export function ProjectView({
                       ))}
                     </div>
                   </div>
+
+                  {tasks.length > 0 && (
+                    <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                      <div className="relative min-w-[180px] flex-1">
+                        <IconSearch
+                          size={12}
+                          className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[var(--color-muted)]"
+                        />
+                        <input
+                          type="text"
+                          value={taskSearchQuery}
+                          onChange={(e) => setTaskSearchQuery(e.target.value)}
+                          placeholder="过滤任务（标题 / ID / 分类 / 难度 / 进度）…"
+                          aria-label="过滤项目任务"
+                          className="w-full rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] py-1 pr-7 pl-7 text-xs text-[var(--color-text)] placeholder:text-[var(--color-muted)]/70 focus:border-[var(--color-accent)] focus:outline-none"
+                        />
+                        {taskSearchQuery && (
+                          <button
+                            type="button"
+                            aria-label="清空任务关键词"
+                            onClick={() => setTaskSearchQuery("")}
+                            className="absolute top-1/2 right-1.5 -translate-y-1/2 cursor-pointer rounded p-0.5 text-[var(--color-muted)] hover:text-[var(--color-text)]"
+                          >
+                            <IconClose size={11} />
+                          </button>
+                        )}
+                      </div>
+
+                      {availableCategories.categories.length > 0 && (
+                        <select
+                          aria-label="按分类过滤任务"
+                          value={effectiveCategoryFilter}
+                          onChange={(e) => setCategoryFilter(e.target.value)}
+                          className="rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-2 py-1 text-[11px] text-[var(--color-text)] focus:border-[var(--color-accent)] focus:outline-none"
+                        >
+                          <option value="all">全部分类</option>
+                          {availableCategories.categories.map((cat) => (
+                            <option key={cat} value={cat}>
+                              {cat}
+                            </option>
+                          ))}
+                          {availableCategories.hasUncategorized && (
+                            <option value={UNCATEGORIZED_TASK_CATEGORY}>未分类</option>
+                          )}
+                        </select>
+                      )}
+
+                      <select
+                        aria-label="按运行环境过滤任务"
+                        value={executionFilter}
+                        onChange={(e) => setExecutionFilter(e.target.value as TaskExecutionFilter)}
+                        className="rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-2 py-1 text-[11px] text-[var(--color-text)] focus:border-[var(--color-accent)] focus:outline-none"
+                      >
+                        <option value="all">全部环境</option>
+                        <option value="remote">仅远程容器</option>
+                        <option value="local">仅本地</option>
+                      </select>
+
+                      <select
+                        aria-label="按调度队列状态过滤任务"
+                        value={queueFilter}
+                        onChange={(e) => setQueueFilter(e.target.value as TaskQueueFilter)}
+                        className="rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-2 py-1 text-[11px] text-[var(--color-text)] focus:border-[var(--color-accent)] focus:outline-none"
+                      >
+                        <option value="all">全部队列</option>
+                        <option value="unqueued">未入队</option>
+                        <option value="queued">队列中</option>
+                      </select>
+
+                      {hasActiveTaskFilters && (
+                        <Button size="xs" variant="ghost" onClick={resetTaskFilters}>
+                          重置过滤
+                        </Button>
+                      )}
+                    </div>
+                  )}
 
                   {filteredTasks.length > 0 && (
                     <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/40 px-2 py-1">
@@ -1297,7 +1474,18 @@ export function ProjectView({
                   )}
 
                   {filteredTasks.length === 0 ? (
-                    <p className="mt-3 text-xs text-[var(--color-muted)]">暂无任务。</p>
+                    <div className="mt-3 flex items-center gap-2 text-xs text-[var(--color-muted)]">
+                      <span>
+                        {tasks.length > 0 && hasActiveTaskFilters
+                          ? "没有符合过滤条件的任务。"
+                          : "暂无任务。"}
+                      </span>
+                      {tasks.length > 0 && hasActiveTaskFilters && (
+                        <Button size="xs" variant="ghost" onClick={resetTaskFilters}>
+                          重置过滤
+                        </Button>
+                      )}
+                    </div>
                   ) : (
                     <ul className="mt-2.5 space-y-1.5">
                       {filteredTasks.map((summary) => renderTaskRow(summary))}
@@ -1343,6 +1531,17 @@ export function ProjectView({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-1.5">
+                        {(runningTasks.length > 0 || schedulerState.enabled) && (
+                          <Button
+                            size="xs"
+                            variant="danger"
+                            disabled={schedulerBusy}
+                            onClick={() => void handleStopAllAndPause()}
+                          >
+                            <IconStop size={10} />
+                            <span>停止运行并暂停调度</span>
+                          </Button>
+                        )}
                         {pendingUnqueuedIds.length > 0 && (
                           <Button
                             size="xs"
@@ -1727,6 +1926,11 @@ export function ProjectView({
                   {task.title}
                 </button>
                 <StatusBadge status={task.status} />
+                {task.meta?.category && (
+                  <span className="rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-1 py-0.5 font-mono text-[9px] text-[var(--color-muted)]">
+                    {task.meta.category}
+                  </span>
+                )}
                 {summary.queueStatus && (
                   <span
                     className={`rounded border px-1 py-0.5 font-mono text-[9px] ${

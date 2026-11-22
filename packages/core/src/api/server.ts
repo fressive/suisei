@@ -111,6 +111,13 @@ export interface ApiRuntimeHooks {
   closeTaskContainer?: (taskId: string, options?: { force?: boolean }) => Promise<boolean>;
   notifyContainerReleased?: (taskId?: string, released?: boolean) => void;
   getBroadcastStats?: (taskId: string) => BroadcastStatsSnapshot | undefined;
+  stopProjectTasks?: (projectId: string) => {
+    projectId: string;
+    stoppedTaskIds: string[];
+    stoppedCount: number;
+    autoScheduleEnabled: boolean;
+    state: SchedulerState;
+  };
 }
 
 export interface ApiOptions {
@@ -569,6 +576,53 @@ export class ApiServer {
       ctx.res.writeHead(200, headers);
       ctx.res.end(payload);
       return undefined;
+    });
+
+    this.route("POST", "/api/projects/:pid/stop-all", async (ctx) => {
+      const projectId = ctx.params["pid"] as string;
+      const project = this.options.graph.getProject(projectId);
+      if (!project) throw new HttpError(404, "project not found");
+
+      if (this.options.runtime?.stopProjectTasks) {
+        return this.options.runtime.stopProjectTasks(projectId);
+      }
+
+      // Pause auto-scheduling first so task status transitions do not pump
+      // queued tasks into execution while running tasks are being stopped.
+      saveRuntimeSettings(this.options.repos.settings, { autoScheduleEnabled: false });
+      this.fallbackScheduler?.notifyConfigChanged();
+
+      const runningTasks = this.options.graph
+        .listTasks(projectId)
+        .filter(
+          (task) =>
+            task.status === "running" || Boolean(this.options.runtime?.isTaskRunning(task.id)),
+        );
+      const stoppedTaskIds: string[] = [];
+      for (const task of runningTasks) {
+        if (task.status !== "stopped") {
+          this.options.graph.setTaskStatus(task.id, "stopped");
+        }
+        await this.ensureTerminalTaskContainerClosed(task.id);
+        this.fallbackScheduler?.onTaskStatusChanged(task.id, "stopped");
+        stoppedTaskIds.push(task.id);
+      }
+
+      const state = this.getSchedulerState(projectId);
+      this.emit({ type: "scheduler_updated", state: this.getSchedulerState() });
+      this.emit({
+        type: "log",
+        level: "info",
+        projectId,
+        message: `已停止项目 "${project.title}" 的 ${stoppedTaskIds.length} 个运行中任务，并暂停自动调度`,
+      });
+      return {
+        projectId,
+        stoppedTaskIds,
+        stoppedCount: stoppedTaskIds.length,
+        autoScheduleEnabled: false as const,
+        state,
+      };
     });
 
     this.route("GET", "/api/projects/:pid", (ctx) => {

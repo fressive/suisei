@@ -3,9 +3,12 @@ import type { AgentRunSummary, FactSourceLink, Task, TaskGraph } from "../api.ts
 import {
   applyEvent,
   applyTaskEventToList,
+  collectTaskCategories,
+  filterTaskItems,
   mergeProjectTasks,
   resolveFactJumpTarget,
   sortSidebarTasks,
+  UNCATEGORIZED_TASK_CATEGORY,
 } from "../state.ts";
 
 function emptyGraph(): TaskGraph {
@@ -421,5 +424,94 @@ describe("resolveFactJumpTarget", () => {
         agents,
       ),
     ).toBeNull();
+  });
+});
+
+describe("project task filtering", () => {
+  const sampleTasks: Task[] = [
+    {
+      id: "t_sqli_1",
+      projectId: "p1",
+      title: "Easy SQLi Challenge",
+      status: "pending",
+      createdAt: "2026-11-22T00:00:00Z",
+      externalId: "chal-101",
+      meta: { category: "Web", difficulty: "easy", requiresContainer: true },
+    },
+    {
+      id: "t_pwn_2",
+      projectId: "p1",
+      title: "Heap Note",
+      status: "active",
+      createdAt: "2026-11-22T00:01:00Z",
+      externalId: "chal-202",
+      meta: { category: "pwn", difficulty: "hard", requiresContainer: true },
+    },
+    {
+      id: "t_rev_3",
+      projectId: "p1",
+      title: "XOR Crackme",
+      status: "finished",
+      createdAt: "2026-11-22T00:02:00Z",
+      meta: { category: "rev", difficulty: "medium", requiresContainer: false },
+    },
+    {
+      id: "t_misc_4",
+      projectId: "p1",
+      title: "Uncategorized Local Script",
+      status: "running",
+      createdAt: "2026-11-22T00:03:00Z",
+    },
+  ];
+
+  it("collects deduplicated sorted categories and detects uncategorized tasks", () => {
+    expect(collectTaskCategories(sampleTasks)).toEqual({
+      categories: ["pwn", "rev", "Web"],
+      hasUncategorized: true,
+    });
+  });
+
+  it("filters by keyword tokens, status, category, execution mode, and queue state", () => {
+    const wrapped = sampleTasks.map((task, idx) => ({
+      task,
+      running: task.status === "running",
+      requiresRemote: Boolean(task.meta?.requiresContainer),
+      queueStatus: idx === 0 ? ("queued" as const) : null,
+      extraSearchText: idx === 1 ? "use-after-free" : undefined,
+    }));
+
+    expect(
+      filterTaskItems(wrapped, (w) => w, { query: "web easy" }).map((w) => w.task.id),
+    ).toEqual(["t_sqli_1"]);
+
+    expect(
+      filterTaskItems(wrapped, (w) => w, { query: "use-after-free", category: "PWN" }).map(
+        (w) => w.task.id,
+      ),
+    ).toEqual(["t_pwn_2"]);
+
+    expect(
+      filterTaskItems(wrapped, (w) => w, { category: UNCATEGORIZED_TASK_CATEGORY }).map(
+        (w) => w.task.id,
+      ),
+    ).toEqual(["t_misc_4"]);
+
+    expect(
+      filterTaskItems(wrapped, (w) => w, { status: "finished" }).map((w) => w.task.id),
+    ).toEqual(["t_rev_3"]);
+
+    expect(
+      filterTaskItems(wrapped, (w) => w, { execution: "local" }).map((w) => w.task.id),
+    ).toEqual(["t_rev_3", "t_misc_4"]);
+
+    expect(
+      filterTaskItems(wrapped, (w) => w, { queue: "queued" }).map((w) => w.task.id),
+    ).toEqual(["t_sqli_1"]);
+
+    expect(
+      filterTaskItems(wrapped, (w) => w, { queue: "unqueued", execution: "remote" }).map(
+        (w) => w.task.id,
+      ),
+    ).toEqual(["t_pwn_2"]);
   });
 });

@@ -29,6 +29,11 @@ import {
 } from "../agent/network-scope.ts";
 import { parseSubmission } from "../agent/parse-submission.ts";
 import { createFactTool, type AssetResolveDetails } from "../agent/fact-tool.ts";
+import {
+  createBackgroundProcessTool,
+  TaskBackgroundProcessManager,
+} from "../agent/background-process.ts";
+import type { SubagentSandboxOptions } from "../agent/sandbox-tools.ts";
 import { ProgressLog, type ProgressEntry } from "../agent/progress-log.ts";
 import { createProgressTool } from "../agent/progress-tool.ts";
 import { createSubmitResultTool } from "../checker/submit-result-tool.ts";
@@ -44,6 +49,7 @@ import {
   extractFlagTokens,
   extractJudgedFlags,
   goalsToSealFromAcceptedFlags,
+  inferExpectedFlagCount,
   selectCandidate,
 } from "./flag-candidates.ts";
 import {
@@ -211,17 +217,18 @@ export interface OrchestratorOptions {
   webAccessEnabled?: boolean;
   /**
    * Maximum consecutive tool calls without producing a new Fact before aborting
-   * the Subagent cleanly into interrupted summary salvage (default: 25; `<= 0` disables).
+   * the Subagent cleanly into interrupted summary salvage (default: 30; `<= 0` disables).
    */
   maxToolCallsWithoutFact?: number;
   /**
    * Hard ceiling on total tool calls executed by a single Subagent across its
-   * entire run, even when intermittent Facts are written (default: 32; `<= 0` disables).
+   * entire run, even when intermittent Facts are written (default: 64 for single-stage
+   * tasks, 100 for multi-flag / pentest tasks; `<= 0` disables).
    */
   maxTotalToolCalls?: number;
   /**
    * Hard ceiling on cumulative total tokens consumed by a single Subagent
-   * across its entire run (default: 750_000; `<= 0` disables).
+   * across its entire run (default: 1_500_000; `<= 0` disables).
    */
   maxTotalTokens?: number;
   /** Called for logging. */
@@ -279,6 +286,7 @@ export class Orchestrator {
     string,
     { timer?: NodeJS.Timeout; items: Array<{ fact: Fact; sourceLabel: string }> }
   >();
+  private readonly backgroundProcesses = new TaskBackgroundProcessManager();
 
   private options: OrchestratorOptions;
 
@@ -323,11 +331,19 @@ export class Orchestrator {
    *
    * Returns the number of newly signalled Subagents.
    */
+  /** Terminate any Task-scoped background tunnel/relay processes spawned by Subagents. */
+  stopTaskBackgroundProcesses(taskId: string): number {
+    return this.backgroundProcesses.stopAllForTask(taskId);
+  }
+
   stopTaskAgents(
     taskId: string,
     reason: TaskStopReason = "task_stopped",
     options?: { excludeAgentKey?: string },
   ): number {
+    if (reason === "task_stopped" || reason === "goal_satisfied" || reason === "task_paused") {
+      this.backgroundProcesses.stopAllForTask(taskId);
+    }
     const active = this.activeByTask.get(taskId);
     if (!active || active.size === 0) return 0;
 
@@ -356,6 +372,7 @@ export class Orchestrator {
    * Returns the total number of newly signalled Subagents.
    */
   stopAllAgents(reason: TaskStopReason = "task_paused"): number {
+    this.backgroundProcesses.stopAll();
     let total = 0;
     for (const [taskId, active] of this.activeByTask) {
       if (active.size === 0) continue;
@@ -1126,46 +1143,58 @@ export class Orchestrator {
       });
       const agentTimeoutMs = this.effectiveAgentTimeoutMs();
       const deadlineMs = Date.now() + agentTimeoutMs;
+      const sandboxOptions: SubagentSandboxOptions = {
+        dataRoot: workspaces.getDataRoot(),
+        taskRoot: progressDir,
+        sharedArtifactsDir,
+        ...(extraReadOnlyPaths.length > 0 ? { extraReadOnlyPaths } : {}),
+        ...(this.options.databasePath ? { databasePath: this.options.databasePath } : {}),
+        ...(this.options.repoRoot ? { repoRoot: this.options.repoRoot } : {}),
+        deadlineMs,
+        ...(this.options.bashHeartbeatIntervalMs !== undefined
+          ? { bashHeartbeatIntervalMs: this.options.bashHeartbeatIntervalMs }
+          : {}),
+        onBashActivity: (event) => {
+          if (event.phase === "start") {
+            entry.activeBash = {
+              command: summarizeBashCommand(event.command),
+              startedAtMs: Date.now(),
+            };
+          } else if (event.phase === "heartbeat") {
+            if (!entry.stopReason && !entry.controller.signal.aborted && !entry.finalizing) {
+              graph.touchPossibility(possibility.id);
+            }
+          } else if (event.phase === "end") {
+            entry.activeBash = undefined;
+          }
+        },
+        shouldStopExploring: () =>
+          Boolean(entry.stopReason) ||
+          this.areAllTaskGoalsCovered(possibility.taskId) ||
+          this.isTaskHalted(possibility.taskId),
+      };
+      const expectedFlagCount = inferExpectedFlagCount(
+        graph.listGoals(possibility.taskId),
+        taskFactsForScope,
+        taskRecord?.meta?.flagCount,
+      );
       handle = await createSubagentSession({
         cwd: workspace,
         systemPrompt,
         enableWebAccess: webAccessEnabled,
         maxThinkingLevel: SUBAGENT_THINKING_CAP,
         ...(additionalSkillPaths.length > 0 ? { additionalSkillPaths } : {}),
-        sandbox: {
-          dataRoot: workspaces.getDataRoot(),
-          taskRoot: progressDir,
-          sharedArtifactsDir,
-          ...(extraReadOnlyPaths.length > 0 ? { extraReadOnlyPaths } : {}),
-          ...(this.options.databasePath ? { databasePath: this.options.databasePath } : {}),
-          ...(this.options.repoRoot ? { repoRoot: this.options.repoRoot } : {}),
-          deadlineMs,
-          ...(this.options.bashHeartbeatIntervalMs !== undefined
-            ? { bashHeartbeatIntervalMs: this.options.bashHeartbeatIntervalMs }
-            : {}),
-          onBashActivity: (event) => {
-            if (event.phase === "start") {
-              entry.activeBash = {
-                command: summarizeBashCommand(event.command),
-                startedAtMs: Date.now(),
-              };
-            } else if (event.phase === "heartbeat") {
-              if (!entry.stopReason && !entry.controller.signal.aborted && !entry.finalizing) {
-                graph.touchPossibility(possibility.id);
-              }
-            } else if (event.phase === "end") {
-              entry.activeBash = undefined;
-            }
-          },
-          shouldStopExploring: () =>
-            Boolean(entry.stopReason) ||
-            this.areAllTaskGoalsCovered(possibility.taskId) ||
-            this.isTaskHalted(possibility.taskId),
-        },
+        sandbox: sandboxOptions,
         ...(model ? { model } : {}),
         ...(modelRuntime ? { modelRuntime } : {}),
         ...(thinkingLevel ? { thinkingLevel } : {}),
         customTools: [
+          createBackgroundProcessTool({
+            manager: this.backgroundProcesses,
+            taskId: possibility.taskId,
+            cwd: workspace,
+            sandbox: sandboxOptions,
+          }),
           // The progress tool makes the "write progress in real time"
           // requirement mechanical rather than aspirational, and acts as a
           // live heartbeat for the supervisor when substantive progress advances.
@@ -1371,9 +1400,10 @@ export class Orchestrator {
       let steeredForLoop = false;
       let steeredForConvergence = false;
       let toolExecutionCount = 0;
-      const maxToolCallsWithoutFact = this.options.maxToolCallsWithoutFact ?? 25;
-      const maxTotalToolCalls = this.options.maxTotalToolCalls ?? 32;
-      const maxTotalTokens = this.options.maxTotalTokens ?? 750_000;
+      const maxToolCallsWithoutFact = this.options.maxToolCallsWithoutFact ?? 30;
+      const defaultMaxTotalToolCalls = expectedFlagCount > 1 || category === "pentest" ? 100 : 64;
+      const maxTotalToolCalls = this.options.maxTotalToolCalls ?? defaultMaxTotalToolCalls;
+      const maxTotalTokens = this.options.maxTotalTokens ?? 1_500_000;
       const maybeSteerFactReminder = (): void => {
         if (
           steeredForFact ||

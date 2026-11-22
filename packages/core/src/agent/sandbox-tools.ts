@@ -45,8 +45,8 @@ import { DEFAULT_MAX_OUTPUT_CHARS, truncateToolOutput } from "./output-truncatio
  * and the active layer is reported so the degradation is never silent.
  */
 
-export const DEFAULT_BASH_TIMEOUT_SEC = 120;
-export const MAX_BASH_TIMEOUT_SEC = 300;
+export const DEFAULT_BASH_TIMEOUT_SEC = 180;
+export const MAX_BASH_TIMEOUT_SEC = 600;
 
 /**
  * Which filesystem isolation layer the shell commands run under.
@@ -786,6 +786,46 @@ async function detectImageMimeFromHeader(absolutePath: string): Promise<string |
   }
 }
 
+export function resolveActiveIsolationLayer(sandbox: SubagentSandboxOptions): IsolationLayer {
+  if (sandbox.isolationLayer) return sandbox.isolationLayer;
+  if (sandbox.enableBwrap === true) return "bwrap";
+  if (sandbox.enableBwrap === false) {
+    return supportsLandlock() ? "landlock" : "restricted-fallback";
+  }
+  return probeIsolationLayer();
+}
+
+/**
+ * Wrap a validated shell command in the resolved sandbox isolation layer
+ * (`bwrap`, `landlock`, or `restricted-fallback`).
+ */
+export function wrapSandboxedShellCommand(
+  command: string,
+  cwd: string,
+  sandbox: SubagentSandboxOptions,
+  layer = resolveActiveIsolationLayer(sandbox),
+): { layer: IsolationLayer; wrappedCommand: string } {
+  if (layer === "none") {
+    throw new Error("沙箱隔离不可用，拒绝执行 Shell 命令。");
+  }
+  if (layer === "restricted-fallback") {
+    const fallbackReason = isRestrictedFallbackCommandAllowed(command, cwd, sandbox);
+    if (fallbackReason) throw new Error(fallbackReason);
+    return { layer, wrappedCommand: command };
+  }
+  if (layer === "landlock") {
+    const landlockArgs = buildLandlockArgs(
+      command,
+      buildLandlockReadOnlyDirs(cwd, sandbox),
+      buildLandlockReadWriteDirs(cwd, sandbox),
+    );
+    return { layer, wrappedCommand: `exec ${landlockArgs.map(shellQuote).join(" ")}` };
+  }
+  const bwrapArgs = buildBwrapArgs(cwd, sandbox);
+  const wrappedCommand = `exec ${["bwrap", ...bwrapArgs, "--", "bash", "-c", command].map(shellQuote).join(" ")}`;
+  return { layer, wrappedCommand };
+}
+
 /** Build sandbox-enforced replacements for Pi's `read`, `write`, `edit`, and `bash` tools. */
 export function createSandboxedBuiltinTools(
   cwd: string,
@@ -861,20 +901,7 @@ export function createSandboxedBuiltinTools(
 
   const localBashOps = createLocalBashOperations();
   const maxOutputChars = Math.max(0, sandbox.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS);
-  /**
-   * Resolve the isolation layer once per session. `enableBwrap` keeps working
-   * as an explicit override for tests and for operators who want to force the
-   * bwrap path; otherwise we probe for the strongest available layer.
-   */
-  const resolveLayer = (): IsolationLayer => {
-    if (sandbox.isolationLayer) return sandbox.isolationLayer;
-    if (sandbox.enableBwrap === true) return "bwrap";
-    if (sandbox.enableBwrap === false) {
-      return supportsLandlock() ? "landlock" : "restricted-fallback";
-    }
-    return probeIsolationLayer();
-  };
-  const activeLayer = resolveLayer();
+  const activeLayer = resolveActiveIsolationLayer(sandbox);
 
   const guardedBashOps: BashOperations = {
     exec: async (command, execCwd, opts) => {
@@ -931,22 +958,12 @@ export function createSandboxedBuiltinTools(
           truncationNoticeSent = true;
         },
       };
-      if (activeLayer === "restricted-fallback") {
-        const fallbackReason = isRestrictedFallbackCommandAllowed(command, effectiveCwd, sandbox);
-        if (fallbackReason) throw new Error(fallbackReason);
-        return localBashOps.exec(command, effectiveCwd, cappedOpts);
-      }
-      if (activeLayer === "landlock") {
-        const landlockArgs = buildLandlockArgs(
-          command,
-          buildLandlockReadOnlyDirs(effectiveCwd, sandbox),
-          buildLandlockReadWriteDirs(effectiveCwd, sandbox),
-        );
-        const wrappedCommand = `exec ${landlockArgs.map(shellQuote).join(" ")}`;
-        return localBashOps.exec(wrappedCommand, effectiveCwd, cappedOpts);
-      }
-      const bwrapArgs = buildBwrapArgs(effectiveCwd, sandbox);
-      const wrappedCommand = `exec ${["bwrap", ...bwrapArgs, "--", "bash", "-c", command].map(shellQuote).join(" ")}`;
+      const { wrappedCommand } = wrapSandboxedShellCommand(
+        command,
+        effectiveCwd,
+        sandbox,
+        activeLayer,
+      );
       return localBashOps.exec(wrappedCommand, effectiveCwd, cappedOpts);
     },
   };

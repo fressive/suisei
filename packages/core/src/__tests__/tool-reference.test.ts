@@ -24,6 +24,10 @@ describe("merged single-file tool reference", () => {
     expect(content).not.toContain("ONLY on concrete target hint");
     expect(content).toContain("passwords/common-100.txt");
     expect(content).toContain("/usr/share/wordlists/passwords/common-100.txt");
+    expect(content).toContain("chinese-top10k.txt");
+    expect(content).toContain("ncsc-100k.txt");
+    expect(content).toContain("-L ./users.txt");
+    expect(content).toContain("PHP pivot relay");
     expect(content).toContain("hydra");
     expect(content).toContain("hashcat");
     expect(content).toContain("tesseract");

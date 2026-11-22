@@ -344,6 +344,27 @@ export function recordContainerAddresses(
     }
 
     if (restarted) {
+      // Retire stale unclaimed coordinate-bound Possibilities from the dead container
+      // instance (e.g. dynamic 172.x service IPs or ephemeral /tmp relay paths) so
+      // the Planner does not keep dispatching dead coordinates in the new epoch.
+      const prevAddrTokens = previousAddresses
+        .map((addr) => addr.split(":")[0]?.trim())
+        .filter((host): host is string => Boolean(host));
+      const stalePattern =
+        /(?:\b172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+\b|\/tmp\/\S+|relay\d*\.(?:php|pl|py)|127\.0\.0\.1:\d{4,5})/;
+      const unclaimed = repos.possibilities.listUnclaimed(task.id);
+      const keepIds = unclaimed
+        .filter((p) => {
+          const text = `${p.path} ${p.description}`;
+          if (stalePattern.test(text)) return false;
+          if (prevAddrTokens.some((host) => text.includes(host))) return false;
+          return true;
+        })
+        .map((p) => p.id);
+      if (keepIds.length < unclaimed.length) {
+        repos.possibilities.supersedeUnclaimed(task.id, keepIds, now());
+      }
+
       if (options?.workspaces) {
         archivedProgressPath = new ProgressLog(
           options.workspaces.taskRoot(task.id),

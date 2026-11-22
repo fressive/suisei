@@ -221,6 +221,9 @@ function pathInFamily(path: string, family: SurfaceFamily): boolean {
   return family.namespaces.some((namespace) => namespace.toLowerCase() === head);
 }
 
+const INTERNAL_LATERAL_HINT_RE =
+  /(?:内网|跳板|lateral|jump\s*server|eth\d+|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.)/i;
+
 /**
  * Compute the coverage report for a Task.
  *
@@ -233,15 +236,35 @@ export function computeCoverage(input: {
   possibilities: readonly Possibility[];
   goals?: readonly Goal[];
   category?: string;
+  expectedFlagCount?: number;
 }): CoverageReport {
   const { facts, possibilities } = input;
   const catalogue = selectSurfaceCatalogue(input.category);
   const allGoalsDone =
     (input.goals?.length ?? 0) > 0 && (input.goals ?? []).every((goal) => goal.satisfied);
+  const singleStageWeb =
+    input.expectedFlagCount !== undefined &&
+    input.expectedFlagCount <= 1 &&
+    !isBinaryCategory(input.category) &&
+    input.category !== "pentest";
+  const hasLateralSignal =
+    !singleStageWeb ||
+    facts.some(
+      (fact) =>
+        pathInFamily(fact.path, {
+          id: "lateral",
+          label: "",
+          namespaces: ["lateral", "pivot"],
+          probes: [],
+        }) || INTERNAL_LATERAL_HINT_RE.test(fact.content),
+    );
 
   const families: FamilyCoverage[] = [];
 
   for (const family of catalogue) {
+    if (family.id === "lateral" && !hasLateralSignal) {
+      continue;
+    }
     const familyFacts = facts.filter((fact) => pathInFamily(fact.path, family));
     const openPossibilities = possibilities.filter(
       (possibility) =>
@@ -323,7 +346,7 @@ export function renderCoverageSection(report: CoverageReport): string[] {
   }
 
   lines.push(
-    "规划纪律：优先把 `untried` 的族开成新的 Possibility；`tried` 的族只有拿到**新事实**（新凭据/新接口/新主机）时才重开。",
+    "规划纪律：已有高置信可利用线索时优先深挖利用；确需拓展视角再把 `untried` 的族开成新 Possibility；`tried` 的族只有拿到**新事实**（新凭据/新接口/新主机）时才重开。",
   );
 
   return lines;

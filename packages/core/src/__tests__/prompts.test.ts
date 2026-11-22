@@ -219,7 +219,14 @@ describe("discovery prompt", () => {
     expect(sysPrompt).toContain("10.0.165.2:80");
     expect(sysPrompt).toContain("严禁从攻击机侧扫描入口所在 /24");
     expect(sysPrompt).toContain("/usr/share/wordlists/passwords/");
+    expect(sysPrompt).toContain("chinese-top10k.txt");
+    expect(sysPrompt).toContain("ncsc-100k.txt");
+    expect(sysPrompt).toContain("覆盖全量已枚举用户名");
+    expect(sysPrompt).toContain("反代隔跳");
     expect(sysPrompt).not.toContain("禁止在无明显提示下进行爆破");
+    expect(sysPrompt).not.toContain("-t 4 -W 3");
+    expect(sysPrompt).toContain("background_process");
+    expect(sysPrompt).toContain("172.x.0.1");
     expect(sysPrompt).toContain("access.log");
     expect(sysPrompt).toContain("/tmp/artifacts");
     expect(sysPrompt).toContain("控制单步思考长度");
@@ -723,10 +730,16 @@ describe("interrupted summary prompt", () => {
         goals: [goal],
         facts: [valFact1],
         possibilities: [],
+        containerEpoch: 2,
+        intelHints: ["- 使用 vollection 查库"],
       },
       80,
     );
     expect(planPrompt).toContain("#1 `flag{aaa111}`（来源: Web /challenge/flag1.txt）");
     expect(planPrompt).toContain("避免重复派发这些位置");
+    expect(planPrompt).toContain("反代版本防错配与枚举用户覆盖");
+    expect(planPrompt).toContain("规划优先与防打崩/前置校验");
+    expect(planPrompt).toContain("容器实例状态");
+    expect(planPrompt).toContain("第 2 个容器实例");
   });
 });

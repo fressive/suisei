@@ -137,6 +137,32 @@ describe("coverage computation", () => {
     });
     expect(report.untried.map((f) => f.id)).toContain("harvest");
   });
+
+  it("omits lateral movement on single-flag web tasks until internal network signals appear", () => {
+    const cleanSingle = computeCoverage({
+      facts: [],
+      possibilities: [],
+      category: "web",
+      expectedFlagCount: 1,
+    });
+    expect(cleanSingle.untried.map((f) => f.id)).not.toContain("lateral");
+
+    const withInternalNet = computeCoverage({
+      facts: [fact("recon/net", "发现内网跳板主机 172.20.0.4:22")],
+      possibilities: [],
+      category: "web",
+      expectedFlagCount: 1,
+    });
+    expect(withInternalNet.untried.map((f) => f.id)).toContain("lateral");
+
+    const multiFlag = computeCoverage({
+      facts: [],
+      possibilities: [],
+      category: "web",
+      expectedFlagCount: 4,
+    });
+    expect(multiFlag.untried.map((f) => f.id)).toContain("lateral");
+  });
 });
 
 describe("coverage rendering", () => {

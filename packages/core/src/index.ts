@@ -108,6 +108,11 @@ export {
   type LlmErrorKind,
 } from "./agent/llm-errors.ts";
 export {
+  createBackgroundProcessTool,
+  TaskBackgroundProcessManager,
+  type BackgroundProcessSummary,
+} from "./agent/background-process.ts";
+export {
   assertSandboxPathAllowed,
   createSandboxedBuiltinTools,
   DEFAULT_BASH_TIMEOUT_SEC,
@@ -116,9 +121,11 @@ export {
   isRestrictedFallbackCommandAllowed,
   MAX_BASH_TIMEOUT_SEC,
   probeIsolationLayer,
+  resolveActiveIsolationLayer,
   resolveCanonicalPath,
   scrubSandboxEnv,
   supportsBwrap,
+  wrapSandboxedShellCommand,
   type IsolationLayer,
   type SubagentSandboxOptions,
 } from "./agent/sandbox-tools.ts";

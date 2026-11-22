@@ -154,6 +154,25 @@ describe("agent guardrails & lifecycle isolation", () => {
       const log = new ProgressLog(workspaces.taskRoot(task.id));
       log.append({ phase: "recon/internal", goal: "found 172.19.0.3 OA service" });
 
+      const originFact = graph.addAnchoredFact({
+        taskId: task.id,
+        content: "entry site",
+        path: "__origin__",
+        origin: "system",
+      })!;
+      const staleIpPossibility = graph.declarePossibility({
+        taskId: task.id,
+        description: "测试 172.19.0.3:8080 面板或 /tmp/relay7.pl 中继",
+        path: "lateral/panel",
+        from: [originFact.id],
+      });
+      const durablePossibility = graph.declarePossibility({
+        taskId: task.id,
+        description: "检查入口站点的文件包含或后台上传点",
+        path: "vuln/web",
+        from: [originFact.id],
+      });
+
       // Restart after close even with the exact same IP increments epoch and archives progress.log.
       markContainerAssetsStopped(graph, task);
       const sameIpRestart = recordContainerAddresses(graph, repos, task, ["10.0.165.0:80"], {
@@ -162,6 +181,8 @@ describe("agent guardrails & lifecycle isolation", () => {
       });
       expect(sameIpRestart.restarted).toBe(true);
       expect(sameIpRestart.containerEpoch).toBe(2);
+      expect(repos.possibilities.get(staleIpPossibility.id)?.supersededAt).toBeTruthy();
+      expect(repos.possibilities.get(durablePossibility.id)?.supersededAt).toBeNull();
       expect(sameIpRestart.archivedProgressPath).toBeTruthy();
       expect(existsSync(sameIpRestart.archivedProgressPath!)).toBe(true);
       expect(readFileSync(sameIpRestart.archivedProgressPath!, "utf8")).toContain("172.19.0.3");

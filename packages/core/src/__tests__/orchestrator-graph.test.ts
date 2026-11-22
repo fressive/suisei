@@ -2678,7 +2678,7 @@ describe("causal graph connectivity & multi-target integration", () => {
         maxToolCallsWithoutFact: 3,
         maxTotalToolCalls: 4,
         maxTotalTokens: 100_000,
-        timeoutMs: 30 * 60 * 1000, // Clamped internally to <= 15m
+        timeoutMs: 45 * 60 * 1000, // Clamped internally to <= 30m
         summaryTimeoutMs: 1_000,
         log: () => undefined,
       });
@@ -2745,7 +2745,7 @@ describe("causal graph connectivity & multi-target integration", () => {
         round: 1,
         agentKey: "agent-tool-cap",
       });
-      expect(observedBudgetMinutes).toContain("本轮限 15m");
+      expect(observedBudgetMinutes).toContain("本轮限 30m");
       expect(resToolCap.stopReason).toBe("turn_budget_exhausted");
       expect(resToolCap.error).toContain("总调用次数硬上限");
       expect(repos.agentRuns.get("agent-tool-cap")?.status).toBe("failed");
@@ -2760,7 +2760,7 @@ describe("causal graph connectivity & multi-target integration", () => {
       expect(resTokenCap.error).toContain("总 Token 硬上限");
       expect(repos.agentRuns.get("agent-token-cap")?.status).toBe("failed");
 
-      // Case 3: Default convergence caps (without overrides) trigger at 32 total tool calls.
+      // Case 3: Default convergence caps (without overrides) trigger at 64 total tool calls on single-flag tasks.
       const defaultOrchestrator = new Orchestrator({
         graph,
         repos,
@@ -2772,7 +2772,7 @@ describe("causal graph connectivity & multi-target integration", () => {
       });
       const pDefaultCap = graph.declarePossibility({
         taskId: task.id,
-        description: "Default 32-call cap probe",
+        description: "Default 64-call cap probe",
         from: [origin.id],
         path: "recon/default-cap",
       });
@@ -2781,11 +2781,11 @@ describe("causal graph connectivity & multi-target integration", () => {
           return JSON.stringify({ facts: [], possibilities: [] });
         }
         const recordFact = tools.find((t) => t.name === "record_fact")!;
-        for (let i = 0; i < 32; i += 1) {
-          if (i === 16) {
+        for (let i = 0; i < 64; i += 1) {
+          if (i === 20 || i === 42) {
             await recordFact.execute(
-              "call_fact_mid",
-              { content: "default cap mid finding", path: "recon/mid2" },
+              `call_fact_mid_${i}`,
+              { content: `default cap mid finding ${i}`, path: "recon/mid2" },
               new AbortController().signal,
             );
           }
@@ -2801,7 +2801,7 @@ describe("causal graph connectivity & multi-target integration", () => {
         agentKey: "agent-default-cap",
       });
       expect(resDefaultCap.stopReason).toBe("turn_budget_exhausted");
-      expect(resDefaultCap.error).toContain("(32/32)");
+      expect(resDefaultCap.error).toContain("(64/64)");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

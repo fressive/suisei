@@ -78,25 +78,24 @@ export function resolveRoundSubagentBudget(
   const clamp = (value: number, ceiling = hardMax): number =>
     Math.max(hardMin, Math.min(ceiling, Math.floor(value)));
 
-  // Round 1: conservative baseline unless strong prior complexity signals exist.
+  // Round 1: conservative baseline unless true multi-target/multi-stage signals exist.
+  // Keeping single-flag, single-entrypoint tasks (even medium/hard) at 1 scout avoids
+  // running two blind subagents before any recon facts exist.
   if (round <= 1) {
-    const normalizedDiff = (input.taskDifficulty ?? "").trim().toLowerCase();
     const hasPriorComplexity =
       taskMetrics.expectedFlagCount > 1 ||
       (input.initialServiceAssetsCount ?? 0) >= 2 ||
-      input.taskCategory === "pentest" ||
-      normalizedDiff === "hard" ||
-      (input.taskScore !== undefined && input.taskScore >= 300);
+      input.taskCategory === "pentest";
     if (hasPriorComplexity && hardMax >= 2) {
       return {
         maxDispatch: clamp(2),
-        reason: "第 1 轮先验高难度/多目标任务，起步并发设为 2",
+        reason: "第 1 轮先验多目标/多阶段任务，起步并发设为 2",
         signals,
       };
     }
     return {
       maxDispatch: hardMin,
-      reason: "第 1 轮保守单线探路，避免简单题并发空跑",
+      reason: "第 1 轮保守单线探路，避免单入口题目并发空跑",
       signals,
     };
   }

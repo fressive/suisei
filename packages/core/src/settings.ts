@@ -19,8 +19,8 @@ const VALID_SCHEDULE_POLICIES = new Set<string>([
   "difficulty_desc",
 ]);
 
-export const DEFAULT_SUBAGENT_TIMEOUT_MS = 12 * 60 * 1000;
-export const MAX_SUBAGENT_TIMEOUT_MS = 15 * 60 * 1000;
+export const DEFAULT_SUBAGENT_TIMEOUT_MS = 18 * 60 * 1000;
+export const MAX_SUBAGENT_TIMEOUT_MS = 30 * 60 * 1000;
 
 export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   agentModel: "",

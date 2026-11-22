@@ -109,7 +109,7 @@ export class SupervisorRuntime {
     this.llmSupervisor = options.llmSupervisor;
     this.stallThresholdMs = options.stallThresholdMs;
     this.progressReviewAfterMs = options.progressReviewAfterMs ?? 2 * 60 * 1000;
-    this.noFactReviewAfterMs = options.noFactReviewAfterMs ?? 5 * 60 * 1000;
+    this.noFactReviewAfterMs = options.noFactReviewAfterMs ?? 8 * 60 * 1000;
     this.overlapThreshold = options.overlapThreshold ?? 0.5;
     this.grayZoneThreshold = options.grayZoneThreshold ?? 0.3;
     this.onAgentUpdate = options.onAgentUpdate;

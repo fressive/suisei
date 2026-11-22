@@ -274,6 +274,7 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
       ]
     : [
         "- **过滤宿主网桥网关噪音**：除非配置明确指向，勿把 Docker 网桥网关 IP（如 `172.x.0.1` 宿主机 SSH/评测 `/api/v1/ranges`）当作待攻破靶机；横向优先同网段末段 `>= 2` 节点。",
+        "- **反代版本防错配与枚举用户覆盖**：多跳代理中须区分入口代理与内网服务自身指纹，勿把外层代理（如 `nginx/1.18.0`）版本号拼接到未暴露版本的内网组件（如 `gunicorn`）查 CVE；已枚举出少量用户名（如 `ssh_users.txt` / 员工表）且认证未突破时，口令方向须覆盖全量已枚举用户名并逐级扩表（含 `chinese-top10k.txt` / `ncsc-100k.txt`），避免只单盯注释提到的单一账号。",
       ];
 
   // Place static rules and output format at the very front, followed by
@@ -305,7 +306,7 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
       [
         "## 可用漏洞知识库插件（Subagent 工具）",
         ...activeIntelHints,
-        "**规划优先**：已有组件/版本指纹且未系统排查时，优先声明并派发 `vuln/known-cve` 要求 Subagent 先用 `vollection` 查 PoC 实测（嵌套栈须同时查上层产品与底层框架，如 `dify` + `next.js`），再盲测/外搜。",
+        "**规划优先与防打崩/前置校验**：已有组件/版本指纹且未系统排查时，优先声明并派发 `vuln/known-cve` 要求 Subagent 先用 `vollection` 查 PoC（嵌套栈须同时查上层产品与底层框架）；**执行前须核实协议/libc/认证等前置条件**，对 Redis/DB 等有状态内网服务须先排完凭据与读取路径，勿过早派发可能打崩进程的溢出/UAF PoC。",
       ].join("\n"),
     );
   }
@@ -319,18 +320,21 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
     ].join("\n"),
   );
 
+  const epochWarning =
+    input.containerEpoch && input.containerEpoch > 1
+      ? `> 容器实例变更: 当前第 ${input.containerEpoch} 个容器实例，优先 \`alive\` 入口；同网段 \`172.x\` 服务 IP 角色可能重分配，勿沿用停用容器内网 IP、webshell 或中继脚本。`
+      : null;
+
   if (input.assets && input.assets.length > 0) {
     lines.push(
       [
         "## 已知资产与指纹",
-        ...(input.containerEpoch && input.containerEpoch > 1
-          ? [
-              `> 容器实例变更: 当前第 ${input.containerEpoch} 个容器实例，优先 \`alive\` 入口，勿沿用停用容器内网 IP 或 webshell。`,
-            ]
-          : []),
+        ...(epochWarning ? [epochWarning] : []),
         ...sortPromptAssets(input.assets).map(renderAsset),
       ].join("\n"),
     );
+  } else if (epochWarning) {
+    lines.push(["## 容器实例状态", epochWarning].join("\n"));
   }
 
   if (input.progressTail && input.progressTail.trim().length > 0) {

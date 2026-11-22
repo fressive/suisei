@@ -21,6 +21,7 @@ import { isConvergenceFailureReason } from "../metrics/task-metrics.ts";
 import { isBinaryCategory } from "./category.ts";
 import { computeCoverage, renderCoverageSection } from "./coverage.ts";
 import { resolveRoundSubagentBudget } from "./dynamic-budget.ts";
+import { inferExpectedFlagCount } from "./flag-candidates.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { LlmPlanner, resolvePlanDispatchIds, type Planner } from "./planner.ts";
 import { SupervisorRuntime } from "./supervisor-runtime.ts";
@@ -138,8 +139,7 @@ export class TaskRunner {
     const controller = new AbortController();
     const externalSignal = runOptions?.signal;
     const onExternalAbort = (): void => {
-      const reason =
-        externalSignal?.reason === "task_stopped" ? "task_stopped" : "task_paused";
+      const reason = externalSignal?.reason === "task_stopped" ? "task_stopped" : "task_paused";
       controller.abort(reason);
       this.options.orchestrator.stopTaskAgents(taskId, reason);
     };
@@ -180,7 +180,21 @@ export class TaskRunner {
     runOptions?: TaskRunCallbacks,
   ): Promise<RunSummary> {
     const { graph, orchestrator, planner } = this.options;
-    const maxRounds = runOptions?.maxRounds ?? this.options.maxRounds ?? 10;
+    const baseMaxRounds = runOptions?.maxRounds ?? this.options.maxRounds ?? 10;
+    const initialTask = graph.getTask(taskId);
+    const expectedFlags = initialTask
+      ? inferExpectedFlagCount(
+          graph.listGoals(taskId),
+          graph.listFacts(taskId),
+          initialTask.meta?.flagCount,
+        )
+      : 1;
+    // Multi-flag penetration tasks need room beyond the default 10 rounds unless
+    // the caller pinned a smaller explicit test ceiling.
+    const maxRounds =
+      runOptions?.maxRounds === undefined && expectedFlags > 1 && baseMaxRounds >= 10
+        ? Math.max(baseMaxRounds, Math.min(20, expectedFlags * 4))
+        : baseMaxRounds;
     const maxDispatch = this.options.maxDispatchPerRound ?? 3;
     const emitPhase = (phase: TaskRunPhase, round: number, detail?: string): void => {
       this.options.onPhase?.(phase, round, detail);
@@ -271,6 +285,7 @@ export class TaskRunner {
           possibilities: state.possibilities,
           goals: state.goals,
           ...(taskCategory ? { category: taskCategory } : {}),
+          expectedFlagCount: inferExpectedFlagCount(state.goals, state.facts, task.meta?.flagCount),
         }),
       ).join("\n");
       try {
@@ -419,7 +434,10 @@ export class TaskRunner {
             sources,
           };
           const dupMatch = liveOrOpen.find((existing) => {
-            if (existing.description.trim().toLowerCase() === declaration.description.trim().toLowerCase()) {
+            if (
+              existing.description.trim().toLowerCase() ===
+              declaration.description.trim().toLowerCase()
+            ) {
               return true;
             }
             const sim = descriptionSimilarity(declaration.description, existing.description);
@@ -751,6 +769,9 @@ export class TaskRunner {
 
     const finalTask = this.options.graph.getTask(taskId);
     const completed = finalTask?.status === "completed" || finalTask?.status === "finished";
+    (
+      orchestrator as { stopTaskBackgroundProcesses?: (id: string) => number }
+    ).stopTaskBackgroundProcesses?.(taskId);
     return {
       taskId,
       rounds,

@@ -44,6 +44,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     SUISEI_WEB_ROOT=/app/packages/web/dist \
     SQLITE_TMPDIR=/var/tmp \
     ONELISTFORALL=/usr/share/wordlists/onelistforall.txt \
+    PASSWORD_WORDLISTS=/usr/share/wordlists/passwords \
+    USERNAME_WORDLISTS=/usr/share/wordlists/usernames \
+    DEFAULT_CREDS_LIST=/usr/share/wordlists/default-creds/all.txt \
     PATH="/opt/ctf-venv/bin:${PATH}"
 
 # System, network, database, OCR/stego, archive, and binary-triage toolchains
@@ -72,6 +75,7 @@ RUN apt-get -o Acquire::Retries=5 update \
       gifsicle \
       git \
       hashcat \
+      hydra \
       imagemagick \
       iproute2 \
       iputils-ping \
@@ -206,6 +210,24 @@ RUN python3 -m venv /opt/ctf-venv \
       scapy \
       sympy \
       z3-solver
+
+# Credential wordlists (passwords / usernames / device default creds) from
+# SecLists. Every file is pinned by the SecLists commit AND its own sha256;
+# the install script fails the build loudly on any mismatch.
+#
+# Placed after the apt and venv layers on purpose: editing the wordlist
+# manifest must not invalidate (and force a rebuild of) the toolchain layers.
+ARG SECLISTS_COMMIT=64e7d0b910015fa4e8dffa9fed7aba7d73e4673d
+# Full rockyou.txt.gz (14.3M entries, ~53 MB). Off by default: the tiered
+# lists already cover realistic weak passwords, and a 14M-entry list works
+# against the platform's "no brute force without evidence" rule.
+ARG WITH_FULL_ROCKYOU=0
+COPY scripts/install-wordlists.sh /usr/local/bin/install-wordlists.sh
+RUN chmod 0755 /usr/local/bin/install-wordlists.sh \
+    && install-wordlists.sh \
+    && test -s /usr/share/wordlists/passwords/common-100k.txt \
+    && test -s /usr/share/wordlists/usernames/honeypot-ssh-1000.txt \
+    && test -s /usr/share/wordlists/default-creds/all.txt
 
 COPY --from=build /tmp/node /usr/local/bin/node
 COPY --from=build /app/package.json /app/pnpm-workspace.yaml ./

@@ -112,6 +112,8 @@ agent 用同一个 model 时，judge 倾向于附和。不同 provider 更稳妥
 | `SUISEI_PROVIDER`               | —                         | provider 级并发限制的分组键    |
 | `SUISEI_PORT`                   | `4317`                    | API 端口                       |
 | `SUISEI_HOST`                   | `127.0.0.1`               | 监听地址                       |
+| `SUISEI_TOOLS_DIR`              | `/usr/share/suisei-tools` | 分场景工具手册目录（按需读取） |
+| `SUISEI_TOOLS_FILE`             | —                         | 旧版单文件工具手册（整体注入） |
 | `CTF_API_URL` / `CTF_API_TOKEN` | —                         | 平台插件（示例实现）           |
 
 ---
@@ -333,6 +335,38 @@ security_opt:
 docker exec suisei bwrap --unshare-user --bind / / --proc /proc --dev /dev \
   --unshare-pid --die-with-parent -- true && echo "bwrap 可用"
 docker exec suisei /usr/local/bin/landlock-exec --selftest
+```
+
+### 密码字典（credential wordlists）
+
+镜像自带一套分层的口令/用户名/设备默认凭据字典，agent 可直接用于 `hashcat` 离线破解与
+`hydra` 在线定向验证：
+
+```
+/usr/share/wordlists/
+├── onelistforall*.txt          # Web 路径词表（仅供 ffuf，勿用于爆破）
+├── passwords/                  # 每行一个口令
+├── usernames/                  # 每行一个用户名
+└── default-creds/              # `user:pass` 设备与厂商默认凭据
+```
+
+对应的环境变量：`PASSWORD_WORDLISTS`、`USERNAME_WORDLISTS`、`DEFAULT_CREDS_LIST`。
+
+词表由 `scripts/install-wordlists.sh` 从 SecLists 拉取，**按 commit + 每个文件自身的
+sha256 双重固定**，上游改写会让构建直接失败而不是悄悄换内容。
+
+默认不装完整 rockyou（1430 万条 / 约 53MB），因为它与平台「无依据不爆破、限定词表规模」
+的约束相冲突。需要时按构建参数开启：
+
+```bash
+docker build --build-arg WITH_FULL_ROCKYOU=1 -t suisei:latest .
+```
+
+更新上游 pin（SecLists 变了时）：
+
+```bash
+SECLISTS_COMMIT=<new-sha> sh scripts/install-wordlists.sh --refresh
+# 把输出的 manifest 贴回 scripts/install-wordlists.sh 的 MANIFEST
 ```
 
 ---

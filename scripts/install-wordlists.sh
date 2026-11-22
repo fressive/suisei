@@ -1,0 +1,135 @@
+#!/bin/sh
+# Install curated credential wordlists (passwords / usernames / device default
+# creds) derived from SecLists into /usr/share/wordlists.
+#
+# Every file is pinned twice - by the SecLists commit (SECLISTS_COMMIT) and by
+# its own sha256 - so an upstream rewrite fails the build loudly instead of
+# silently shipping different content.
+#
+# Merge semantics (verified against the pinned commit):
+#   * default-creds/all.txt       `user:pass`, split on the FIRST colon, so a
+#                                 password may itself contain a colon
+#   * default-creds/users.txt     first field of all.txt
+#   * default-creds/passwords.txt everything after the first colon
+#
+# Usage:
+#   SECLISTS_COMMIT=<sha> install-wordlists.sh             # install
+#   SECLISTS_COMMIT=<sha> install-wordlists.sh --refresh   # print a fresh manifest
+#
+# Environment:
+#   SECLISTS_COMMIT    SecLists commit to fetch from (required)
+#   WITH_FULL_ROCKYOU  "1" to also install the full rockyou dump (default 0)
+#   DEST               install root (default /usr/share/wordlists)
+
+set -eu
+
+SECLISTS_COMMIT="${SECLISTS_COMMIT:?SECLISTS_COMMIT must be set}"
+SECLISTS_RAW="https://raw.githubusercontent.com/danielmiessler/SecLists/${SECLISTS_COMMIT}"
+DEST="${DEST:-/usr/share/wordlists}"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT INT TERM
+
+# group | install name | SecLists path | sha256
+MANIFEST='
+passwords common-100.txt Passwords/Common-Credentials/xato-net-10-million-passwords-100.txt 3b9909eacc7322317399992a2d308b04be3ab903f06bfc935fc4c5796235531e
+passwords common-1k.txt Passwords/Common-Credentials/xato-net-10-million-passwords-1000.txt 6a23e801cac67769788726912d187ae569a681dc1da57f8dac1bcadcf546f33e
+passwords common-10k.txt Passwords/Common-Credentials/xato-net-10-million-passwords-10000.txt c63d5e4ccc31344d662583cc39ca4bd5bd20517ff1d24501f0c4e0c22d9b722a
+passwords common-100k.txt Passwords/Common-Credentials/xato-net-10-million-passwords-100000.txt 1472aafa2561df5e3293aee252aee3ca660c12b399a283cf808bb01b39be388b
+passwords ncsc-100k.txt Passwords/Common-Credentials/100k-most-used-passwords-NCSC.txt c2e5696882c603b76bb67a47ee970897e5a76fc4c3f5547abe3d0ca340c576e0
+passwords darkweb-top10k.txt Passwords/Common-Credentials/darkweb2017_top-10000.txt 479f095b0dfbae07546245441f64a45b7137352617b4caf25b81ea551e67c9af
+passwords probable-top12k.txt Passwords/Common-Credentials/probable-v2_top-12000.txt ea4c906ebb0b26790c549a047962573f72ccc26f42212b83d70165d9c03fb72b
+passwords chinese-top10k.txt Passwords/Common-Credentials/Language-Specific/Chinese-common-password-list-top-10000.txt 35b1c1052d2af6c6aa069d5bc70e55cf51434141fdf3dc12d6a288792b60e21a
+passwords corporate.txt Passwords/corporate_passwords.txt 776ae0e830751c7f0f6410e8f54be71f8c39f34bf725d18948667c67d0172343
+passwords ssh-top20.txt Passwords/Common-Credentials/top-20-common-SSH-passwords.txt d849910410be0adf8720ef635ba796e28fc72c7c0d4a399a8114b29a454eaa95
+passwords worst-500.txt Passwords/Common-Credentials/500-worst-passwords.txt 91ae15ff637c9187aa102dc180952840523a5eed024392c5d038e0305e658608
+passwords default-passwords.txt Passwords/Default-Credentials/default-passwords.txt 6ebb74eaa70eea703c689e29810390008f47501591dc9d62f52ce0a96a287359
+passwords cirt-net.txt Passwords/Default-Credentials/cirt-net_collection.txt c1509da3325f0bb19bcfaa8d792b028238a5bd09046a1787d33fc447f77596ca
+passwords vnc-defaults.txt Passwords/Default-Credentials/vnc-betterdefaultpasslist.txt 2bb06280ad7440c974541c3451f1cb64733d5597d1c12d5f1f374f5c00fc718b
+passwords rockyou-50.txt Passwords/Leaked-Databases/rockyou-50.txt d1423cd253e5f0a117b3127822ab47df3760e057d083c506e4ad51b83673e2b4
+passwords rockyou-75.txt Passwords/Leaked-Databases/rockyou-75.txt d36811f6d5c8dd78c52738efa730689422ac2a9a0ea28255928ae16fbbbcb83d
+usernames honeypot-ssh-1000.txt Usernames/Honeypot-Captures/SSH-usernames_1000_14d_2026-08_LureScope.txt 7b497ce6ab5b6973bd0301db30242490a432bf0890a8599925cfa2ed8a2025eb
+usernames names.txt Usernames/Names/names.txt b8532dd064a6ea410cbcc00afae347dccd9d6df83ad834a5500b5a2881229bdb
+usernames firstnames-usa-1000.txt Usernames/Names/malenames-usa-top1000.txt 229d8cf63e70bdd7419a5e51ab078997fc1487c1e63e16f88465f06070e609bc
+usernames lastnames-usa-1000.txt Usernames/Names/familynames-usa-top1000.txt 2229934682aa837216c3bb46173e49f867b7298f89142ea106794f7e37a9343e
+pairs ssh-betterdefaultpasslist.txt Passwords/Default-Credentials/ssh-betterdefaultpasslist.txt 774952c118d8939037329d3dda78dbac793de4007a25dc3719918dc1a4936d91
+pairs telnet-betterdefaultpasslist.txt Passwords/Default-Credentials/telnet-betterdefaultpasslist.txt 9b3c45c3aa96012843e2b58646002ab69011b9130b706f284440fdb5c8e833ad
+pairs telnet-phenoelit.txt Passwords/Default-Credentials/telnet-phenoelit.txt 9b747e637e5693c4732c9e13715cbf75c27d19fd3d9af136d55edfbbb5b9ef19
+pairs mysql-betterdefaultpasslist.txt Passwords/Default-Credentials/mysql-betterdefaultpasslist.txt 3e070cc51402498d34d4cd6bdf20beb0663c06793fb9b9fb5eb779bf4139c301
+pairs postgres-betterdefaultpasslist.txt Passwords/Default-Credentials/postgres-betterdefaultpasslist.txt 68d9f23d3dccec63466c03cebc1ff6d71966afca9d84977e0b04793b542ee5d8
+pairs tomcat-betterdefaultpasslist.txt Passwords/Default-Credentials/tomcat-betterdefaultpasslist.txt ed531059c4ccc15f4cbf3c76fc4eb58953d5dece6d1bd6fab231b86694113381
+pairs oracle-betterdefaultpasslist.txt Passwords/Default-Credentials/oracle-betterdefaultpasslist.txt bf5d0f431975b258192b28dac087b7b1822aee26aac69aa192101b0614d0272e
+pairs mssql-betterdefaultpasslist.txt Passwords/Default-Credentials/mssql-betterdefaultpasslist.txt 91891c00d643e3fdc8829d53308f0bc230760d01c23a7f98fac7fdb4a832a9cc
+pairs db2-betterdefaultpasslist.txt Passwords/Default-Credentials/db2-betterdefaultpasslist.txt 34b3a8cbdf13d92b4d8e9c287631fb4afb9e3d07056844e4aca1703b0e798333
+pairs windows-betterdefaultpasslist.txt Passwords/Default-Credentials/windows-betterdefaultpasslist.txt 066d8234a16966750ebb8d96c287c54321d8fd28afb6054dd1d19edf9f595df2
+pairs ftp-betterdefaultpasslist.txt Passwords/Default-Credentials/ftp-betterdefaultpasslist.txt 5c3e05dd160fcfac0dec84ce187f35e78fba0cf501525649da608b94bac08ab2
+pairs avaya_defaultpasslist.txt Passwords/Default-Credentials/avaya_defaultpasslist.txt 5ea604c7a296146eb14750d09128bb3c581445cb0efac89ac103d37513390de2
+'
+
+ROCKYOU_SHA256=47c070a029bcdb4cbd0e02c69fed136ef46dce4048ddbadf177daa5e885b8172
+
+# Fetch one SecLists file and install it only if its digest matches.
+# $1 = SecLists-relative path, $2 = expected sha256, $3 = destination file
+fetch() {
+  wget -q --tries=5 "$SECLISTS_RAW/$1" -O "$WORK/dl"
+  got="$(sha256sum "$WORK/dl" | cut -d' ' -f1)"
+  if [ "$got" != "$2" ]; then
+    echo "sha256 mismatch for $1: expected $2, got $got" >&2
+    exit 1
+  fi
+  install -D -m 0644 "$WORK/dl" "$3"
+}
+
+if [ "${1:-}" = "--refresh" ]; then
+  # Print a fresh manifest for a newer SECLISTS_COMMIT; paste it back above.
+  printf '%s\n' "$MANIFEST" > "$WORK/manifest"
+  while read -r group name path sha; do
+    case "$group" in ''|'#'*) continue ;; esac
+    wget -q --tries=5 "$SECLISTS_RAW/$path" -O "$WORK/dl"
+    printf '%s %s %s %s\n' "$group" "$name" "$path" "$(sha256sum "$WORK/dl" | cut -d' ' -f1)"
+  done < "$WORK/manifest"
+  exit 0
+fi
+
+mkdir -p "$DEST/passwords" "$DEST/usernames" "$DEST/default-creds/sources" "$WORK/pairs"
+
+# Read the manifest from a file rather than a pipe: a `while read` fed by a
+# pipe runs in a subshell, so `exit 1` inside it would not fail the build.
+printf '%s\n' "$MANIFEST" > "$WORK/manifest"
+while read -r group name path sha; do
+  case "$group" in ''|'#'*) continue ;; esac
+  case "$group" in
+    passwords) fetch "$path" "$sha" "$DEST/passwords/$name" ;;
+    usernames) fetch "$path" "$sha" "$DEST/usernames/$name" ;;
+    pairs)     fetch "$path" "$sha" "$WORK/pairs/$name" ;;
+    *) echo "unknown manifest group: $group" >&2; exit 1 ;;
+  esac
+done < "$WORK/manifest"
+
+# Merge the `user:pass` sources. Split on the FIRST colon so a password may
+# contain colons; drop rows without a user or without a password.
+cat "$WORK"/pairs/*.txt \
+  | grep -E '^[^:]+:.+$' \
+  | LC_ALL=C sort -u > "$DEST/default-creds/all.txt"
+cut -d: -f1  "$DEST/default-creds/all.txt" | LC_ALL=C sort -u > "$DEST/default-creds/users.txt"
+cut -d: -f2- "$DEST/default-creds/all.txt" | LC_ALL=C sort -u | grep -v '^$' > "$DEST/default-creds/passwords.txt"
+install -m 0644 "$WORK"/pairs/*.txt "$DEST/default-creds/sources/"
+
+# Integrity gate: the merge semantics above are pinned by these counts.
+check_count() {
+  got="$(wc -l < "$1")"
+  if [ "$got" -ne "$2" ]; then
+    echo "unexpected line count in $1: got $got, expected $2" >&2
+    exit 1
+  fi
+}
+check_count "$DEST/default-creds/all.txt" 1511
+check_count "$DEST/default-creds/users.txt" 868
+check_count "$DEST/default-creds/passwords.txt" 1155
+
+# Optional: the full rockyou dump. hashcat and hydra both read .gz wordlists
+# natively, so it ships gzip-only.
+if [ "${WITH_FULL_ROCKYOU:-0}" = "1" ]; then
+  wget -q --tries=5 "$SECLISTS_RAW/Passwords/Leaked-Databases/rockyou.txt.tar.gz" -O "$WORK/rockyou.tar.gz"
+  echo "$ROCKYOU_SHA256  $WORK/rockyou.tar.gz" | sha256sum -c -
+  tar -xzOf "$WORK/rockyou.tar.gz" rockyou.txt | gzip -9 > "$DEST/passwords/rockyou.txt.gz"
+fi

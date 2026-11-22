@@ -252,12 +252,15 @@ const COLORS = {
 };
 
 const NODE_LABEL_MAX_WIDTH = 120;
+const GRAPH_FONT_FAMILY =
+  '"Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif';
 
 const STYLESHEET: cytoscape.StylesheetStyle[] = [
   {
     selector: "node",
     style: {
       label: "data(label)",
+      "font-family": GRAPH_FONT_FAMILY,
       "font-size": 10,
       "line-height": 1.25,
       "text-wrap": "wrap",
@@ -354,6 +357,7 @@ const STYLESHEET: cytoscape.StylesheetStyle[] = [
       "target-arrow-shape": "triangle",
       "curve-style": "bezier",
       label: "data(label)",
+      "font-family": GRAPH_FONT_FAMILY,
       "font-size": 8,
       "text-wrap": "wrap",
       "text-overflow-wrap": "anywhere",

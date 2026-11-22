@@ -18,7 +18,13 @@
   --color-ok: oklch(0.75 0.17 150);
   --color-warn: oklch(0.8 0.15 85);
   --color-danger: oklch(0.68 0.19 20);
-  --font-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, monospace;
+  --font-sans:
+    "Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Noto Sans SC",
+    "Source Han Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", ui-sans-serif,
+    system-ui, -apple-system, sans-serif;
+  --font-mono:
+    "JetBrains Mono", "Cascadia Code", "SF Mono", "Sarasa Mono SC", "Fira Code", Menlo, Monaco,
+    Consolas, "Noto Sans Mono CJK SC", "PingFang SC", "Microsoft YaHei", ui-monospace, monospace;
 }
 
 html,
@@ -31,9 +37,10 @@ body,
 body {
   background: var(--color-bg);
   color: var(--color-text);
-  font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-family: var(--font-sans);
   font-size: 14px;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 ::selection {

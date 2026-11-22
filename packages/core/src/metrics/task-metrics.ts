@@ -160,6 +160,27 @@ function parseMs(iso: string | null | undefined): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
+const CONVERGENCE_FAILURE_ERROR_RE =
+  /^(?:被收敛回收|被 Supervisor 终止|被 Supervisor 回收)|(?:turn_budget_exhausted|supervisor_stalled|supervisor_terminated)/i;
+
+/**
+ * Whether an interrupted Subagent run failed due to convergence/stall/loop budget
+ * exhaustion (`turn_budget_exhausted` / `supervisor_stalled` / `supervisor_terminated`).
+ */
+export function isConvergenceFailureReason(
+  stopReason?: string | null,
+  error?: string | null,
+): boolean {
+  if (
+    stopReason === "turn_budget_exhausted" ||
+    stopReason === "supervisor_stalled" ||
+    stopReason === "supervisor_terminated"
+  ) {
+    return true;
+  }
+  return typeof error === "string" && CONVERGENCE_FAILURE_ERROR_RE.test(error.trim());
+}
+
 function classifyLlmError(
   error: string | null | undefined,
 ): "quota" | "auth" | "retry" | "other" | null {
@@ -320,15 +341,17 @@ export function computeTaskMetrics(input: ComputeTaskMetricsInput): TaskMetrics 
       hasClaimedGoals ||
       (run.possibilityId !== null && winningPossibilitySet.has(run.possibilityId)) ||
       run.factIds.some((id) => winningFactSet.has(id));
+    const isConvergenceFailure =
+      run.status === "failed" && isConvergenceFailureReason(undefined, run.error);
 
-    if (hasFacts || hasClaimedGoals) {
+    if (onWinningLine || (!isConvergenceFailure && hasFacts)) {
       effectiveSubagentRuns += 1;
     }
 
     if (onWinningLine) {
       winningLineCost += runCost;
       winningLineTokens += runTokens;
-    } else if (hasFacts) {
+    } else if (hasFacts && !isConvergenceFailure) {
       productiveCost += runCost;
       productiveTokens += runTokens;
     } else {

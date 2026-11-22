@@ -2649,12 +2649,116 @@ describe("causal graph connectivity & multi-target integration", () => {
 
       expect(observedSubagentThinking).toEqual([
         { round: 1, thinking: "medium" },
-        { round: 2, thinking: "high" },
+        { round: 2, thinking: "medium" },
       ]);
+      expect(res1.stopReason).toBe("turn_budget_exhausted");
       expect(res1.error).toContain("连续多步未产出新 Fact");
       expect(res1.committed.map((f) => f.content)).toContain("从无产出循环中抢救的阶段发现");
       expect(repos.agentRuns.get("agent-r1-loop")?.status).toBe("failed");
       expect(res2.error).toBeUndefined();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces maxTotalToolCalls and maxTotalTokens hard caps even when intermittent Facts reset the no-fact streak", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-orch-hard-caps-"));
+    try {
+      const db = new Database(":memory:");
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const checker = new CheckerService(graph, repos, new CheckerRegistry());
+      const workspaces = new WorkspaceManager(tempDir);
+
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        maxToolCallsWithoutFact: 3,
+        maxTotalToolCalls: 4,
+        maxTotalTokens: 100_000,
+        timeoutMs: 30 * 60 * 1000, // Clamped internally to <= 15m
+        summaryTimeoutMs: 1_000,
+        log: () => undefined,
+      });
+
+      const project = graph.createProject("HardCaps");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "Hard cap task",
+        origin: "ctf",
+        goals: [{ description: "get flag", checkerKind: "manual" }],
+      });
+      const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+      const pToolCap = graph.declarePossibility({
+        taskId: task.id,
+        description: "Intermittent fact probe",
+        from: [origin.id],
+        path: "recon/tool-cap",
+      });
+      const pTokenCap = graph.declarePossibility({
+        taskId: task.id,
+        description: "Heavy token probe",
+        from: [origin.id],
+        path: "recon/token-cap",
+      });
+
+      // Case 1: Intermittent Fact keeps resetting toolCallsSinceLastFact (2 + 2 < 3 each streak),
+      // yet total tool calls reaches maxTotalToolCalls (4) and triggers turn_budget_exhausted.
+      let observedBudgetMinutes = "";
+      runPromptHook = async (tools, prompt, ctx) => {
+        if (ctx.sessionTools !== undefined) {
+          return JSON.stringify({ facts: [], possibilities: [] });
+        }
+        observedBudgetMinutes = prompt;
+        if (prompt.includes("Intermittent fact probe")) {
+          const recordFact = tools.find((t) => t.name === "record_fact")!;
+          ctx.emitEvent?.({ type: "tool_execution_end" });
+          ctx.emitEvent?.({ type: "tool_execution_end" });
+          await recordFact.execute(
+            "call_fact_1",
+            { content: "intermittent finding", path: "recon/mid" },
+            new AbortController().signal,
+          );
+          ctx.emitEvent?.({ type: "tool_execution_end" });
+          ctx.emitEvent?.({ type: "tool_execution_end" });
+          await ctx.aborted;
+          return "";
+        }
+
+        // Case 2: Cumulative token usage hits maxTotalTokens (100_000) on message_end.
+        ctx.messages.push({
+          role: "assistant",
+          timestamp: 1,
+          usage: { input: 60_000, output: 5_000, cacheRead: 40_000, totalTokens: 105_000 },
+          content: [{ type: "text", text: "heavy context" }],
+        });
+        ctx.emitEvent?.({ type: "message_end" });
+        await ctx.aborted;
+        return "";
+      };
+
+      const resToolCap = await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: pToolCap,
+        round: 1,
+        agentKey: "agent-tool-cap",
+      });
+      expect(observedBudgetMinutes).toContain("本轮限 15m");
+      expect(resToolCap.stopReason).toBe("turn_budget_exhausted");
+      expect(resToolCap.error).toContain("总调用次数硬上限");
+      expect(repos.agentRuns.get("agent-tool-cap")?.status).toBe("failed");
+
+      const resTokenCap = await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: pTokenCap,
+        round: 1,
+        agentKey: "agent-token-cap",
+      });
+      expect(resTokenCap.stopReason).toBe("turn_budget_exhausted");
+      expect(resTokenCap.error).toContain("总 Token 硬上限");
+      expect(repos.agentRuns.get("agent-token-cap")?.status).toBe("failed");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

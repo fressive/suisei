@@ -19,6 +19,9 @@ const VALID_SCHEDULE_POLICIES = new Set<string>([
   "difficulty_desc",
 ]);
 
+export const DEFAULT_SUBAGENT_TIMEOUT_MS = 12 * 60 * 1000;
+export const MAX_SUBAGENT_TIMEOUT_MS = 15 * 60 * 1000;
+
 export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   agentModel: "",
   plannerModel: "",
@@ -29,7 +32,7 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   maxConcurrentSubagents: DEFAULT_CONCURRENCY.maxConcurrentSubagents,
   maxConcurrentPerTask: DEFAULT_CONCURRENCY.maxConcurrentPerTask,
   maxConcurrentPerProvider: DEFAULT_CONCURRENCY.maxConcurrentPerProvider,
-  timeoutMs: 15 * 60 * 1000,
+  timeoutMs: DEFAULT_SUBAGENT_TIMEOUT_MS,
   maxRounds: 10,
   maxDispatchPerRound: 3,
   autoScheduleEnabled: true,
@@ -153,7 +156,10 @@ export function loadRuntimeSettings(
       base.maxConcurrentPerProvider,
       1,
     ),
-    timeoutMs: readPositiveInt(stored[keyFor("timeoutMs")], base.timeoutMs, 1000),
+    timeoutMs: Math.min(
+      MAX_SUBAGENT_TIMEOUT_MS,
+      readPositiveInt(stored[keyFor("timeoutMs")], base.timeoutMs, 1000),
+    ),
     maxRounds: readPositiveInt(stored[keyFor("maxRounds")], base.maxRounds, 1),
     maxDispatchPerRound: readPositiveInt(
       stored[keyFor("maxDispatchPerRound")],
@@ -236,12 +242,16 @@ export function saveRuntimeSettings(
       | "maxConcurrentLocalTasks",
     value: unknown,
     min = 1,
+    max?: number,
   ): void => {
     if (value === undefined) return;
     if (typeof value !== "number" || !Number.isFinite(value) || value < min) {
       throw new Error(`${field} must be a number >= ${min}`);
     }
     const floored = Math.floor(value);
+    if (max !== undefined && floored > max) {
+      throw new Error(`${field} must be <= ${max}`);
+    }
     candidate[field] = floored;
     writes.push([keyFor(field), String(floored)]);
   };
@@ -331,7 +341,7 @@ export function saveRuntimeSettings(
   checkInt("maxConcurrentSubagents", patch.maxConcurrentSubagents, 1);
   checkInt("maxConcurrentPerTask", patch.maxConcurrentPerTask, 1);
   checkInt("maxConcurrentPerProvider", patch.maxConcurrentPerProvider, 1);
-  checkInt("timeoutMs", patch.timeoutMs, 1000);
+  checkInt("timeoutMs", patch.timeoutMs, 1000, MAX_SUBAGENT_TIMEOUT_MS);
   checkInt("maxRounds", patch.maxRounds, 1);
   checkInt("maxDispatchPerRound", patch.maxDispatchPerRound, 1);
   checkInt("platformMaxContainers", patch.platformMaxContainers, 1);

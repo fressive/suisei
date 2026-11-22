@@ -122,14 +122,17 @@ const build = (category?: string) =>
   });
 
 describe("category playbooks", () => {
-  it("gives a reverse task a binary-analysis workflow, not a web one", () => {
-    const prompt = build("reverse");
-    expect(prompt).toContain("逆向分析 Agent");
-    expect(prompt).toContain("strings");
-    expect(prompt).toContain("readelf");
-    expect(prompt).toContain("objdump");
-    // The web vocabulary is what sends the agent at a nonexistent endpoint.
-    expect(prompt).toContain("不要去扫端口、发 HTTP 请求");
+  it("gives binary, reverse, and pwn tasks the unified binary-analysis & exploitation workflow", () => {
+    for (const category of ["binary", "reverse", "pwn"]) {
+      const prompt = build(category);
+      expect(prompt).toContain("二进制安全分析 Agent");
+      expect(prompt).toContain("strings");
+      expect(prompt).toContain("readelf");
+      expect(prompt).toContain("objdump");
+      expect(prompt).toContain("checksec");
+      // The web vocabulary is what sends the agent at a nonexistent endpoint.
+      expect(prompt).toContain("不要去扫端口、发 HTTP 请求");
+    }
   });
 
   it("gives a pentest task multi-stage discipline", () => {
@@ -140,26 +143,16 @@ describe("category playbooks", () => {
     expect(prompt).toContain("不要解出一个就停");
   });
 
-  it("gives a pwn task a memory-corruption workflow", () => {
-    const prompt = build("pwn");
-    expect(prompt).toContain("二进制漏洞利用 Agent");
-    expect(prompt).toContain("内存安全");
-  });
-
-  it("gives a cloud task a cloud-resource workflow", () => {
-    const prompt = build("cloud");
-    expect(prompt).toContain("云环境安全评估 Agent");
-    expect(prompt).toContain("对象存储");
-  });
-
-  it("keeps the web default when no category is known", () => {
-    const prompt = build();
-    expect(prompt).toContain("渗透测试探索 Agent");
-    expect(prompt).not.toContain("逆向分析 Agent");
+  it("keeps the web default when no category is known or for removed cloud category", () => {
+    for (const category of [undefined, "cloud"]) {
+      const prompt = build(category);
+      expect(prompt).toContain("渗透测试探索 Agent");
+      expect(prompt).not.toContain("二进制安全分析 Agent");
+    }
   });
 
   it("still carries the shared Goal and JSON contracts in every playbook", () => {
-    for (const category of ["reverse", "pwn", "pentest", "cloud", "misc", undefined]) {
+    for (const category of ["binary", "reverse", "pwn", "pentest", "misc", undefined]) {
       const prompt = build(category);
       expect(prompt).toContain("拿到 flag");
       expect(prompt).toContain('"facts"');

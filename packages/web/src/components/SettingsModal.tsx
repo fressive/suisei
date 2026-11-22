@@ -40,7 +40,7 @@ export function SettingsModal({
 }: SettingsModalProps): React.ReactElement | null {
   const [tab, setTab] = useState<SettingsTab>("runtime");
   const [form, setForm] = useState<RuntimeSettings | null>(null);
-  const [timeoutSeconds, setTimeoutSeconds] = useState("900");
+  const [timeoutSeconds, setTimeoutSeconds] = useState("720");
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -59,8 +59,8 @@ export function SettingsModal({
   const handleSaveRuntime = async (): Promise<void> => {
     if (!form) return;
     const timeoutSecNum = Number(timeoutSeconds);
-    if (!Number.isFinite(timeoutSecNum) || timeoutSecNum < 1) {
-      setError("Subagent 超时时间必须 >= 1 秒");
+    if (!Number.isFinite(timeoutSecNum) || timeoutSecNum < 1 || timeoutSecNum > 900) {
+      setError("Subagent 超时时间必须在 1 ~ 900 秒（15 分钟）之间");
       return;
     }
     if (
@@ -373,10 +373,11 @@ export function SettingsModal({
               </div>
 
               <div className="mt-2.5 grid grid-cols-3 gap-2.5">
-                <Field label="单 Agent 超时 (秒)">
+                <Field label="单 Agent 超时 (秒, 上限 900)">
                   <TextInput
                     type="number"
                     min={1}
+                    max={900}
                     value={timeoutSeconds}
                     onChange={(e) => setTimeoutSeconds(e.target.value)}
                   />

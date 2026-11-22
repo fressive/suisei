@@ -6,7 +6,8 @@ import { normalizeAssetBanner } from "../graph/asset-meta.ts";
 import { assembleContext, type AssembledContext } from "../context/context.ts";
 import { CheckerService } from "../checker/checker-service.ts";
 import { createSubagentSession, runPrompt, type AgentSessionHandle } from "../agent/pi-runtime.ts";
-import { resolveRoleThinkingLevel } from "../agent/thinking-policy.ts";
+import { resolveRoleThinkingLevel, SUBAGENT_THINKING_CAP } from "../agent/thinking-policy.ts";
+import { DEFAULT_SUBAGENT_TIMEOUT_MS, MAX_SUBAGENT_TIMEOUT_MS } from "../settings.ts";
 import {
   isLlmApiError,
   isLlmAuthError,
@@ -36,7 +37,7 @@ import { recordContainerAddresses } from "../plugins/sync.ts";
 import type { HintPolicy } from "../plugins/hint-policy.ts";
 import { commitCandidates } from "./commit-candidates.ts";
 import { applyChainRules } from "./chain-rules.ts";
-import { inferTaskCategory } from "./category.ts";
+import { inferTaskCategory, isBinaryCategory } from "./category.ts";
 import { computeCoverage, renderCoverageDiscipline } from "./coverage.ts";
 import {
   extractAcceptedFlags,
@@ -121,6 +122,7 @@ interface ActiveSubagent {
   steer?: (text: string) => Promise<unknown>;
   activeBash?: { command: string; startedAtMs: number };
   stopReason?: TaskStopReason;
+  stopDetail?: string;
   wrapUpTimer?: NodeJS.Timeout;
   finalizing?: boolean;
   summaryAbort?: () => void;
@@ -198,9 +200,19 @@ export interface OrchestratorOptions {
   webAccessEnabled?: boolean;
   /**
    * Maximum consecutive tool calls without producing a new Fact before aborting
-   * the Subagent cleanly into interrupted summary salvage (default: 26; `<= 0` disables).
+   * the Subagent cleanly into interrupted summary salvage (default: 28; `<= 0` disables).
    */
   maxToolCallsWithoutFact?: number;
+  /**
+   * Hard ceiling on total tool calls executed by a single Subagent across its
+   * entire run, even when intermittent Facts are written (default: 50; `<= 0` disables).
+   */
+  maxTotalToolCalls?: number;
+  /**
+   * Hard ceiling on cumulative total tokens consumed by a single Subagent
+   * across its entire run (default: 1_200_000; `<= 0` disables).
+   */
+  maxTotalTokens?: number;
   /** Called for logging. */
   log?: (level: "info" | "warn" | "error", message: string) => void;
 }
@@ -235,6 +247,8 @@ export interface DispatchResult {
   claimedGoalIds: string[];
   timedOut: boolean;
   error?: string;
+  /** Terminal interruption / abort reason when the Subagent did not finish normally. */
+  stopReason?: TaskStopReason | "timeout";
   /** True when the Subagent failed because an LLM API call exhausted consecutive retries or quota. */
   llmRetryExhausted?: boolean;
   /** Structured classification when the Subagent stopped due to an LLM API failure. */
@@ -699,8 +713,15 @@ export class Orchestrator {
    * the Findings. Stating the budget and demanding an early first Fact gives
    * the agent a chance to finish, submit, and let the Goal seal stop siblings.
    */
+  private effectiveAgentTimeoutMs(): number {
+    return Math.min(
+      MAX_SUBAGENT_TIMEOUT_MS,
+      Math.max(1_000, this.options.timeoutMs ?? DEFAULT_SUBAGENT_TIMEOUT_MS),
+    );
+  }
+
   private budgetHint(): string {
-    const minutes = Math.max(1, Math.round((this.options.timeoutMs ?? 15 * 60 * 1000) / 60_000));
+    const minutes = Math.max(1, Math.round(this.effectiveAgentTimeoutMs() / 60_000));
     return [
       `本轮限 ${minutes}m（到点会中断并抢救已落地 Fact）；请在 ${Math.max(1, Math.round(minutes / 3))}m 内落地首条 Fact。`,
       "拿到 flag 立刻调用 `submit_result`，连续两次尝试无新证据即换方向。",
@@ -950,7 +971,8 @@ export class Orchestrator {
         graph.releasePossibility(possibility.id);
         if (entry.stopReason || entry.controller.signal.aborted) {
           const reason = this.inferAbortReason(entry);
-          const errMsg = this.stopReasonError(reason);
+          result.stopReason = reason;
+          const errMsg = this.stopReasonError(reason, entry);
           if (errMsg) result.error = errMsg;
           return result;
         }
@@ -963,8 +985,9 @@ export class Orchestrator {
         this.isTaskHalted(possibility.taskId)
       ) {
         const reason = this.inferAbortReason(entry);
+        result.stopReason = reason;
         graph.releasePossibility(possibility.id);
-        const errMsg = this.stopReasonError(reason);
+        const errMsg = this.stopReasonError(reason, entry);
         if (errMsg) result.error = errMsg;
         return result;
       }
@@ -1045,7 +1068,7 @@ export class Orchestrator {
         : undefined;
       const webAccessEnabled = this.options.webAccessEnabled !== false;
       const toolReference = loadAgentToolReference(this.options.toolsFile);
-      const canUseWebVulnIntel = category !== "reverse" && category !== "pwn";
+      const canUseWebVulnIntel = !isBinaryCategory(category);
       const intelPlugins = canUseWebVulnIntel ? this.activeIntelPlugins() : [];
       const additionalSkillPaths = intelPlugins.flatMap((plugin) => plugin.getSkillPaths?.() ?? []);
       const extraReadOnlyPaths = intelPlugins.flatMap(
@@ -1069,12 +1092,13 @@ export class Orchestrator {
         ...(intelHints.length > 0 ? { intelHints } : {}),
         webAccessEnabled,
       });
-      const agentTimeoutMs = this.options.timeoutMs ?? 15 * 60 * 1000;
+      const agentTimeoutMs = this.effectiveAgentTimeoutMs();
       const deadlineMs = Date.now() + agentTimeoutMs;
       handle = await createSubagentSession({
         cwd: workspace,
         systemPrompt,
         enableWebAccess: webAccessEnabled,
+        maxThinkingLevel: SUBAGENT_THINKING_CAP,
         ...(additionalSkillPaths.length > 0 ? { additionalSkillPaths } : {}),
         sandbox: {
           dataRoot: workspaces.getDataRoot(),
@@ -1283,6 +1307,8 @@ export class Orchestrator {
       let steeredForConvergence = false;
       let toolExecutionCount = 0;
       const maxToolCallsWithoutFact = this.options.maxToolCallsWithoutFact ?? 28;
+      const maxTotalToolCalls = this.options.maxTotalToolCalls ?? 50;
+      const maxTotalTokens = this.options.maxTotalTokens ?? 1_200_000;
       const maybeSteerFactReminder = (): void => {
         if (
           steeredForFact ||
@@ -1347,10 +1373,59 @@ export class Orchestrator {
           ),
         ).catch(() => undefined);
       };
+      const checkSubagentBudget = (): void => {
+        if (
+          entry.stopReason ||
+          entry.controller.signal.aborted ||
+          this.areAllTaskGoalsCovered(possibility.taskId) ||
+          this.isTaskHalted(possibility.taskId)
+        ) {
+          return;
+        }
+        const totalTokens = computeSessionTotalTokens(handle?.session.messages ?? []);
+        const nearToolCap =
+          maxTotalToolCalls > 0 &&
+          toolExecutionCount >= Math.max(1, Math.floor(maxTotalToolCalls * 0.8));
+        const nearTokenCap = maxTotalTokens > 0 && totalTokens >= Math.floor(maxTotalTokens * 0.8);
+        if (
+          (toolExecutionCount >= 28 && toolCallsSinceLastFact >= 12) ||
+          nearToolCap ||
+          nearTokenCap
+        ) {
+          maybeSteerConvergence();
+        }
+        if (maxToolCallsWithoutFact > 0 && toolCallsSinceLastFact >= maxToolCallsWithoutFact) {
+          this.log(
+            "warn",
+            `agent ${agentKey}: 连续 ${toolCallsSinceLastFact} 次工具调用未产出新 Fact，触发收敛回收`,
+          );
+          entry.stopDetail = "被收敛回收：连续多步未产出新 Fact";
+          this.abortSubagent(entry, "turn_budget_exhausted");
+          return;
+        }
+        if (maxTotalToolCalls > 0 && toolExecutionCount >= maxTotalToolCalls) {
+          this.log(
+            "warn",
+            `agent ${agentKey}: 总工具调用次数达到硬上限 (${toolExecutionCount}/${maxTotalToolCalls})，触发收敛回收`,
+          );
+          entry.stopDetail = `被收敛回收：达到单 Subagent 总调用次数硬上限 (${toolExecutionCount}/${maxTotalToolCalls})`;
+          this.abortSubagent(entry, "turn_budget_exhausted");
+          return;
+        }
+        if (maxTotalTokens > 0 && totalTokens >= maxTotalTokens) {
+          this.log(
+            "warn",
+            `agent ${agentKey}: 累计 Token 消耗达到硬上限 (${totalTokens}/${maxTotalTokens})，触发收敛回收`,
+          );
+          entry.stopDetail = `被收敛回收：达到单 Subagent 总 Token 硬上限 (${totalTokens}/${maxTotalTokens})`;
+          this.abortSubagent(entry, "turn_budget_exhausted");
+        }
+      };
       const steerUnsub =
         typeof handle.session.subscribe === "function"
           ? handle.session.subscribe((event) => {
-              if ((event as { type?: unknown }).type === "tool_execution_end") {
+              const eventType = (event as { type?: unknown }).type;
+              if (eventType === "tool_execution_end") {
                 toolExecutionCount += 1;
                 toolCallsSinceLastFact += 1;
                 if (toolExecutionCount >= 15) {
@@ -1359,23 +1434,9 @@ export class Orchestrator {
                 if (toolCallsSinceLastFact >= 20) {
                   maybeSteerLoopReminder();
                 }
-                if (toolExecutionCount >= 28 && toolCallsSinceLastFact >= 12) {
-                  maybeSteerConvergence();
-                }
-                if (
-                  maxToolCallsWithoutFact > 0 &&
-                  toolCallsSinceLastFact >= maxToolCallsWithoutFact &&
-                  !entry.stopReason &&
-                  !entry.controller.signal.aborted &&
-                  !this.areAllTaskGoalsCovered(possibility.taskId) &&
-                  !this.isTaskHalted(possibility.taskId)
-                ) {
-                  this.log(
-                    "warn",
-                    `agent ${agentKey}: 连续 ${toolCallsSinceLastFact} 次工具调用未产出新 Fact，触发收敛回收`,
-                  );
-                  this.abortSubagent(entry, "turn_budget_exhausted");
-                }
+                checkSubagentBudget();
+              } else if (eventType === "message_end") {
+                checkSubagentBudget();
               }
             })
           : undefined;
@@ -2220,7 +2281,7 @@ export class Orchestrator {
       : "goal_satisfied";
   }
 
-  private stopReasonError(reason: TaskStopReason): string | undefined {
+  private stopReasonError(reason: TaskStopReason, entry?: ActiveSubagent): string | undefined {
     switch (reason) {
       case "task_stopped":
         return "任务已停止";
@@ -2231,7 +2292,7 @@ export class Orchestrator {
       case "supervisor_stalled":
         return "被 Supervisor 回收：探索长时间停滞";
       case "turn_budget_exhausted":
-        return "被收敛回收：连续多步未产出新 Fact";
+        return entry?.stopDetail ?? "被收敛回收：连续多步未产出新 Fact";
       case "llm_retry_exhausted":
         return "同任务 Agent LLM API 重试均失败，已中止本轮执行";
       case "llm_quota_exhausted":
@@ -2365,6 +2426,7 @@ export class Orchestrator {
 
     const factIds = options.result.committed.map((f) => f.id);
     const spawnedPossibilityIds = options.result.newPossibilities.map((p) => p.id);
+    options.result.stopReason = options.reason;
 
     if (options.reason === "timeout") {
       this.log("warn", `agent ${options.agentKey} timed out`);
@@ -2383,7 +2445,7 @@ export class Orchestrator {
       return options.result;
     }
 
-    const errMsg = this.stopReasonError(options.reason);
+    const errMsg = this.stopReasonError(options.reason, options.entry);
     if (errMsg) {
       options.result.error = errMsg;
       if (options.reason !== "task_stopped") {
@@ -2633,4 +2695,24 @@ function extractCompletionSummaryNote(lastText?: string): string {
     .trim();
   if (stripped.length < 6 || stripped === "{}") return "";
   return stripped.length > 180 ? `${stripped.slice(0, 177)}...` : stripped;
+}
+
+function computeSessionTotalTokens(messages: readonly unknown[]): number {
+  let total = 0;
+  for (const msg of messages) {
+    if (!msg || typeof msg !== "object") continue;
+    const usage = (msg as { usage?: unknown }).usage;
+    if (!usage || typeof usage !== "object") continue;
+    const u = usage as Record<string, unknown>;
+    if (typeof u["totalTokens"] === "number" && Number.isFinite(u["totalTokens"])) {
+      total += Math.max(0, u["totalTokens"]);
+      continue;
+    }
+    const num = (key: string): number => {
+      const val = u[key];
+      return typeof val === "number" && Number.isFinite(val) ? Math.max(0, val) : 0;
+    };
+    total += num("input") + num("output") + num("cacheRead") + num("cacheWrite");
+  }
+  return total;
 }

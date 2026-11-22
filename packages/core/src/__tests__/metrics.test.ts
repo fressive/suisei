@@ -962,4 +962,126 @@ describe("metrics engine (causal difficulty, cost breakdown, outliers, compariso
     expect(td.cacheHitRateDelta).toBe(0);
     expect(td.callsDelta).toBe(-1);
   });
+
+  it("counts convergence/supervisor-aborted runs with non-winning Facts as waste in wasteRatio and effectiveSubagentRuns", () => {
+    const { repos, graph } = setupDb();
+    const project = graph.createProject("WasteAttribution");
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "w-01",
+      origin: "target",
+      externalId: "w-01",
+      meta: { category: "web", flagCount: 1 },
+      goals: [{ description: "flag", checkerKind: "manual" }],
+    });
+    const goal = graph.listGoals(task.id)[0]!;
+    const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+    const pLoop = graph.declarePossibility({
+      taskId: task.id,
+      description: "loop line",
+      from: [origin.id],
+      path: "recon/loop",
+    });
+    const pStall = graph.declarePossibility({
+      taskId: task.id,
+      description: "stall line",
+      from: [origin.id],
+      path: "recon/stall",
+    });
+    const pWin = graph.declarePossibility({
+      taskId: task.id,
+      description: "win line",
+      from: [origin.id],
+      path: "exploit/win",
+    });
+
+    const fSalvaged = graph.addFact({
+      taskId: task.id,
+      content: "salvaged non-winning note",
+      path: "recon/note",
+      origin: "agent",
+    })!;
+    const fStalled = graph.addFact({
+      taskId: task.id,
+      content: "stalled minor note",
+      path: "recon/stall",
+      origin: "agent",
+    })!;
+    const fWin = graph.addFact({
+      taskId: task.id,
+      content: "flag{win}",
+      path: "exploit/win",
+      origin: "agent",
+    })!;
+    graph.concludePossibility({ possibilityId: pLoop.id, factIds: [fSalvaged.id] });
+    graph.concludePossibility({ possibilityId: pStall.id, factIds: [fStalled.id] });
+    graph.concludePossibility({ possibilityId: pWin.id, factIds: [fWin.id] });
+    const verdict = graph.addFact({
+      taskId: task.id,
+      content: "checker 判定 goal 已满足",
+      path: `validation/${goal.id}`,
+      origin: "system",
+    })!;
+    repos.goals.markSatisfied(goal.id, verdict.id, "2026-11-19T10:03:00.000Z");
+
+    repos.agentRuns.create({
+      id: "run-budget-exhausted",
+      taskId: task.id,
+      kind: "subagent",
+      parentAgentId: null,
+      possibilityId: pLoop.id,
+      round: 1,
+      model: "openai/gpt-5",
+      status: "failed",
+      startedAt: "2026-11-19T10:00:00.000Z",
+      finishedAt: "2026-11-19T10:01:00.000Z",
+      error: "被收敛回收：达到单 Subagent 总调用次数硬上限 (50/50)",
+      factIds: [fSalvaged.id],
+      spawnedPossibilityIds: [],
+      claimedGoalIds: [],
+      messages: [makeUsageMsg({ input: 1000, output: 1000, cost: 0.4 })],
+    });
+    repos.agentRuns.create({
+      id: "run-supervisor-stalled",
+      taskId: task.id,
+      kind: "subagent",
+      parentAgentId: null,
+      possibilityId: pStall.id,
+      round: 1,
+      model: "openai/gpt-5",
+      status: "failed",
+      startedAt: "2026-11-19T10:00:00.000Z",
+      finishedAt: "2026-11-19T10:01:30.000Z",
+      error: "被 Supervisor 回收：探索长时间停滞",
+      factIds: [fStalled.id],
+      spawnedPossibilityIds: [],
+      claimedGoalIds: [],
+      messages: [makeUsageMsg({ input: 1000, output: 1000, cost: 0.4 })],
+    });
+    repos.agentRuns.create({
+      id: "run-winning",
+      taskId: task.id,
+      kind: "subagent",
+      parentAgentId: null,
+      possibilityId: pWin.id,
+      round: 2,
+      model: "openai/gpt-5",
+      status: "completed",
+      startedAt: "2026-11-19T10:02:00.000Z",
+      finishedAt: "2026-11-19T10:03:00.000Z",
+      factIds: [fWin.id],
+      spawnedPossibilityIds: [],
+      claimedGoalIds: [goal.id],
+      messages: [makeUsageMsg({ input: 500, output: 500, cost: 0.2 })],
+    });
+
+    const metrics = buildTaskMetrics(repos, task.id)!;
+    expect(metrics.subagentRuns).toBe(3);
+    // Only the winning run counts as effective; the 2 failed loop/stall runs do not.
+    expect(metrics.effectiveSubagentRuns).toBe(1);
+    expect(metrics.costBreakdown.wasteCost).toBeCloseTo(0.8, 6);
+    expect(metrics.costBreakdown.productiveCost).toBe(0);
+    expect(metrics.costBreakdown.winningLineCost).toBeCloseTo(0.2, 6);
+    expect(metrics.costBreakdown.wasteRatio).toBeCloseTo(0.8, 4);
+  });
 });

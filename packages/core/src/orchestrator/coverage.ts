@@ -1,4 +1,5 @@
 import type { Fact, Goal, Possibility } from "../types.ts";
+import { isBinaryCategory } from "./category.ts";
 
 /**
  * Coverage — the "what have we not tried yet?" view.
@@ -43,7 +44,8 @@ export interface SurfaceFamily {
  * `namespaces` are matched as path prefixes, so `recon` covers `recon/host-a`
  * and `recon/10.0.0.5`. The list is intentionally broad: a family with no
  * explicit Fact still gets an entry so the planner sees it as untried rather
- * than never hearing about it.
+ * than never hearing about it — except for the families that require
+ * evidence, which stay silent until the evidence exists.
  */
 export const SURFACE_FAMILIES: readonly SurfaceFamily[] = [
   {
@@ -127,89 +129,65 @@ export const SURFACE_FAMILIES: readonly SurfaceFamily[] = [
   },
 ];
 
-export const REVERSE_SURFACE_FAMILIES: readonly SurfaceFamily[] = [
+export const BINARY_SURFACE_FAMILIES: readonly SurfaceFamily[] = [
   {
     id: "recon",
-    label: "样本与格式定位",
-    namespaces: ["recon", "sample"],
-    probes: ["文件格式与架构（ELF/PE/固件）", "段表虚拟地址与文件偏移映射", "字符串与导入符号"],
+    label: "样本与保护定位",
+    namespaces: ["recon", "sample", "checksec"],
+    probes: [
+      "文件格式、架构与保护机制（ELF/PE/固件、RELRO/Canary/NX/PIE）",
+      "段表虚拟地址与文件偏移映射、libc/交互入口与字符串/导入符号",
+    ],
   },
   {
     id: "control",
-    label: "校验与控制流",
-    namespaces: ["reverse", "control", "auth"],
-    probes: ["主控循环与入口参数校验", "关键分支比较条件", "常量表与跳转表索引"],
+    label: "解析与控制流",
+    namespaces: ["reverse", "control", "auth", "protocol"],
+    probes: [
+      "主控循环、输入解析与菜单分支",
+      "关键分支校验条件、缓冲区/堆块结构体与常量表/跳转表定位",
+    ],
   },
   {
     id: "mechanism",
-    label: "核心机制与数据流",
-    namespaces: ["vm", "bytecode", "crypto", "obfuscation", "binary"],
-    probes: [
-      "VM/解释器分派表与操作码置换",
-      "寄存器覆盖与死操作数/常量线索",
-      "密文与密钥表组合/旋转/仿射关系",
+    label: "核心机制与缺陷分析",
+    namespaces: [
+      "vm",
+      "bytecode",
+      "crypto",
+      "obfuscation",
+      "binary",
+      "vuln",
+      "pwn",
+      "overflow",
+      "heap",
+      "uaf",
+      "fmt",
     ],
-  },
-  {
-    id: "verify",
-    label: "求解与仿真验证",
-    namespaces: ["exploit", "solve", "patch", "dynamic"],
     probes: [
-      "Python 静态等价表达式合成（含跨表组合+位旋转+常数）",
-      "gdb/qemu 动态断点或补丁仿真",
-      "全可打印 ASCII 与大小写无关前缀筛选",
+      "VM/解释器分派表、操作码置换与密文/密钥表跨表组合/旋转/仿射关系",
+      "栈/堆溢出与越界读写、UAF / Double Free、格式化字符串与整数溢出",
     ],
-  },
-  {
-    id: "harvest",
-    label: "目标收割",
-    namespaces: ["harvest", "flag", "validation"],
-    probes: ["核对凭据原文/编码及大小写格式", "向平台 checker 提交验证"],
-  },
-];
-
-export const PWN_SURFACE_FAMILIES: readonly SurfaceFamily[] = [
-  {
-    id: "recon",
-    label: "程序与保护检查",
-    namespaces: ["recon", "sample", "checksec"],
-    probes: ["架构与 RELRO/Canary/NX/PIE 保护", "libc 版本与交互入口"],
-  },
-  {
-    id: "protocol",
-    label: "解析逻辑逆向",
-    namespaces: ["reverse", "protocol"],
-    probes: ["输入解析/菜单分支", "缓冲区/堆块结构体布局"],
-  },
-  {
-    id: "vuln",
-    label: "内存与逻辑缺陷",
-    namespaces: ["vuln", "pwn", "overflow", "heap", "uaf", "fmt"],
-    probes: ["栈/堆溢出与越界读写", "UAF / Double Free", "格式化字符串 / 整数溢出"],
   },
   {
     id: "exploit",
-    label: "利用链构造",
-    namespaces: ["exploit", "rop", "shell"],
-    probes: ["基址/Stack/Canary 泄露", "ROP/GOT/堆利用验证"],
+    label: "求解仿真与利用验证",
+    namespaces: ["exploit", "solve", "patch", "dynamic", "rop", "shell"],
+    probes: [
+      "Python 静态等价表达式合成（含跨表组合+位旋转+死操作数）与全可打印 ASCII/大小写无关前缀筛选",
+      "gdb/qemu 动态断点/补丁仿真、基址/Canary 泄露及 ROP/GOT/堆利用验证",
+    ],
   },
   {
     id: "harvest",
     label: "目标收割",
     namespaces: ["harvest", "flag", "validation"],
-    probes: ["读取目标凭据或 flag 文件"],
+    probes: ["读取目标凭据或 flag 并核对原文/编码及大小写格式", "向平台 checker 提交验证"],
   },
 ];
 
 export function selectSurfaceCatalogue(category?: string): readonly SurfaceFamily[] {
-  switch (category?.trim().toLowerCase()) {
-    case "reverse":
-      return REVERSE_SURFACE_FAMILIES;
-    case "pwn":
-      return PWN_SURFACE_FAMILIES;
-    default:
-      return SURFACE_FAMILIES;
-  }
+  return isBinaryCategory(category) ? BINARY_SURFACE_FAMILIES : SURFACE_FAMILIES;
 }
 
 export type CoverageState = "open" | "tried" | "untried";
@@ -240,6 +218,7 @@ function pathInFamily(path: string, family: SurfaceFamily): boolean {
   if (!head) return false;
   return family.namespaces.some((namespace) => namespace.toLowerCase() === head);
 }
+
 
 /**
  * Compute the coverage report for a Task.
@@ -346,6 +325,7 @@ export function renderCoverageSection(report: CoverageReport): string[] {
     "规划纪律：优先把 `untried` 的族开成新的 Possibility；`tried` 的族只有拿到**新事实**（新凭据/新接口/新主机）时才重开。",
   );
 
+
   return lines;
 }
 
@@ -358,13 +338,9 @@ export function renderCoverageSection(report: CoverageReport): string[] {
  * wanders.
  */
 export function renderCoverageDiscipline(report: CoverageReport): string[] {
-  const cat = report.category?.trim().toLowerCase();
-  const lead =
-    cat === "reverse"
-      ? "- 拿到访问码、字节码表或局部常量 **不是终点**，立即完整还原数据流/等价变换模型并验证凭据输出。"
-      : cat === "pwn"
-        ? "- 测出崩溃或部分泄露 **不是终点**，继续精确计算偏移并完成漏洞利用读写目标数据。"
-        : "- 拿到凭据/会话/RCE **不是终点**，立即用来推进后续枚举或读 flag。";
+  const lead = isBinaryCategory(report.category)
+    ? "- 拿到局部常量/字节码表或测出崩溃/部分泄露 **不是终点**，立即完整还原数据流/变换模型或精确计算偏移并完成求解/利用以读出目标凭据或 flag。"
+    : "- 拿到凭据/会话/RCE **不是终点**，立即用来推进后续枚举或读 flag。";
 
   const lines: string[] = [
     "## 推进纪律",

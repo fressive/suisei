@@ -24,6 +24,8 @@ import {
   withAdaptiveThinkingSupport,
 } from "./llm-errors.ts";
 import { createSandboxedBuiltinTools, type SubagentSandboxOptions } from "./sandbox-tools.ts";
+import { capThinkingLevel } from "./thinking-policy.ts";
+import type { ThinkingLevel } from "../types.ts";
 
 export {
   classifyLlmErrorMessage,
@@ -58,6 +60,8 @@ export interface PiSessionOptions {
   modelRuntime?: ModelRuntime;
   /** Override the thinking level. */
   thinkingLevel?: "off" | "low" | "medium" | "high";
+  /** Optional ceiling applied even when thinkingLevel falls back to Pi/model defaults. */
+  maxThinkingLevel?: ThinkingLevel;
   /** Extra system prompt appended to Pi's default. */
   systemPrompt?: string;
   /** Tool allowlist. Defaults to read/write/bash — Suisei agents need shell access. */
@@ -143,6 +147,9 @@ export async function createSubagentSession(
       resolvedThinking = resolved.thinkingLevel;
     }
   }
+  if (options.maxThinkingLevel && resolvedThinking) {
+    resolvedThinking = capThinkingLevel(resolvedThinking, options.maxThinkingLevel);
+  }
 
   let resourceLoader: DefaultResourceLoader | undefined;
   const trimmedSystemPrompt = options.systemPrompt?.trim();
@@ -213,6 +220,21 @@ export async function createSubagentSession(
         : {}),
     ...(customTools ? { customTools } : {}),
   });
+
+  if (options.maxThinkingLevel) {
+    const currentThinking = (session as { thinkingLevel?: string }).thinkingLevel;
+    const capped = currentThinking
+      ? capThinkingLevel(currentThinking, options.maxThinkingLevel)
+      : undefined;
+    if (
+      capped &&
+      capped !== currentThinking &&
+      typeof (session as { setThinkingLevel?: (level: string) => void }).setThinkingLevel ===
+        "function"
+    ) {
+      (session as { setThinkingLevel: (level: string) => void }).setThinkingLevel(capped);
+    }
+  }
 
   const activeModel = resolvedModel ?? session.model;
   const supportsImages = Array.isArray(activeModel?.input)

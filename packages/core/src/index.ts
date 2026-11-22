@@ -6,7 +6,13 @@
  */
 
 export { Suisei, type SuiseiOptions } from "./suisei.ts";
-export { DEFAULT_RUNTIME_SETTINGS, loadRuntimeSettings, saveRuntimeSettings } from "./settings.ts";
+export {
+  DEFAULT_RUNTIME_SETTINGS,
+  DEFAULT_SUBAGENT_TIMEOUT_MS,
+  MAX_SUBAGENT_TIMEOUT_MS,
+  loadRuntimeSettings,
+  saveRuntimeSettings,
+} from "./settings.ts";
 
 export * from "./types.ts";
 export { computeFactId, verifyFactId, newId, now } from "./ids.ts";
@@ -328,11 +334,10 @@ export {
   type DerivedDirection,
 } from "./orchestrator/chain-rules.ts";
 export {
+  BINARY_SURFACE_FAMILIES,
   computeCoverage,
-  PWN_SURFACE_FAMILIES,
   renderCoverageSection,
   renderCoverageDiscipline,
-  REVERSE_SURFACE_FAMILIES,
   selectSurfaceCatalogue,
   SURFACE_FAMILIES,
   type CoverageReport,
@@ -340,7 +345,7 @@ export {
   type FamilyCoverage,
   type SurfaceFamily,
 } from "./orchestrator/coverage.ts";
-export { inferTaskCategory } from "./orchestrator/category.ts";
+export { inferTaskCategory, isBinaryCategory } from "./orchestrator/category.ts";
 export {
   extractJudgedFlags,
   extractAcceptedFlags,

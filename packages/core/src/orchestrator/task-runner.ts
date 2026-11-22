@@ -11,7 +11,10 @@ import {
   isLlmQuotaExhaustedError,
 } from "../agent/llm-errors.ts";
 import { ProgressLog } from "../agent/progress-log.ts";
+import { computeCausalDifficulty } from "../metrics/causal-difficulty.ts";
 import { buildTaskMetrics } from "../metrics/project-metrics.ts";
+import { isConvergenceFailureReason } from "../metrics/task-metrics.ts";
+import { isBinaryCategory } from "./category.ts";
 import { computeCoverage, renderCoverageSection } from "./coverage.ts";
 import { resolveRoundSubagentBudget } from "./dynamic-budget.ts";
 import { Orchestrator } from "./orchestrator.ts";
@@ -249,7 +252,7 @@ export class TaskRunner {
           .resolveTaskCategory === "function"
           ? orchestrator.resolveTaskCategory(taskId)
           : undefined;
-      const allowWebVulnIntel = taskCategory !== "reverse" && taskCategory !== "pwn";
+      const allowWebVulnIntel = !isBinaryCategory(taskCategory);
       const intelHints =
         allowWebVulnIntel &&
         typeof (orchestrator as { activeIntelHints?: () => string[] }).activeIntelHints ===
@@ -642,12 +645,29 @@ export class TaskRunner {
         signal.removeEventListener("abort", stopWatchdog);
         stopWatchdog();
       }
+      const liveDifficulty =
+        results.length > 0
+          ? computeCausalDifficulty({
+              task,
+              goals: graph.listGoals(taskId),
+              facts: graph.listFacts(taskId),
+              possibilities: graph.listPossibilities(taskId),
+            })
+          : undefined;
+      const winningFactSet = new Set(liveDifficulty?.winningFactIds ?? []);
+      const winningPossibilitySet = new Set(liveDifficulty?.winningPossibilityIds ?? []);
+
       prevRoundRuns = results.length;
       prevRoundEffectiveRuns = 0;
       for (const result of results) {
         factsAdded += result.committed.length;
         possibilitiesDeclared += result.newPossibilities.length;
-        if (result.committed.length > 0 || result.claimedGoalIds.length > 0) {
+        const isConvergenceFailure = isConvergenceFailureReason(result.stopReason, result.error);
+        const advancedGoalOrCriticalPath =
+          result.claimedGoalIds.length > 0 ||
+          winningPossibilitySet.has(result.possibilityId) ||
+          result.committed.some((f) => winningFactSet.has(f.id));
+        if (advancedGoalOrCriticalPath || (!isConvergenceFailure && result.committed.length > 0)) {
           prevRoundEffectiveRuns += 1;
         }
       }

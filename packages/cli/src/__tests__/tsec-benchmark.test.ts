@@ -703,7 +703,7 @@ describe("tsec benchmark plugin", () => {
     expect(tasks[0]?.meta?.category).toBe("web");
   });
 
-  it("infers binary/reverse category when platform payload omits category", async () => {
+  it("infers binary category when platform payload omits category", async () => {
     const plugin = makePlugin(async () =>
       Promise.resolve(
         jsonResponse([
@@ -723,6 +723,6 @@ describe("tsec benchmark plugin", () => {
       ),
     );
     const specs = await plugin.fetchTasks();
-    expect(specs[0]?.meta?.category).toBe("reverse");
+    expect(specs[0]?.meta?.category).toBe("binary");
   });
 });

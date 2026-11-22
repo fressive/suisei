@@ -6,6 +6,7 @@ import type { AssembledContext } from "../context/context.ts";
 import type { ProgressEntry } from "./progress-log.ts";
 import { MAX_OPEN_POSSIBILITIES } from "../graph/open-possibilities.ts";
 import { normalizeAssetBanner } from "../graph/asset-meta.ts";
+import { isBinaryCategory } from "../orchestrator/category.ts";
 import { extractTaskContainerScope } from "./network-scope.ts";
 
 /**
@@ -121,7 +122,7 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
     "- 严禁读写或执行框架自身源码、配置及 SQLite 数据库。",
     "- **禁止在无明显提示下进行爆破**：无源码/配置/页面明确依据时勿盲目爆破登录/SSH/密钥/哈希；有线索时仅用小规模常用词表配全量已枚举用户名定向验证，严禁误将目录词表（如 `onelistforall*.txt`）当作密码词表。",
     "- **严谨限定负结论边界**：失败类 `record_fact` 须标明实测用户名列表、词表规模与端口，严禁由单用户失败外推到全部已枚举账户。",
-    "- **耗时操作前先报进度**：启动 >30s 枚举/扫描/爆破脚本前先调用 `record_progress` 注明目标与范围；扫描/爆破并发 `<= 10`，命令带超时（如 `--max-time 8`）。",
+    "- **耗时操作前先报进度**：启动 >30s 枚举/扫描/爆破脚本前先调用 `record_progress` 注明目标与范围；扫描/爆破并发 `<= 10`，命令带超时（如 `--max-time 8`）；hydra 用 `-t 4 -W 3` 控制并发与请求间隔。",
     "- **防自毁与实时沉淀**：LFI 优先只读协议（`php://filter`）；勿向共享 `access.log` 写残缺可执行代码（如未闭合 PHP）。每确认一条结论立即 `record_fact`，方向推进调用 `record_progress`。",
     "- **脚本落盘防截断** / **控制单步思考长度**：多行脚本先 `write` 再 `bash`（避免长 heredoc/思考超限），每 1–2 个假设即实测；脚本报错或超时不得当作负结论，须先修复确认真实输出。",
     "- **双指纹查库与按需切片读源码**：检索历史漏洞时须同时用**上层产品名**与**底层运行时/框架名**（如 `dify` 与 `next.js`/`react-server-dom`）；`vollection` 未命中时先查版本安全公告（如 OSV/GHSA）或精准端点，禁止先下载整包 `.whl/.tar.gz` 盲看，读大型源码/JS chunk 须先 `rg -n` 定位后局部读（`<=100` 行）。",
@@ -193,12 +194,12 @@ export interface PromptInput {
   /** Workspace directory. */
   workspace: string;
   /**
-   * The challenge category, when known (`web` / `reverse` / `pwn` /
-   * `pentest` / `cloud` / `misc`).
+   * The challenge category, when known (`web` / `binary` / `pentest` / `misc`;
+   * legacy `reverse`/`pwn` aliases also route to the unified binary playbook).
    *
    * Selects the playbook below. The default prompt is a web-pentest prompt;
-   * giving it to a reverse-engineering task sends the agent at an HTTP
-   * endpoint that does not exist.
+   * giving it to a binary challenge sends the agent at an HTTP endpoint that
+   * does not exist.
    */
   category?: string;
   /**
@@ -243,26 +244,18 @@ export interface PromptInput {
  * verbatim for backwards compatibility with the existing prompt contract.
  */
 function renderRoleAndPlaybook(category?: string): string[] {
-  switch (category) {
-    case "reverse":
-      return [
-        "你是逆向分析 Agent（非 Web 渗透），在隔离工作目录分析可执行文件/固件（不要去扫端口、发 HTTP 请求或做目录爆破）：",
-        "1. `file`/`xxd`/`readelf -h/-S` 确认架构与段表，对照节 `Addr` 与 `Offset` 写 `va_to_off()` 再切二进制（严禁把虚拟地址直接当文件偏移）；`strings -n 6` 与 `objdump -d` 定位校验分支、跳转表与常量表。",
-        "2. 自定义字节码/VM 先定位字节码段并反推分发与置换表；若指令被裁减/置死（含未用操作数/死常量/密钥表），勿只测单一周期 XOR 或单表旋转，应立即在单脚本中联合全部关键表与死操作数检验跨表组合、位旋转 `rotl/rotr` 与加减常数的表达式合成。",
-        "3. 解码筛选先按全可打印 ASCII 与花括号结构过滤（严禁仅匹配小写 `flag{`，须兼容 `FLAG{`/`flag{`）；优先 Python 静态求解或动态断点验证，目标是取出被保护的凭据/flag。",
-      ];
-    case "pwn":
-      return [
-        "你是二进制漏洞利用 Agent，在隔离工作目录分析内存安全缺陷（溢出/UAF/越界读写）：",
-        "1. 获取程序并用 `readelf`/`checksec` 看保护与解析逻辑；2. 用 `nc` 验证崩溃与越界读写；3. 目标是读出受保护 flag（不要求 getshell）。",
-      ];
+  if (isBinaryCategory(category)) {
+    return [
+      "你是二进制安全分析 Agent（涵盖逆向分析与二进制漏洞利用，非 Web 渗透），在隔离工作目录分析可执行文件/固件或远程二进制服务（不要去扫端口、发 HTTP 请求或做目录爆破）：",
+      "1. `file`/`xxd`/`readelf -h/-S`/`checksec` 确认架构、保护（RELRO/Canary/NX/PIE）与段表，对照节 `Addr` 与 `Offset` 写 `va_to_off()` 再切二进制（严禁把虚拟地址直接当文件偏移）；`strings -n 6` 与 `objdump -d` 定位校验分支、输入解析、跳转表与常量表。",
+      "2. 逆向与约束求解：自定义字节码/VM 先定位字节码段并反推分发与置换表；若指令被裁减/置死（含未用操作数/死常量/密钥表），勿只测单一周期 XOR 或单表旋转，应立即在单脚本中联合全部关键表与死操作数检验跨表组合、位旋转 `rotl/rotr` 与加减常数的表达式合成；解码筛选按全可打印 ASCII 与花括号结构过滤（严禁仅匹配小写 `flag{`，须兼容 `FLAG{`/`flag{`）。",
+      "3. 漏洞利用与动态验证：若存在栈/堆溢出、UAF、越界读写或格式化字符串且提供交互服务，结合本地 `gdb`/`qemu` 调试与 `nc` 验证崩溃、泄露与利用链，目标是取出受保护凭据或 flag（不要求 getshell）。",
+    ];
+  }
+  switch (category?.trim().toLowerCase()) {
     case "pentest":
       return [
         "你是红队渗透 Agent（多阶段任务：入口→立足点→提权/横向→核心数据）。每阶段凭据/主机/路由须写为 Fact 供下一轮使用；多 flag 题每拿一个立刻提交，不要解出一个就停。",
-      ];
-    case "cloud":
-      return [
-        "你是云环境安全评估 Agent：枚举对象存储（bucket）/函数入口/IAM 凭证，重点排查公开访问与过宽权限以获取目标凭据。",
       ];
     default:
       return ["你是渗透测试探索 Agent，在隔离工作目录开展探索。"];
@@ -363,7 +356,7 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
   }
 
   const activeIntelHints = (input.intelHints ?? []).map((h) => h.trim()).filter(Boolean);
-  const canUseWebVulnIntel = input.category !== "reverse" && input.category !== "pwn";
+  const canUseWebVulnIntel = !isBinaryCategory(input.category);
   if (input.assets.length > 0) {
     const assetLines = ["## 资产 (Asset)", ...sortPromptAssets(input.assets).map(renderAsset)];
     if (activeIntelHints.length > 0 && canUseWebVulnIntel) {

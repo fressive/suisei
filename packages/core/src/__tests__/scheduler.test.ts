@@ -72,6 +72,16 @@ describe("scheduler runtime settings validation", () => {
         platformMaxContainers: 0,
       }),
     ).toThrow(/>= 1/);
+
+    // Clamps persisted remote 30-minute timeoutMs back into <= 15m and rejects > 15m saves.
+    expect(loadRuntimeSettings(repos.settings).timeoutMs).toBe(12 * 60 * 1000);
+    repos.settings.set("runtime.timeoutMs", String(30 * 60 * 1000), "2026-11-22T00:00:00.000Z");
+    expect(loadRuntimeSettings(repos.settings).timeoutMs).toBe(15 * 60 * 1000);
+    expect(() =>
+      saveRuntimeSettings(repos.settings, {
+        timeoutMs: 30 * 60 * 1000,
+      }),
+    ).toThrow(/<= 900000/);
   });
 });
 

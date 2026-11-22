@@ -1,6 +1,19 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { Database } from "../db/database.ts";
+import { createSqliteRepositories } from "../repositories/sqlite/index.ts";
+import { GraphService } from "../graph/graph-service.ts";
+import { CheckerService } from "../checker/checker-service.ts";
+import { CheckerRegistry } from "../checker/types.ts";
 import { ConcurrencyLimiter } from "../orchestrator/concurrency.ts";
 import { resolveRoundSubagentBudget } from "../orchestrator/dynamic-budget.ts";
+import { TaskRunner } from "../orchestrator/task-runner.ts";
+import { Orchestrator } from "../orchestrator/orchestrator.ts";
+import { WorkspaceManager } from "../orchestrator/workspace.ts";
+import type { Planner } from "../orchestrator/planner.ts";
+import type { SupervisorRuntime } from "../orchestrator/supervisor-runtime.ts";
 import type { TaskMetrics } from "../metrics/task-metrics.ts";
 
 function makeBaseMetrics(overrides?: {
@@ -222,5 +235,147 @@ describe("dynamic subagent budget & per-task concurrency override", () => {
     limiter.release("task-1", "openai");
     limiter.release("task-1", "openai");
     limiter.release("task-1", "openai");
+  });
+
+  it("does not count turn_budget_exhausted or supervisor_stalled runs without Goal/critical-path progress toward prevRoundEffectiveRuns", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-dyn-budget-"));
+    try {
+      const db = new Database(":memory:");
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const checker = new CheckerService(graph, repos, new CheckerRegistry());
+      const workspaces = new WorkspaceManager(tempDir);
+
+      const project = graph.createProject("DynBudgetEffectiveRuns");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "hard-multi-branch",
+        origin: "ctf",
+        meta: { difficulty: "hard", flagCount: 2 },
+        goals: [{ description: "get flag", checkerKind: "manual" }],
+      });
+      const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+      const p1 = graph.declarePossibility({
+        taskId: task.id,
+        description: "branch 1",
+        from: [origin.id],
+        path: "recon/b1",
+      });
+      const p2 = graph.declarePossibility({
+        taskId: task.id,
+        description: "branch 2",
+        from: [origin.id],
+        path: "inject/b2",
+      });
+      const p3 = graph.declarePossibility({
+        taskId: task.id,
+        description: "branch 3",
+        from: [origin.id],
+        path: "file/b3",
+      });
+
+      const fSalvaged = graph.addFact({
+        taskId: task.id,
+        content: "minor negative finding",
+        path: "recon/b1",
+        origin: "agent",
+      })!;
+
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        log: () => undefined,
+      });
+      orchestrator.dispatch = (async ({ possibility }: { possibility: { id: string } }) => {
+        if (possibility.id === p1.id) {
+          return {
+            agentKey: "a1",
+            possibilityId: p1.id,
+            committed: [fSalvaged],
+            rejected: [],
+            newPossibilities: [],
+            claimedGoalIds: [],
+            timedOut: false,
+            stopReason: "turn_budget_exhausted" as const,
+            error: "被收敛回收：达到单 Subagent 总调用次数硬上限 (50/50)",
+          };
+        }
+        return {
+          agentKey: "a2",
+          possibilityId: possibility.id,
+          committed: [fSalvaged],
+          rejected: [],
+          newPossibilities: [],
+          claimedGoalIds: [],
+          timedOut: false,
+          stopReason: "supervisor_stalled" as const,
+          error: "被 Supervisor 回收：探索长时间停滞",
+        };
+      }) as typeof orchestrator.dispatch;
+
+      let roundCall = 0;
+      const observedMaxDispatch: number[] = [];
+      const mockPlanner: Planner = {
+        plan: async () => ({
+          declare: [],
+          dispatch: [],
+          reasoning: "use existing branches",
+        }),
+      };
+
+      const mockSupervisor = {
+        inspect: async (_taskId: string, opts: { maxDispatch?: number }) => {
+          roundCall += 1;
+          if (opts.maxDispatch !== undefined) {
+            observedMaxDispatch.push(opts.maxDispatch);
+          }
+          if (roundCall === 1) {
+            return {
+              decision: {
+                terminate: [],
+                stalled: [],
+                replan: false,
+                unaddressedGoals: [],
+                reasoning: "r1",
+              },
+              candidates: [p1, p2],
+            };
+          }
+          return {
+            decision: {
+              terminate: [],
+              stalled: [],
+              replan: false,
+              unaddressedGoals: [],
+              reasoning: "r2",
+            },
+            candidates: [p3],
+          };
+        },
+      } as unknown as SupervisorRuntime;
+
+      const runner = new TaskRunner({
+        graph,
+        repos,
+        checker,
+        orchestrator,
+        planner: mockPlanner,
+        supervisor: mockSupervisor,
+        maxRounds: 2,
+        maxDispatchPerRound: 3,
+        dynamicSubagentBudget: true,
+        watchdogIntervalMs: 0,
+        log: () => undefined,
+      });
+
+      await runner.run(task.id);
+      // Round 1 had difficulty=hard -> budget 2; both failed via convergence/stall despite
+      // salvaged facts, so Round 2 sees prevRoundEffectiveRuns=0 and shrinks back to 1.
+      expect(observedMaxDispatch).toEqual([2, 1]);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });

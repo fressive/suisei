@@ -615,7 +615,7 @@ describe("interrupted summary prompt", () => {
     expect(resolveRoleThinkingLevel("high", "judge")).toBe("low");
     expect(resolveRoleThinkingLevel("high", "planner")).toBe("medium");
     expect(resolveRoleThinkingLevel("high", "subagent", { round: 1 })).toBe("medium");
-    expect(resolveRoleThinkingLevel("high", "subagent", { round: 2 })).toBe("high");
+    expect(resolveRoleThinkingLevel("high", "subagent", { round: 2 })).toBe("medium");
     expect(resolveRoleThinkingLevel("high", "summary")).toBe("off");
 
     // Never raises lower operator settings upward.

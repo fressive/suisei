@@ -221,7 +221,7 @@ export interface TaskMeta {
   score?: number;
   /** Solve count from platform challenges for future solve-count scheduling. */
   solveCount?: number;
-  /** Challenge category (web / pwn / misc / ...). */
+  /** Challenge category (web / binary / pentest / misc / ...). */
   category?: string;
   /**
    * How many flags the challenge holds.

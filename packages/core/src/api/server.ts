@@ -27,6 +27,7 @@ import {
   type RemoveTasksResult,
 } from "../orchestrator/scheduler.ts";
 import { ProgressLog } from "../agent/progress-log.ts";
+import { resolveFactSourceLink, resolveTaskFactSources } from "../agent/fact-tool-link.ts";
 import { probeIsolationLayer, supportsBwrap } from "../agent/sandbox-tools.ts";
 import { supportsLandlock } from "../agent/landlock/binary.ts";
 import { createEmptyTokenUsageSummary, mergeTokenUsageSummaries } from "../agent/usage.ts";
@@ -1598,6 +1599,30 @@ export class ApiServer {
         producedFacts,
         spawnedPossibilities,
       };
+    });
+
+    this.route("GET", "/api/tasks/:tid/fact-sources", (ctx) => {
+      const taskId = ctx.params["tid"] as string;
+      if (!this.options.graph.getTask(taskId)) {
+        throw new HttpError(404, "task not found");
+      }
+      const facts = this.options.repos.facts.listByTask(taskId);
+      const runs = this.options.repos.agentRuns.listByTask(taskId);
+      return { sources: resolveTaskFactSources(facts, runs) };
+    });
+
+    this.route("GET", "/api/tasks/:tid/facts/:fid/source", (ctx) => {
+      const taskId = ctx.params["tid"] as string;
+      const factId = ctx.params["fid"] as string;
+      if (!this.options.graph.getTask(taskId)) {
+        throw new HttpError(404, "task not found");
+      }
+      const fact = this.options.graph.getFact(factId);
+      if (!fact || fact.taskId !== taskId) {
+        throw new HttpError(404, "fact not found");
+      }
+      const runs = this.options.repos.agentRuns.listByTask(taskId);
+      return { source: resolveFactSourceLink(fact, runs) };
     });
 
     this.route("GET", "/api/tasks/:tid/events", (ctx) => {

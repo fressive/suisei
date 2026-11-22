@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   type AgentKind,
@@ -8,7 +8,7 @@ import {
   type AgentRunSummary,
   type AgentTranscriptMessage,
 } from "../api.ts";
-import type { SelectedNode } from "../state.ts";
+import type { FocusedToolCall, SelectedNode } from "../state.ts";
 import {
   EMPTY_TOKEN_SUMMARY,
   formatTokensCompact,
@@ -26,6 +26,7 @@ interface AgentsPanelProps {
   onSelectAgent: (agentId: string) => void;
   onRefresh: () => void;
   onLocateGraphNode?: (node: NonNullable<SelectedNode>) => void;
+  focusedToolCall?: FocusedToolCall | null;
   liveRevision?: number;
 }
 
@@ -127,6 +128,7 @@ export function AgentsPanel({
   onSelectAgent,
   onRefresh,
   onLocateGraphNode,
+  focusedToolCall = null,
   liveRevision = 0,
 }: AgentsPanelProps): React.ReactElement {
   const [statusFilter, setStatusFilter] = useState<AgentStatusFilter>("all");
@@ -136,6 +138,10 @@ export function AgentsPanel({
   const [detail, setDetail] = useState<AgentRunDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
+  const [missingTargetNotice, setMissingTargetNotice] = useState<string | null>(null);
+  const transcriptContainerRef = useRef<HTMLDivElement>(null);
+  const lastFilterSyncKeyRef = useRef(0);
+  const lastHandledJumpKeyRef = useRef(0);
 
   const treeNodes = useMemo(() => buildAgentTree(agents), [agents]);
 
@@ -186,6 +192,91 @@ export function AgentsPanel({
     void fetchDetail(selectedAgentId, true);
   }, [fetchDetail, liveRevision, selectedAgentId]);
 
+  const activeAgent = detail?.agent ?? null;
+  const activeFocusedTarget =
+    focusedToolCall && activeAgent && focusedToolCall.agentId === activeAgent.id
+      ? focusedToolCall
+      : null;
+
+  useEffect(() => {
+    if (!focusedToolCall) {
+      setMissingTargetNotice(null);
+      return;
+    }
+    if (lastFilterSyncKeyRef.current === focusedToolCall.requestKey) return;
+    lastFilterSyncKeyRef.current = focusedToolCall.requestKey;
+    setMissingTargetNotice(null);
+    const hasToolLocator =
+      focusedToolCall.toolCallId !== null || focusedToolCall.messageIndex !== null;
+    if (hasToolLocator && (transcriptFilter === "messages" || transcriptFilter === "thinking")) {
+      setTranscriptFilter("all");
+    }
+  }, [focusedToolCall, transcriptFilter]);
+
+  useEffect(() => {
+    setMissingTargetNotice(null);
+  }, [selectedAgentId]);
+
+  useEffect(() => {
+    if (!activeFocusedTarget || !activeAgent) return;
+    if (lastHandledJumpKeyRef.current === activeFocusedTarget.requestKey) return;
+
+    const hasToolLocator =
+      activeFocusedTarget.toolCallId !== null || activeFocusedTarget.messageIndex !== null;
+    if (!hasToolLocator) {
+      lastHandledJumpKeyRef.current = activeFocusedTarget.requestKey;
+      setMissingTargetNotice(null);
+      return;
+    }
+
+    if (transcriptFilter !== "all" && transcriptFilter !== "tools") {
+      return;
+    }
+
+    const container = transcriptContainerRef.current;
+    if (!container) return;
+
+    let targetEl: Element | undefined;
+    if (activeFocusedTarget.toolCallId) {
+      const candidates = Array.from(container.querySelectorAll("[data-tool-call-id]"));
+      targetEl = candidates.find(
+        (el) => el.getAttribute("data-tool-call-id") === activeFocusedTarget.toolCallId,
+      );
+    } else if (
+      activeFocusedTarget.messageIndex !== null &&
+      activeFocusedTarget.blockIndex !== null
+    ) {
+      const locator = `${activeFocusedTarget.messageIndex}:${activeFocusedTarget.blockIndex}`;
+      const candidates = Array.from(container.querySelectorAll("[data-tool-locator]"));
+      targetEl = candidates.find((el) => el.getAttribute("data-tool-locator") === locator);
+    }
+
+    if (targetEl) {
+      lastHandledJumpKeyRef.current = activeFocusedTarget.requestKey;
+      setMissingTargetNotice(null);
+      const scrollNode = targetEl;
+      if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+        window.requestAnimationFrame(() => {
+          if (typeof scrollNode.scrollIntoView === "function") {
+            scrollNode.scrollIntoView({ behavior: "smooth", block: "center" });
+          }
+        });
+      } else if (typeof scrollNode.scrollIntoView === "function") {
+        scrollNode.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      return;
+    }
+
+    if (!detailLoading) {
+      lastHandledJumpKeyRef.current = activeFocusedTarget.requestKey;
+      setMissingTargetNotice(
+        `未在当前保存的对话片段中找到 Tool Call${
+          activeFocusedTarget.toolCallId ? ` (${activeFocusedTarget.toolCallId})` : ""
+        }，可能因单次运行日志超过 128 KB 已被早期截断。`,
+      );
+    }
+  }, [activeAgent, activeFocusedTarget, detailLoading, transcriptFilter]);
+
   const counts = useMemo(() => {
     let planners = 0;
     let supervisors = 0;
@@ -229,8 +320,6 @@ export function AgentsPanel({
     }
     return matched;
   }, [detail?.agent.messages, toolResultsByCallId]);
-
-  const activeAgent = detail?.agent ?? null;
 
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] shadow-[inset_0_1px_0_rgba(255,255,255,0.03)]">
@@ -582,7 +671,15 @@ export function AgentsPanel({
             </div>
 
             {/* Transcript stream */}
-            <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-3">
+            <div
+              ref={transcriptContainerRef}
+              className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-3"
+            >
+              {missingTargetNotice && (
+                <div className="rounded-lg border border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 px-3 py-2 text-[11px] text-[var(--color-warn)]">
+                  {missingTargetNotice}
+                </div>
+              )}
               {activeAgent.messages.length === 0 ? (
                 <div className="rounded-lg border border-dashed border-[var(--color-border)] p-6 text-center text-xs text-[var(--color-muted)]">
                   {activeAgent.status === "running"
@@ -612,9 +709,11 @@ export function AgentsPanel({
                   return (
                     <MessageCard
                       key={`${msg.timestamp}-${idx}`}
+                      messageIndex={idx}
                       message={msg}
                       blocks={visibleBlocks}
                       toolResultsByCallId={toolResultsByCallId}
+                      focusedToolCall={activeFocusedTarget}
                       expandThinking={expandThinking || transcriptFilter === "thinking"}
                       expandTools={expandTools || transcriptFilter === "tools"}
                     />
@@ -629,45 +728,57 @@ export function AgentsPanel({
   );
 }
 
+interface IndexedMessageBlock {
+  block: AgentMessageBlock;
+  originalIndex: number;
+}
+
 function filterMessageBlocks(
   msg: AgentTranscriptMessage,
   filter: TranscriptFilter,
   matchedToolResultIds: Set<string>,
-): AgentMessageBlock[] | null {
+): IndexedMessageBlock[] | null {
+  const indexed = msg.blocks.map((block, originalIndex) => ({ block, originalIndex }));
   if (filter === "all") {
     if (msg.role === "toolResult" && msg.toolCallId && matchedToolResultIds.has(msg.toolCallId)) {
       return null;
     }
-    return msg.blocks;
+    return indexed;
   }
   if (filter === "messages") {
     if (msg.role === "toolResult") return null;
-    const textBlocks = msg.blocks.filter((b) => b.type === "text" || b.type === "image");
+    const textBlocks = indexed.filter(
+      ({ block }) => block.type === "text" || block.type === "image",
+    );
     return textBlocks.length > 0 ? textBlocks : null;
   }
   if (filter === "thinking") {
     if (msg.role !== "assistant") return null;
-    const thinkingBlocks = msg.blocks.filter((b) => b.type === "thinking");
+    const thinkingBlocks = indexed.filter(({ block }) => block.type === "thinking");
     return thinkingBlocks.length > 0 ? thinkingBlocks : null;
   }
   // filter === "tools"
   if (msg.role === "toolResult") {
-    return msg.toolCallId && matchedToolResultIds.has(msg.toolCallId) ? null : msg.blocks;
+    return msg.toolCallId && matchedToolResultIds.has(msg.toolCallId) ? null : indexed;
   }
-  const toolBlocks = msg.blocks.filter((b) => b.type === "toolCall");
+  const toolBlocks = indexed.filter(({ block }) => block.type === "toolCall");
   return toolBlocks.length > 0 ? toolBlocks : null;
 }
 
 function MessageCard({
+  messageIndex,
   message,
   blocks,
   toolResultsByCallId,
+  focusedToolCall,
   expandThinking,
   expandTools,
 }: {
+  messageIndex: number;
   message: AgentTranscriptMessage;
-  blocks: AgentMessageBlock[];
+  blocks: IndexedMessageBlock[];
   toolResultsByCallId: Map<string, AgentTranscriptMessage>;
+  focusedToolCall: FocusedToolCall | null;
   expandThinking: boolean;
   expandTools: boolean;
 }): React.ReactElement {
@@ -734,11 +845,11 @@ function MessageCard({
       )}
 
       <div className="space-y-2">
-        {blocks.map((block, index) => {
+        {blocks.map(({ block, originalIndex }) => {
           if (block.type === "thinking") {
             return (
               <details
-                key={index}
+                key={originalIndex}
                 open={expandThinking}
                 className="rounded-lg border border-indigo-400/25 bg-indigo-950/15 px-3 py-2"
               >
@@ -757,19 +868,51 @@ function MessageCard({
 
           if (block.type === "toolCall") {
             const pairedResult = block.id ? toolResultsByCallId.get(block.id) : undefined;
+            const isTargetToolCall = Boolean(
+              focusedToolCall &&
+              (focusedToolCall.toolCallId
+                ? block.id === focusedToolCall.toolCallId
+                : focusedToolCall.messageIndex === messageIndex &&
+                  focusedToolCall.blockIndex === originalIndex),
+            );
             return (
               <details
-                key={index}
-                open={expandTools}
-                className="rounded-lg border border-[var(--color-warn)]/30 bg-[var(--color-warn)]/5 px-3 py-2"
+                key={originalIndex}
+                open={expandTools || isTargetToolCall}
+                data-tool-call-id={block.id || undefined}
+                data-tool-locator={`${messageIndex}:${originalIndex}`}
+                className={`rounded-lg border px-3 py-2 transition-all ${
+                  isTargetToolCall
+                    ? "border-[var(--color-accent)] bg-[var(--color-accent)]/12 ring-2 ring-[var(--color-accent)]/40 shadow-sm"
+                    : "border-[var(--color-warn)]/30 bg-[var(--color-warn)]/5"
+                }`}
               >
                 <summary className="flex cursor-pointer select-none flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-[var(--color-text)]">
                   <span className="inline-flex items-center gap-1.5">
-                    <IconWrench size={11} className="text-[var(--color-warn)]" />
+                    <IconWrench
+                      size={11}
+                      className={
+                        isTargetToolCall ? "text-[var(--color-accent)]" : "text-[var(--color-warn)]"
+                      }
+                    />
                     <span>
-                      TOOL CALL: <strong className="text-[var(--color-warn)]">{block.name}</strong>
+                      TOOL CALL:{" "}
+                      <strong
+                        className={
+                          isTargetToolCall
+                            ? "text-[var(--color-accent)]"
+                            : "text-[var(--color-warn)]"
+                        }
+                      >
+                        {block.name}
+                      </strong>
                     </span>
                     {block.id && <span className="text-[var(--color-muted)]">({block.id})</span>}
+                    {isTargetToolCall && (
+                      <span className="rounded bg-[var(--color-accent)]/20 px-1.5 py-0.2 text-[9px] font-semibold text-[var(--color-accent)]">
+                        已定位
+                      </span>
+                    )}
                   </span>
                   {pairedResult && (
                     <span
@@ -821,7 +964,7 @@ function MessageCard({
           if (block.type === "image") {
             return (
               <div
-                key={index}
+                key={originalIndex}
                 className="rounded border border-[var(--color-border)] bg-[var(--color-bg)] p-2 font-mono text-[10px] text-[var(--color-muted)]"
               >
                 [Image: {block.mimeType}]
@@ -831,7 +974,7 @@ function MessageCard({
 
           return (
             <pre
-              key={index}
+              key={originalIndex}
               className="whitespace-pre-wrap break-words rounded bg-[var(--color-bg)]/60 p-2.5 font-mono text-[11px] leading-relaxed text-[var(--color-text)]"
             >
               {block.text}

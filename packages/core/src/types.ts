@@ -136,6 +136,27 @@ export interface AgentRunRecord {
   tokenUsage?: TokenUsageSummary;
 }
 
+export type FactSourceToolKind =
+  | "record_fact"
+  | "submit_result"
+  | "submit_flag"
+  | "container"
+  | "agent_summary";
+
+/** Provenance link from a discovered Fact back to the producing Agent run and tool call. */
+export interface FactSourceLink {
+  factId: string;
+  agentId: string;
+  agentKind: AgentKind;
+  round: number | null;
+  status: AgentRunStatus;
+  toolCallId: string | null;
+  toolName: string | null;
+  messageIndex: number | null;
+  blockIndex: number | null;
+  sourceKind: FactSourceToolKind;
+}
+
 export type TaskRunPhase = "initializing" | "planning" | "supervising" | "dispatching" | "checking";
 
 export interface TaskRunInfo {

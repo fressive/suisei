@@ -224,6 +224,26 @@ export interface AgentRunDetail {
   spawnedPossibilities: Possibility[];
 }
 
+export type FactSourceToolKind =
+  | "record_fact"
+  | "submit_result"
+  | "submit_flag"
+  | "container"
+  | "agent_summary";
+
+export interface FactSourceLink {
+  factId: string;
+  agentId: string;
+  agentKind: AgentKind;
+  round: number | null;
+  status: AgentRunStatus;
+  toolCallId: string | null;
+  toolName: string | null;
+  messageIndex: number | null;
+  blockIndex: number | null;
+  sourceKind: FactSourceToolKind;
+}
+
 export type TaskRunPhase = "initializing" | "planning" | "supervising" | "dispatching" | "checking";
 
 export interface TaskRunInfo {
@@ -1546,6 +1566,16 @@ export const api = {
 
   taskAgent: (taskId: string, agentId: string) =>
     request<AgentRunDetail>(`/api/tasks/${taskId}/agents/${encodeURIComponent(agentId)}`),
+
+  taskFactSources: (taskId: string) =>
+    request<{ sources: Record<string, FactSourceLink> }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/fact-sources`,
+    ),
+
+  taskFactSource: (taskId: string, factId: string) =>
+    request<{ source: FactSourceLink | null }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/facts/${encodeURIComponent(factId)}/source`,
+    ),
 
   // Settings
   settings: () => request<SettingsResponse>("/api/settings"),

@@ -2353,4 +2353,106 @@ describe("api server", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("resolves fact-to-tool-call provenance via /fact-sources and /facts/:fid/source", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-api-fact-sources-"));
+    const app = new Suisei({
+      databasePath: ":memory:",
+      dataRoot: tempDir,
+      log: () => undefined,
+    });
+
+    try {
+      const { port } = await app.serve(0, "127.0.0.1");
+      const base = `http://127.0.0.1:${port}`;
+      const project = app.graph.createProject("FactLinkProject");
+      const task = app.graph.createTask({
+        projectId: project.id,
+        title: "Trace Fact Tool Calls",
+        origin: "root",
+        goals: [{ description: "Find flag", checkerKind: "manual" }],
+      });
+
+      const fact = app.graph.addFact({
+        taskId: task.id,
+        content: "Found hardcoded XOR key 0x5a",
+        path: "reverse/crypto",
+        origin: "agent",
+        discoveredBy: "agent_rev_1",
+      })!;
+
+      app.repos.agentRuns.create({
+        id: "agent_rev_1",
+        taskId: task.id,
+        kind: "subagent",
+        parentAgentId: null,
+        possibilityId: null,
+        round: 1,
+        model: "openai/gpt-5",
+        status: "completed",
+        startedAt: "2026-11-22T00:00:00.000Z",
+        finishedAt: "2026-11-22T00:00:05.000Z",
+        factIds: [fact.id],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [],
+        messages: [
+          {
+            role: "assistant",
+            timestamp: 1000,
+            blocks: [
+              {
+                type: "toolCall",
+                id: "call_xor_fact",
+                name: "record_fact",
+                arguments: { content: "Found hardcoded XOR key 0x5a", path: "reverse/crypto" },
+              },
+            ],
+          },
+          {
+            role: "toolResult",
+            timestamp: 1100,
+            toolCallId: "call_xor_fact",
+            toolName: "record_fact",
+            blocks: [
+              {
+                type: "text",
+                text: `已实时写入 Fact [${fact.id.slice(0, 8)}] (reverse/crypto): Found hardcoded XOR key 0x5a`,
+              },
+            ],
+          },
+        ],
+      });
+
+      const listRes = await fetch(`${base}/api/tasks/${task.id}/fact-sources`);
+      expect(listRes.status).toBe(200);
+      const listJson = (await listRes.json()) as {
+        sources: Record<
+          string,
+          { agentId: string; toolCallId: string | null; toolName: string | null }
+        >;
+      };
+      expect(listJson.sources[fact.id]).toMatchObject({
+        agentId: "agent_rev_1",
+        toolCallId: "call_xor_fact",
+        toolName: "record_fact",
+      });
+
+      const singleRes = await fetch(`${base}/api/tasks/${task.id}/facts/${fact.id}/source`);
+      expect(singleRes.status).toBe(200);
+      const singleJson = (await singleRes.json()) as {
+        source: { agentId: string; toolCallId: string | null; sourceKind: string } | null;
+      };
+      expect(singleJson.source).toMatchObject({
+        agentId: "agent_rev_1",
+        toolCallId: "call_xor_fact",
+        sourceKind: "record_fact",
+      });
+
+      const missingFactRes = await fetch(`${base}/api/tasks/${task.id}/facts/no_such_fact/source`);
+      expect(missingFactRes.status).toBe(404);
+    } finally {
+      await app.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

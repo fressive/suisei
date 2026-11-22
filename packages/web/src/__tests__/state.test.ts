@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
-import type { Task, TaskGraph } from "../api.ts";
-import { applyEvent, applyTaskEventToList, mergeProjectTasks, sortSidebarTasks } from "../state.ts";
+import type { AgentRunSummary, FactSourceLink, Task, TaskGraph } from "../api.ts";
+import {
+  applyEvent,
+  applyTaskEventToList,
+  mergeProjectTasks,
+  resolveFactJumpTarget,
+  sortSidebarTasks,
+} from "../state.ts";
 
 function emptyGraph(): TaskGraph {
   return {
@@ -343,5 +349,77 @@ describe("sortSidebarTasks", () => {
     ]);
     // Input array must not be mutated.
     expect(input[0]?.id).toBe("t-fin-1");
+  });
+});
+
+describe("resolveFactJumpTarget", () => {
+  const agents: AgentRunSummary[] = [
+    {
+      id: "agent_sub_1",
+      taskId: "t1",
+      kind: "subagent",
+      parentAgentId: "planner_1",
+      possibilityId: "p1",
+      round: 2,
+      model: "openai/gpt-5",
+      status: "completed",
+      startedAt: "2026-11-22T00:00:00Z",
+      finishedAt: "2026-11-22T00:00:10Z",
+      factIds: ["f_fallback"],
+      spawnedPossibilityIds: [],
+      claimedGoalIds: [],
+      messageCount: 2,
+      thinkingCount: 1,
+      toolCallCount: 1,
+      totalTokens: 100,
+      durationMs: 10_000,
+    },
+  ];
+
+  it("prefers server-resolved tool call provenance and falls back to AgentRunSummary", () => {
+    const directLink: FactSourceLink = {
+      factId: "f_direct",
+      agentId: "agent_sub_1",
+      agentKind: "subagent",
+      round: 2,
+      status: "completed",
+      toolCallId: "call_record_1",
+      toolName: "record_fact",
+      messageIndex: 1,
+      blockIndex: 0,
+      sourceKind: "record_fact",
+    };
+
+    expect(
+      resolveFactJumpTarget(
+        { id: "f_direct", path: "recon/web", discoveredBy: "agent_sub_1" },
+        { f_direct: directLink },
+        agents,
+      ),
+    ).toEqual(directLink);
+
+    expect(
+      resolveFactJumpTarget(
+        { id: "f_fallback", path: "recon/web", discoveredBy: null },
+        {},
+        agents,
+      ),
+    ).toMatchObject({
+      factId: "f_fallback",
+      agentId: "agent_sub_1",
+      toolCallId: null,
+      sourceKind: "agent_summary",
+    });
+
+    expect(
+      resolveFactJumpTarget({ id: "f_origin", path: "__origin__", discoveredBy: null }, {}, agents),
+    ).toBeNull();
+    expect(
+      resolveFactJumpTarget(
+        { id: "f_manual", path: "manual/note", discoveredBy: "operator" },
+        {},
+        agents,
+      ),
+    ).toBeNull();
   });
 });

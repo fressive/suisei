@@ -2,12 +2,14 @@ import { useEffect, useMemo, useState } from "react";
 import {
   api,
   getAssetDetails,
+  type AgentRunSummary,
   type Asset,
   type AssetKind,
   type AssetState,
   type CheckOutcome,
   type CheckerKind,
   type Fact,
+  type FactSourceLink,
   type Goal,
   type Possibility,
   type ReflogEntry,
@@ -15,9 +17,17 @@ import {
   type Task,
   type TaskGraph,
 } from "../api.ts";
-import type { SelectedNode } from "../state.ts";
+import { resolveFactJumpTarget, type SelectedNode } from "../state.ts";
 import { Button, SectionTitle, Select, TextArea, TextInput } from "./ui.tsx";
-import { IconCheck, IconClose, IconCopy, IconRefresh, IconTarget } from "./icons.tsx";
+import {
+  IconAgents,
+  IconCheck,
+  IconClose,
+  IconCopy,
+  IconRefresh,
+  IconTarget,
+  IconWrench,
+} from "./icons.tsx";
 
 export interface LogEntry {
   level: string;
@@ -29,6 +39,9 @@ interface InspectorPanelProps {
   projectId: string | null;
   task: Task | null;
   graph: TaskGraph | null;
+  agents?: AgentRunSummary[];
+  factSources?: Record<string, FactSourceLink>;
+  onJumpToToolCall?: (source: FactSourceLink) => void;
   selectedNode: SelectedNode;
   onSelectNode: (node: SelectedNode) => void;
   pathFilter: string;
@@ -37,6 +50,22 @@ interface InspectorPanelProps {
   logs: LogEntry[];
   onGraphMutated: (nextGraph: TaskGraph) => void;
   onRefreshAll: () => Promise<void>;
+}
+
+const EMPTY_FACT_SOURCES: Record<string, FactSourceLink> = {};
+const EMPTY_AGENTS: AgentRunSummary[] = [];
+
+function formatAgentSourceLabel(source: FactSourceLink): string {
+  const kindLabel =
+    source.agentKind === "subagent"
+      ? "Subagent"
+      : source.agentKind === "planner"
+        ? "Planner"
+        : source.agentKind === "supervisor"
+          ? "Supervisor"
+          : "Judge";
+  const roundSuffix = source.round !== null ? ` R${source.round}` : "";
+  return `${kindLabel}${roundSuffix} · ${source.agentId.slice(0, 12)}`;
 }
 
 type InspectorTab = "goals" | "facts" | "assets" | "trace";
@@ -48,6 +77,9 @@ export function InspectorPanel({
   projectId,
   task,
   graph,
+  agents = EMPTY_AGENTS,
+  factSources = EMPTY_FACT_SOURCES,
+  onJumpToToolCall,
   selectedNode,
   onSelectNode,
   pathFilter,
@@ -92,6 +124,9 @@ export function InspectorPanel({
       {selectedNode && (
         <SelectedNodeCard
           graph={graph}
+          agents={agents}
+          factSources={factSources}
+          onJumpToToolCall={onJumpToToolCall}
           selectedNode={selectedNode}
           onSelectNode={onSelectNode}
           onDeclareFromFact={handleJumpDeclareFromFact}
@@ -154,6 +189,9 @@ export function InspectorPanel({
           <FactsTab
             task={task}
             graph={graph}
+            agents={agents}
+            factSources={factSources}
+            onJumpToToolCall={onJumpToToolCall}
             selectedNode={selectedNode}
             onSelectNode={onSelectNode}
             pathFilter={pathFilter}
@@ -223,6 +261,9 @@ function TabButton({
 
 function SelectedNodeCard({
   graph,
+  agents,
+  factSources,
+  onJumpToToolCall,
   selectedNode,
   onSelectNode,
   onDeclareFromFact,
@@ -230,6 +271,9 @@ function SelectedNodeCard({
   onError,
 }: {
   graph: TaskGraph;
+  agents: AgentRunSummary[];
+  factSources: Record<string, FactSourceLink>;
+  onJumpToToolCall?: (source: FactSourceLink) => void;
   selectedNode: NonNullable<SelectedNode>;
   onSelectNode: (node: SelectedNode) => void;
   onDeclareFromFact: (factId: string) => void;
@@ -275,6 +319,10 @@ function SelectedNodeCard({
   if (selectedNode.kind === "fact") {
     const fact = graph.facts.find((f) => f.id === selectedNode.id);
     if (!fact) return null;
+    const factSource = resolveFactJumpTarget(fact, factSources, agents);
+    const hasToolCallTarget = Boolean(
+      factSource && (factSource.toolCallId !== null || factSource.messageIndex !== null),
+    );
     badge = "FACT";
     body = (
       <>
@@ -285,7 +333,18 @@ function SelectedNodeCard({
           <span>path: {fact.path}</span>
           <span>origin: {fact.origin}</span>
           <span>seq: #{fact.seq}</span>
+          {fact.discoveredBy && <span>by: {fact.discoveredBy}</span>}
         </div>
+        {factSource && (
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[10px] text-[var(--color-muted)]">
+            <span>来源 Agent: {formatAgentSourceLabel(factSource)}</span>
+            {factSource.toolCallId && (
+              <span className="truncate text-[var(--color-warn)]">
+                call: {factSource.toolCallId}
+              </span>
+            )}
+          </div>
+        )}
         {fact.assetId && (
           <button
             type="button"
@@ -295,7 +354,30 @@ function SelectedNodeCard({
             关联资产: {fact.assetId.slice(0, 8)} →
           </button>
         )}
-        <div className="mt-2">
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          {factSource && onJumpToToolCall && (
+            <Button
+              size="xs"
+              variant="secondary"
+              onClick={() => onJumpToToolCall(factSource)}
+              title={
+                hasToolCallTarget
+                  ? `跳转到 ${formatAgentSourceLabel(factSource)} 的 ${factSource.toolName ?? "tool"} (${factSource.toolCallId ?? "locator"})`
+                  : `查看来源 ${formatAgentSourceLabel(factSource)}（该 Fact 来自 Agent 结论汇总或早期对话已截断）`
+              }
+            >
+              {hasToolCallTarget ? (
+                <IconWrench size={11} className="text-[var(--color-warn)]" />
+              ) : (
+                <IconAgents size={11} className="text-[var(--color-accent)]" />
+              )}
+              <span>
+                {hasToolCallTarget
+                  ? `跳转 Tool Call · ${factSource.toolName ?? "tool"}`
+                  : `查看来源 Agent (${factSource.agentId.slice(0, 12)})`}
+              </span>
+            </Button>
+          )}
           <Button size="xs" onClick={() => onDeclareFromFact(fact.id)}>
             + 基于此 Fact 声明方向
           </Button>
@@ -980,6 +1062,9 @@ function CheckerNameInput({
 function FactsTab({
   task,
   graph,
+  agents,
+  factSources,
+  onJumpToToolCall,
   selectedNode,
   onSelectNode,
   pathFilter,
@@ -991,6 +1076,9 @@ function FactsTab({
 }: {
   task: Task;
   graph: TaskGraph;
+  agents: AgentRunSummary[];
+  factSources: Record<string, FactSourceLink>;
+  onJumpToToolCall?: (source: FactSourceLink) => void;
   selectedNode: SelectedNode;
   onSelectNode: (node: SelectedNode) => void;
   pathFilter: string;
@@ -1269,8 +1357,10 @@ function FactsTab({
               <FactRow
                 key={fact.id}
                 fact={fact}
+                source={resolveFactJumpTarget(fact, factSources, agents)}
                 selected={selectedNode?.kind === "fact" && selectedNode.id === fact.id}
                 onSelect={() => onSelectNode({ kind: "fact", id: fact.id })}
+                onJumpToToolCall={onJumpToToolCall}
               />
             ))}
           </ul>
@@ -1343,34 +1433,63 @@ function PossibilityRow({
 
 function FactRow({
   fact,
+  source,
   selected,
   onSelect,
+  onJumpToToolCall,
 }: {
   fact: Fact;
+  source: FactSourceLink | null;
   selected: boolean;
   onSelect: () => void;
+  onJumpToToolCall?: (source: FactSourceLink) => void;
 }): React.ReactElement {
+  const hasToolCallTarget = Boolean(
+    source && (source.toolCallId !== null || source.messageIndex !== null),
+  );
   return (
     <li>
-      <button
-        type="button"
-        onClick={onSelect}
-        className={`w-full cursor-pointer rounded-lg border px-2.5 py-2 text-left transition-all ${
+      <div
+        className={`w-full rounded-lg border px-2.5 py-2 text-left transition-all ${
           selected
             ? "border-[var(--color-accent)] bg-[var(--color-panel-2)] shadow-xs"
             : "border-[var(--color-border)] bg-[var(--color-panel-2)]/25 hover:border-[var(--color-muted)]/50 hover:bg-[var(--color-panel-2)]/60"
         }`}
       >
-        <p className="line-clamp-2 text-[11px] leading-snug text-[var(--color-text)]">
-          {fact.content}
-        </p>
-        <div className="mt-1 flex items-center justify-between font-mono text-[10px] text-[var(--color-muted)] tabular-nums">
-          <span>
-            #{fact.seq} · {fact.origin}
-          </span>
-          <span className="truncate">{fact.path}</span>
+        <button type="button" onClick={onSelect} className="w-full cursor-pointer text-left">
+          <p className="line-clamp-2 text-[11px] leading-snug text-[var(--color-text)]">
+            {fact.content}
+          </p>
+        </button>
+        <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[10px] text-[var(--color-muted)] tabular-nums">
+          <button
+            type="button"
+            onClick={onSelect}
+            className="min-w-0 flex-1 cursor-pointer truncate text-left"
+          >
+            #{fact.seq} · {fact.origin} · {fact.path}
+          </button>
+          {source && onJumpToToolCall && (
+            <button
+              type="button"
+              onClick={() => onJumpToToolCall(source)}
+              title={
+                hasToolCallTarget
+                  ? `跳转到 ${formatAgentSourceLabel(source)} 的 ${source.toolName ?? "tool"} (${source.toolCallId ?? "locator"})`
+                  : `查看来源 ${formatAgentSourceLabel(source)}`
+              }
+              className={`inline-flex shrink-0 cursor-pointer items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[9px] transition-colors ${
+                hasToolCallTarget
+                  ? "border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 text-[var(--color-warn)] hover:border-[var(--color-warn)]/70 hover:bg-[var(--color-warn)]/20"
+                  : "border-[var(--color-accent)]/35 bg-[var(--color-accent)]/10 text-[var(--color-accent)] hover:border-[var(--color-accent)]/65 hover:bg-[var(--color-accent)]/20"
+              }`}
+            >
+              {hasToolCallTarget ? <IconWrench size={9} /> : <IconAgents size={9} />}
+              <span>{hasToolCallTarget ? `${source.toolName ?? "tool"} →` : "Agent →"}</span>
+            </button>
+          )}
         </div>
-      </button>
+      </div>
     </li>
   );
 }

@@ -1,4 +1,54 @@
-import type { GraphEvent, Task, TaskGraph, TaskStatus } from "./api.ts";
+import type {
+  AgentRunSummary,
+  Fact,
+  FactSourceLink,
+  FactSourceToolKind,
+  GraphEvent,
+  Task,
+  TaskGraph,
+  TaskStatus,
+} from "./api.ts";
+
+export interface FocusedToolCall {
+  agentId: string;
+  toolCallId: string | null;
+  messageIndex: number | null;
+  blockIndex: number | null;
+  sourceKind: FactSourceToolKind;
+  requestKey: number;
+}
+
+/**
+ * Resolve a Fact's jump target from server-resolved transcript provenance,
+ * falling back to known Agent summaries when a Fact was just added live.
+ */
+export function resolveFactJumpTarget(
+  fact: Pick<Fact, "id" | "path" | "discoveredBy">,
+  factSources: Record<string, FactSourceLink>,
+  agents: readonly AgentRunSummary[],
+): FactSourceLink | null {
+  const direct = factSources[fact.id];
+  if (direct) return direct;
+  if (fact.path === "__origin__" || fact.discoveredBy === "operator") return null;
+
+  const matchedAgent =
+    (fact.discoveredBy ? agents.find((a) => a.id === fact.discoveredBy) : undefined) ??
+    agents.find((a) => a.factIds.includes(fact.id));
+
+  if (!matchedAgent) return null;
+  return {
+    factId: fact.id,
+    agentId: matchedAgent.id,
+    agentKind: matchedAgent.kind,
+    round: matchedAgent.round,
+    status: matchedAgent.status,
+    toolCallId: null,
+    toolName: null,
+    messageIndex: null,
+    blockIndex: null,
+    sourceKind: "agent_summary",
+  };
+}
 
 export type SelectedNode =
   | { kind: "fact"; id: string }

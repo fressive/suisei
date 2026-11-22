@@ -72,6 +72,7 @@ export {
   type CandidateFact,
   type CandidatePossibility,
 } from "./agent/parse-submission.ts";
+export { resolveFactSourceLink, resolveTaskFactSources } from "./agent/fact-tool-link.ts";
 
 export {
   createSubagentSession,

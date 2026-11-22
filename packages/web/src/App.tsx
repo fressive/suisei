@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   type AgentRunSummary,
+  type FactSourceLink,
   type GraphEvent,
   type ImportProjectResult,
   type ModelCatalogResponse,
@@ -56,6 +57,7 @@ import {
   mergeProjectTasks,
   saveUiPreferences,
   sortSidebarTasks,
+  type FocusedToolCall,
   type SelectedNode,
   type UiPreferences,
 } from "./state.ts";
@@ -110,9 +112,13 @@ export function App(): React.ReactElement {
   const [logsOpen, setLogsOpen] = useState(false);
   const [graph, setGraph] = useState<TaskGraph | null>(null);
   const [taskAgents, setTaskAgents] = useState<AgentRunSummary[]>([]);
+  const [factSources, setFactSources] = useState<Record<string, FactSourceLink>>({});
   const [agentsLoading, setAgentsLoading] = useState(false);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
+  const [focusedToolCall, setFocusedToolCall] = useState<FocusedToolCall | null>(null);
   const [agentDetailRevision, setAgentDetailRevision] = useState(0);
+  const jumpCounterRef = useRef(0);
+  const factSourcesRefreshTimerRef = useRef<number | null>(null);
   const selectedAgentIdRef = useRef<string | null>(null);
   selectedAgentIdRef.current = selectedAgentId;
   const tasksRef = useRef<Task[]>(tasks);
@@ -201,13 +207,20 @@ export function App(): React.ReactElement {
 
   const refreshTaskDetail = useCallback(async (taskId: string) => {
     try {
-      const [detail, snapshot] = await Promise.all([api.task(taskId), api.graph(taskId)]);
+      const [detail, snapshot, sourcesRes] = await Promise.all([
+        api.task(taskId),
+        api.graph(taskId),
+        api
+          .taskFactSources(taskId)
+          .catch(() => ({ sources: {} as Record<string, FactSourceLink> })),
+      ]);
       setTasks((prev) => prev.map((t) => (t.id === detail.task.id ? detail.task : t)));
       setTaskRunning(Boolean(detail.running));
       setTaskRunInfo(detail.runInfo ?? null);
       setTaskTokenSnapshot(detail.tokenUsage ?? null);
       setTaskPlatform(detail.platform ?? null);
       setGraph(snapshot);
+      setFactSources(sourcesRes.sources);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -256,8 +269,15 @@ export function App(): React.ReactElement {
   const refreshTaskAgents = useCallback(async (taskId: string) => {
     setAgentsLoading(true);
     try {
-      const res = await api.taskAgents(taskId);
+      const [res, sourcesRes] = await Promise.all([
+        api.taskAgents(taskId),
+        api
+          .taskFactSources(taskId)
+          .catch(() => ({ sources: {} as Record<string, FactSourceLink> })),
+      ]);
+      if (selectedTaskIdRef.current !== taskId) return;
       setTaskAgents(res.agents);
+      setFactSources(sourcesRes.sources);
     } catch {
       // ignore transient agent fetch failure
     } finally {
@@ -265,11 +285,36 @@ export function App(): React.ReactElement {
     }
   }, []);
 
+  const scheduleFactSourcesRefresh = useCallback((taskId: string) => {
+    if (factSourcesRefreshTimerRef.current !== null) {
+      window.clearTimeout(factSourcesRefreshTimerRef.current);
+    }
+    factSourcesRefreshTimerRef.current = window.setTimeout(() => {
+      factSourcesRefreshTimerRef.current = null;
+      void api
+        .taskFactSources(taskId)
+        .then((res) => {
+          if (selectedTaskIdRef.current === taskId) {
+            setFactSources(res.sources);
+          }
+        })
+        .catch(() => {
+          // ignore transient refresh failure
+        });
+    }, 250);
+  }, []);
+
   useEffect(() => {
     if (!selectedTaskId) {
+      if (factSourcesRefreshTimerRef.current !== null) {
+        window.clearTimeout(factSourcesRefreshTimerRef.current);
+        factSourcesRefreshTimerRef.current = null;
+      }
       setGraph(null);
       setTaskAgents([]);
+      setFactSources({});
       setSelectedAgentId(null);
+      setFocusedToolCall(null);
       setTaskRunning(false);
       setTaskRunInfo(null);
       setTaskTokenSnapshot(null);
@@ -280,7 +325,9 @@ export function App(): React.ReactElement {
     let cancelled = false;
     setSelectedNode(null);
     setSelectedAgentId(null);
+    setFocusedToolCall(null);
     setTaskAgents([]);
+    setFactSources({});
     setAgentDetailRevision(0);
     setPathFilter("");
     setLogs([]);
@@ -288,10 +335,13 @@ export function App(): React.ReactElement {
 
     void (async () => {
       try {
-        const [detail, snapshot, agentsRes] = await Promise.all([
+        const [detail, snapshot, agentsRes, sourcesRes] = await Promise.all([
           api.task(selectedTaskId),
           api.graph(selectedTaskId),
           api.taskAgents(selectedTaskId).catch(() => ({ agents: [] as AgentRunSummary[] })),
+          api
+            .taskFactSources(selectedTaskId)
+            .catch(() => ({ sources: {} as Record<string, FactSourceLink> })),
         ]);
         if (cancelled) return;
         setTasks((prev) => prev.map((t) => (t.id === detail.task.id ? detail.task : t)));
@@ -301,6 +351,7 @@ export function App(): React.ReactElement {
         setTaskPlatform(detail.platform ?? null);
         setGraph(snapshot);
         setTaskAgents(agentsRes.agents);
+        setFactSources(sourcesRes.sources);
       } catch (err) {
         if (!cancelled) {
           setError(err instanceof Error ? err.message : String(err));
@@ -329,6 +380,19 @@ export function App(): React.ReactElement {
           if (selectedAgentIdRef.current === event.agent.id) {
             setAgentDetailRevision((rev) => rev + 1);
           }
+          if (
+            event.agent.toolCallCount > 0 ||
+            event.agent.factIds.length > 0 ||
+            event.agent.status !== "running"
+          ) {
+            scheduleFactSourcesRefresh(selectedTaskId);
+          }
+        } else if (
+          event.type === "fact_added" ||
+          event.type === "possibility_concluded" ||
+          event.type === "goal_satisfied"
+        ) {
+          scheduleFactSourcesRefresh(selectedTaskId);
         }
 
         const logEntry = formatEventLog(event);
@@ -341,9 +405,13 @@ export function App(): React.ReactElement {
 
     return () => {
       cancelled = true;
+      if (factSourcesRefreshTimerRef.current !== null) {
+        window.clearTimeout(factSourcesRefreshTimerRef.current);
+        factSourcesRefreshTimerRef.current = null;
+      }
       unsubscribe();
     };
-  }, [selectedTaskId]);
+  }, [scheduleFactSourcesRefresh, selectedTaskId]);
 
   const visibleTasks = useMemo(() => {
     const filtered = selectedProjectId
@@ -571,6 +639,52 @@ export function App(): React.ReactElement {
     }
     await loadOverview();
   }, [loadOverview, refreshTaskDetail, selectedTaskId]);
+
+  const handleJumpToFactToolCall = useCallback((source: FactSourceLink) => {
+    jumpCounterRef.current += 1;
+    const requestKey = jumpCounterRef.current;
+    setSelectedAgentId(source.agentId);
+    setFocusedToolCall({
+      agentId: source.agentId,
+      toolCallId: source.toolCallId,
+      messageIndex: source.messageIndex,
+      blockIndex: source.blockIndex,
+      sourceKind: source.sourceKind,
+      requestKey,
+    });
+    setTaskCenterTab("agents");
+
+    const taskId = selectedTaskIdRef.current;
+    if (taskId && source.sourceKind === "agent_summary") {
+      void api
+        .taskFactSource(taskId, source.factId)
+        .then((res) => {
+          const fresh = res.source;
+          if (!fresh || selectedTaskIdRef.current !== taskId) return;
+          setFactSources((prev) => ({ ...prev, [fresh.factId]: fresh }));
+          if (fresh.toolCallId || fresh.messageIndex !== null) {
+            jumpCounterRef.current += 1;
+            const upgradedKey = jumpCounterRef.current;
+            setSelectedAgentId(fresh.agentId);
+            setFocusedToolCall((curr) =>
+              curr && curr.requestKey === requestKey
+                ? {
+                    agentId: fresh.agentId,
+                    toolCallId: fresh.toolCallId,
+                    messageIndex: fresh.messageIndex,
+                    blockIndex: fresh.blockIndex,
+                    sourceKind: fresh.sourceKind,
+                    requestKey: upgradedKey,
+                  }
+                : curr,
+            );
+          }
+        })
+        .catch(() => {
+          // ignore transient lookup error
+        });
+    }
+  }, []);
 
   const isProjectView = mainView === "project" && Boolean(focusedProject);
   const effectiveSseStatus = selectedTaskId && !isProjectView ? sseStatus : globalSseStatus;
@@ -1163,12 +1277,16 @@ export function App(): React.ReactElement {
                   agents={taskAgents}
                   loading={agentsLoading}
                   selectedAgentId={selectedAgentId}
-                  onSelectAgent={setSelectedAgentId}
+                  onSelectAgent={(id) => {
+                    setSelectedAgentId(id);
+                    setFocusedToolCall((curr) => (curr && curr.agentId === id ? curr : null));
+                  }}
                   onRefresh={() => void refreshTaskAgents(activeTask.id)}
                   onLocateGraphNode={(node) => {
                     setSelectedNode(node);
                     setTaskCenterTab("graph");
                   }}
+                  focusedToolCall={focusedToolCall}
                   liveRevision={agentDetailRevision}
                 />
               ) : (
@@ -1279,6 +1397,9 @@ export function App(): React.ReactElement {
               projectId={activeTask?.projectId ?? selectedProjectId}
               task={activeTask}
               graph={graph}
+              agents={taskAgents}
+              factSources={factSources}
+              onJumpToToolCall={handleJumpToFactToolCall}
               selectedNode={selectedNode}
               onSelectNode={setSelectedNode}
               pathFilter={pathFilter}

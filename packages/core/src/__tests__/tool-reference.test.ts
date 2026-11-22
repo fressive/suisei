@@ -19,7 +19,9 @@ describe("merged single-file tool reference", () => {
     expect(content.length).toBeLessThan(MAX_TOOL_REFERENCE_CHARS);
 
     expect(content).toContain("ffuf");
-    expect(content).toContain("NO BLIND ESCALATION");
+    expect(content).toContain("onelistforallmicro.txt");
+    expect(content).not.toContain("NO BLIND ESCALATION");
+    expect(content).not.toContain("ONLY on concrete target hint");
     expect(content).toContain("passwords/common-100.txt");
     expect(content).toContain("/usr/share/wordlists/passwords/common-100.txt");
     expect(content).toContain("hydra");

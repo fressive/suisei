@@ -218,7 +218,8 @@ describe("discovery prompt", () => {
     });
     expect(sysPrompt).toContain("10.0.165.2:80");
     expect(sysPrompt).toContain("严禁从攻击机侧扫描入口所在 /24");
-    expect(sysPrompt).toContain("禁止在无明显提示下进行爆破");
+    expect(sysPrompt).toContain("/usr/share/wordlists/passwords/");
+    expect(sysPrompt).not.toContain("禁止在无明显提示下进行爆破");
     expect(sysPrompt).toContain("access.log");
     expect(sysPrompt).toContain("/tmp/artifacts");
     expect(sysPrompt).toContain("控制单步思考长度");
@@ -430,14 +431,14 @@ describe("interrupted summary prompt", () => {
     expect(reverseAssetPrompt).not.toContain("[已知组件漏洞优先排查]");
   });
 
-  it("includes Docker bridge gateway disambiguation, scoped negative-fact rules, and pre-scan progress reminders", () => {
+  it("includes Docker bridge gateway disambiguation, wordlist paths, and pre-scan progress reminders", () => {
     const sysPrompt = buildDiscoverySystemPrompt({
       taskId: "task_gw",
       containerEntrypoints: ["10.0.10.2:8080"],
     });
 
     expect(sysPrompt).toContain("172.x.0.1");
-    expect(sysPrompt).toContain("严谨限定负结论边界");
+    expect(sysPrompt).not.toContain("严谨限定负结论边界");
     expect(sysPrompt).toContain("耗时操作前先报进度");
     expect(sysPrompt).toContain("onelistforall*.txt");
     expect(sysPrompt).toContain("/usr/share/wordlists/passwords/");

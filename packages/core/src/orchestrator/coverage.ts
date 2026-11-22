@@ -1,6 +1,5 @@
 import type { Fact, Goal, Possibility } from "../types.ts";
 import { isBinaryCategory } from "./category.ts";
-import { isBruteForceFailure } from "./brute-force.ts";
 
 /**
  * Coverage — the "what have we not tried yet?" view.
@@ -37,29 +36,6 @@ export interface SurfaceFamily {
   namespaces: readonly string[];
   /** What "trying" this family looks like, shown to the planner. */
   probes: readonly string[];
-  /**
-   * Whether this family may only be opened once the Task holds evidence for
-   * it.
-   *
-   * Login brute force is the case that matters: it is a legitimate move
-   * *with* a hint (a leaked config, a vendor default, a page that says
-   * "weak password") and a waste of a round *without* one. Listing it as an
-   * ordinary untried surface pushed it at the planner on every fresh Task,
-   * contradicting the rule that forbids unplanned brute force.
-   *
-   * A family with `requiresEvidence` is omitted from the report entirely
-   * until a matching Fact exists — it is neither untried nor tried, because
-   * neither is true yet.
-   */
-  requiresEvidence?: boolean;
-  /**
-   * What counts as evidence for this family.
-   *
-   * A Fact satisfies it when its content matches {@link SurfaceFamily.evidenceHint}
-   * or its path starts with one of {@link SurfaceFamily.evidencePaths}.
-   */
-  evidenceHint?: RegExp;
-  evidencePaths?: readonly string[];
 }
 
 /**
@@ -68,8 +44,7 @@ export interface SurfaceFamily {
  * `namespaces` are matched as path prefixes, so `recon` covers `recon/host-a`
  * and `recon/10.0.0.5`. The list is intentionally broad: a family with no
  * explicit Fact still gets an entry so the planner sees it as untried rather
- * than never hearing about it — except for the families that require
- * evidence, which stay silent until the evidence exists.
+ * than never hearing about it.
  */
 export const SURFACE_FAMILIES: readonly SurfaceFamily[] = [
   {
@@ -87,24 +62,15 @@ export const SURFACE_FAMILIES: readonly SurfaceFamily[] = [
     id: "auth",
     label: "认证与凭据",
     namespaces: ["cred", "auth", "login"],
-    probes: [
-      "弱口令/默认凭据",
-      "凭证复用（撞库到其他服务）",
-      "JWT/cookie 伪造",
-    ],
+    probes: ["弱口令/默认凭据", "凭证复用（撞库到其他服务）", "JWT/cookie 伪造"],
   },
   {
     id: "auth-brute",
-    label: "登录爆破（限速）",
+    label: "登录爆破",
     namespaces: ["cred", "auth", "login"],
-    probes: ["按词表分级做定向口令验证（如 `common-100.txt` 配已枚举用户名）"],
-    requiresEvidence: true,
-    // Evidence is a concrete hint that credentials exist — a leaked
-    // credential, a vendor default, a page that names the account. A failed
-    // brute force is not evidence: it is the absence of one.
-    evidenceHint:
-      /(弱口令|默认(?:口令|密码|凭据)|厂商默认|hard.?coded|硬编码|明文(?:口令|密码)|泄露|泄漏|配置文件|config|credential|口令|密码|password)/i,
-    evidencePaths: ["recon"],
+    probes: [
+      "按词表分级做口令验证（`common-100.txt` → `common-1k.txt` → `common-10k.txt` → `common-100k.txt`）",
+    ],
   },
   {
     id: "injection",
@@ -246,14 +212,6 @@ export interface CoverageReport {
   open: SurfaceFamily[];
   /** Families with history but no live line. */
   tried: SurfaceFamily[];
-  /**
-   * Families withheld because the Task holds no evidence for them.
-   *
-   * These are neither untried nor tried: the surface is not open yet, and it
-   * has not been ruled out either. Rendering them as a note keeps the planner
-   * from reading the omission as an oversight.
-   */
-  gated: SurfaceFamily[];
 }
 
 /** Whether a path belongs to a family (prefix match on the first segment). */
@@ -261,25 +219,6 @@ function pathInFamily(path: string, family: SurfaceFamily): boolean {
   const head = path.split("/")[0]?.toLowerCase() ?? "";
   if (!head) return false;
   return family.namespaces.some((namespace) => namespace.toLowerCase() === head);
-}
-
-/**
- * Does the Task hold evidence that licenses an evidence-gated family?
- *
- * A Fact counts when its content matches the family's `evidenceHint`, or
- * when it was filed under one of the family's `evidencePaths`. A *failed*
- * brute force is explicitly not evidence — it is the absence of a
- * credential — so it never opens the gate.
- */
-function hasEvidenceFor(family: SurfaceFamily, facts: readonly Fact[]): boolean {
-  return facts.some((fact) => {
-    if (isBruteForceFailure(fact.content)) return false;
-    if (family.evidenceHint?.test(fact.content)) return true;
-    const head = fact.path.split("/")[0]?.toLowerCase() ?? "";
-    return (family.evidencePaths ?? []).some(
-      (namespace) => namespace.toLowerCase() === head,
-    );
-  });
 }
 
 /**
@@ -301,17 +240,8 @@ export function computeCoverage(input: {
     (input.goals?.length ?? 0) > 0 && (input.goals ?? []).every((goal) => goal.satisfied);
 
   const families: FamilyCoverage[] = [];
-  const gated: SurfaceFamily[] = [];
 
   for (const family of catalogue) {
-    // A family that requires evidence stays out of the report until the
-    // evidence exists: listing it as untried would push it at the planner
-    // on every fresh Task, which is what the brute-force rule forbids.
-    if (family.requiresEvidence && !hasEvidenceFor(family, facts)) {
-      gated.push(family);
-      continue;
-    }
-
     const familyFacts = facts.filter((fact) => pathInFamily(fact.path, family));
     const openPossibilities = possibilities.filter(
       (possibility) =>
@@ -351,7 +281,6 @@ export function computeCoverage(input: {
     untried: families.filter((entry) => entry.state === "untried").map((entry) => entry.family),
     open: families.filter((entry) => entry.state === "open").map((entry) => entry.family),
     tried: families.filter((entry) => entry.state === "tried").map((entry) => entry.family),
-    gated,
   };
 }
 
@@ -396,15 +325,6 @@ export function renderCoverageSection(report: CoverageReport): string[] {
   lines.push(
     "规划纪律：优先把 `untried` 的族开成新的 Possibility；`tried` 的族只有拿到**新事实**（新凭据/新接口/新主机）时才重开。",
   );
-
-  // Say what was withheld, so the planner reads the omission as policy rather
-  // than as an oversight.
-  const gated = report.gated.map((f) => f.label).join("、");
-  if (gated) {
-    lines.push(
-      `已按纪律暂不列入：${gated} —— 登录爆破只在已有明确凭据线索（配置/源码/页面提示/厂商默认）时才作为方向，无线索时优先漏洞利用与认证绕过。`,
-    );
-  }
 
   return lines;
 }

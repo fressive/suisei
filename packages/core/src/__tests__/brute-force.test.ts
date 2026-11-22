@@ -1,15 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
-  BRUTE_FORCE_AGENT_RULE,
   BRUTE_FORCE_LIST_PATHS,
-  BRUTE_FORCE_MAX_TIER_WITHOUT_HINT,
-  BRUTE_FORCE_NEGATIVE_CHECK_RULE,
-  BRUTE_FORCE_NEGATIVE_RULE,
-  BRUTE_FORCE_PLANNER_RULE,
   BRUTE_FORCE_WORDLIST_TIERS,
   isBruteForceFailure,
   isBruteForceSuccess,
-  validateBruteForceNegative,
 } from "../orchestrator/brute-force.ts";
 import { classifyFact } from "../orchestrator/chain-rules.ts";
 import { computeCoverage } from "../orchestrator/coverage.ts";
@@ -77,63 +71,18 @@ describe("brute-force discipline", () => {
     expect(classifyFact(fact("爆破得到弱口令 admin:ofbiz", "cred/ssh"))).toBe("credential");
   });
 
-  it("requires a failed brute force to state its scope", () => {
-    // Unbounded failure: rejected, because it reads as "not guessable".
-    expect(validateBruteForceNegative("爆破失败")).not.toBeNull();
-    expect(validateBruteForceNegative("对 mysql 口令爆破失败，未命中")).not.toBeNull();
-    // Bounded failure: accepted.
-    expect(
-      validateBruteForceNegative("SSH 22: 3 users x 100 passwords (common-100.txt) 全部失败"),
-    ).toBeNull();
-    expect(validateBruteForceNegative("用 common-100.txt 爆破失败")).toBeNull();
-    expect(validateBruteForceNegative("对 admin 尝试 100 个口令，全部失败")).toBeNull();
-    // Not a failure at all: not the validator's business.
-    expect(validateBruteForceNegative("爆破得到弱口令 admin:ofbiz")).toBeNull();
-    expect(validateBruteForceNegative("开放 80 端口运行 nginx")).toBeNull();
-  });
-
-  it("gives the rejection a copyable example", () => {
-    const reason = validateBruteForceNegative("爆破失败")?.reason ?? "";
-    expect(reason).toContain("词表");
-    expect(reason).toContain("users x");
-  });
-
-  it("keeps login brute force out of the planner's untried list without evidence", () => {
+  it("keeps login brute force available immediately without evidence gating", () => {
     const report = computeCoverage({
       facts: [],
       possibilities: [],
       goals: [goal],
       category: "web",
     });
-    expect(report.untried.map((f) => f.id)).not.toContain("auth-brute");
-    expect(report.gated.map((f) => f.id)).toContain("auth-brute");
-    // The non-brute-force part of the auth family is still offered.
+    expect(report.untried.map((f) => f.id)).toContain("auth-brute");
     expect(report.untried.map((f) => f.id)).toContain("auth");
   });
 
-  it("does not open the brute-force gate on a failed brute force", () => {
-    const report = computeCoverage({
-      facts: [fact("SSH 22 admin 用 common-100.txt 爆破失败", "cred/ssh")],
-      possibilities: [],
-      goals: [goal],
-      category: "web",
-    });
-    expect(report.gated.map((f) => f.id)).toContain("auth-brute");
-    expect(report.untried.map((f) => f.id)).not.toContain("auth-brute");
-  });
-
-  it("opens the brute-force gate once the target supplies a credential hint", () => {
-    const report = computeCoverage({
-      facts: [fact("在 /config.yml 找到硬编码凭据 admin:ofbiz", "recon/app")],
-      possibilities: [],
-      goals: [goal],
-      category: "web",
-    });
-    expect(report.gated.map((f) => f.id)).not.toContain("auth-brute");
-    expect(report.untried.map((f) => f.id)).toContain("auth-brute");
-  });
-
-  it("speaks one vocabulary to both the agent and the planner", () => {
+  it("does not impose brute-force prohibitions in agent or planner prompts", () => {
     const agent = buildDiscoverySystemPrompt({ taskId: "t1", webAccessEnabled: true });
     const planner = buildPlanPrompt({
       taskId: "t1",
@@ -144,27 +93,12 @@ describe("brute-force discipline", () => {
       possibilities: [],
     } as never);
 
-    for (const text of [agent, planner]) {
-      expect(text).toContain("common-100.txt");
-      expect(text).toContain("10 万级");
-      expect(text).toContain(BRUTE_FORCE_LIST_PATHS.passwords);
-    }
-    // Both ban an unprompted brute force.
-    expect(agent).toContain("禁止在无明显提示下进行爆破");
-    expect(planner).toContain("禁止在无明显提示下规划爆破方向");
-    // The writer states the scope; the reader checks it.
-    expect(agent).toContain("严谨限定负结论边界");
-    expect(planner).toContain("核验负结论的覆盖边界");
-  });
-
-  it("keeps the rule texts in sync with the exported constants", () => {
-    expect(BRUTE_FORCE_AGENT_RULE).toContain("禁止在无明显提示下进行爆破");
-    expect(BRUTE_FORCE_PLANNER_RULE).toContain("禁止在无明显提示下规划爆破方向");
-    expect(BRUTE_FORCE_NEGATIVE_RULE).toContain("严谨限定负结论边界");
-    expect(BRUTE_FORCE_NEGATIVE_CHECK_RULE).toContain("核验负结论的覆盖边界");
-    // The tier ladder the rules name is the one the module exports.
+    expect(agent).toContain(BRUTE_FORCE_LIST_PATHS.passwords);
+    expect(agent).toContain("common-100.txt");
+    expect(agent).not.toContain("禁止在无明显提示下进行爆破");
+    expect(agent).not.toContain("无明确线索时禁止直接使用 10 万级词表");
+    expect(planner).not.toContain("禁止在无明显提示下规划爆破方向");
+    expect(planner).not.toContain("不得规划 10 万级词表");
     expect(BRUTE_FORCE_WORDLIST_TIERS[0]).toBe("common-100.txt");
-    expect(BRUTE_FORCE_MAX_TIER_WITHOUT_HINT).toBe("common-1k.txt");
-    expect(BRUTE_FORCE_WORDLIST_TIERS).toContain(BRUTE_FORCE_MAX_TIER_WITHOUT_HINT);
   });
 });

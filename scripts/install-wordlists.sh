@@ -79,12 +79,15 @@ WORDLIST_MIRROR="${WORDLIST_MIRROR:-}"
 
 # Fetch one SecLists file and install it only if its digest matches.
 # $1 = SecLists-relative path, $2 = expected sha256, $3 = destination file
+#
+# `-4` forces IPv4: a build host whose DNS prefers the AAAA record but has no
+# IPv6 egress otherwise hangs on every download.
 fetch() {
   src="$1"; want="$2"; dst="$3"
   if [ -n "$WORDLIST_MIRROR" ] && [ -f "$WORDLIST_MIRROR/$src" ]; then
     cp "$WORDLIST_MIRROR/$src" "$WORK/dl"
   else
-    wget -q --tries=5 "$SECLISTS_RAW/$src" -O "$WORK/dl"
+    wget -4 -q --tries=5 "$SECLISTS_RAW/$src" -O "$WORK/dl"
   fi
   got="$(sha256sum "$WORK/dl" | cut -d' ' -f1)"
   if [ "$got" != "$want" ]; then
@@ -99,7 +102,7 @@ if [ "${1:-}" = "--refresh" ]; then
   printf '%s\n' "$MANIFEST" > "$WORK/manifest"
   while read -r group name path sha; do
     case "$group" in ''|'#'*) continue ;; esac
-    wget -q --tries=5 "$SECLISTS_RAW/$path" -O "$WORK/dl"
+    wget -4 -q --tries=5 "$SECLISTS_RAW/$path" -O "$WORK/dl"
     printf '%s %s %s %s\n' "$group" "$name" "$path" "$(sha256sum "$WORK/dl" | cut -d' ' -f1)"
   done < "$WORK/manifest"
   exit 0
@@ -148,7 +151,7 @@ if [ "${WITH_FULL_ROCKYOU:-0}" = "1" ]; then
   if [ -n "$WORDLIST_MIRROR" ] && [ -f "$WORDLIST_MIRROR/$rockyou_rel" ]; then
     cp "$WORDLIST_MIRROR/$rockyou_rel" "$WORK/rockyou.tar.gz"
   else
-    wget -q --tries=5 "$SECLISTS_RAW/$rockyou_rel" -O "$WORK/rockyou.tar.gz"
+    wget -4 -q --tries=5 "$SECLISTS_RAW/$rockyou_rel" -O "$WORK/rockyou.tar.gz"
   fi
   echo "$ROCKYOU_SHA256  $WORK/rockyou.tar.gz" | sha256sum -c -
   tar -xzOf "$WORK/rockyou.tar.gz" rockyou.txt | gzip -9 > "$DEST/passwords/rockyou.txt.gz"

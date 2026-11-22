@@ -165,14 +165,17 @@ RUN arch="$(dpkg --print-architecture)" \
     && rm -rf /tmp/ffuf /tmp/ffuf.tar.gz "/tmp/upx-${UPX_VERSION}-"* /tmp/upx.tar.xz
 
 # Curated compact Web enumeration wordlists (OneListForAll micro & short)
+#
+# `-4` forces IPv4: a build host whose DNS prefers the AAAA record but has no
+# IPv6 egress otherwise hangs on every download.
 ARG ONELISTFORALL_COMMIT=32292ee62433c246826946824471d9b878b016c8
 ARG ONELISTFORALL_MICRO_SHA256=a1f0cc2e9ee61dc2d7ae2679cbe1a10915d92d8fd848a1102907506954693b7a
 ARG ONELISTFORALL_SHORT_SHA256=cabd3c58dc3de24ba3d18ac6ea5ff20e0bcdf352a915609f4f55bf46c9b0ebb1
 RUN mkdir -p /usr/share/wordlists \
-    && wget -q --tries=5 \
+    && wget -4 -q --tries=5 \
       "https://raw.githubusercontent.com/six2dez/OneListForAll/${ONELISTFORALL_COMMIT}/onelistforallmicro.txt" \
       -O /usr/share/wordlists/onelistforallmicro.txt \
-    && wget -q --tries=5 \
+    && wget -4 -q --tries=5 \
       "https://raw.githubusercontent.com/six2dez/OneListForAll/${ONELISTFORALL_COMMIT}/onelistforallshort.txt" \
       -O /usr/share/wordlists/onelistforallshort.txt \
     && echo "${ONELISTFORALL_MICRO_SHA256}  /usr/share/wordlists/onelistforallmicro.txt" | sha256sum -c - \

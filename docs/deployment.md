@@ -369,6 +369,43 @@ SECLISTS_COMMIT=<new-sha> sh scripts/install-wordlists.sh --refresh
 # 把输出的 manifest 贴回 scripts/install-wordlists.sh 的 MANIFEST
 ```
 
+### 分场景工具手册（按需读取）
+
+工具手册按领域拆成多个小文件，放在 `/usr/share/suisei-tools/`：
+
+```
+/usr/share/suisei-tools/
+├── core.txt                 通用命令规范
+├── web-enum.txt             Web 路径枚举
+├── wordlists.txt            凭据词表清单
+├── cred-testing.txt         凭据定向验证
+├── network.txt              网络与服务客户端
+├── hash-recovery.txt        哈希破解
+├── ocr-stego.txt            OCR / 隐写
+├── archives-text.txt        解包与文本
+├── binary-triage.txt        二进制分诊
+└── python-automation.txt    Python 模块清单
+```
+
+系统提示词里**只常驻一张路由表**（场景 → 文件路径，约 0.9KB），agent 动手前用 `read`
+或 `cat` 打开对应文件。这样每个 agent 不必背着全部领域的命令，提示词也不会因为
+内容增长而被截断。
+
+> 这些文件**必须放在 `/usr/share` 下**，不能放在 `/` 根目录：Subagent 的 Landlock
+> 只读白名单含 `/usr` 但不含 `/`，根目录下的文件在沙箱里读不到。
+
+仓库里对应的源文件在 `tools/`，镜像通过 `COPY tools/ /usr/share/suisei-tools/` 拷入。
+
+想改用旧版单文件模式（整份注入提示词），把 `SUISEI_TOOLS_FILE` 指向一个真实存在的
+文件即可；该变量指向的文件不存在时会被忽略并回落到路由表模式。
+
+裸机开发时（不用 Docker），仓库根的 `tools/` 会被自动使用，`read` 工具可正常读取；
+若要在 `cat` 时也能读到，拷到 `/usr/share/suisei-tools/` 即可：
+
+```bash
+sudo mkdir -p /usr/share/suisei-tools && sudo cp -r tools/. /usr/share/suisei-tools/
+```
+
 ---
 
 ## 8. CTF 托管环境

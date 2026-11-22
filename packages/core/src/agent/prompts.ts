@@ -1,6 +1,3 @@
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import type { AgentTranscriptMessage, Fact, Goal, Possibility } from "../types.ts";
 import type { AssembledContext } from "../context/context.ts";
 import type { ProgressEntry } from "./progress-log.ts";
@@ -8,6 +5,8 @@ import { MAX_OPEN_POSSIBILITIES } from "../graph/open-possibilities.ts";
 import { normalizeAssetBanner } from "../graph/asset-meta.ts";
 import { isBinaryCategory } from "../orchestrator/category.ts";
 import { extractTaskContainerScope } from "./network-scope.ts";
+
+export { loadAgentToolReference } from "./tool-reference.ts";
 
 /**
  * Prompt construction (spec §5.1).
@@ -65,46 +64,24 @@ export function summarizeValidationProgress(facts: readonly Fact[]): ValidationP
   };
 }
 
-const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_TOOLS_FILE = resolve(MODULE_DIR, "../../../../tools.txt");
-const CONTAINER_TOOLS_FILE = "/tools.txt";
-const MAX_TOOL_REFERENCE_CHARS = 12_000;
-
-/**
- * Load the agent runtime tool reference file (`tools.txt`).
- *
- * Resolution order:
- *   1. Explicit `filePath` argument
- *   2. `process.env.SUISEI_TOOLS_FILE`
- *   3. `/tools.txt` inside the Docker runtime
- *   4. Repository root `tools.txt`
- */
-export function loadAgentToolReference(filePath?: string): string | undefined {
-  const envPath = process.env["SUISEI_TOOLS_FILE"]?.trim();
-  const candidates = filePath?.trim()
-    ? [filePath.trim()]
-    : [...(envPath ? [envPath] : []), CONTAINER_TOOLS_FILE, REPO_TOOLS_FILE];
-
-  for (const candidate of candidates) {
-    if (!existsSync(candidate)) continue;
-    try {
-      const content = readFileSync(candidate, "utf8").trim();
-      if (!content) continue;
-      return content.length > MAX_TOOL_REFERENCE_CHARS
-        ? `${content.slice(0, MAX_TOOL_REFERENCE_CHARS)}\n… [truncated]`
-        : content;
-    } catch {
-      // Try next candidate if unreadable.
-    }
-  }
-  return undefined;
-}
-
 export interface DiscoverySystemPromptInput {
   taskId: string;
   containerEntrypoints?: string[];
   sharedArtifactsDir?: string;
+  /**
+   * Legacy monolithic tool reference blob, injected verbatim.
+   *
+   * Superseded by {@link DiscoverySystemPromptInput.toolReferenceIndex}; kept
+   * for operators who point at a single custom file.
+   */
   toolReference?: string;
+  /**
+   * Routing table for the per-domain tool reference files.
+   *
+   * The agent reads the relevant file on demand instead of carrying every
+   * domain's commands in its system prompt.
+   */
+  toolReferenceIndex?: string;
   webAccessEnabled?: boolean;
   intelHints?: string[];
 }
@@ -120,13 +97,23 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
     // per-task identifiers (`taskId`, `containerEntrypoints`, `sharedArtifactsDir`)
     // so every Task and Subagent shares the static system prefix in KV cache.
     "- 严禁读写或执行框架自身源码、配置及 SQLite 数据库。",
-    "- **禁止在无明显提示下进行爆破**：无源码/配置/页面明确依据时勿盲目爆破登录/SSH/密钥/哈希；有线索时仅用小规模常用词表配全量已枚举用户名定向验证，严禁误将目录词表（如 `onelistforall*.txt`）当作密码词表。",
-    "- **严谨限定负结论边界**：失败类 `record_fact` 须标明实测用户名列表、词表规模与端口，严禁由单用户失败外推到全部已枚举账户。",
+    "- **禁止在无明显提示下进行爆破**：无源码/配置/页面明确依据时勿盲目爆破登录/SSH/密钥/哈希；有线索时仅用小规模常用词表配全量已枚举用户名定向验证，严禁误将目录词表（如 `onelistforall*.txt`）当作密码词表——口令词表用 `/usr/share/wordlists/passwords/`（`common-100.txt`/`common-1k.txt`/`common-10k.txt`/`common-100k.txt`），用户名词表用 `/usr/share/wordlists/usernames/`，设备默认凭据用 `/usr/share/wordlists/default-creds/all.txt`（`user:pass`）；无明确线索时禁止直接使用 10 万级词表。",
+    "- **严谨限定负结论边界**：失败类 `record_fact` 须标明实测用户名列表、词表规模与端口（并写明所用词表路径与条目数），严禁由单用户失败外推到全部已枚举账户。",
     "- **耗时操作前先报进度**：启动 >30s 枚举/扫描/爆破脚本前先调用 `record_progress` 注明目标与范围；扫描/爆破并发 `<= 10`，命令带超时（如 `--max-time 8`）；hydra 用 `-t 4 -W 3` 控制并发与请求间隔。",
     "- **防自毁与实时沉淀**：LFI 优先只读协议（`php://filter`）；勿向共享 `access.log` 写残缺可执行代码（如未闭合 PHP）。每确认一条结论立即 `record_fact`，方向推进调用 `record_progress`。",
     "- **脚本落盘防截断** / **控制单步思考长度**：多行脚本先 `write` 再 `bash`（避免长 heredoc/思考超限），每 1–2 个假设即实测；脚本报错或超时不得当作负结论，须先修复确认真实输出。",
     "- **双指纹查库与按需切片读源码**：检索历史漏洞时须同时用**上层产品名**与**底层运行时/框架名**（如 `dify` 与 `next.js`/`react-server-dom`）；`vollection` 未命中时先查版本安全公告（如 OSV/GHSA）或精准端点，禁止先下载整包 `.whl/.tar.gz` 盲看，读大型源码/JS chunk 须先 `rg -n` 定位后局部读（`<=100` 行）。",
   ];
+
+  // The tool routing table goes BEFORE the intel hints: hints come from plugin
+  // state and can differ between Tasks, so anything after them falls out of the
+  // shared KV-cache prefix. The routing table is task-independent and must
+  // stay cached for every Task and Subagent.
+  if (input.toolReferenceIndex?.trim()) {
+    lines.push("", input.toolReferenceIndex.trim());
+  } else if (input.toolReference?.trim()) {
+    lines.push("", "## 可用环境与工具参考", "", "```text", input.toolReference.trim(), "```");
+  }
 
   for (const hint of input.intelHints ?? []) {
     if (hint.trim()) {
@@ -140,10 +127,6 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
       '- **检索式要带特征**：query 须带**组件名 + 版本号 + 漏洞或端点特征**（如 `"Gradio 4.12.0 arbitrary file read /file="`），并用 `fetch_content` 获取利用细节。',
       "- **严禁检索本题题解、writeup 或与本题无关的 flag**：禁止按题号/题名/flag 格式搜题解或提交无关 flag，凭据须来自本地实测。",
     );
-  }
-
-  if (input.toolReference?.trim()) {
-    lines.push("", "## 可用环境与工具参考", "", "```text", input.toolReference.trim(), "```");
   }
 
   lines.push("", `## 当前任务上下文`, `- Task: \`${input.taskId}\``);

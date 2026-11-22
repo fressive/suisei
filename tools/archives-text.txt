@@ -1,0 +1,6 @@
+SUISEI TOOL REFERENCE · ARCHIVES, TEXT & GENERAL
+=================================================
+
+  file ./artifact / xxd ./artifact | head -n 40 / rg <pattern> / jq .
+  binwalk ./firmware.bin / unsquashfs -d ./artifacts/rootfs ./rootfs.squashfs
+  7z x ./archive.7z / unzip / tar / bsdtar / cabextract / lz4 / zstd / xz

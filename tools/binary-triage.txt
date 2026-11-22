@@ -1,0 +1,9 @@
+SUISEI TOOL REFERENCE · BINARY TRIAGE, DEBUGGING & COMPILING
+===========================================================
+
+  readelf -hW ./chall / objdump -Mintel -d ./chall / strings -tx ./chall
+  checksec --output=json --file=./chall / patchelf / elfutils
+  gdb --batch -q -ex "set pagination off" -ex "info functions" ./chall
+  strace -f -s 512 -o ./artifacts/strace.log ./chall / ltrace -f -s 512 -o ./artifacts/ltrace.log ./chall
+  upx -t ./packed / upx -d ./packed -o ./unpacked / yara -r ./rules.yar ./target
+  gcc -shared -fPIC ./preload.c -o ./preload.so / g++ / nasm / make

@@ -128,7 +128,6 @@ export {
 export {
   buildDiscoveryPrompt,
   buildDiscoverySystemPrompt,
-  loadAgentToolReference,
   renderAsset,
   summarizeValidationProgress,
   type DiscoverySystemPromptInput,
@@ -136,6 +135,20 @@ export {
   type PromptInput,
   type ValidationProgressSummary,
 } from "./agent/prompts.ts";
+export {
+  CONTAINER_TOOLS_DIR,
+  MAX_TOOL_REFERENCE_CHARS,
+  REPO_TOOLS_DIR,
+  TOOL_REFERENCE_MANIFEST,
+  loadAgentToolReference,
+  loadToolReferenceIndex,
+  renderToolReferenceIndex,
+  resolveToolReferenceBlock,
+  resolveToolReferenceRoot,
+  type ResolvedToolReference,
+  type ToolReferenceBlock,
+  type ToolReferenceEntry,
+} from "./agent/tool-reference.ts";
 export {
   detectCrossContainerViolation,
   extractIpv4Host,

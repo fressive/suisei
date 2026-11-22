@@ -19,10 +19,10 @@ import {
   buildDiscoverySystemPrompt,
   buildInterruptedSummaryPrompt,
   hasInterruptedHistory,
-  loadAgentToolReference,
   type InterruptedStopReason,
   type PromptAsset,
 } from "../agent/prompts.ts";
+import { resolveToolReferenceBlock } from "../agent/tool-reference.ts";
 import {
   detectCrossContainerViolation,
   extractTaskContainerScope,
@@ -167,7 +167,21 @@ export interface OrchestratorOptions {
    * Subagents within the same Task. Defaults to 200ms.
    */
   factBroadcastDebounceMs?: number;
-  /** Optional path to a `tools.txt` tool reference file injected into Subagent prompts. */
+  /**
+   * Directory holding the per-domain tool reference files (`web-enum.txt`,
+   * `wordlists.txt`, …). The Subagent system prompt receives only a routing
+   * table and reads the relevant file on demand.
+   *
+   * Defaults to `$SUISEI_TOOLS_DIR`, then `/usr/share/suisei-tools` inside the
+   * Docker runtime, then the repository `tools/` directory.
+   */
+  toolsDir?: string;
+  /**
+   * Legacy: a single monolithic tool reference file injected verbatim.
+   *
+   * @deprecated Prefer `toolsDir`; this keeps the whole file resident in every
+   * Subagent system prompt.
+   */
   toolsFile?: string;
   /** Database path protected by Subagent file/bash sandboxes. */
   databasePath?: string;
@@ -1067,7 +1081,11 @@ export class Orchestrator {
         ? await this.options.getModelRuntime()
         : undefined;
       const webAccessEnabled = this.options.webAccessEnabled !== false;
-      const toolReference = loadAgentToolReference(this.options.toolsFile);
+      const toolReferenceBlock = resolveToolReferenceBlock({
+        ...(this.options.toolsDir ? { toolsDir: this.options.toolsDir } : {}),
+        ...(this.options.toolsFile ? { toolsFile: this.options.toolsFile } : {}),
+        onWarn: (message) => this.log("warn", `[tools] ${message}`),
+      });
       const canUseWebVulnIntel = !isBinaryCategory(category);
       const intelPlugins = canUseWebVulnIntel ? this.activeIntelPlugins() : [];
       const additionalSkillPaths = intelPlugins.flatMap((plugin) => plugin.getSkillPaths?.() ?? []);
@@ -1088,7 +1106,11 @@ export class Orchestrator {
           ? { containerEntrypoints: containerScope.entrypoints }
           : {}),
         sharedArtifactsDir,
-        ...(toolReference ? { toolReference } : {}),
+        ...(toolReferenceBlock
+          ? toolReferenceBlock.kind === "index"
+            ? { toolReferenceIndex: toolReferenceBlock.text }
+            : { toolReference: toolReferenceBlock.text }
+          : {}),
         ...(intelHints.length > 0 ? { intelHints } : {}),
         webAccessEnabled,
       });

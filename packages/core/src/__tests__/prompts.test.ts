@@ -12,6 +12,7 @@ import {
   selectSteppedTail,
   sliceProgressTailStable,
 } from "../agent/prompts.ts";
+import { loadToolReferenceIndex } from "../agent/tool-reference.ts";
 import { resolveRoleThinkingLevel } from "../agent/thinking-policy.ts";
 import { buildPlanPrompt } from "../orchestrator/planner.ts";
 import { buildSupervisorPrompt } from "../supervisor/llm-supervisor.ts";
@@ -194,9 +195,28 @@ describe("discovery prompt", () => {
     // Alive asset must appear before stopped historical asset.
     expect(prompt.indexOf("asset_new")).toBeLessThan(prompt.indexOf("asset_old"));
 
-    const toolRef = loadAgentToolReference();
-    expect(toolRef).toContain("SUISEI AGENT TOOL REFERENCE");
-    expect(toolRef).toContain("ffuf");
+    // The per-domain tool reference is loaded as a routing index; the command
+    // details live in the individual files and are read on demand.
+    const toolIndex = loadToolReferenceIndex();
+    expect(toolIndex).toBeDefined();
+    expect(toolIndex!.entries.length).toBeGreaterThan(0);
+    // The resident index stays small — the whole point of the split.
+    expect(toolIndex!.text.length).toBeLessThan(1600);
+    expect(toolIndex!.text).toContain("可用环境与工具参考");
+    expect(toolIndex!.text).toContain("read");
+    for (const entry of toolIndex!.entries) {
+      expect(toolIndex!.text).toContain(entry.path);
+    }
+    // No command details leak into the resident index.
+    for (const leak of [
+      "ffuf",
+      "hydra",
+      "hashcat",
+      "tesseract",
+      "/usr/share/wordlists/passwords/",
+    ]) {
+      expect(toolIndex!.text).not.toContain(leak);
+    }
 
     const customDir = mkdtempSync(join(tmpdir(), "suisei-tools-ref-"));
     try {
@@ -211,7 +231,7 @@ describe("discovery prompt", () => {
       taskId: "task_1",
       containerEntrypoints: ["10.0.165.2:80"],
       sharedArtifactsDir: "/tmp/artifacts",
-      toolReference: toolRef,
+      toolReferenceIndex: toolIndex!.text,
     });
     expect(sysPrompt).toContain("10.0.165.2:80");
     expect(sysPrompt).toContain("严禁从攻击机侧扫描入口所在 /24");
@@ -221,7 +241,9 @@ describe("discovery prompt", () => {
     expect(sysPrompt).toContain("控制单步思考长度");
     expect(sysPrompt).toContain("脚本落盘防截断");
     expect(sysPrompt).toContain("可用环境与工具参考");
-    expect(sysPrompt).toContain("SUISEI AGENT TOOL REFERENCE");
+    expect(sysPrompt).toContain("按需读取");
+    // The per-domain file paths are what the agent reads on demand.
+    expect(sysPrompt).toContain(toolIndex!.entries[0]!.path);
 
     const revPrompt = buildDiscoveryPrompt({
       possibility,
@@ -434,6 +456,9 @@ describe("interrupted summary prompt", () => {
     expect(sysPrompt).toContain("严谨限定负结论边界");
     expect(sysPrompt).toContain("耗时操作前先报进度");
     expect(sysPrompt).toContain("onelistforall*.txt");
+    expect(sysPrompt).toContain("/usr/share/wordlists/passwords/");
+    expect(sysPrompt).toContain("/usr/share/wordlists/usernames/");
+    expect(sysPrompt).toContain("/usr/share/wordlists/default-creds/all.txt");
   });
 
   it("preserves stable KV-cache prefixes across tasks, sibling subagents, stepped fact windows, and supervisor ticks", () => {
@@ -463,24 +488,30 @@ describe("interrupted summary prompt", () => {
     expect(tail2.truncated).toBe(true);
     expect(tail2.text.startsWith(tail1.text)).toBe(true);
 
-    // 2. Discovery system prompt shares static rules + tools.txt prefix across different Tasks.
+    // 2. Discovery system prompt shares static rules + tool routing prefix across different Tasks.
+    const toolIndexText = loadToolReferenceIndex()!.text;
     const sysA = buildDiscoverySystemPrompt({
       taskId: "task_alpha",
       containerEntrypoints: ["10.0.0.1:80"],
       sharedArtifactsDir: "/data/task_alpha/artifacts",
-      toolReference: "SUISEI_TOOLS\n  ffuf\n  nmap",
+      toolReferenceIndex: toolIndexText,
       webAccessEnabled: true,
     });
     const sysB = buildDiscoverySystemPrompt({
       taskId: "task_beta",
       containerEntrypoints: ["10.0.9.9:8080"],
       sharedArtifactsDir: "/data/task_beta/artifacts",
-      toolReference: "SUISEI_TOOLS\n  ffuf\n  nmap",
+      toolReferenceIndex: toolIndexText,
       webAccessEnabled: true,
     });
     const sysShared = commonPrefixLen(sysA, sysB);
-    expect(sysA.slice(0, sysShared)).toContain("SUISEI_TOOLS");
+    expect(sysA.slice(0, sysShared)).toContain("可用环境与工具参考");
     expect(sysB.slice(0, sysShared)).toContain("严禁检索本题题解");
+    // The routing table is task-independent and must sit BEFORE the
+    // task-scoped block, so it stays in the shared KV-cache prefix.
+    expect(sysA.indexOf("可用环境与工具参考")).toBeLessThan(
+      sysA.indexOf("## 当前任务上下文"),
+    );
 
     // 3. Discovery user prompt shares Role + Format + Goals + Assets + Scope prefix across siblings.
     const sharedScope: Fact = {

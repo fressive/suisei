@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -497,7 +497,70 @@ describe("agent guardrails & lifecycle isolation", () => {
     }
   });
 
-  it("injects loaded tools.txt contents into Orchestrator subagent systemPrompt", async () => {
+  it("injects the on-demand tool routing table into Orchestrator subagent systemPrompt", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-tools-sys-"));
+    try {
+      const db = new Database(":memory:");
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const checker = new CheckerService(graph, repos, new CheckerRegistry());
+      const workspaces = new WorkspaceManager(tempDir);
+      const toolsDir = join(tempDir, "suisei-tools");
+      mkdirSync(toolsDir, { recursive: true });
+      const { writeFileSync } = await import("node:fs");
+      writeFileSync(
+        join(toolsDir, "web-enum.txt"),
+        "MOCK_TOOLS_LIST\n  ffuf --help\n  tesseract --psm 7",
+        "utf8",
+      );
+
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        toolsDir,
+        log: () => undefined,
+      });
+      const project = graph.createProject("Tools Routing");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "t-tools",
+        origin: "ctf",
+      });
+      const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+      const pos = graph.declarePossibility({
+        taskId: task.id,
+        description: "verify tools routing table in system prompt",
+        from: [origin.id],
+        path: "recon/tools",
+      });
+
+      let capturedSystemPrompt = "";
+      sessionHook = async (_tools, _prompt, ctx) => {
+        capturedSystemPrompt = ctx.systemPrompt ?? "";
+        return "{}";
+      };
+
+      await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: { ...pos, sources: [origin.id] },
+        agentKey: "agent-tools",
+      });
+
+      // The prompt carries the ROUTE to the file ...
+      expect(capturedSystemPrompt).toContain("可用环境与工具参考");
+      expect(capturedSystemPrompt).toContain(join(toolsDir, "web-enum.txt"));
+      // ... and NOT the file's command details: that is the whole point of
+      // splitting the reference into per-domain files.
+      expect(capturedSystemPrompt).not.toContain("MOCK_TOOLS_LIST");
+      expect(capturedSystemPrompt).not.toContain("tesseract --psm 7");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("still injects a legacy single-file tool reference when toolsFile is set", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "suisei-tools-sys-"));
     try {
       const db = new Database(":memory:");

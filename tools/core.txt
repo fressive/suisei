@@ -1,0 +1,7 @@
+SUISEI TOOL REFERENCE · CORE COMMAND RULES
+=========================================
+
+Prefer deterministic, non-interactive commands. Request JSON or machine-readable output
+when available, add explicit timeouts (e.g. `curl --max-time 8`), and limit fuzzing
+concurrency (<= 10). If running on a bare host outside the official Suisei Docker runtime,
+check availability with `command -v` before assuming container-only paths exist.

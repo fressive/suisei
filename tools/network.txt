@@ -1,0 +1,11 @@
+SUISEI TOOL REFERENCE · NETWORK, PROTOCOLS & SERVICE CLIENTS
+============================================================
+
+  nmap -sT -Pn --top-ports 1000 --max-retries 2 <internal-ip>   # never scan sibling platform IPs in entry /24
+  nc -nv <host> <port>
+  socat - TCP:<host>:<port>
+  tcpdump -nn -i any -c 50 port <port>
+  curl -sS -i --max-time 8 <url>
+  openssl s_client -connect <host>:<port> -servername <host>
+  ssh / sshpass / ftp / smbclient / ldapsearch (ldap-utils)
+  mysql (default-mysql-client) / psql (postgresql-client) / redis-cli (redis-tools) / sqlite3

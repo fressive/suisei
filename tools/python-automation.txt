@@ -1,0 +1,9 @@
+SUISEI TOOL REFERENCE · PYTHON AUTOMATION (/opt/ctf-venv on PATH)
+=================================================================
+
+  python / python3 already point to `/opt/ctf-venv/bin/python` inside Docker:
+  - Web & Auth: requests, httpx, beautifulsoup4, lxml, pyjwt, flask-unsign
+  - Pivot & DB: pymysql, redis, paramiko, impacket, scapy
+  - Crypto & Solver: pycryptodome (Crypto), cryptography, sympy, gmpy2, z3-solver (z3), numpy, bitstring, construct
+  - OCR & Image: Pillow (PIL), pytesseract
+  - Binary & Pwn: pwntools (pwn), ROPgadget, ropper, capstone, lief, pefile

@@ -215,17 +215,17 @@ export interface OrchestratorOptions {
   webAccessEnabled?: boolean;
   /**
    * Maximum consecutive tool calls without producing a new Fact before aborting
-   * the Subagent cleanly into interrupted summary salvage (default: 28; `<= 0` disables).
+   * the Subagent cleanly into interrupted summary salvage (default: 25; `<= 0` disables).
    */
   maxToolCallsWithoutFact?: number;
   /**
    * Hard ceiling on total tool calls executed by a single Subagent across its
-   * entire run, even when intermittent Facts are written (default: 50; `<= 0` disables).
+   * entire run, even when intermittent Facts are written (default: 32; `<= 0` disables).
    */
   maxTotalToolCalls?: number;
   /**
    * Hard ceiling on cumulative total tokens consumed by a single Subagent
-   * across its entire run (default: 1_200_000; `<= 0` disables).
+   * across its entire run (default: 750_000; `<= 0` disables).
    */
   maxTotalTokens?: number;
   /** Called for logging. */
@@ -1331,9 +1331,9 @@ export class Orchestrator {
       let steeredForLoop = false;
       let steeredForConvergence = false;
       let toolExecutionCount = 0;
-      const maxToolCallsWithoutFact = this.options.maxToolCallsWithoutFact ?? 28;
-      const maxTotalToolCalls = this.options.maxTotalToolCalls ?? 50;
-      const maxTotalTokens = this.options.maxTotalTokens ?? 1_200_000;
+      const maxToolCallsWithoutFact = this.options.maxToolCallsWithoutFact ?? 25;
+      const maxTotalToolCalls = this.options.maxTotalToolCalls ?? 32;
+      const maxTotalTokens = this.options.maxTotalTokens ?? 750_000;
       const maybeSteerFactReminder = (): void => {
         if (
           steeredForFact ||
@@ -1413,7 +1413,7 @@ export class Orchestrator {
           toolExecutionCount >= Math.max(1, Math.floor(maxTotalToolCalls * 0.8));
         const nearTokenCap = maxTotalTokens > 0 && totalTokens >= Math.floor(maxTotalTokens * 0.8);
         if (
-          (toolExecutionCount >= 28 && toolCallsSinceLastFact >= 12) ||
+          (toolExecutionCount >= 25 && toolCallsSinceLastFact >= 10) ||
           nearToolCap ||
           nearTokenCap
         ) {

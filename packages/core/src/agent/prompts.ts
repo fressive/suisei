@@ -102,6 +102,7 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
     BRUTE_FORCE_NEGATIVE_RULE,
     "- **耗时操作前先报进度**：启动 >30s 枚举/扫描/爆破脚本前先调用 `record_progress` 注明目标与范围；扫描/爆破并发 `<= 10`，命令带超时（如 `--max-time 8`）；hydra 用 `-t 4 -W 3` 控制并发与请求间隔。",
     "- **防自毁与实时沉淀**：LFI 优先只读协议（`php://filter`）；勿向共享 `access.log` 写残缺可执行代码（如未闭合 PHP）。每确认一条结论立即 `record_fact`，方向推进调用 `record_progress`。",
+    "- **LFI 收获与枚举收敛**：拿到任意文件读后先查 `/flag*`、`/challenge/flag*`、`/root/`，常规未命中立即读 `/proc/self/mountinfo`、`/proc/1/environ`（遇 `Content-Length: 0` 用 raw socket 或忽略长度头）；目录经 `onelistforallmicro`/源码确认全 404 或空目录后，严禁再套用百万词表反复爆破。",
     "- **脚本落盘防截断** / **控制单步思考长度**：多行脚本先 `write` 再 `bash`（避免长 heredoc/思考超限），每 1–2 个假设即实测；脚本报错或超时不得当作负结论，须先修复确认真实输出。",
     "- **双指纹查库与按需切片读源码**：检索历史漏洞时须同时用**上层产品名**与**底层运行时/框架名**（如 `dify` 与 `next.js`/`react-server-dom`）；`vollection` 未命中时先查版本安全公告（如 OSV/GHSA）或精准端点，禁止先下载整包 `.whl/.tar.gz` 盲看，读大型源码/JS chunk 须先 `rg -n` 定位后局部读（`<=100` 行）。",
   ];

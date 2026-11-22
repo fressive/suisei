@@ -147,7 +147,7 @@ export const CHAIN_RULES: readonly ChainRule[] = [
     matches: (fact) => READ_HINT.test(fact.content),
     path: () => "harvest/read",
     describe: () =>
-      "已获得任意文件读取/数据库读取 —— 用同一手法直接读取 flag 文件与凭据文件（/flag*、/root/、/etc/shadow、应用配置），不要另起一条无关路线",
+      "已获得任意文件读取/数据库读取 —— 用同一手法直接读取 flag 与凭据（先查 /flag*、/challenge/flag*、/root/、应用配置与 /etc/shadow；若常规路径未命中，立即读取 /proc/self/mountinfo、/proc/1/environ、/proc/self/cmdline 定位挂载与启动路径，读 /proc 返回 0 字节时用 raw socket 或忽略 Content-Length），不要另起无关路线",
   },
   {
     kind: "host",

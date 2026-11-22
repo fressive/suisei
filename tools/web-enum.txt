@@ -3,8 +3,9 @@ SUISEI TOOL REFERENCE · WEB ENUMERATION & WORDLISTS
 
   ffuf -noninteractive -t 10 -maxtime 60 -w /usr/share/wordlists/onelistforallmicro.txt -u 'http://target/FUZZ' -of json -o ./artifacts/ffuf.json
   ffuf -noninteractive -t 10 -maxtime 90 -w "$ONELISTFORALL" -u 'http://target/FUZZ'
-  - `ONELISTFORALL` defaults to `/usr/share/wordlists/onelistforall.txt` (-> `onelistforallshort.txt`).
-  - Prefer `onelistforallmicro.txt` first; escalate to `onelistforallshort.txt` only when needed.
+  - `ONELISTFORALL` defaults to `/usr/share/wordlists/onelistforall.txt` (-> `onelistforallshort.txt`, ~2M lines).
+  - Prefer `onelistforallmicro.txt` first; escalate to `onelistforallshort.txt` ONLY when `micro` or source/response clearly indicates undiscovered endpoints.
+  - NO BLIND ESCALATION: NEVER feed `onelistforallshort.txt` into Python/LFI brute loops or re-sweep a directory whose `micro` + source/Dockerfile check already returned uniform 404/empty (cap custom script path probes to <= 2000 targeted names, then pivot to runtime/mount/config files).
   - STRICT SCOPE: `onelistforall*.txt` / `$ONELISTFORALL` contain Web paths ONLY — NEVER use for password/user/SSH brute force.
   - For credentials use the dedicated lists under `/usr/share/wordlists/passwords/`, `/usr/share/wordlists/usernames/` and `/usr/share/wordlists/default-creds/` — NEVER the `onelistforall*.txt` files.
   - Creds/SSH: start at `passwords/common-100.txt` and pair it with the usernames you already enumerated; keep the attempt set small (<= 100 pairs) unless the target itself names the credential; note `sshpass`/`paramiko` tries 1 pair/conn; record exact `(users x passwords)` scope in `record_fact`.

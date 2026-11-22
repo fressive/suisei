@@ -71,6 +71,32 @@ describe("chain rule classification", () => {
     );
   });
 
+  it("guides harvest/read toward /challenge/flag* and /proc mount/environ inspection", () => {
+    const db = new Database(":memory:");
+    const repos = createSqliteRepositories(db);
+    const graph = new GraphService(repos);
+    const project = graph.createProject("P");
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "a-05",
+      origin: "o",
+      goals: [{ description: "取得 flag", checkerKind: "manual" }],
+    });
+    const lfiFact = graph.addFact({
+      taskId: task.id,
+      content: "download.php?id= 存在任意文件读取漏洞",
+      path: "vuln/lfi",
+      origin: "agent",
+    })!;
+    const derived = applyChainRules({ graph, repos, taskId: task.id, facts: [lfiFact] });
+    expect(derived).toHaveLength(1);
+    const poss = graph.getPossibility(derived[0]!.possibilityId)!;
+    expect(poss.path).toBe("harvest/read");
+    expect(poss.description).toContain("/challenge/flag*");
+    expect(poss.description).toContain("/proc/self/mountinfo");
+    expect(poss.description).toContain("/proc/1/environ");
+  });
+
   it("reads a new reachable host as host", () => {
     expect(classifyFact(fact("内网扫描发现新主机 10.0.0.15 开放 22 端口"))).toBe("host");
   });

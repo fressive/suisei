@@ -38,7 +38,7 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   autoScheduleEnabled: true,
   factDedupEnabled: true,
   webAccessEnabled: true,
-  dynamicSubagentBudget: false,
+  dynamicSubagentBudget: true,
   vollectionBaseUrl: "",
   vollectionMode: "auto",
   schedulePolicy: "fifo",
@@ -177,7 +177,7 @@ export function loadRuntimeSettings(
     ),
     dynamicSubagentBudget: readBoolean(
       stored[keyFor("dynamicSubagentBudget")],
-      base.dynamicSubagentBudget ?? false,
+      base.dynamicSubagentBudget ?? true,
     ),
     vollectionBaseUrl: vollectionUrlRaw.trim().replace(/\/+$/, ""),
     vollectionMode,

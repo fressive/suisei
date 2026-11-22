@@ -648,6 +648,7 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
     const app = new Suisei({
       databasePath: dbPath,
       dataRoot: tempDir,
+      dynamicSubagentBudget: false,
       log: () => undefined,
     });
 

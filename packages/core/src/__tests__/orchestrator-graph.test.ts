@@ -2759,6 +2759,49 @@ describe("causal graph connectivity & multi-target integration", () => {
       expect(resTokenCap.stopReason).toBe("turn_budget_exhausted");
       expect(resTokenCap.error).toContain("总 Token 硬上限");
       expect(repos.agentRuns.get("agent-token-cap")?.status).toBe("failed");
+
+      // Case 3: Default convergence caps (without overrides) trigger at 32 total tool calls.
+      const defaultOrchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        timeoutMs: 10_000,
+        summaryTimeoutMs: 1_000,
+        log: () => undefined,
+      });
+      const pDefaultCap = graph.declarePossibility({
+        taskId: task.id,
+        description: "Default 32-call cap probe",
+        from: [origin.id],
+        path: "recon/default-cap",
+      });
+      runPromptHook = async (tools, _prompt, ctx) => {
+        if (ctx.sessionTools !== undefined) {
+          return JSON.stringify({ facts: [], possibilities: [] });
+        }
+        const recordFact = tools.find((t) => t.name === "record_fact")!;
+        for (let i = 0; i < 32; i += 1) {
+          if (i === 16) {
+            await recordFact.execute(
+              "call_fact_mid",
+              { content: "default cap mid finding", path: "recon/mid2" },
+              new AbortController().signal,
+            );
+          }
+          ctx.emitEvent?.({ type: "tool_execution_end" });
+        }
+        await ctx.aborted;
+        return "";
+      };
+      const resDefaultCap = await defaultOrchestrator.dispatch({
+        taskId: task.id,
+        possibility: pDefaultCap,
+        round: 1,
+        agentKey: "agent-default-cap",
+      });
+      expect(resDefaultCap.stopReason).toBe("turn_budget_exhausted");
+      expect(resDefaultCap.error).toContain("(32/32)");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

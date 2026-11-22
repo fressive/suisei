@@ -141,7 +141,7 @@ async function main(): Promise<number> {
     // process; the operator can still buy a hint by hand with `tsec hint --yes`.
     ...(config.hintsDisabled ? { hintsDisabled: true } : {}),
     ...(config.summaryTimeoutMs !== undefined ? { summaryTimeoutMs: config.summaryTimeoutMs } : {}),
-    ...(config.dynamicSubagentBudget ? { dynamicSubagentBudget: true } : {}),
+    dynamicSubagentBudget: config.dynamicSubagentBudget,
     webAccessEnabled: config.webAccessEnabled,
     ...(config.vollectionBaseUrl !== undefined
       ? { vollectionBaseUrl: config.vollectionBaseUrl }

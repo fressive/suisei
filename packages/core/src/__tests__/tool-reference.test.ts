@@ -42,6 +42,7 @@ describe("per-domain tool reference", () => {
   it("moves the command details into the per-domain files", () => {
     const read = (file: string) => readFileSync(join(REPO_TOOLS_DIR, file), "utf-8");
     expect(read("web-enum.txt")).toContain("ffuf");
+    expect(read("web-enum.txt")).toContain("NO BLIND ESCALATION");
     // The wordlist catalogue lists paths relative to /usr/share/wordlists/
     // (stated in its own header); the absolute form appears where a command
     // actually consumes one.

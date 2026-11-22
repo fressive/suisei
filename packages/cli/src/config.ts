@@ -66,7 +66,7 @@ export const DEFAULT_CONFIG: Config = {
   port: 4317,
   host: "127.0.0.1",
   hintsDisabled: false,
-  dynamicSubagentBudget: false,
+  dynamicSubagentBudget: true,
   webAccessEnabled: true,
 };
 
@@ -95,10 +95,11 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
       process.env["BENCH_NO_HINTS"] === "1" ||
       process.env["BENCH_NO_HINTS"]?.toLowerCase() === "true" ||
       process.argv.includes("--no-hints"),
-    dynamicSubagentBudget:
-      process.env["SUISEI_DYNAMIC_SUBAGENT_BUDGET"] === "1" ||
-      process.env["SUISEI_DYNAMIC_SUBAGENT_BUDGET"]?.toLowerCase() === "true" ||
-      process.argv.includes("--dynamic-budget"),
+    dynamicSubagentBudget: !(
+      process.env["SUISEI_DYNAMIC_SUBAGENT_BUDGET"] === "0" ||
+      process.env["SUISEI_DYNAMIC_SUBAGENT_BUDGET"]?.toLowerCase() === "false" ||
+      process.argv.includes("--no-dynamic-budget")
+    ),
     webAccessEnabled: !(
       process.env["SUISEI_WEB_ACCESS"] === "0" ||
       process.env["SUISEI_WEB_ACCESS"]?.toLowerCase() === "false" ||

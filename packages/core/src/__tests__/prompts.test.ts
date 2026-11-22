@@ -240,6 +240,8 @@ describe("discovery prompt", () => {
     expect(sysPrompt).toContain("/tmp/artifacts");
     expect(sysPrompt).toContain("控制单步思考长度");
     expect(sysPrompt).toContain("脚本落盘防截断");
+    expect(sysPrompt).toContain("LFI 收获与枚举收敛");
+    expect(sysPrompt).toContain("/proc/self/mountinfo");
     expect(sysPrompt).toContain("可用环境与工具参考");
     expect(sysPrompt).toContain("按需读取");
     // The per-domain file paths are what the agent reads on demand.

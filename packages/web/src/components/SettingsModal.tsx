@@ -439,8 +439,8 @@ export function SettingsModal({
                 <div className="border-t border-[var(--color-border)]/50 pt-1.5">
                   <ToggleRow
                     label="启用基于实际因果复杂度的动态 Subagent 并发配额"
-                    description="默认关闭；开启后，第 1 轮保守单线探路，后续轮次按实时分支数、剩余 Flag 数与有效产出率在 1..每轮最大派发数 之间自动扩缩容"
-                    checked={form.dynamicSubagentBudget ?? false}
+                    description="默认开启；第 1 轮保守单线探路，后续轮次按实时分支数、剩余 Flag 数与有效产出率在 1..每轮最大派发数 之间自动扩缩容（关闭则按固定并发派发）"
+                    checked={form.dynamicSubagentBudget ?? true}
                     onChange={(checked) => setForm({ ...form, dynamicSubagentBudget: checked })}
                   />
                 </div>

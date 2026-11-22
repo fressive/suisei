@@ -9,6 +9,7 @@ import { CheckerService } from "../checker/checker-service.ts";
 import { CheckerRegistry } from "../checker/types.ts";
 import { ConcurrencyLimiter } from "../orchestrator/concurrency.ts";
 import { resolveRoundSubagentBudget } from "../orchestrator/dynamic-budget.ts";
+import { DEFAULT_RUNTIME_SETTINGS, loadRuntimeSettings } from "../settings.ts";
 import { TaskRunner } from "../orchestrator/task-runner.ts";
 import { Orchestrator } from "../orchestrator/orchestrator.ts";
 import { WorkspaceManager } from "../orchestrator/workspace.ts";
@@ -377,5 +378,12 @@ describe("dynamic subagent budget & per-task concurrency override", () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it("enables dynamicSubagentBudget by default in runtime settings", () => {
+    const db = new Database(":memory:");
+    const repos = createSqliteRepositories(db);
+    expect(DEFAULT_RUNTIME_SETTINGS.dynamicSubagentBudget).toBe(true);
+    expect(loadRuntimeSettings(repos.settings).dynamicSubagentBudget).toBe(true);
   });
 });

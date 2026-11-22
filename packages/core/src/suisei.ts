@@ -100,7 +100,7 @@ export interface SuiseiOptions {
   summaryTimeoutMs?: number;
   /**
    * Dynamically adjust per-round Subagent concurrency (`1..maxDispatchPerRound`)
-   * based on live causal complexity and efficiency signals. Defaults to `false`.
+   * based on live causal complexity and efficiency signals. Defaults to `true`.
    */
   dynamicSubagentBudget?: boolean;
   /** Enable the bundled `pi-web-access` Pi extension on exploring Subagents (default: `true`). */
@@ -356,7 +356,7 @@ export class Suisei {
       workspaces: this.workspaces,
       maxRounds: this.runtimeSettings.maxRounds,
       maxDispatchPerRound: this.runtimeSettings.maxDispatchPerRound,
-      dynamicSubagentBudget: this.runtimeSettings.dynamicSubagentBudget ?? false,
+      dynamicSubagentBudget: this.runtimeSettings.dynamicSubagentBudget ?? true,
       onAgentUpdate: emitAgentUpdate,
       log: emitLog,
     });
@@ -513,7 +513,7 @@ export class Suisei {
     this.taskRunner.updateOptions({
       maxRounds: updated.maxRounds,
       maxDispatchPerRound: updated.maxDispatchPerRound,
-      dynamicSubagentBudget: updated.dynamicSubagentBudget ?? false,
+      dynamicSubagentBudget: updated.dynamicSubagentBudget ?? true,
     });
     this.scheduler.notifyConfigChanged();
     if (this.vollection.isEffectiveActive()) {

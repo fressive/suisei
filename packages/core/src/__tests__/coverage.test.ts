@@ -59,11 +59,20 @@ const goal = (satisfied: boolean): Goal =>
   }) as Goal;
 
 describe("coverage computation", () => {
-  it("reports a brand-new Task as all untried", () => {
+  it("reports a brand-new Task as all untried except the evidence-gated families", () => {
     const report = computeCoverage({ facts: [], possibilities: [] });
-    expect(report.untried).toHaveLength(SURFACE_FAMILIES.length);
+    // Login brute force is gated: it needs a concrete credential hint before
+    // it becomes a direction, so it is withheld rather than listed as
+    // untried work.
+    const gated = SURFACE_FAMILIES.filter((family) => family.requiresEvidence);
+    expect(gated.length).toBeGreaterThan(0);
+    expect(report.untried).toHaveLength(SURFACE_FAMILIES.length - gated.length);
     expect(report.open).toHaveLength(0);
     expect(report.tried).toHaveLength(0);
+    expect(report.gated.map((f) => f.id)).toEqual(gated.map((f) => f.id));
+    for (const family of gated) {
+      expect(report.untried.map((f) => f.id)).not.toContain(family.id);
+    }
   });
 
   it("marks a family with a live Possibility as open", () => {

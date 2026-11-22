@@ -16,6 +16,10 @@ import type { Repositories } from "../repositories/interfaces.ts";
 import type { AgentRunRecord, Fact, Goal, Possibility, ThinkingLevel } from "../types.ts";
 import type { SupervisorDecision } from "../supervisor/supervisor.ts";
 import { isBinaryCategory } from "./category.ts";
+import {
+  BRUTE_FORCE_NEGATIVE_CHECK_RULE,
+  BRUTE_FORCE_PLANNER_RULE,
+} from "./brute-force.ts";
 
 const PLANNER_SYSTEM_PROMPT =
   "你是 Suisei 的渗透测试规划 Agent，只负责根据任务图规划与调度探索方向，不使用任何工具，严格输出有效 JSON。";
@@ -272,8 +276,8 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
         "- **约束建模优先于盲目猜解**：发现自研 VM/字节码、被裁减/死代码 handler 或多组常量表时，优先派发联合全部已知表与死操作数/常量的等价表达式与仿真求解，兼容大小写前缀（`FLAG{`/`flag{`）。",
       ]
     : [
-        "- **禁止在无明显提示下规划爆破方向**：无源码/配置/页面明确依据时勿规划口令/密钥/Token 爆破，优先漏洞利用与认证绕过。",
-        "- **核验负结论的覆盖边界**：遇到“口令/爆破失败”Fact 先核查实际覆盖用户名与词表（如仅测 `admin` 或误用路径词表时，勿外推否决其他已枚举用户）。",
+        BRUTE_FORCE_PLANNER_RULE,
+        BRUTE_FORCE_NEGATIVE_CHECK_RULE,
         "- **过滤宿主网桥网关噪音**：除非配置明确指向，勿把 Docker 网桥网关 IP（如 `172.x.0.1` 宿主机 SSH/评测 `/api/v1/ranges`）当作待攻破靶机；横向优先同网段末段 `>= 2` 节点。",
       ];
 

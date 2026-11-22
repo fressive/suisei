@@ -6,6 +6,7 @@ import {
 } from "../graph/open-possibilities.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import type { Fact, PossibilityWithSources } from "../types.ts";
+import { isBruteForceFailure } from "./brute-force.ts";
 
 /**
  * Chain rules — deterministic stage advancement.
@@ -104,6 +105,11 @@ const HOST_HINT = /(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})/;
 
 /** Does the Fact describe something that *is* a secret to be used? */
 function looksLikeCredential(content: string): boolean {
+  // A failed brute force is the *absence* of a credential, not a credential.
+  // Without this veto the chain rules derive "use this credential to log in"
+  // from a failed attempt — precisely the wrong next step, and the opposite
+  // of what the Fact says.
+  if (isBruteForceFailure(content)) return false;
   return CREDENTIAL_HINT.test(content);
 }
 

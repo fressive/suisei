@@ -37,6 +37,7 @@ import { recordContainerAddresses } from "../plugins/sync.ts";
 import type { HintPolicy } from "../plugins/hint-policy.ts";
 import { commitCandidates } from "./commit-candidates.ts";
 import { applyChainRules } from "./chain-rules.ts";
+import { validateBruteForceNegative } from "./brute-force.ts";
 import { inferTaskCategory, isBinaryCategory } from "./category.ts";
 import { computeCoverage, renderCoverageDiscipline } from "./coverage.ts";
 import {
@@ -1074,7 +1075,9 @@ export class Orchestrator {
               assets: this.taskAssets(taskRecord.id),
               reference: candidate.asset ?? null,
               content: candidate.content,
-            })?.reason ?? null
+            })?.reason ??
+            validateBruteForceNegative(candidate.content)?.reason ??
+            null
         : undefined;
 
       modelRuntime = this.options.getModelRuntime
@@ -1926,7 +1929,9 @@ export class Orchestrator {
           assets: this.taskAssets(task.id),
           reference: candidate.asset ?? null,
           content: candidate.content,
-        })?.reason ?? null,
+        })?.reason ??
+        validateBruteForceNegative(candidate.content)?.reason ??
+        null,
       onFactsCommitted: (written) => {
         const seenIds = new Set(result.committed.map((fact) => fact.id));
         for (const fact of written) {

@@ -4,6 +4,7 @@ import type { ProgressEntry } from "./progress-log.ts";
 import { MAX_OPEN_POSSIBILITIES } from "../graph/open-possibilities.ts";
 import { normalizeAssetBanner } from "../graph/asset-meta.ts";
 import { isBinaryCategory } from "../orchestrator/category.ts";
+import { BRUTE_FORCE_AGENT_RULE, BRUTE_FORCE_NEGATIVE_RULE } from "../orchestrator/brute-force.ts";
 import { extractTaskContainerScope } from "./network-scope.ts";
 
 export { loadAgentToolReference } from "./tool-reference.ts";
@@ -97,8 +98,8 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
     // per-task identifiers (`taskId`, `containerEntrypoints`, `sharedArtifactsDir`)
     // so every Task and Subagent shares the static system prefix in KV cache.
     "- 严禁读写或执行框架自身源码、配置及 SQLite 数据库。",
-    "- **禁止在无明显提示下进行爆破**：无源码/配置/页面明确依据时勿盲目爆破登录/SSH/密钥/哈希；有线索时仅用小规模常用词表配全量已枚举用户名定向验证，严禁误将目录词表（如 `onelistforall*.txt`）当作密码词表——口令词表用 `/usr/share/wordlists/passwords/`（`common-100.txt`/`common-1k.txt`/`common-10k.txt`/`common-100k.txt`），用户名词表用 `/usr/share/wordlists/usernames/`，设备默认凭据用 `/usr/share/wordlists/default-creds/all.txt`（`user:pass`）；无明确线索时禁止直接使用 10 万级词表。",
-    "- **严谨限定负结论边界**：失败类 `record_fact` 须标明实测用户名列表、词表规模与端口（并写明所用词表路径与条目数），严禁由单用户失败外推到全部已枚举账户。",
+    BRUTE_FORCE_AGENT_RULE,
+    BRUTE_FORCE_NEGATIVE_RULE,
     "- **耗时操作前先报进度**：启动 >30s 枚举/扫描/爆破脚本前先调用 `record_progress` 注明目标与范围；扫描/爆破并发 `<= 10`，命令带超时（如 `--max-time 8`）；hydra 用 `-t 4 -W 3` 控制并发与请求间隔。",
     "- **防自毁与实时沉淀**：LFI 优先只读协议（`php://filter`）；勿向共享 `access.log` 写残缺可执行代码（如未闭合 PHP）。每确认一条结论立即 `record_fact`，方向推进调用 `record_progress`。",
     "- **脚本落盘防截断** / **控制单步思考长度**：多行脚本先 `write` 再 `bash`（避免长 heredoc/思考超限），每 1–2 个假设即实测；脚本报错或超时不得当作负结论，须先修复确认真实输出。",

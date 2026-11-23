@@ -340,6 +340,7 @@ export class TaskRunner {
           ...(progressTail.trim().length > 0 ? { progressTail } : {}),
           ...(lastFactSummary ? { factSummary: lastFactSummary } : {}),
           round: rounds,
+          maxDispatch,
           agentId: plannerAgentId,
           signal,
           ...(lastSupervisorDecision ? { supervisorFeedback: lastSupervisorDecision } : {}),

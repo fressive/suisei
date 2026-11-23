@@ -745,5 +745,28 @@ describe("interrupted summary prompt", () => {
     expect(planPrompt).toContain("规划优先与防打崩/前置校验");
     expect(planPrompt).toContain("容器实例状态");
     expect(planPrompt).toContain("第 2 个容器实例");
+    expect(planPrompt).toContain(
+      "按优先级选 <=3 个立即派发（写已有 id 前 8 位或 `@new:0/@new:1/@new:2`",
+    );
+  });
+
+  it("scales Planner prompt dispatch cap dynamically from maxDispatch", () => {
+    const baseInput = {
+      taskId: "task_1",
+      taskTitle: "b-01",
+      goals: [goal],
+      facts: [],
+      possibilities: [],
+    };
+    const prompt4 = buildPlanPrompt({ ...baseInput, maxDispatch: 4 }, 80);
+    expect(prompt4).toContain(
+      "按优先级选 <=4 个立即派发（写已有 id 前 8 位或 `@new:0/@new:1/@new:2/@new:3`",
+    );
+
+    const prompt8 = buildPlanPrompt({ ...baseInput, maxDispatch: 8 }, 80);
+    expect(prompt8).toContain("按优先级选 <=8 个立即派发（写已有 id 前 8 位或 `@new:0..@new:7`");
+
+    const prompt1 = buildPlanPrompt({ ...baseInput, maxDispatch: 1 }, 80);
+    expect(prompt1).toContain("按优先级选 <=1 个立即派发（写已有 id 前 8 位或 `@new:0`");
   });
 });

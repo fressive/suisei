@@ -52,6 +52,8 @@ export interface PlanInput {
   progressTail?: string;
   /** Number of facts already visible. Used to keep the prompt bounded. */
   maxFacts?: number;
+  /** Maximum number of possibilities the Planner may dispatch in this round. */
+  maxDispatch?: number;
   /** Optional model override for this planning step (e.g. from project settings). */
   model?: string;
   /** Optional thinking level override. */
@@ -107,6 +109,7 @@ export interface LlmPlannerOptions {
   getModelRuntime?: () => Promise<ModelRuntime>;
   thinkingLevel?: ThinkingLevel;
   maxFacts?: number;
+  maxDispatch?: number;
   /** Optional repository bundle for persisting planner runs and transcripts. */
   repos?: Repositories;
   /** Optional callback fired when a planner agent run is created or updated. */
@@ -121,7 +124,7 @@ export class LlmPlanner implements Planner {
   }
 
   updateOptions(
-    patch: Partial<Pick<LlmPlannerOptions, "model" | "thinkingLevel" | "maxFacts">>,
+    patch: Partial<Pick<LlmPlannerOptions, "model" | "thinkingLevel" | "maxFacts" | "maxDispatch">>,
   ): void {
     this.options = { ...this.options, ...patch };
   }
@@ -137,7 +140,7 @@ export class LlmPlanner implements Planner {
     if (input.signal?.aborted) {
       return { declare: [], dispatch: [], reasoning: "" };
     }
-    const prompt = buildPlanPrompt(input, this.options.maxFacts ?? 80);
+    const prompt = buildPlanPrompt(input, this.options.maxFacts ?? 80, this.options.maxDispatch);
     const model = input.model || this.options.model;
     const thinkingLevel = input.thinkingLevel || this.options.thinkingLevel;
     const repos = this.options.repos;
@@ -260,7 +263,11 @@ export class LlmPlanner implements Planner {
   }
 }
 
-export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
+export function buildPlanPrompt(
+  input: PlanInput,
+  maxFacts: number,
+  defaultMaxDispatch = 3,
+): string {
   const facts = selectSteppedTail(input.facts, maxFacts, 20);
   const lines: string[] = [];
   const isBinary = isBinaryCategory(input.category);
@@ -268,6 +275,17 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
   const activeIntelHints = canUseWebVulnIntel
     ? (input.intelHints ?? []).map((h) => h.trim()).filter(Boolean)
     : [];
+  const rawMaxDispatch = input.maxDispatch ?? defaultMaxDispatch;
+  const maxDispatch =
+    typeof rawMaxDispatch === "number" && Number.isFinite(rawMaxDispatch) && rawMaxDispatch >= 1
+      ? Math.floor(rawMaxDispatch)
+      : 3;
+  const newRefHint =
+    maxDispatch === 1
+      ? "`@new:0`"
+      : maxDispatch <= 4
+        ? `\`${Array.from({ length: maxDispatch }, (_, idx) => `@new:${idx}`).join("/")}\``
+        : `\`@new:0..@new:${maxDispatch - 1}\``;
 
   const roleHeader = isBinary
     ? "你是二进制安全主 Agent，负责调度可执行文件/固件逆向与二进制漏洞利用的静态及动态探索方向。"
@@ -289,7 +307,7 @@ export function buildPlanPrompt(input: PlanInput, maxFacts: number): string {
   const open = listOpenPossibilities(input.possibilities);
   const taskSteps = [
     "1. `declare`：声明新方向（`from` 引用已存在的 fact id）。**你的声明代表当前意图**，本轮未保留在 `declare`/`dispatch` 中的未认领旧方向会被系统替换出队列（想继续保留请原样重声明）。",
-    "2. `dispatch`：按优先级选 <=3 个立即派发（写已有 id 前 8 位或 `@new:0/@new:1/@new:2`；不补满即尊重暂缓）；全部 Goal 满足时返回 `[]`。",
+    `2. \`dispatch\`：按优先级选 <=${maxDispatch} 个立即派发（写已有 id 前 8 位或 ${newRefHint}；不补满即尊重暂缓）；全部 Goal 满足时返回 \`[]\`。`,
   ];
   const exampleJson = `{ "declare": [{ "description": "...", "from": ["fact_id"], "path": "${isBinary ? "binary/analysis" : "cred/ssh"}" }], "dispatch": ["@new:0"], "reasoning": "..." }`;
 

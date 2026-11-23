@@ -309,6 +309,7 @@ export class Suisei {
     this.planner = new LlmPlanner({
       ...(this.runtimeSettings.plannerModel ? { model: this.runtimeSettings.plannerModel } : {}),
       ...(plannerThinking ? { thinkingLevel: plannerThinking } : {}),
+      maxDispatch: this.runtimeSettings.maxDispatchPerRound,
       getModelRuntime: () => this.models.getRuntime(),
       repos: this.repos,
       onAgentUpdate: emitAgentUpdate,
@@ -519,6 +520,7 @@ export class Suisei {
         (updated.thinkingLevel || undefined) as ThinkingLevel | undefined,
         "planner",
       ),
+      maxDispatch: updated.maxDispatchPerRound,
     });
     this.factSummarizer.updateOptions({
       model: updated.plannerModel || undefined,

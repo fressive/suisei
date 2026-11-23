@@ -1,5 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { constants as fsConstants, existsSync, realpathSync } from "node:fs";
+import {
+  appendFileSync,
+  constants as fsConstants,
+  existsSync,
+  mkdirSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import {
   access as fsAccess,
   mkdir as fsMkdir,
@@ -335,7 +342,7 @@ export function assertSandboxPathAllowed(
       );
     }
     if (policy.realProgressLog && target === policy.realProgressLog) {
-      throw new Error("请通过 `record_progress` 工具记录进度，禁止直接覆写 progress.log");
+      throw new Error("progress.log 由框架自动维护，请通过 `record_fact` 记录发现，禁止直接覆写 progress.log");
     }
   }
 
@@ -919,6 +926,47 @@ export function createSandboxedBuiltinTools(
        */
       let outputChars = 0;
       let truncationNoticeSent = false;
+      const headChunks: Buffer[] = [];
+      let spillPath: string | undefined;
+      let spillBytes = 0;
+      const MAX_SPILL_BYTES = 512 * 1024;
+      const appendSpillChunk = (chunk: Buffer): void => {
+        if (!spillPath || spillBytes >= MAX_SPILL_BYTES) return;
+        const roomBytes = MAX_SPILL_BYTES - spillBytes;
+        const slice = chunk.length <= roomBytes ? chunk : chunk.subarray(0, roomBytes);
+        try {
+          appendFileSync(spillPath, slice);
+          spillBytes += slice.length;
+        } catch {
+          // Best-effort spillover persistence.
+        }
+      };
+      const ensureSpilloverFile = (currentChunk: Buffer): string | undefined => {
+        if (spillPath) {
+          appendSpillChunk(currentChunk);
+          return spillPath;
+        }
+        const policy = buildResolvedPolicy(effectiveCwd, sandbox);
+        const spillDir = policy.realSharedArtifacts ?? policy.realCwd;
+        if (!spillDir) return undefined;
+        try {
+          mkdirSync(spillDir, { recursive: true });
+          const candidatePath = join(
+            spillDir,
+            `bash-output-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.log`,
+          );
+          writeFileSync(candidatePath, "");
+          spillPath = candidatePath;
+          for (const prev of headChunks) {
+            appendSpillChunk(prev);
+          }
+          headChunks.length = 0;
+          appendSpillChunk(currentChunk);
+          return spillPath;
+        } catch {
+          return undefined;
+        }
+      };
       const cappedOpts = {
         ...opts,
         onData: (data: Buffer) => {
@@ -929,12 +977,15 @@ export function createSandboxedBuiltinTools(
           }
           const raw = data.toString("utf8");
           if (outputChars >= maxOutputChars) {
+            const savedPath = ensureSpilloverFile(data);
             if (!truncationNoticeSent) {
               truncationNoticeSent = true;
+              const locationHint = savedPath
+                ? `完整输出已自动保存至 ${savedPath}，可用 read 或 rg 按需检索。`
+                : "完整输出请写入 artifacts/ 后用 read 读取。";
               opts.onData(
                 Buffer.from(
-                  `\n\n[输出已截断：超过 ${maxOutputChars} 字符上限，后续输出已丢弃。` +
-                    "完整输出请写入 artifacts/ 后用 read 读取。]",
+                  `\n\n[输出已截断：超过 ${maxOutputChars} 字符上限，后续输出已丢弃。${locationHint}]`,
                   "utf8",
                 ),
               );
@@ -944,12 +995,14 @@ export function createSandboxedBuiltinTools(
           const room = maxOutputChars - outputChars;
           if (raw.length <= room) {
             outputChars += raw.length;
+            headChunks.push(Buffer.from(data));
             opts.onData(data);
             return;
           }
-          // This chunk crosses the limit: keep the head, then close the stream.
+          // This chunk crosses the limit: keep the head, spill the full stream to disk, then close the inline stream.
           outputChars = maxOutputChars;
-          const { text } = truncateToolOutput(raw, room);
+          const savedPath = ensureSpilloverFile(data);
+          const { text } = truncateToolOutput(raw, room, savedPath ? { savedPath } : undefined);
           opts.onData(Buffer.from(text, "utf8"));
           truncationNoticeSent = true;
         },

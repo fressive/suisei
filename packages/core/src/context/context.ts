@@ -91,13 +91,29 @@ export function computeScope(
     frontier = next;
   }
 
-  // Tier 3: same-path Facts — the namespace view of the exploration line.
+  // Tier 3: same-path Facts — the namespace view of the exploration line,
+  // including prior negative conclusions (`negative/<path>`) so later rounds
+  // do not repeat already-falsified wordlists, endpoints, or hypotheses.
   const prefix = options.pathPrefix ?? possibility.path;
   let pathRelated: Fact[] = [];
   if (prefix) {
-    pathRelated = repos.facts
-      .listByTaskAndPath(taskId, prefix)
-      .filter((fact) => !visited.has(fact.id));
+    const trimmedPrefix = prefix.trim();
+    if (trimmedPrefix) {
+      const negativePrefix = trimmedPrefix.startsWith("negative/")
+        ? trimmedPrefix
+        : `negative/${trimmedPrefix}`;
+      const samePath = repos.facts.listByTaskAndPath(taskId, trimmedPrefix);
+      const negativeSamePath =
+        negativePrefix !== trimmedPrefix
+          ? repos.facts.listByTaskAndPath(taskId, negativePrefix)
+          : [];
+      const seenPathIds = new Set<string>(visited);
+      pathRelated = [...samePath, ...negativeSamePath].filter((fact) => {
+        if (seenPathIds.has(fact.id)) return false;
+        seenPathIds.add(fact.id);
+        return true;
+      });
+    }
   }
 
   return { direct, ancestors, pathRelated };

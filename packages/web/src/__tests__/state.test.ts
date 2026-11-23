@@ -4,7 +4,9 @@ import {
   applyEvent,
   applyTaskEventToList,
   collectTaskCategories,
+  DEFAULT_UI_PREFERENCES,
   filterTaskItems,
+  loadUiPreferences,
   mergeProjectTasks,
   resolveFactJumpTarget,
   sortSidebarTasks,
@@ -513,5 +515,10 @@ describe("project task filtering", () => {
         (w) => w.task.id,
       ),
     ).toEqual(["t_pwn_2"]);
+  });
+
+  it("enables 5s home auto-refresh by default and safely falls back on loadUiPreferences", () => {
+    expect(DEFAULT_UI_PREFERENCES.autoRefreshSec).toBe(5);
+    expect(loadUiPreferences().autoRefreshSec).toBe(5);
   });
 });

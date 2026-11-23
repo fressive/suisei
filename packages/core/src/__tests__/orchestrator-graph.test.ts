@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -863,19 +863,7 @@ describe("causal graph connectivity & multi-target integration", () => {
 
         // First call is exploration (has tools); second call is post-timeout summarization (tools: []).
         if (ctx.sessionTools === undefined) {
-          const progressTool = customTools.find((tool) => tool.name === "record_progress")!;
-          await progressTool.execute(
-            "prog-1",
-            {
-              phase: "recon/web",
-              goal: "确认 Web 端口",
-              evidence: ["curl -i :8080/admin"],
-              next: "检查弱口令",
-            },
-            undefined,
-            undefined,
-            undefined as never,
-          );
+          expect(customTools.find((tool) => tool.name === "record_progress")).toBeUndefined();
           ctx.messages.push(
             {
               role: "user",
@@ -906,9 +894,8 @@ describe("causal graph connectivity & multi-target integration", () => {
           return "";
         }
 
-        // Summarization session runs with tools: [] and includes the tool output + progress.
+        // Summarization session runs with tools: [] and includes the tool output.
         expect(prompt).toContain("HTTP/1.1 200 OK");
-        expect(prompt).toContain("确认 Web 端口");
         ctx.messages.push(
           { role: "user", timestamp: 4, content: [{ type: "text", text: prompt }] },
           {
@@ -961,6 +948,7 @@ describe("causal graph connectivity & multi-target integration", () => {
       expect(timeoutRun?.status).toBe("timeout");
       expect(timeoutRun?.error).toBe("timeout");
       expect(timeoutRun?.factIds).toEqual([expectedFactId]);
+      expect(readFileSync(workspaces.progressLog(task.id), "utf8")).toContain(discoveredContent);
       expect(timeoutRun?.spawnedPossibilityIds).toEqual([resTimeout.newPossibilities[0]!.id]);
       expect(timeoutRun?.messages.some((m) => m.usage?.output === 60)).toBe(true);
 
@@ -2918,6 +2906,99 @@ describe("causal graph connectivity & multi-target integration", () => {
       expect(validationFacts).toHaveLength(1);
       expect(validationFacts[0]?.content).toContain("第 1 个 flag: flag{first-one}");
       expect(validationFacts[0]?.content).toContain("（来源: Web /challenge/flag1.txt）");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("recalls negative/<path> in computeScope, steers early on repeated tool errors, and emits phase-handoff hint on mid-budget breakthrough", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-long-task-opt-"));
+    try {
+      const db = new Database(":memory:");
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const checker = new CheckerService(graph, repos, new CheckerRegistry());
+      const workspaces = new WorkspaceManager(tempDir);
+
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        maxTotalToolCalls: 10,
+        timeoutMs: 10_000,
+        log: () => undefined,
+      });
+
+      const project = graph.createProject("LongTaskOpt");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "Long task optimization check",
+        origin: "ctf",
+        goals: [{ description: "get flag", checkerKind: "manual" }],
+      });
+      const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+      const negFact = graph.addFact({
+        taskId: task.id,
+        content: "已完成 /login 接口 top-100 弱口令爆破，全部返回 403",
+        path: "negative/vuln/web",
+        origin: "system",
+        discoveredBy: "prev-agent",
+      })!;
+
+      const pWeb = graph.declarePossibility({
+        taskId: task.id,
+        description: "继续探测 Web 认证绕过",
+        from: [origin.id],
+        path: "vuln/web",
+      });
+
+      // 1. computeScope recalls `negative/vuln/web` for a Possibility with path `vuln/web`.
+      const scope = computeScope(repos, task.id, pWeb);
+      expect(scope.pathRelated.map((f) => f.id)).toContain(negFact.id);
+
+      let observedPrompt = "";
+      let steeredAfter3Errors = 0;
+      let handoffRecordText = "";
+
+      runPromptHook = async (tools, prompt, ctx) => {
+        if (ctx.sessionTools !== undefined) {
+          return JSON.stringify({ facts: [], possibilities: [] });
+        }
+        observedPrompt = prompt;
+        // 2. Emit 3 consecutive tool error events -> early circuit-breaker steer fires at step 3.
+        for (let i = 0; i < 3; i += 1) {
+          ctx.emitEvent?.({ type: "tool_execution_end", toolName: "bash", isError: true });
+        }
+        steeredAfter3Errors = ctx.steeredMessages?.length ?? 0;
+
+        // Advance to >= 50% of maxTotalToolCalls (5/10), then record a positive breakthrough Fact.
+        ctx.emitEvent?.({ type: "tool_execution_end", toolName: "bash", isError: false });
+        ctx.emitEvent?.({ type: "tool_execution_end", toolName: "bash", isError: false });
+        const recordFact = tools.find((t) => t.name === "record_fact")!;
+        const factRes = await recordFact.execute(
+          "call_breakthrough",
+          {
+            content: "通过 SQLi 拿到后台管理员凭据 admin:Sup3rS3cret!",
+            path: "cred/admin",
+          },
+          new AbortController().signal,
+        );
+        handoffRecordText = (factRes.content[0] as { text: string }).text;
+        return JSON.stringify({ facts: [], possibilities: [] });
+      };
+
+      await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: pWeb,
+        round: 1,
+        agentKey: "agent-long-opt",
+      });
+
+      expect(observedPrompt).toContain("## 已排除方向与负结论边界");
+      expect(observedPrompt).toContain("已完成 /login 接口 top-100 弱口令爆破");
+      expect(steeredAfter3Errors).toBe(1);
+      expect(handoffRecordText).toContain("[阶段交棒建议]");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

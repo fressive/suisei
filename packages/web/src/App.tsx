@@ -62,6 +62,7 @@ import {
   mergeProjectTasks,
   saveUiPreferences,
   sortSidebarTasks,
+  type AutoRefreshInterval,
   type FocusedToolCall,
   type TaskStatusFilter,
   UNCATEGORIZED_TASK_CATEGORY,
@@ -163,6 +164,17 @@ export function App(): React.ReactElement {
   const [deleteTaskConfirmOpen, setDeleteTaskConfirmOpen] = useState(false);
   const [deletingTask, setDeletingTask] = useState(false);
   const [taskActionBusy, setTaskActionBusy] = useState(false);
+  const [refreshingHome, setRefreshingHome] = useState(false);
+  const [projectRefreshSignal, setProjectRefreshSignal] = useState<{
+    seq: number;
+    includeContainers: boolean;
+  }>({ seq: 0, includeContainers: false });
+  const refreshInFlightRef = useRef(false);
+  const sseStatusRef = useRef<SseStatus>(sseStatus);
+  sseStatusRef.current = sseStatus;
+  const taskRunningRef = useRef(taskRunning);
+  taskRunningRef.current = taskRunning;
+  const isProjectViewRef = useRef(false);
 
   const handleUpdateUiPrefs = useCallback((next: UiPreferences) => {
     setUiPrefs(next);
@@ -246,6 +258,93 @@ export function App(): React.ReactElement {
       // ignore transient error
     }
   }, []);
+
+  const runHomeRefresh = useCallback(async (options?: { manual?: boolean }) => {
+    if (refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
+    const manual = Boolean(options?.manual);
+    if (manual) setRefreshingHome(true);
+    try {
+      const [projectList, taskList] = await Promise.all([api.projects(), api.tasks()]);
+      setProjects((prev) =>
+        JSON.stringify(prev) === JSON.stringify(projectList) ? prev : projectList,
+      );
+      setTasks((prev) =>
+        JSON.stringify(prev) === JSON.stringify(taskList) ? prev : taskList,
+      );
+      setSelectedProjectId((curr) =>
+        curr && !projectList.some((p) => p.id === curr) ? null : curr,
+      );
+      setSelectedTaskId((curr) => {
+        if (curr && taskList.some((t) => t.id === curr)) return curr;
+        return curr ? (taskList[0]?.id ?? null) : null;
+      });
+
+      if (isProjectViewRef.current) {
+        setProjectRefreshSignal((curr) => ({ seq: curr.seq + 1, includeContainers: manual }));
+      } else {
+        const taskId = selectedTaskIdRef.current;
+        if (taskId && (manual || taskRunningRef.current || sseStatusRef.current !== "open")) {
+          const [detail, snapshot, agentsRes, sourcesRes] = await Promise.all([
+            api.task(taskId),
+            api.graph(taskId),
+            api.taskAgents(taskId).catch(() => null),
+            api.taskFactSources(taskId).catch(() => null),
+          ]);
+          if (selectedTaskIdRef.current !== taskId) return;
+          setTasks((prev) => prev.map((t) => (t.id === detail.task.id ? detail.task : t)));
+          setTaskRunning(Boolean(detail.running));
+          setTaskRunInfo(detail.runInfo ?? null);
+          setTaskTokenSnapshot(detail.tokenUsage ?? null);
+          setTaskPlatform(detail.platform ?? null);
+          setGraph((prev) => (prev && JSON.stringify(prev) === JSON.stringify(snapshot) ? prev : snapshot));
+          if (agentsRes) {
+            setTaskAgents((prev) =>
+              JSON.stringify(prev) === JSON.stringify(agentsRes.agents) ? prev : agentsRes.agents,
+            );
+          }
+          if (sourcesRes) {
+            setFactSources((prev) =>
+              JSON.stringify(prev) === JSON.stringify(sourcesRes.sources)
+                ? prev
+                : sourcesRes.sources,
+            );
+          }
+        }
+      }
+    } catch (err) {
+      if (manual) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      refreshInFlightRef.current = false;
+      if (manual) setRefreshingHome(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (uiPrefs.autoRefreshSec <= 0) return;
+    const intervalMs = uiPrefs.autoRefreshSec * 1000;
+    let lastRefreshAt = Date.now();
+    const trigger = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      lastRefreshAt = Date.now();
+      void runHomeRefresh({ manual: false });
+    };
+    const timer = window.setInterval(trigger, intervalMs);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible" && Date.now() - lastRefreshAt >= intervalMs) {
+        trigger();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [runHomeRefresh, uiPrefs.autoRefreshSec]);
 
   const handleProjectTasksSynced = useCallback((projectId: string, projectTasks: Task[]) => {
     setTasks((prev) => mergeProjectTasks(prev, projectId, projectTasks));
@@ -748,6 +847,7 @@ export function App(): React.ReactElement {
   }, []);
 
   const isProjectView = mainView === "project" && Boolean(focusedProject);
+  isProjectViewRef.current = isProjectView;
   const effectiveMobilePane = isProjectView && mobilePane === "inspector" ? "main" : mobilePane;
   const effectiveSseStatus = selectedTaskId && !isProjectView ? sseStatus : globalSseStatus;
 
@@ -906,6 +1006,50 @@ export function App(): React.ReactElement {
               }}
             />
             <span className="hidden lg:inline">{sseLabel}</span>
+          </div>
+
+          <div
+            className="flex items-center overflow-hidden rounded-full border border-[var(--color-border)]/70 bg-[var(--color-bg)]/60 font-mono text-[10px] text-[var(--color-muted)]"
+            title="主页自动刷新设置与手动刷新"
+          >
+            <button
+              type="button"
+              onClick={() => void runHomeRefresh({ manual: true })}
+              disabled={refreshingHome}
+              title="立即刷新主页数据"
+              aria-label="立即刷新主页"
+              className="inline-flex h-6 cursor-pointer items-center gap-1 px-2 text-[var(--color-text)] transition-colors hover:bg-[var(--color-panel-2)] disabled:opacity-50"
+            >
+              <IconRefresh
+                size={11}
+                className={refreshingHome ? "animate-spin text-[var(--color-accent)]" : ""}
+              />
+              <span className="hidden sm:inline">刷新</span>
+            </button>
+            <select
+              aria-label="主页自动刷新间隔"
+              value={uiPrefs.autoRefreshSec}
+              onChange={(event) =>
+                handleUpdateUiPrefs({
+                  ...uiPrefs,
+                  autoRefreshSec: Number(event.target.value) as AutoRefreshInterval,
+                })
+              }
+              className="h-6 cursor-pointer border-l border-[var(--color-border)]/70 bg-transparent px-1.5 font-mono text-[10px] text-[var(--color-accent)] focus:outline-none"
+            >
+              <option value={5} className="bg-[var(--color-panel)] text-[var(--color-text)]">
+                5s
+              </option>
+              <option value={10} className="bg-[var(--color-panel)] text-[var(--color-text)]">
+                10s
+              </option>
+              <option value={30} className="bg-[var(--color-panel)] text-[var(--color-text)]">
+                30s
+              </option>
+              <option value={0} className="bg-[var(--color-panel)] text-[var(--color-text)]">
+                关
+              </option>
+            </select>
           </div>
 
           <Button
@@ -1369,6 +1513,7 @@ export function App(): React.ReactElement {
               syncingProject={syncingProjectId === focusedProject.id}
               onTaskStateChanged={refreshTasksOnly}
               onTasksSynced={handleProjectTasksSynced}
+              refreshSignal={projectRefreshSignal}
               onLog={appendLog}
               onError={setError}
             />

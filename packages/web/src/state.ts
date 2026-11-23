@@ -59,10 +59,12 @@ export type SelectedNode =
 
 export type GraphLayoutName = "cose" | "breadthfirst" | "concentric";
 export type PathLayoutDirection = "tb" | "lr";
+export type AutoRefreshInterval = 0 | 5 | 10 | 30;
 
 export interface UiPreferences {
   layout: GraphLayoutName;
   pathDirection: PathLayoutDirection;
+  autoRefreshSec: AutoRefreshInterval;
   autoFit: boolean;
   showAssets: boolean;
   showReserved: boolean;
@@ -72,6 +74,7 @@ export interface UiPreferences {
 export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   layout: "cose",
   pathDirection: "tb",
+  autoRefreshSec: 5,
   autoFit: true,
   showAssets: true,
   showReserved: true,
@@ -96,9 +99,17 @@ export function loadUiPreferences(): UiPreferences {
       parsed.pathDirection === "tb" || parsed.pathDirection === "lr"
         ? parsed.pathDirection
         : DEFAULT_UI_PREFERENCES.pathDirection;
+    const autoRefreshSec =
+      parsed.autoRefreshSec === 0 ||
+      parsed.autoRefreshSec === 5 ||
+      parsed.autoRefreshSec === 10 ||
+      parsed.autoRefreshSec === 30
+        ? parsed.autoRefreshSec
+        : DEFAULT_UI_PREFERENCES.autoRefreshSec;
     return {
       layout,
       pathDirection,
+      autoRefreshSec,
       autoFit:
         typeof parsed.autoFit === "boolean" ? parsed.autoFit : DEFAULT_UI_PREFERENCES.autoFit,
       showAssets:

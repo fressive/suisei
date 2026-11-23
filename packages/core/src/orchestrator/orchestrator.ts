@@ -34,14 +34,14 @@ import {
   TaskBackgroundProcessManager,
 } from "../agent/background-process.ts";
 import type { SubagentSandboxOptions } from "../agent/sandbox-tools.ts";
-import { ProgressLog, type ProgressEntry } from "../agent/progress-log.ts";
-import { createProgressTool } from "../agent/progress-tool.ts";
+import { isSameProgressEntry, ProgressLog, type ProgressEntry } from "../agent/progress-log.ts";
 import { createSubmitResultTool } from "../checker/submit-result-tool.ts";
 import { createContainerTool, createSubmitFlagTool } from "../plugins/container-tool.ts";
 import { recordContainerAddresses } from "../plugins/sync.ts";
 import type { HintPolicy } from "../plugins/hint-policy.ts";
 import { commitCandidates } from "./commit-candidates.ts";
 import { applyChainRules } from "./chain-rules.ts";
+import { resolvePasswordSpraySkillDir } from "./brute-force.ts";
 import { inferTaskCategory, isBinaryCategory } from "./category.ts";
 import { computeCoverage, renderCoverageDiscipline } from "./coverage.ts";
 import {
@@ -949,13 +949,30 @@ export class Orchestrator {
     const ownProgressEntries: ProgressEntry[] = [];
     const fallbackConfirmedFactIds = new Set<string>();
     const sourceFactIds = new Set(repos.possibilities.listSources(possibility.id));
+    let toolExecutionCount = 0;
     let toolCallsSinceLastFact = 0;
+    let consecutiveToolErrors = 0;
+    let repeatedBashStreak = 0;
+    let lastBashSignature = "";
+    let recordedBashInSandbox = false;
+    const updateBashRepeatStreak = (command: string): void => {
+      const sig = command.trim().replace(/\s+/g, " ").slice(0, 160);
+      if (!sig) return;
+      if (sig === lastBashSignature) {
+        repeatedBashStreak += 1;
+      } else {
+        lastBashSignature = sig;
+        repeatedBashStreak = 1;
+      }
+    };
     const appendCommittedFact = (fact: Fact, syncRun = true): boolean => {
       if (result.committed.some((existing) => existing.id === fact.id)) {
         return false;
       }
       result.committed.push(fact);
       toolCallsSinceLastFact = 0;
+      consecutiveToolErrors = 0;
+      repeatedBashStreak = 0;
       if (syncRun && runPersisted) {
         repos.agentRuns.update(agentKey, {
           factIds: result.committed.map((f) => f.id),
@@ -1069,6 +1086,21 @@ export class Orchestrator {
       const progressDir = workspaces.taskRoot(possibility.taskId);
       const sharedArtifactsDir = workspaces.artifacts(possibility.taskId);
       const progress = new ProgressLog(progressDir);
+      const recordAutoProgress = (entryItem: ProgressEntry): void => {
+        const lastEntry = ownProgressEntries[ownProgressEntries.length - 1];
+        if (isSameProgressEntry(lastEntry, entryItem)) {
+          return;
+        }
+        ownProgressEntries.push(entryItem);
+        try {
+          progress.append({
+            ...entryItem,
+            phase: `${entryItem.phase} (${agentKey})`,
+          });
+        } catch {
+          // Best-effort log update; do not interrupt fact/verdict persistence.
+        }
+      };
       const taskRecord = graph.getTask(possibility.taskId);
 
       // Build scoped context and durable guardrails before launching session.
@@ -1116,10 +1148,17 @@ export class Orchestrator {
       });
       const canUseWebVulnIntel = !isBinaryCategory(category);
       const intelPlugins = canUseWebVulnIntel ? this.activeIntelPlugins() : [];
-      const additionalSkillPaths = intelPlugins.flatMap((plugin) => plugin.getSkillPaths?.() ?? []);
-      const extraReadOnlyPaths = intelPlugins.flatMap(
-        (plugin) => plugin.getReadOnlyPaths?.() ?? [],
-      );
+      const passwordSpraySkillDir = canUseWebVulnIntel
+        ? resolvePasswordSpraySkillDir(this.options.repoRoot)
+        : undefined;
+      const additionalSkillPaths = [
+        ...intelPlugins.flatMap((plugin) => plugin.getSkillPaths?.() ?? []),
+        ...(passwordSpraySkillDir ? [passwordSpraySkillDir] : []),
+      ];
+      const extraReadOnlyPaths = [
+        ...intelPlugins.flatMap((plugin) => plugin.getReadOnlyPaths?.() ?? []),
+        ...(passwordSpraySkillDir ? [passwordSpraySkillDir] : []),
+      ];
       const intelHints = canUseWebVulnIntel ? this.collectIntelHints(intelPlugins) : [];
       const agentWorkspace = workspace;
       const intelTools = intelPlugins
@@ -1167,6 +1206,8 @@ export class Orchestrator {
             }
           } else if (event.phase === "end") {
             entry.activeBash = undefined;
+            recordedBashInSandbox = true;
+            updateBashRepeatStreak(event.command);
           }
         },
         shouldStopExploring: () =>
@@ -1179,6 +1220,9 @@ export class Orchestrator {
         taskFactsForScope,
         taskRecord?.meta?.flagCount,
       );
+      const defaultMaxTotalToolCalls = expectedFlagCount > 1 || category === "pentest" ? 100 : 64;
+      const maxTotalToolCalls = this.options.maxTotalToolCalls ?? defaultMaxTotalToolCalls;
+      const dispatchStartedAtMs = Date.now();
       handle = await createSubagentSession({
         cwd: workspace,
         systemPrompt,
@@ -1194,19 +1238,6 @@ export class Orchestrator {
             taskId: possibility.taskId,
             cwd: workspace,
             sandbox: sandboxOptions,
-          }),
-          // The progress tool makes the "write progress in real time"
-          // requirement mechanical rather than aspirational, and acts as a
-          // live heartbeat for the supervisor when substantive progress advances.
-          createProgressTool({
-            dir: progressDir,
-            agentKey,
-            onRecord: (progressEntry, meta) => {
-              ownProgressEntries.push(progressEntry);
-              if (meta.changed && !entry.stopReason && !entry.controller.signal.aborted) {
-                graph.touchPossibility(possibility.id);
-              }
-            },
           }),
           // Incremental fact persistence: each verified finding enters the
           // graph and SSE stream immediately instead of waiting for completion.
@@ -1229,9 +1260,32 @@ export class Orchestrator {
                   graph.touchPossibility(possibility.id);
                 }
                 appendCommittedFact(fact, true);
+                recordAutoProgress({
+                  phase: fact.path || possibility.path || "recon",
+                  goal: fact.content,
+                });
+                const isSubstantivePositiveFact =
+                  !fact.path.startsWith("negative/") && !fact.path.startsWith("__");
+                const pastHalfToolBudget =
+                  maxTotalToolCalls > 0 &&
+                  toolExecutionCount >= Math.max(1, Math.floor(maxTotalToolCalls * 0.5));
+                const pastHalfTimeBudget =
+                  Date.now() - dispatchStartedAtMs >= Math.floor(agentTimeoutMs * 0.5);
+                const crossedFromReconToExploit =
+                  possibility.path.startsWith("recon") &&
+                  /^(cred|vuln|exploit|pivot|rce|lfi|ssrf|sqli)\b/i.test(fact.path) &&
+                  toolExecutionCount >= 12;
+                if (
+                  isSubstantivePositiveFact &&
+                  (pastHalfToolBudget || pastHalfTimeBudget || crossedFromReconToExploit)
+                ) {
+                  const shortId = fact.id.slice(0, 8);
+                  return `[阶段交棒建议] 当前会话已消耗较多轮次/预算且已锁定关键突破 Fact [${shortId}]。若无法在 3~5 步内直接拿到最终 flag，建议立即在末尾 JSON 输出基于 [${shortId}] 的后续 possibilities 并收工交棒，由全新零历史上下文的 Subagent 接力深挖。`;
+                }
               } else if (!fact.path.startsWith("__") && !sourceFactIds.has(fact.id)) {
                 fallbackConfirmedFactIds.add(fact.id);
               }
+              return undefined;
             },
           }),
           // The result tool lets the Subagent ask for a verdict mid-run.
@@ -1244,6 +1298,12 @@ export class Orchestrator {
               pendingJudgments.push(entryVerdict);
               if (!entry.stopReason && !entry.controller.signal.aborted) {
                 graph.touchPossibility(possibility.id);
+              }
+              if (verdict.passed || verdict.accepted) {
+                recordAutoProgress({
+                  phase: `${verdict.passed ? "done" : "flag"}/${possibility.path || "goal"}`,
+                  goal: verdict.reason || `Goal ${verdict.goalId} 验证通过`,
+                });
               }
               if (!verdict.passed) {
                 if (verdict.accepted) {
@@ -1312,6 +1372,9 @@ export class Orchestrator {
       const validationFacts = graph
         .listFacts(possibility.taskId)
         .filter((fact) => fact.path.startsWith("validation/"));
+      const activeBackgroundProcesses = this.backgroundProcesses
+        .status(possibility.taskId)
+        .filter((proc) => proc.alive);
       const prompt = buildDiscoveryPrompt({
         possibility,
         taskId: possibility.taskId,
@@ -1335,6 +1398,7 @@ export class Orchestrator {
         ...(handle.supportsImages !== undefined ? { supportsImages: handle.supportsImages } : {}),
         ...(validationFacts.length > 0 ? { validationFacts } : {}),
         ...(intelHints.length > 0 ? { intelHints } : {}),
+        ...(activeBackgroundProcesses.length > 0 ? { activeBackgroundProcesses } : {}),
       });
 
       if (
@@ -1398,12 +1462,31 @@ export class Orchestrator {
       let turnPrompt = prompt;
       let steeredForFact = false;
       let steeredForLoop = false;
+      let steeredForRepeatedFailure = false;
       let steeredForConvergence = false;
-      let toolExecutionCount = 0;
       const maxToolCallsWithoutFact = this.options.maxToolCallsWithoutFact ?? 30;
-      const defaultMaxTotalToolCalls = expectedFlagCount > 1 || category === "pentest" ? 100 : 64;
-      const maxTotalToolCalls = this.options.maxTotalToolCalls ?? defaultMaxTotalToolCalls;
       const maxTotalTokens = this.options.maxTotalTokens ?? 1_500_000;
+      const maybeSteerRepeatedFailure = (): void => {
+        if (
+          steeredForRepeatedFailure ||
+          entry.stopReason ||
+          entry.controller.signal.aborted ||
+          this.areAllTaskGoalsCovered(possibility.taskId) ||
+          this.isTaskHalted(possibility.taskId)
+        ) {
+          return;
+        }
+        const steerFn = (handle?.session as { steer?: (text: string) => Promise<void> } | undefined)
+          ?.steer;
+        if (typeof steerFn !== "function") return;
+        steeredForRepeatedFailure = true;
+        void Promise.resolve(
+          steerFn.call(
+            handle!.session,
+            "纠偏提醒：检测到连续多次工具报错或重复执行相似命令。请立即停止盲目重试同一命令：1）先核查报错根因、脚本语法或网络连通性；2）若当前接口/参数/假设已连续证伪，立即调用 `record_fact` 记录负结论边界并切换方向或收敛结题。",
+          ),
+        ).catch(() => undefined);
+      };
       const maybeSteerFactReminder = (): void => {
         if (
           steeredForFact ||
@@ -1422,7 +1505,7 @@ export class Orchestrator {
         void Promise.resolve(
           steerFn.call(
             handle!.session,
-            "阶段提醒：你已推进多步操作但尚未沉淀 Fact。请立即把目前已验证确认的客观发现（开放端口、有效路由、凭据、版本或已排除方向）调用 `record_fact` 与 `record_progress` 实时记录，避免后续超时造成中间结果丢失。",
+            "阶段提醒：你已推进多步操作但尚未沉淀 Fact。请立即把目前已验证确认的客观发现（开放端口、有效路由、凭据、版本或已排除方向）调用 `record_fact` 实时记录，避免后续超时造成中间结果丢失。",
           ),
         ).catch(() => undefined);
       };
@@ -1464,7 +1547,7 @@ export class Orchestrator {
         void Promise.resolve(
           steerFn.call(
             handle!.session,
-            "轮次收敛提醒：当前已执行较多轮工具调用，上下文已显著膨胀。除非即将完成 Goal 验证，否则请立即停止发散试错，调用 `record_fact` / `record_progress` 写明已确认事实、已排除边界与下一步建议后直接输出最终 JSON 收工。",
+            "轮次收敛提醒：当前已执行较多轮工具调用，上下文已显著膨胀。除非即将完成 Goal 验证，否则请立即停止发散试错，调用 `record_fact` 写明已确认事实与已排除边界后直接输出最终 JSON 收工。",
           ),
         ).catch(() => undefined);
       };
@@ -1523,6 +1606,26 @@ export class Orchestrator {
               if (eventType === "tool_execution_end") {
                 toolExecutionCount += 1;
                 toolCallsSinceLastFact += 1;
+                const ev = event as {
+                  toolName?: unknown;
+                  isError?: unknown;
+                  args?: { command?: unknown };
+                  result?: { isError?: unknown };
+                };
+                const isErr = ev.isError === true || ev.result?.isError === true;
+                if (isErr) {
+                  consecutiveToolErrors += 1;
+                } else if (ev.isError === false || ev.result?.isError === false) {
+                  consecutiveToolErrors = 0;
+                }
+                if (recordedBashInSandbox) {
+                  recordedBashInSandbox = false;
+                } else if (ev.toolName === "bash" && typeof ev.args?.command === "string") {
+                  updateBashRepeatStreak(ev.args.command);
+                }
+                if (consecutiveToolErrors >= 3 || repeatedBashStreak >= 3) {
+                  maybeSteerRepeatedFailure();
+                }
                 if (toolExecutionCount >= 15) {
                   maybeSteerFactReminder();
                 }
@@ -1570,7 +1673,7 @@ export class Orchestrator {
                 `agent ${agentKey}: 单轮思考触发输出长度截断 (stopReason=length) 且未产出文本/结论，第 ${lengthResumeAttempt}/${maxLengthResumes} 次在同一会话精简续跑`,
               );
               turnPrompt =
-                "上一步在纯思考/推导阶段因单次输出长度上限（stopReason=length）提前截断，尚未输出结论或工具调用。请立即停止长篇纯文本推演：1）若有已通过命令确认的客观发现，马上调用 `record_fact` / `record_progress` 落盘；2）需要运行较大分析或枚举脚本时，先用 `write` 工具分文件落盘再通过 `bash` 执行（避免单次长 heredoc 截断）；3）否则直接收敛并在末尾严格输出最终 JSON（`facts` / `possibilities`）。";
+                "上一步在纯思考/推导阶段因单次输出长度上限（stopReason=length）提前截断，尚未输出结论或工具调用。请立即停止长篇纯文本推演：1）若有已通过命令确认的客观发现，马上调用 `record_fact` 落盘；2）需要运行较大分析或枚举脚本时，先用 `write` 工具分文件落盘再通过 `bash` 执行（避免单次长 heredoc 截断）；3）否则直接收敛并在末尾严格输出最终 JSON（`facts` / `possibilities`）。";
               continue;
             }
             break;
@@ -1987,9 +2090,10 @@ export class Orchestrator {
     text: string,
     fallbackConfirmedFactIds: ReadonlyArray<string> = [],
   ): Promise<void> {
-    const { graph, repos } = this.options;
+    const { graph, repos, workspaces } = this.options;
     const task = graph.getTask(possibility.taskId);
     if (!task) return;
+    const progress = new ProgressLog(workspaces.taskRoot(possibility.taskId));
 
     const committed = await commitCandidates({
       graph,
@@ -2011,6 +2115,14 @@ export class Orchestrator {
           if (!seenIds.has(fact.id)) {
             seenIds.add(fact.id);
             result.committed.push(fact);
+            try {
+              progress.append({
+                phase: `${fact.path || possibility.path || "recon"} (${result.agentKey})`,
+                goal: fact.content,
+              });
+            } catch {
+              // Best-effort log update.
+            }
           }
         }
         this.concludeOrReleasePossibility(possibility.id, result, fallbackConfirmedFactIds, {

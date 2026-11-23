@@ -1,3 +1,7 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { detectRepoRoot } from "../agent/sandbox-tools.ts";
+
 /**
  * Brute-force wordlist catalogue and fact-outcome classifiers.
  *
@@ -52,4 +56,30 @@ export function isBruteForceFailure(content: string): boolean {
  */
 export function isBruteForceSuccess(content: string): boolean {
   return BRUTE_FORCE_SUCCESS_HINT.test(content) && !isBruteForceFailure(content);
+}
+
+let cachedDefaultPasswordSpraySkillDir: string | null | undefined;
+
+/**
+ * Resolve the built-in `password-spray-fuzz` Pi Skill directory (`SKILL.md` +
+ * `scripts/cred_fuzz_gen.py`) from the runtime container (`/opt/suisei-skills`)
+ * or the repository root (`<repoRoot>/skills/password-spray-fuzz`).
+ */
+export function resolvePasswordSpraySkillDir(repoRoot?: string): string | undefined {
+  if (!repoRoot && cachedDefaultPasswordSpraySkillDir !== undefined) {
+    return cachedDefaultPasswordSpraySkillDir ?? undefined;
+  }
+  const candidates: string[] = ["/opt/suisei-skills/password-spray-fuzz"];
+  const root = repoRoot ?? detectRepoRoot();
+  if (root) {
+    candidates.push(join(root, "skills", "password-spray-fuzz"));
+  }
+  for (const dir of candidates) {
+    if (existsSync(join(dir, "SKILL.md"))) {
+      if (!repoRoot) cachedDefaultPasswordSpraySkillDir = dir;
+      return dir;
+    }
+  }
+  if (!repoRoot) cachedDefaultPasswordSpraySkillDir = null;
+  return undefined;
 }

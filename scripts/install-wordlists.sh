@@ -31,14 +31,18 @@ trap 'rm -rf "$WORK"' EXIT INT TERM
 
 # group | install name | SecLists path | sha256
 MANIFEST='
-passwords common-100.txt Passwords/Common-Credentials/xato-net-10-million-passwords-100.txt 3b9909eacc7322317399992a2d308b04be3ab903f06bfc935fc4c5796235531e
-passwords common-1k.txt Passwords/Common-Credentials/xato-net-10-million-passwords-1000.txt 6a23e801cac67769788726912d187ae569a681dc1da57f8dac1bcadcf546f33e
-passwords common-10k.txt Passwords/Common-Credentials/xato-net-10-million-passwords-10000.txt c63d5e4ccc31344d662583cc39ca4bd5bd20517ff1d24501f0c4e0c22d9b722a
-passwords common-100k.txt Passwords/Common-Credentials/xato-net-10-million-passwords-100000.txt 1472aafa2561df5e3293aee252aee3ca660c12b399a283cf808bb01b39be388b
+passwords common-100.txt Passwords/Common-Credentials/2025-199_most_used_passwords.txt 5bc5e9cb580bbc5c02999b8f96694f692fbc24c140f814c917069aabee174529
+passwords common-1k.txt Passwords/Honeypot-Captures/SSH-passwords_1000_14d_2026-08_LureScope.txt 9d48d1a35481cf81bda10555805b932244d45da80e96463e778c14544dbfa0be
+passwords common-10k.txt Passwords/Common-Credentials/Pwdb_top-10000.txt d9a018818f2357ac34c0534bdfd67826811859ae858bfd6398559085c7f4e925
+passwords common-100k.txt Passwords/Common-Credentials/Pwdb_top-100000.txt 07f876a616f08fb2cc5c3e0ce04e4a6d1123380580472b0997baebc4e8226977
+passwords pwdb-top1k.txt Passwords/Common-Credentials/Pwdb_top-1000.txt 9a648a4f30a399af3fed0ff097d7c4f98a73e2e043ba9748d84a1c49f23c0725
 passwords ncsc-100k.txt Passwords/Common-Credentials/100k-most-used-passwords-NCSC.txt c2e5696882c603b76bb67a47ee970897e5a76fc4c3f5547abe3d0ca340c576e0
+passwords honeypot-multi.txt Passwords/Honeypot-Captures/multiplesources-passwords-fabian-fingerle.de.txt b27b47cd3fe7a692d2d2c5eb789da9737f12ddb510aa832c5fe88cfebd8cd71b
 passwords darkweb-top10k.txt Passwords/Common-Credentials/darkweb2017_top-10000.txt 479f095b0dfbae07546245441f64a45b7137352617b4caf25b81ea551e67c9af
 passwords probable-top12k.txt Passwords/Common-Credentials/probable-v2_top-12000.txt ea4c906ebb0b26790c549a047962573f72ccc26f42212b83d70165d9c03fb72b
+passwords chinese-top1k.txt Passwords/Common-Credentials/Language-Specific/Chinese-common-password-list-top-1000.txt b7faa79a2d2b1e28d01c5e62e9e61556b5c46802d283195dd60f3e8abf008617
 passwords chinese-top10k.txt Passwords/Common-Credentials/Language-Specific/Chinese-common-password-list-top-10000.txt 35b1c1052d2af6c6aa069d5bc70e55cf51434141fdf3dc12d6a288792b60e21a
+passwords chinese-top100k.txt Passwords/Common-Credentials/Language-Specific/Chinese-common-password-list-top-100000.txt 5acd0862c3b6efccc12f7f94f96ba5e45ab4d455d7e63b55c59a2510dfea2fae
 passwords corporate.txt Passwords/corporate_passwords.txt 776ae0e830751c7f0f6410e8f54be71f8c39f34bf725d18948667c67d0172343
 passwords ssh-top20.txt Passwords/Common-Credentials/top-20-common-SSH-passwords.txt d849910410be0adf8720ef635ba796e28fc72c7c0d4a399a8114b29a454eaa95
 passwords worst-500.txt Passwords/Common-Credentials/500-worst-passwords.txt 91ae15ff637c9187aa102dc180952840523a5eed024392c5d038e0305e658608

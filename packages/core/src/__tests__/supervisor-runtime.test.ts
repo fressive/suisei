@@ -307,18 +307,10 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
 
       runPromptHook = async (tools, prompt, ctx) => {
         if (prompt.includes("持续记录进度的 Web 探索")) {
-          const progressTool = tools.find((t) => t.name === "record_progress");
           for (let i = 0; i < 4; i++) {
-            await new Promise((r) => setTimeout(r, 25));
-            if (progressTool) {
-              await progressTool.execute(
-                `tc_${i}`,
-                { phase: "recon/web", goal: `step ${i}` },
-                new AbortController().signal,
-                () => {},
-                {} as never,
-              );
-            }
+            graph.touchPossibility(pAlive.id);
+            await new Promise((r) => setTimeout(r, 20));
+            graph.touchPossibility(pAlive.id);
           }
           return JSON.stringify({
             facts: [{ content: "发现 /admin 接口", path: "recon/web" }],
@@ -421,10 +413,10 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
         }
 
         if (prompt.includes("分析 8080 端口 Web 后台")) {
-          const progressTool = tools.find((t) => t.name === "record_progress");
-          await progressTool?.execute(
-            "tc_prog",
-            { phase: "recon/web", goal: "探测 8080" },
+          const factTool = tools.find((t) => t.name === "record_fact");
+          await factTool?.execute(
+            "tc_fact",
+            { content: "8080 返回后台登录页", path: "recon/web" },
             new AbortController().signal,
             () => {},
             {} as never,

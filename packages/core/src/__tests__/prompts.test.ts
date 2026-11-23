@@ -446,7 +446,8 @@ describe("interrupted summary prompt", () => {
 
     expect(sysPrompt).toContain("172.x.0.1");
     expect(sysPrompt).not.toContain("严谨限定负结论边界");
-    expect(sysPrompt).toContain("耗时操作前先报进度");
+    expect(sysPrompt).toContain("并发与长驻进程控制");
+    expect(sysPrompt).not.toContain("record_progress");
     expect(sysPrompt).toContain("onelistforall*.txt");
     expect(sysPrompt).toContain("/usr/share/wordlists/passwords/");
     expect(sysPrompt).toContain("/usr/share/wordlists/usernames/");
@@ -768,5 +769,47 @@ describe("interrupted summary prompt", () => {
 
     const prompt1 = buildPlanPrompt({ ...baseInput, maxDispatch: 1 }, 80);
     expect(prompt1).toContain("按优先级选 <=1 个立即派发（写已有 id 前 8 位或 `@new:0`");
+  });
+
+  it("renders dedicated negative boundaries and active background processes in discovery prompt", () => {
+    const negFact: Fact = {
+      id: "fact_neg_001",
+      taskId: "task_1",
+      content: "/admin 接口使用 common-1k.txt 测试 admin 弱口令全部 401",
+      path: "negative/vuln/web",
+      assetId: null,
+      origin: "agent",
+      discoveredBy: "a1",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      seq: 3,
+    };
+    const prompt = buildDiscoveryPrompt({
+      possibility,
+      taskId: "task_1",
+      context: {
+        scope: [negFact],
+        delta: [],
+        pruned: emptyContext.pruned,
+        seenFactIds: [negFact.id],
+      },
+      goals: [goal],
+      assets: [],
+      workspace: "/tmp/ws",
+      activeBackgroundProcesses: [
+        {
+          id: "bg_tunnel_1",
+          label: "socks5-relay",
+          command: "chisel client 10.0.0.1:9000 R:1080:socks",
+          pid: 4321,
+          logPath: "/tmp/artifacts/bg_tunnel_1.log",
+        },
+      ],
+    });
+
+    expect(prompt).toContain("## 已排除方向与负结论边界");
+    expect(prompt).toContain("common-1k.txt 测试 admin 弱口令全部 401");
+    expect(prompt).toContain("## 当前任务已存活后台进程");
+    expect(prompt).toContain("[bg_tunnel_1] (socks5-relay) pid=4321");
+    expect(prompt).toContain("chisel client 10.0.0.1:9000 R:1080:socks");
   });
 });

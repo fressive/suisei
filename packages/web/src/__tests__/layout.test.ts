@@ -21,6 +21,7 @@ describe("layout classes", () => {
   const app = read("../App.tsx");
   const graphView = read("../components/GraphView.tsx");
   const agentsPanel = read("../components/AgentsPanel.tsx");
+  const projectView = read("../components/ProjectView.tsx");
 
   it("gives every grid item min-h-0 so content cannot size the row", () => {
     // The grid has three items: two asides and main. All three need min-h-0.
@@ -56,5 +57,12 @@ describe("layout classes", () => {
     expect(app).toContain("effectiveMobilePane");
     expect(agentsPanel).toContain("md:flex-row");
     expect(agentsPanel).toContain("onSelectAgent(null)");
+  });
+
+  it("wires home auto-refresh controls and ProjectView refresh signal", () => {
+    expect(app).toContain('aria-label="立即刷新主页"');
+    expect(app).toContain('aria-label="主页自动刷新间隔"');
+    expect(app).toContain("refreshSignal={projectRefreshSignal}");
+    expect(projectView).toContain("lastRefreshSeqRef");
   });
 });

@@ -23,6 +23,14 @@ export interface PromptAsset {
   meta?: Record<string, unknown>;
 }
 
+export interface PromptBackgroundProcess {
+  id: string;
+  label?: string;
+  command: string;
+  pid: number | null;
+  logPath: string;
+}
+
 export interface AcceptedFlagRecord {
   flag: string;
   slot: number | null;
@@ -122,9 +130,9 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
     // so every Task and Subagent shares the static system prefix in KV cache.
     "- 严禁读写或执行框架自身源码、配置及 SQLite 数据库。",
     "- **常用词表与凭据测试**：口令词表位于 `/usr/share/wordlists/passwords/`（按 `common-100.txt` → `common-1k.txt` → `chinese-top10k.txt`/`common-10k.txt` → `ncsc-100k.txt`/`common-100k.txt` 逐级扩大），用户名词表位于 `/usr/share/wordlists/usernames/`，默认凭据位于 `/usr/share/wordlists/default-creds/all.txt`（`user:pass`）；Web 路径词表用 `onelistforall*.txt`。已枚举出少量用户名（`<= 10` 个）时须覆盖全量已枚举用户名（防单一诱饵账号）；批量试错脚本须静默失败输出，仅打印命中与总计数。",
-    "- **耗时操作前先报进度**：启动 >30s 枚举/扫描/爆破脚本前先调用 `record_progress` 注明目标与范围；扫描/爆破并发 `<= 10`，命令带超时（如 `--max-time 8`）；hydra 并发 `<= 8`（`-t 8 -f`，仅明确限速/封锁时加 `-W`）。需跨 `bash` 保留本地隧道/中继/SOCKS 代理或监听服务时优先使用 `background_process` 工具（任务结束自动清理）；经 HTTP/PHP 中继测试内网 SSH 时优先用单连接 `paramiko` 脚本并发试错。",
+    "- **并发与长驻进程控制**：扫描/爆破并发 `<= 10`，命令带超时（如 `--max-time 8`）；hydra 并发 `<= 8`（`-t 8 -f`，仅明确限速/封锁时加 `-W`）。需跨 `bash` 保留本地隧道/中继/SOCKS 代理或监听服务时优先使用 `background_process` 工具（任务结束自动清理）；经 HTTP/PHP 中继测试内网 SSH 时优先用单连接 `paramiko` 脚本并发试错。",
     "- **过滤宿主机网关诱饵**：容器内网 `.1` 网关（如 `172.x.0.1` 返回纯文本 `404 page not found`、`/api/v1/ranges` 或 `/dashboard` 401）通常是宿主基础设施而非靶机，禁止耗费轮次穷举其令牌，优先探测并推进 `.2+` 业务与跳板节点。",
-    "- **防自毁与实时沉淀**：LFI 优先只读协议（`php://filter`）；勿向共享 `access.log` 写残缺可执行代码（如未闭合 PHP）。每确认一条结论立即 `record_fact`（已知凭据/漏洞/指纹只写增量新发现，禁止复测同接口或与前情打包重写），方向推进调用 `record_progress`。",
+    "- **防自毁与实时沉淀**：LFI 优先只读协议（`php://filter`）；勿向共享 `access.log` 写残缺可执行代码（如未闭合 PHP）。每确认一条结论立即 `record_fact`（已知凭据/漏洞/指纹只写增量新发现，禁止复测同接口或与前情打包重写）。",
     "- **LFI 收获与枚举收敛**：拿到任意文件读后先查 `/flag*`、`/challenge/flag*`、`/root/`，常规未命中立即读 `/proc/self/mountinfo`、`/proc/1/environ`（遇 `Content-Length: 0` 用 raw socket 或忽略长度头）；目录枚举持续全 404 或空目录时及时结合运行时/挂载/配置信息排查。",
     "- **脚本落盘防截断** / **控制单步思考长度**：多行脚本先 `write` 再 `bash`（避免长 heredoc/思考超限），每 1–2 个假设即实测；脚本报错或超时不得当作负结论，须先修复确认真实输出。",
     "- **双指纹查库与按需切片读源码**：检索历史漏洞时须同时用**上层产品名**与**底层运行时/框架名**（如 `dify` 与 `next.js`/`react-server-dom`）；`vollection` 未命中时先查版本安全公告（如 OSV/GHSA）或精准端点，禁止先下载整包 `.whl/.tar.gz` 盲看，读大型源码/JS chunk 须先 `rg -n` 定位后局部读（`<=100` 行）。",
@@ -240,6 +248,8 @@ export interface PromptInput {
   validationFacts?: Fact[];
   /** Prompt summaries of active vulnerability-intel plugins (e.g. Vollection) for prioritization. */
   intelHints?: string[];
+  /** Currently running task-scoped background processes (tunnels, relays, listeners) reusable across subagents. */
+  activeBackgroundProcesses?: PromptBackgroundProcess[];
 }
 
 /**
@@ -287,8 +297,7 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
   parts.push(
     [
       "## 工具汇报规范",
-      `- \`record_progress\`（进度记录${input.progressLogPath ? `: ${input.progressLogPath}` : ""}，非 Fact）：推进新阶段/耗时脚本前写入，大输出存 \`artifacts/\`。`,
-      "- `record_fact`：**一条一条**实时落库已证实结论（禁写猜测；负结论须含测试用户/词表/端口；显式指定分类 `path`）；识别出服务指纹或 banner 时配合 `asset` 填入 `product`/`version`/`banner`（HTTP 服务取页面 `<title>`）。",
+      "- `record_fact`：**一条一条**实时落库已证实结论（禁写猜测；负结论须含测试用户/词表/端口；显式指定分类 `path`；大输出存 `artifacts/`）；识别出服务指纹或 banner 时配合 `asset` 填入 `product`/`version`/`banner`（HTTP 服务取页面 `<title>`）。",
       "- **必须探索并结题 (mark done)**：结束前须通过 `record_fact` 记录有效发现或限定范围的负结论（说明已测接口/参数/工具与观察结果），使当前 possibility 明确结题，避免长期停留在 `open`。",
       ...(input.goals.length > 0
         ? [
@@ -393,6 +402,34 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
 
   if (input.context.delta.length > 0) {
     parts.push(["## 新增事实 (增量)", ...input.context.delta.map(renderFact)].join("\n"));
+  }
+
+  const seenNegativeFactIds = new Set<string>();
+  const negativeFacts = [...input.context.scope, ...input.context.delta].filter((fact) => {
+    if (!fact.path.startsWith("negative/")) return false;
+    if (seenNegativeFactIds.has(fact.id)) return false;
+    seenNegativeFactIds.add(fact.id);
+    return true;
+  });
+  if (negativeFacts.length > 0) {
+    parts.push(
+      [
+        "## 已排除方向与负结论边界（严禁重复测试相同词表/接口/假设）",
+        ...negativeFacts.map(renderFact),
+      ].join("\n"),
+    );
+  }
+
+  if (input.activeBackgroundProcesses && input.activeBackgroundProcesses.length > 0) {
+    parts.push(
+      [
+        "## 当前任务已存活后台进程（可直接复用，勿重复启动相同端口/隧道；可用 `background_process` 查看 `logs`/`status`）",
+        ...input.activeBackgroundProcesses.map(
+          (proc) =>
+            `- [${proc.id}]${proc.label ? ` (${proc.label})` : ""} pid=${proc.pid ?? "n/a"} | cmd: \`${proc.command}\` | log: \`${proc.logPath}\``,
+        ),
+      ].join("\n"),
+    );
   }
 
   parts.push(

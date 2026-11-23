@@ -118,10 +118,10 @@ describe("subagent sandbox tools (P0-2 & P0-3)", () => {
       assertSandboxPathAllowed(join(t.cwd, "leak.db"), "read", t.cwd, t.sandbox),
     ).toThrow(/数据库/);
 
-    // Direct writes to progress.log are blocked (must use record_progress), while reading is allowed.
+    // Direct writes to progress.log are blocked (maintained automatically by the framework), while reading is allowed.
     expect(() => assertSandboxPathAllowed(t.progressLog, "read", t.cwd, t.sandbox)).not.toThrow();
     expect(() => assertSandboxPathAllowed(t.progressLog, "write", t.cwd, t.sandbox)).toThrow(
-      /record_progress/,
+      /record_fact/,
     );
 
     const tools = createSandboxedBuiltinTools(t.cwd, { ...t.sandbox, enableBwrap: false });
@@ -300,9 +300,15 @@ describe("subagent sandbox tools (P0-2 & P0-3)", () => {
     );
     const longText = (longRes.content[0] as { text: string }).text;
     expect(longText).toContain("输出已截断");
-    // The head survives, the tail does not.
+    // The head survives in the inline message, while the full output is spilled to disk.
     expect(longText).toContain("LINE_1");
     expect(longText).not.toContain("LINE_400");
+    const spillMatch = longText.match(/完整输出已自动保存至 ([^\s，]+)/);
+    expect(spillMatch?.[1]).toBeDefined();
+    expect(existsSync(spillMatch![1]!)).toBe(true);
+    const spilledContent = readFileSync(spillMatch![1]!, "utf8");
+    expect(spilledContent).toContain("LINE_1");
+    expect(spilledContent).toContain("LINE_400");
 
     // Output under the cap is passed through untouched.
     const shortRes = await bashTool.execute(

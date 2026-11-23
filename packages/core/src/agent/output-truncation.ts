@@ -26,14 +26,18 @@ export const DEFAULT_MAX_OUTPUT_CHARS = 8_000;
 export function truncateToolOutput(
   content: string,
   maxChars: number = DEFAULT_MAX_OUTPUT_CHARS,
+  options?: { savedPath?: string },
 ): { text: string; truncated: boolean } {
   if (maxChars <= 0 || content.length <= maxChars) {
     return { text: content, truncated: false };
   }
   const kept = content.slice(0, maxChars);
   const dropped = content.length - maxChars;
+  const locationHint = options?.savedPath
+    ? `完整输出已自动保存至 ${options.savedPath}，可用 read 或 rg 按需检索。`
+    : "完整输出请写入 artifacts/ 后用 read 读取。";
   return {
-    text: `${kept}\n\n[输出已截断：仅保留前 ${maxChars} 字符，省略 ${dropped} 字符。完整输出请写入 artifacts/ 后用 read 读取。]`,
+    text: `${kept}\n\n[输出已截断：仅保留前 ${maxChars} 字符，省略 ${dropped} 字符。${locationHint}]`,
     truncated: true,
   };
 }

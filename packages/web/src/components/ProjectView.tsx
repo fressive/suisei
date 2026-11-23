@@ -58,6 +58,7 @@ interface ProjectViewProps {
   syncingProject: boolean;
   onTaskStateChanged: () => Promise<void>;
   onTasksSynced?: (projectId: string, projectTasks: Task[]) => void;
+  refreshSignal?: { seq: number; includeContainers: boolean };
   onLog: (level: "info" | "warn" | "error", message: string) => void;
   onError: (message: string | null) => void;
 }
@@ -225,6 +226,7 @@ export function ProjectView({
   syncingProject,
   onTaskStateChanged,
   onTasksSynced,
+  refreshSignal,
   onLog,
   onError,
 }: ProjectViewProps): React.ReactElement {
@@ -314,7 +316,9 @@ export function ProjectView({
           return next;
         });
       } catch (err) {
-        onError(err instanceof Error ? err.message : String(err));
+        if (!options?.silent) {
+          onError(err instanceof Error ? err.message : String(err));
+        }
       } finally {
         setLoading(false);
         setRefreshingContainers(false);
@@ -335,6 +339,18 @@ export function ProjectView({
     setQueueFilter("all");
     void loadOverview({ includeContainers: true });
   }, [loadOverview]);
+
+  const lastRefreshSeqRef = useRef(refreshSignal?.seq ?? 0);
+  useEffect(() => {
+    if (!refreshSignal || refreshSignal.seq === 0 || refreshSignal.seq === lastRefreshSeqRef.current) {
+      return;
+    }
+    lastRefreshSeqRef.current = refreshSignal.seq;
+    void loadOverview({
+      includeContainers: refreshSignal.includeContainers,
+      silent: !refreshSignal.includeContainers,
+    });
+  }, [loadOverview, refreshSignal]);
 
   const scheduleLightRefresh = useCallback(() => {
     if (debounceRef.current !== null) {

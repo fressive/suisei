@@ -174,8 +174,8 @@ export interface FactToolOptions {
   validateFact?: (input: { content: string; path: string; asset?: string | null }) => string | null;
   /** Optional signal aborted when the enclosing Task stops or halts. */
   signal?: AbortSignal;
-  /** Called right after resolving/recording the Fact (e.g. heartbeat + agent run tracking). */
-  onRecord?: (fact: Fact, meta: { created: boolean }) => void;
+  /** Called right after resolving/recording the Fact (e.g. heartbeat + agent run tracking); may return an optional extra guidance line. */
+  onRecord?: (fact: Fact, meta: { created: boolean }) => string | void;
 }
 
 /**
@@ -229,17 +229,22 @@ export function createFactTool(options: FactToolOptions): ToolDefinition<typeof 
         };
       }
 
-      options.onRecord?.(outcome.fact, { created: outcome.created });
+      const extraHint = options.onRecord?.(outcome.fact, { created: outcome.created });
       const shortId = outcome.fact.id.slice(0, 8);
       const statusText = outcome.created
         ? `已实时写入 Fact [${shortId}] (${outcome.fact.path}): ${outcome.fact.content}`
         : `该 Fact 已存在 [${shortId}] (${outcome.fact.path}): ${outcome.fact.content}`;
+      const baseGuidance = `如需基于此发现继续验证/利用并记录下一跳事实，可在 record_fact 的 basedOn 中引用 \`${shortId}\`（或写入 possibilities 的 from）。`;
+      const text =
+        typeof extraHint === "string" && extraHint.trim().length > 0
+          ? `${statusText}\n${baseGuidance}\n${extraHint.trim()}`
+          : `${statusText}\n${baseGuidance}`;
 
       return {
         content: [
           {
             type: "text",
-            text: `${statusText}\n如需基于此发现继续验证/利用并记录下一跳事实，可在 record_fact 的 basedOn 中引用 \`${shortId}\`（或写入 possibilities 的 from）。`,
+            text,
           },
         ],
         details: {

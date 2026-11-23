@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { getAssetDetails, type Fact, type Possibility, type TaskGraph } from "../api.ts";
-import { buildAssetElements, buildPossibilityElements } from "../components/GraphView.tsx";
+import {
+  buildAssetElements,
+  buildPossibilityElements,
+  collectAncestorDerivationPath,
+  layoutDerivationPathNodes,
+} from "../components/GraphView.tsx";
 import { applyEvent } from "../state.ts";
 
 function makeFact(id: string, path = "recon"): Fact {
@@ -314,5 +319,122 @@ describe("buildPossibilityElements", () => {
       fact: makeFact("f1"),
     });
     expect(concluded?.possibilities[0]?.targets).toEqual(["f1"]);
+  });
+});
+
+describe("collectAncestorDerivationPath", () => {
+  const makeNode = (id: string) => ({
+    group: "nodes" as const,
+    data: { id, label: id, kind: "fact" as const, path: "recon", detail: "" },
+  });
+  const makeEdge = (id: string, source: string, target: string) => ({
+    group: "edges" as const,
+    data: { id, source, target, label: "", path: "recon" },
+  });
+
+  it("collects the full upstream derivation path including multi-target hubs and converging branches while excluding siblings and downstream nodes", () => {
+    const elements = [
+      makeNode("fact:rootA"),
+      makeNode("fact:rootB"),
+      makeNode("pos:hub1"),
+      makeNode("fact:mid"),
+      makeNode("fact:sibling"),
+      makeNode("fact:target"),
+      makeNode("fact:downstream"),
+      makeEdge("e1", "fact:rootA", "pos:hub1"),
+      makeEdge("e2", "pos:hub1", "fact:mid"),
+      makeEdge("e3", "pos:hub1", "fact:sibling"),
+      makeEdge("e4", "fact:mid", "fact:target"),
+      makeEdge("e5", "fact:rootB", "fact:target"),
+      makeEdge("e6", "fact:target", "fact:downstream"),
+    ];
+
+    const path = collectAncestorDerivationPath(elements, "fact:target");
+    expect([...path.nodeIds].sort()).toEqual([
+      "fact:mid",
+      "fact:rootA",
+      "fact:rootB",
+      "fact:target",
+      "pos:hub1",
+    ]);
+    expect([...path.edgeIds].sort()).toEqual(["e1", "e2", "e4", "e5"]);
+  });
+
+  it("handles cycles safely and returns empty sets for missing target nodes", () => {
+    const elements = [
+      makeNode("fact:a"),
+      makeNode("fact:b"),
+      makeEdge("e_ab", "fact:a", "fact:b"),
+      makeEdge("e_ba", "fact:b", "fact:a"),
+    ];
+
+    const cyclePath = collectAncestorDerivationPath(elements, "fact:b");
+    expect([...cyclePath.nodeIds].sort()).toEqual(["fact:a", "fact:b"]);
+    expect([...cyclePath.edgeIds].sort()).toEqual(["e_ab", "e_ba"]);
+
+    const missingPath = collectAncestorDerivationPath(elements, "fact:missing");
+    expect(missingPath.nodeIds.size).toBe(0);
+    expect(missingPath.edgeIds.size).toBe(0);
+  });
+});
+
+describe("layoutDerivationPathNodes", () => {
+  const makeNode = (id: string, label = id) => ({
+    group: "nodes" as const,
+    data: { id, label, kind: "fact" as const, path: "recon", detail: "" },
+  });
+  const makeEdge = (id: string, source: string, target: string) => ({
+    group: "edges" as const,
+    data: { id, source, target, label: "", path: "recon" },
+  });
+
+  it("orders derivation nodes top-to-bottom ('tb') and left-to-right ('lr') without sibling overlap", () => {
+    const elements = [
+      makeNode("fact:rootA", "发现 Nginx 1.24.0 入口并确认存在静态路径"),
+      makeNode("fact:rootB", "额外旁证接口参数支持目录读取"),
+      makeNode("pos:hub1", "尝试 LFI 读取配置"),
+      makeNode("fact:mid", "读取 config.php 拿到数据库凭据"),
+      makeNode("fact:target", "登录后台读取 flag"),
+      makeEdge("e1", "fact:rootA", "pos:hub1"),
+      makeEdge("e2", "pos:hub1", "fact:mid"),
+      makeEdge("e3", "fact:mid", "fact:target"),
+      makeEdge("e4", "fact:rootB", "fact:target"),
+    ];
+    const path = collectAncestorDerivationPath(elements, "fact:target");
+
+    const tb = layoutDerivationPathNodes(elements, path.nodeIds, path.edgeIds, "tb");
+    expect(tb.size).toBe(5);
+    expect(tb.get("fact:rootA")!.y).toBeLessThan(tb.get("pos:hub1")!.y);
+    expect(tb.get("pos:hub1")!.y).toBeLessThan(tb.get("fact:mid")!.y);
+    expect(tb.get("fact:mid")!.y).toBeLessThan(tb.get("fact:target")!.y);
+    expect(tb.get("fact:rootB")!.y).toBeLessThan(tb.get("fact:target")!.y);
+    // Side-branch rootB is tightened right above target alongside fact:mid with horizontal clearance.
+    expect(tb.get("fact:rootB")!.y).toBe(tb.get("fact:mid")!.y);
+    expect(Math.abs(tb.get("fact:rootB")!.x - tb.get("fact:mid")!.x)).toBeGreaterThanOrEqual(120);
+
+    const lr = layoutDerivationPathNodes(elements, path.nodeIds, path.edgeIds, "lr");
+    expect(lr.size).toBe(5);
+    expect(lr.get("fact:rootA")!.x).toBeLessThan(lr.get("pos:hub1")!.x);
+    expect(lr.get("pos:hub1")!.x).toBeLessThan(lr.get("fact:mid")!.x);
+    expect(lr.get("fact:mid")!.x).toBeLessThan(lr.get("fact:target")!.x);
+    expect(lr.get("fact:rootB")!.x).toBeLessThan(lr.get("fact:target")!.x);
+    expect(lr.get("fact:rootB")!.x).toBe(lr.get("fact:mid")!.x);
+    expect(Math.abs(lr.get("fact:rootB")!.y - lr.get("fact:mid")!.y)).toBeGreaterThanOrEqual(60);
+  });
+
+  it("handles cycles and single-node paths cleanly", () => {
+    const elements = [
+      makeNode("fact:a"),
+      makeNode("fact:b"),
+      makeEdge("e_ab", "fact:a", "fact:b"),
+      makeEdge("e_ba", "fact:b", "fact:a"),
+    ];
+    const cyclePath = collectAncestorDerivationPath(elements, "fact:b");
+    const pos = layoutDerivationPathNodes(elements, cyclePath.nodeIds, cyclePath.edgeIds, "tb");
+    expect(pos.size).toBe(2);
+    expect(pos.get("fact:a")!.y).toBeLessThan(pos.get("fact:b")!.y);
+
+    const single = layoutDerivationPathNodes(elements, new Set(["fact:a"]), new Set(), "lr");
+    expect(single.get("fact:a")).toEqual({ x: 0, y: 0 });
   });
 });

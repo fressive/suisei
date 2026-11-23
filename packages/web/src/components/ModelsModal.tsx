@@ -821,7 +821,7 @@ export function ModelsModal({
                 </div>
               )}
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <Field
                   label="Provider ID"
                   hint={
@@ -847,7 +847,7 @@ export function ModelsModal({
                 </Field>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <Field label="API 协议格式">
                   <Select value={customApi} onChange={(e) => setCustomApi(e.target.value)}>
                     {(
@@ -872,7 +872,7 @@ export function ModelsModal({
                 </Field>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <Field
                   label="API Key（可选）"
                   hint="保存在本地 SQLite 中，不会在页面回显明文；留空则保留现有密钥"
@@ -927,7 +927,7 @@ export function ModelsModal({
                     {customModels.map((row, idx) => (
                       <div
                         key={idx}
-                        className="grid grid-cols-[1.5fr_1.2fr_90px_90px_auto_auto] items-center gap-2"
+                        className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[1.5fr_1.2fr_90px_90px_auto_auto]"
                       >
                         <TextInput
                           value={row.id}

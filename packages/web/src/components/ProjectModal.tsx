@@ -589,7 +589,7 @@ export function ProjectModal({
                 <div className="mb-2 text-[11px] font-medium text-[var(--color-text)]">
                   新建任务默认 Goal 配置
                 </div>
-                <div className="grid grid-cols-2 gap-2.5">
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                   <Field label="默认 Checker 类型">
                     <Select
                       value={defaultCheckerKind}

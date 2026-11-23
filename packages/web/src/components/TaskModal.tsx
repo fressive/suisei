@@ -220,7 +220,7 @@ export function TaskModal({
             </div>
           )}
 
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <Field label="所属项目" required>
               <Select value={projectId} onChange={(e) => handleProjectChange(e.target.value)}>
                 {projects.map((project) => (
@@ -427,7 +427,7 @@ export function TaskModal({
                 key={index}
                 className="space-y-1.5 rounded border border-[var(--color-border)] bg-[var(--color-bg)]/60 p-2"
               >
-                <div className="grid grid-cols-[120px_1fr_120px_auto] items-center gap-2">
+                <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[120px_1fr_120px_auto]">
                   <Select
                     value={asset.kind}
                     onChange={(e) => updateAsset(index, { kind: e.target.value as AssetKind })}

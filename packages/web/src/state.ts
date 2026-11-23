@@ -58,9 +58,11 @@ export type SelectedNode =
   | null;
 
 export type GraphLayoutName = "cose" | "breadthfirst" | "concentric";
+export type PathLayoutDirection = "tb" | "lr";
 
 export interface UiPreferences {
   layout: GraphLayoutName;
+  pathDirection: PathLayoutDirection;
   autoFit: boolean;
   showAssets: boolean;
   showReserved: boolean;
@@ -69,6 +71,7 @@ export interface UiPreferences {
 
 export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   layout: "cose",
+  pathDirection: "tb",
   autoFit: true,
   showAssets: true,
   showReserved: true,
@@ -89,8 +92,13 @@ export function loadUiPreferences(): UiPreferences {
       parsed.layout === "cose" || parsed.layout === "breadthfirst" || parsed.layout === "concentric"
         ? parsed.layout
         : DEFAULT_UI_PREFERENCES.layout;
+    const pathDirection =
+      parsed.pathDirection === "tb" || parsed.pathDirection === "lr"
+        ? parsed.pathDirection
+        : DEFAULT_UI_PREFERENCES.pathDirection;
     return {
       layout,
+      pathDirection,
       autoFit:
         typeof parsed.autoFit === "boolean" ? parsed.autoFit : DEFAULT_UI_PREFERENCES.autoFit,
       showAssets:

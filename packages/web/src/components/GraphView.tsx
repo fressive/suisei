@@ -2,7 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type cytoscape from "cytoscape";
 import type { Core } from "cytoscape";
 import { getAssetDetails, type Asset, type TaskGraph } from "../api.ts";
-import type { GraphLayoutName, SelectedNode, UiPreferences } from "../state.ts";
+import type {
+  GraphLayoutName,
+  PathLayoutDirection,
+  SelectedNode,
+  UiPreferences,
+} from "../state.ts";
 import { IconFit, IconMinus, IconPlus, IconRefresh } from "./icons.tsx";
 
 /**
@@ -23,6 +28,7 @@ interface GraphViewProps {
   graph: TaskGraph;
   selectedNode: SelectedNode;
   onSelectNode: (node: SelectedNode) => void;
+  onOpenInspector?: () => void;
   uiPrefs: UiPreferences;
   onUpdateUiPrefs: (next: UiPreferences) => void;
   pathFilter: string;
@@ -128,8 +134,7 @@ export function buildPossibilityElements(params: {
         // visible nodes (source -> target or multi-target sibling hub), instead of
         // stranding filtered Facts as disconnected dots.
         const bridgesVisible =
-          visibleTargets.length > 1 ||
-          (visibleTargets.length === 1 && visibleSources.length > 0);
+          visibleTargets.length > 1 || (visibleTargets.length === 1 && visibleSources.length > 0);
         if (!bridgesVisible) continue;
       }
 
@@ -255,6 +260,398 @@ export function buildPossibilityElements(params: {
 }
 
 type GraphElement = GraphNode | GraphEdge;
+
+/**
+ * Collect the full ancestor derivation path (all upstream nodes and incoming
+ * derivation edges) that leads to `targetCyId` within the visible graph.
+ */
+export function collectAncestorDerivationPath(
+  elements: readonly GraphElement[],
+  targetCyId: string,
+): { nodeIds: Set<string>; edgeIds: Set<string> } {
+  const nodeIds = new Set<string>();
+  const edgeIds = new Set<string>();
+  const visibleNodeIds = new Set<string>();
+  const incomingByTarget = new Map<string, Array<{ id: string; source: string }>>();
+
+  for (const el of elements) {
+    if (el.group === "nodes") {
+      visibleNodeIds.add(el.data.id);
+    } else {
+      const entry = { id: el.data.id, source: el.data.source };
+      const list = incomingByTarget.get(el.data.target);
+      if (list) {
+        list.push(entry);
+      } else {
+        incomingByTarget.set(el.data.target, [entry]);
+      }
+    }
+  }
+
+  if (!visibleNodeIds.has(targetCyId)) {
+    return { nodeIds, edgeIds };
+  }
+
+  nodeIds.add(targetCyId);
+  const queue = [targetCyId];
+  for (let head = 0; head < queue.length; head += 1) {
+    const current = queue[head]!;
+    const incoming = incomingByTarget.get(current);
+    if (!incoming) continue;
+    for (const edge of incoming) {
+      edgeIds.add(edge.id);
+      if (visibleNodeIds.has(edge.source) && !nodeIds.has(edge.source)) {
+        nodeIds.add(edge.source);
+        queue.push(edge.source);
+      }
+    }
+  }
+
+  return { nodeIds, edgeIds };
+}
+
+interface NodeVisualExtent {
+  halfW: number;
+  aboveH: number;
+  belowH: number;
+}
+
+function getNodeVisualExtent(node: GraphNode | undefined): NodeVisualExtent {
+  if (!node) {
+    return { halfW: 24, aboveH: 18, belowH: 36 };
+  }
+  const kind = node.data.kind;
+  const shapeW =
+    kind === "goal"
+      ? 34
+      : kind === "asset"
+        ? 20
+        : kind === "possibility" && node.data.concluded
+          ? 18
+          : 26;
+  const shapeH =
+    kind === "goal"
+      ? 20
+      : kind === "asset"
+        ? 20
+        : kind === "possibility" && node.data.concluded
+          ? 18
+          : 26;
+  const labelEst = estimateLabelBounds(node.data.label);
+  return {
+    halfW: Math.max(shapeW / 2, labelEst.width / 2) + 8,
+    aboveH: shapeH / 2 + 6,
+    belowH: shapeH / 2 + 6 + labelEst.height + 6,
+  };
+}
+
+/**
+ * Deterministically lay out the nodes along a highlighted derivation path in
+ * topological order, either top-to-bottom ("tb") or left-to-right ("lr"),
+ * using wrapped-label bounding boxes to prevent node/label overlap.
+ */
+export function layoutDerivationPathNodes(
+  elements: readonly GraphElement[],
+  nodeIds: ReadonlySet<string>,
+  edgeIds: ReadonlySet<string>,
+  direction: PathLayoutDirection = "tb",
+): Map<string, { x: number; y: number }> {
+  const positions = new Map<string, { x: number; y: number }>();
+  if (nodeIds.size === 0) return positions;
+  if (nodeIds.size === 1) {
+    const [onlyId] = nodeIds;
+    if (onlyId) positions.set(onlyId, { x: 0, y: 0 });
+    return positions;
+  }
+
+  const nodeMap = new Map<string, GraphNode>();
+  const orderIndex = new Map<string, number>();
+  const rawOutgoing = new Map<string, string[]>();
+  const rawInDegree = new Map<string, number>();
+
+  for (const id of nodeIds) {
+    rawOutgoing.set(id, []);
+    rawInDegree.set(id, 0);
+  }
+
+  let idx = 0;
+  for (const el of elements) {
+    if (el.group === "nodes") {
+      if (nodeIds.has(el.data.id)) {
+        nodeMap.set(el.data.id, el);
+        orderIndex.set(el.data.id, idx++);
+      }
+      continue;
+    }
+    if (!edgeIds.has(el.data.id)) continue;
+    const { source, target } = el.data;
+    if (source === target || !nodeIds.has(source) || !nodeIds.has(target)) continue;
+    const outs = rawOutgoing.get(source)!;
+    if (!outs.includes(target)) {
+      outs.push(target);
+      rawInDegree.set(target, (rawInDegree.get(target) ?? 0) + 1);
+    }
+  }
+
+  // Break any cycles cleanly via DFS so topological layering always succeeds.
+  const orderedIds = [...nodeIds].sort(
+    (a, b) => (orderIndex.get(a) ?? 0) - (orderIndex.get(b) ?? 0),
+  );
+  const dfsRoots = [
+    ...orderedIds.filter((id) => (rawInDegree.get(id) ?? 0) === 0),
+    ...orderedIds.filter((id) => (rawInDegree.get(id) ?? 0) > 0),
+  ];
+  const visited = new Set<string>();
+  const visiting = new Set<string>();
+  const dagChildren = new Map<string, string[]>();
+  const dagParents = new Map<string, string[]>();
+  const inDegree = new Map<string, number>();
+
+  for (const id of orderedIds) {
+    dagChildren.set(id, []);
+    dagParents.set(id, []);
+    inDegree.set(id, 0);
+  }
+
+  const dfs = (u: string): void => {
+    visited.add(u);
+    visiting.add(u);
+    for (const v of rawOutgoing.get(u) ?? []) {
+      if (visiting.has(v)) continue;
+      dagChildren.get(u)!.push(v);
+      dagParents.get(v)!.push(u);
+      inDegree.set(v, (inDegree.get(v) ?? 0) + 1);
+      if (!visited.has(v)) {
+        dfs(v);
+      }
+    }
+    visiting.delete(u);
+  };
+
+  for (const root of dfsRoots) {
+    if (!visited.has(root)) dfs(root);
+  }
+
+  // Kahn topological sort + longest-path layering.
+  const depth = new Map<string, number>();
+  const topoOrder: string[] = [];
+  const queue: string[] = [];
+  for (const id of orderedIds) {
+    depth.set(id, 0);
+    if ((inDegree.get(id) ?? 0) === 0) {
+      queue.push(id);
+    }
+  }
+  for (let head = 0; head < queue.length; head += 1) {
+    const u = queue[head]!;
+    topoOrder.push(u);
+    const uDepth = depth.get(u) ?? 0;
+    for (const v of dagChildren.get(u) ?? []) {
+      if ((depth.get(v) ?? 0) < uDepth + 1) {
+        depth.set(v, uDepth + 1);
+      }
+      const nextDeg = (inDegree.get(v) ?? 0) - 1;
+      inDegree.set(v, nextDeg);
+      if (nextDeg === 0) {
+        queue.push(v);
+      }
+    }
+  }
+
+  // Reverse sink-tightening so shorter side-branches start right above their join node.
+  for (let i = topoOrder.length - 1; i >= 0; i -= 1) {
+    const u = topoOrder[i]!;
+    const children = dagChildren.get(u) ?? [];
+    if (children.length === 0) continue;
+    let minChildDepth = Infinity;
+    for (const v of children) {
+      const d = depth.get(v) ?? 0;
+      if (d < minChildDepth) minChildDepth = d;
+    }
+    const tightDepth = minChildDepth - 1;
+    if (Number.isFinite(tightDepth) && tightDepth > (depth.get(u) ?? 0)) {
+      depth.set(u, tightDepth);
+    }
+  }
+
+  let minDepth = Infinity;
+  let maxDepth = 0;
+  for (const d of depth.values()) {
+    if (d < minDepth) minDepth = d;
+    if (d > maxDepth) maxDepth = d;
+  }
+  if (!Number.isFinite(minDepth)) minDepth = 0;
+  maxDepth = Math.max(0, maxDepth - minDepth);
+
+  const layers: string[][] = Array.from({ length: maxDepth + 1 }, () => []);
+  for (const id of orderedIds) {
+    const normalized = (depth.get(id) ?? 0) - minDepth;
+    depth.set(id, normalized);
+    layers[normalized]!.push(id);
+  }
+
+  // Barycenter sweeps to minimize edge crossings within each layer.
+  const indexInLayer = new Map<string, number>();
+  const syncLayerIndices = (): void => {
+    for (const layer of layers) {
+      layer.forEach((id, i) => {
+        indexInLayer.set(id, i);
+      });
+    }
+  };
+  syncLayerIndices();
+
+  const sortLayerByNeighbors = (layerIdx: number, neighborsOf: (id: string) => string[]): void => {
+    const layer = layers[layerIdx];
+    if (!layer || layer.length <= 1) return;
+    layer.sort((a, b) => {
+      const bary = (id: string): number => {
+        const neighbors = neighborsOf(id);
+        if (neighbors.length === 0) return indexInLayer.get(id) ?? 0;
+        let sum = 0;
+        for (const n of neighbors) sum += indexInLayer.get(n) ?? 0;
+        return sum / neighbors.length;
+      };
+      const diff = bary(a) - bary(b);
+      if (Math.abs(diff) > 1e-6) return diff;
+      return (orderIndex.get(a) ?? 0) - (orderIndex.get(b) ?? 0);
+    });
+    syncLayerIndices();
+  };
+
+  for (let d = 1; d <= maxDepth; d += 1) {
+    sortLayerByNeighbors(d, (id) => dagParents.get(id) ?? []);
+  }
+  for (let d = maxDepth - 1; d >= 0; d -= 1) {
+    sortLayerByNeighbors(d, (id) => dagChildren.get(id) ?? []);
+  }
+  for (let d = 1; d <= maxDepth; d += 1) {
+    sortLayerByNeighbors(d, (id) => dagParents.get(id) ?? []);
+  }
+
+  const extents = new Map<string, NodeVisualExtent>();
+  for (const id of orderedIds) {
+    extents.set(id, getNodeVisualExtent(nodeMap.get(id)));
+  }
+
+  if (direction === "lr") {
+    const gapX = 96;
+    const gapY = 30;
+    const colX: number[] = new Array(maxDepth + 1).fill(0);
+    const maxColHalfW = layers.map((layer) =>
+      Math.max(24, ...layer.map((id) => extents.get(id)!.halfW)),
+    );
+    for (let d = 1; d <= maxDepth; d += 1) {
+      colX[d] = colX[d - 1]! + maxColHalfW[d - 1]! + gapX + maxColHalfW[d]!;
+    }
+    const midX = (colX[0]! + colX[maxDepth]!) / 2;
+    for (let d = 0; d <= maxDepth; d += 1) colX[d] = colX[d]! - midX;
+
+    const yById = new Map<string, number>();
+    for (let d = 0; d <= maxDepth; d += 1) {
+      const col = layers[d]!;
+      const desired = col.map((id, i) => {
+        const parents = (dagParents.get(id) ?? []).filter((p) => yById.has(p));
+        if (parents.length > 0) {
+          return parents.reduce((acc, p) => acc + yById.get(p)!, 0) / parents.length;
+        }
+        return (i - (col.length - 1) / 2) * 100;
+      });
+      for (let i = 1; i < col.length; i += 1) {
+        const prevExt = extents.get(col[i - 1]!)!;
+        const currExt = extents.get(col[i]!)!;
+        const minY = desired[i - 1]! + prevExt.belowH + gapY + currExt.aboveH;
+        if (desired[i]! < minY) desired[i] = minY;
+      }
+      const targetCenter =
+        desired.length > 0 ? desired.reduce((acc, v) => acc + v, 0) / desired.length : 0;
+      const parentCenter =
+        d === 0
+          ? 0
+          : (() => {
+              const allParents = col.flatMap((id) => dagParents.get(id) ?? []);
+              const coords = allParents.filter((p) => yById.has(p)).map((p) => yById.get(p)!);
+              return coords.length > 0 ? coords.reduce((acc, v) => acc + v, 0) / coords.length : 0;
+            })();
+      const shift = parentCenter - targetCenter;
+      col.forEach((id, i) => yById.set(id, desired[i]! + shift));
+    }
+
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const y of yById.values()) {
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    const midY = Number.isFinite(minY) ? (minY + maxY) / 2 : 0;
+    for (let d = 0; d <= maxDepth; d += 1) {
+      for (const id of layers[d]!) {
+        positions.set(id, { x: colX[d]!, y: (yById.get(id) ?? 0) - midY });
+      }
+    }
+    return positions;
+  }
+
+  // Default: top-to-bottom ("tb")
+  const gapX = 36;
+  const gapY = 64;
+  const rowY: number[] = new Array(maxDepth + 1).fill(0);
+  const maxRowAboveH = layers.map((layer) =>
+    Math.max(18, ...layer.map((id) => extents.get(id)!.aboveH)),
+  );
+  const maxRowBelowH = layers.map((layer) =>
+    Math.max(32, ...layer.map((id) => extents.get(id)!.belowH)),
+  );
+  for (let d = 1; d <= maxDepth; d += 1) {
+    rowY[d] = rowY[d - 1]! + maxRowBelowH[d - 1]! + gapY + maxRowAboveH[d]!;
+  }
+  const midY = (rowY[0]! + rowY[maxDepth]!) / 2;
+  for (let d = 0; d <= maxDepth; d += 1) rowY[d] = rowY[d]! - midY;
+
+  const xById = new Map<string, number>();
+  for (let d = 0; d <= maxDepth; d += 1) {
+    const row = layers[d]!;
+    const desired = row.map((id, i) => {
+      const parents = (dagParents.get(id) ?? []).filter((p) => xById.has(p));
+      if (parents.length > 0) {
+        return parents.reduce((acc, p) => acc + xById.get(p)!, 0) / parents.length;
+      }
+      return (i - (row.length - 1) / 2) * 140;
+    });
+    for (let i = 1; i < row.length; i += 1) {
+      const prevExt = extents.get(row[i - 1]!)!;
+      const currExt = extents.get(row[i]!)!;
+      const minX = desired[i - 1]! + prevExt.halfW + gapX + currExt.halfW;
+      if (desired[i]! < minX) desired[i] = minX;
+    }
+    const targetCenter =
+      desired.length > 0 ? desired.reduce((acc, v) => acc + v, 0) / desired.length : 0;
+    const parentCenter =
+      d === 0
+        ? 0
+        : (() => {
+            const allParents = row.flatMap((id) => dagParents.get(id) ?? []);
+            const coords = allParents.filter((p) => xById.has(p)).map((p) => xById.get(p)!);
+            return coords.length > 0 ? coords.reduce((acc, v) => acc + v, 0) / coords.length : 0;
+          })();
+    const shift = parentCenter - targetCenter;
+    row.forEach((id, i) => xById.set(id, desired[i]! + shift));
+  }
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  for (const x of xById.values()) {
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+  }
+  const midX = Number.isFinite(minX) ? (minX + maxX) / 2 : 0;
+  for (let d = 0; d <= maxDepth; d += 1) {
+    for (const id of layers[d]!) {
+      positions.set(id, { x: (xById.get(id) ?? 0) - midX, y: rowY[d]! });
+    }
+  }
+  return positions;
+}
 
 const COLORS = {
   fact: "#4a9db8",
@@ -383,6 +780,8 @@ const STYLESHEET: cytoscape.StylesheetStyle[] = [
       "text-background-color": "#161a21",
       "text-background-opacity": 0.85,
       "text-background-padding": "2px",
+      "transition-property": "opacity, line-color, target-arrow-color, width",
+      "transition-duration": 140,
     },
   },
   {
@@ -401,6 +800,24 @@ const STYLESHEET: cytoscape.StylesheetStyle[] = [
     },
   },
   {
+    selector: "node.path-highlight",
+    style: {
+      "border-color": "#38bdf8",
+      "border-width": 2.2,
+      "z-index": 20,
+    },
+  },
+  {
+    selector: "edge.path-highlight",
+    style: {
+      width: 2.4,
+      "line-color": "#38bdf8",
+      "target-arrow-color": "#38bdf8",
+      color: "#e2e8f0",
+      "z-index": 20,
+    },
+  },
+  {
     selector: ":selected",
     style: {
       "border-color": "#67e8f9",
@@ -408,13 +825,15 @@ const STYLESHEET: cytoscape.StylesheetStyle[] = [
       "overlay-color": "#38bdf8",
       "overlay-opacity": 0.14,
       "overlay-padding": 7,
+      "z-index": 30,
     },
   },
   {
     selector: ".dimmed",
     style: {
-      opacity: 0.2,
-      "text-opacity": 0.15,
+      opacity: 0.16,
+      "text-opacity": 0.12,
+      "z-index": 1,
     },
   },
 ];
@@ -702,6 +1121,7 @@ export function GraphView({
   graph,
   selectedNode,
   onSelectNode,
+  onOpenInspector,
   uiPrefs,
   onUpdateUiPrefs,
   pathFilter,
@@ -715,6 +1135,7 @@ export function GraphView({
   const [cyReady, setCyReady] = useState(false);
   const [relayoutTick, setRelayoutTick] = useState(0);
   const lastLayoutSignatureRef = useRef<string>("");
+  const savedPositionsRef = useRef<Map<string, { x: number; y: number }> | null>(null);
 
   const availablePaths = useMemo(() => {
     const set = new Set<string>();
@@ -873,6 +1294,7 @@ export function GraphView({
       cancelled = true;
       setCyReady(false);
       lastLayoutSignatureRef.current = "";
+      savedPositionsRef.current = null;
       resizeObserver?.disconnect();
       cy?.destroy();
       cyRef.current = null;
@@ -918,6 +1340,7 @@ export function GraphView({
     let rafId: number | null = null;
     if (lastLayoutSignatureRef.current !== fullSignature) {
       lastLayoutSignatureRef.current = fullSignature;
+      savedPositionsRef.current = null;
       if (elements.length > 0) {
         const nodeCount = cy.nodes().length;
         cy.resize();
@@ -929,7 +1352,7 @@ export function GraphView({
         }
         // Re-verify once after browser canvas paints wrapped font metrics.
         rafId = window.requestAnimationFrame(() => {
-          if (cyRef.current !== cy || cy.destroyed()) return;
+          if (cyRef.current !== cy || cy.destroyed() || savedPositionsRef.current) return;
           cy.resize();
           if (resolveNodeOverlaps(cy, uiPrefs.layout) && uiPrefs.autoFit) {
             cy.fit(undefined, 52);
@@ -944,23 +1367,177 @@ export function GraphView({
     };
   }, [cyReady, elements, relayoutTick, topologySignature, uiPrefs.autoFit, uiPrefs.layout]);
 
-  // Highlight selected node and its direct neighbourhood, dimming non-neighbours.
+  // Highlight the full ancestor derivation path leading to the selected node,
+  // arrange the path in causal node order (top-to-bottom or left-to-right), and
+  // restore baseline positions when selection is cleared.
   useEffect(() => {
     const cy = cyRef.current;
     if (!cy || !cyReady) return;
 
+    const restoreSavedPositions = (): boolean => {
+      const saved = savedPositionsRef.current;
+      if (!saved) return false;
+      cy.batch(() => {
+        cy.nodes().forEach((node) => {
+          const pos = saved.get(node.id());
+          if (pos) {
+            node.position({ x: pos.x, y: pos.y });
+          }
+        });
+      });
+      savedPositionsRef.current = null;
+      return true;
+    };
+
     const cyId = selectedNode ? toCyId(selectedNode) : null;
-    cy.batch(() => {
-      cy.elements().removeClass("dimmed");
-      cy.elements(":selected").unselect();
-      if (!cyId) return;
-      const target = cy.getElementById(cyId);
-      if (target.length === 0) return;
-      target.select();
-      const neighbourhood = target.closedNeighborhood();
-      cy.elements().difference(neighbourhood).addClass("dimmed");
+    if (!cyId) {
+      cy.batch(() => {
+        cy.elements().removeClass("dimmed path-highlight");
+        cy.elements(":selected").unselect();
+      });
+      if (restoreSavedPositions() && uiPrefs.autoFit) {
+        cy.fit(undefined, 52);
+      }
+      return;
+    }
+
+    const target = cy.getElementById(cyId);
+    if (target.length === 0) {
+      cy.batch(() => {
+        cy.elements().removeClass("dimmed path-highlight");
+        cy.elements(":selected").unselect();
+      });
+      if (restoreSavedPositions() && uiPrefs.autoFit) {
+        cy.fit(undefined, 52);
+      }
+      return;
+    }
+
+    const { nodeIds, edgeIds } = collectAncestorDerivationPath(elements, cyId);
+    if (nodeIds.size === 0) return;
+
+    if (nodeIds.size === 1) {
+      const restored = restoreSavedPositions();
+      cy.batch(() => {
+        cy.elements().removeClass("dimmed path-highlight");
+        cy.elements(":selected").unselect();
+        target.select();
+        cy.elements().forEach((el) => {
+          if (el.id() === cyId) {
+            el.addClass("path-highlight");
+          } else {
+            el.addClass("dimmed");
+          }
+        });
+      });
+      if (restored && uiPrefs.autoFit) {
+        cy.fit(undefined, 52);
+      }
+      return;
+    }
+
+    if (!savedPositionsRef.current) {
+      const snapshot = new Map<string, { x: number; y: number }>();
+      cy.nodes().forEach((node) => {
+        const p = node.position();
+        snapshot.set(node.id(), { x: p.x, y: p.y });
+      });
+      savedPositionsRef.current = snapshot;
+    } else {
+      const snapshot = savedPositionsRef.current;
+      cy.nodes().forEach((node) => {
+        if (!snapshot.has(node.id())) {
+          const p = node.position();
+          snapshot.set(node.id(), { x: p.x, y: p.y });
+        }
+      });
+    }
+
+    const pathPositions = layoutDerivationPathNodes(
+      elements,
+      nodeIds,
+      edgeIds,
+      uiPrefs.pathDirection,
+    );
+
+    let pathMinX = Infinity;
+    let pathMaxX = -Infinity;
+    let pathMinY = Infinity;
+    let pathMaxY = -Infinity;
+    for (const pos of pathPositions.values()) {
+      if (pos.x < pathMinX) pathMinX = pos.x;
+      if (pos.x > pathMaxX) pathMaxX = pos.x;
+      if (pos.y < pathMinY) pathMinY = pos.y;
+      if (pos.y > pathMaxY) pathMaxY = pos.y;
+    }
+
+    const clearPad = 140;
+    const saved = savedPositionsRef.current;
+    let minConflictY = Infinity;
+    const conflictingDimmedIds = new Set<string>();
+    cy.nodes().forEach((node) => {
+      const id = node.id();
+      if (nodeIds.has(id)) return;
+      const base = saved.get(id) ?? node.position();
+      if (
+        base.x >= pathMinX - clearPad &&
+        base.x <= pathMaxX + clearPad &&
+        base.y >= pathMinY - clearPad &&
+        base.y <= pathMaxY + clearPad
+      ) {
+        conflictingDimmedIds.add(id);
+        if (base.y < minConflictY) minConflictY = base.y;
+      }
     });
-  }, [cyReady, elements, selectedNode]);
+
+    cy.batch(() => {
+      cy.elements().removeClass("dimmed path-highlight");
+      cy.elements(":selected").unselect();
+      target.select();
+
+      cy.nodes().forEach((node) => {
+        const id = node.id();
+        const arranged = pathPositions.get(id);
+        if (arranged) {
+          node.position({ x: arranged.x, y: arranged.y });
+          return;
+        }
+        const base = saved.get(id) ?? node.position();
+        if (conflictingDimmedIds.has(id)) {
+          node.position({
+            x: base.x,
+            y: pathMaxY + 180 + (base.y - minConflictY),
+          });
+        } else {
+          node.position({ x: base.x, y: base.y });
+        }
+      });
+
+      cy.elements().forEach((el) => {
+        const id = el.id();
+        const inPath = el.isNode() ? nodeIds.has(id) : edgeIds.has(id);
+        if (inPath) {
+          el.addClass("path-highlight");
+        } else {
+          el.addClass("dimmed");
+        }
+      });
+    });
+
+    const highlighted = cy
+      .elements()
+      .filter((el) => (el.isNode() ? nodeIds.has(el.id()) : edgeIds.has(el.id())));
+    if (highlighted.length > 0) {
+      cy.fit(highlighted, 56);
+      if (cy.zoom() > 1.35) {
+        cy.zoom({
+          level: 1.35,
+          renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 },
+        });
+        cy.center(highlighted);
+      }
+    }
+  }, [cyReady, elements, relayoutTick, selectedNode, uiPrefs.autoFit, uiPrefs.pathDirection]);
 
   const handleFit = (): void => {
     cyRef.current?.fit(undefined, 40);
@@ -983,11 +1560,11 @@ export function GraphView({
     // would push the page taller than the viewport instead of scrolling
     // within it.
     <div className="suisei-canvas-grid relative min-h-0 flex-1 overflow-hidden rounded-xl border border-[var(--color-border)] shadow-[inset_0_1px_0_rgba(255,255,255,0.03)]">
-      <div ref={containerRef} className="h-full w-full" />
+      <div ref={containerRef} className="h-full w-full touch-none" />
 
       {/* Top canvas control bar */}
-      <div className="pointer-events-none absolute inset-x-3 top-3 flex flex-wrap items-center justify-between gap-2">
-        <div className="pointer-events-auto flex flex-wrap items-center gap-1.5 rounded-lg border border-[var(--color-border)]/85 bg-[var(--color-bg)]/88 px-2 py-1 text-[11px] shadow-lg backdrop-blur-md">
+      <div className="pointer-events-none absolute inset-x-2 top-2 flex flex-wrap items-center justify-between gap-1.5 sm:inset-x-3 sm:top-3 sm:gap-2">
+        <div className="pointer-events-auto flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-[var(--color-border)]/85 bg-[var(--color-bg)]/88 px-1.5 py-1 text-[11px] shadow-lg backdrop-blur-md sm:gap-1.5 sm:px-2">
           <select
             aria-label="图谱布局"
             value={uiPrefs.layout}
@@ -1002,6 +1579,22 @@ export function GraphView({
             <option value="cose">力导向 (cose)</option>
             <option value="breadthfirst">层次树 (breadthfirst)</option>
             <option value="concentric">同心圆 (concentric)</option>
+          </select>
+
+          <select
+            aria-label="路径重排方向"
+            title="点击节点后，按推导顺序重排的方向"
+            value={uiPrefs.pathDirection}
+            onChange={(event) =>
+              onUpdateUiPrefs({
+                ...uiPrefs,
+                pathDirection: event.target.value as PathLayoutDirection,
+              })
+            }
+            className="h-6 cursor-pointer rounded border border-[var(--color-border)] bg-[var(--color-panel)] px-2 text-[11px] text-[var(--color-text)] transition-colors hover:border-[var(--color-muted)]/60 focus:border-[var(--color-accent)] focus:outline-none"
+          >
+            <option value="tb">路径: 从上到下</option>
+            <option value="lr">路径: 从左往右</option>
           </select>
 
           <select
@@ -1098,7 +1691,7 @@ export function GraphView({
       )}
 
       {/* Compact legend at bottom-left */}
-      <div className="pointer-events-none absolute bottom-3 left-3 flex flex-wrap items-center gap-3 rounded-lg border border-[var(--color-border)]/85 bg-[var(--color-bg)]/85 px-3 py-1.5 text-[10px] text-[var(--color-muted)] shadow-md backdrop-blur-md">
+      <div className="pointer-events-none absolute right-2 bottom-2 left-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-lg border border-[var(--color-border)]/85 bg-[var(--color-bg)]/85 px-2.5 py-1.5 text-[10px] text-[var(--color-muted)] shadow-md backdrop-blur-md sm:right-auto sm:bottom-3 sm:left-3 sm:gap-3 sm:px-3">
         <LegendItem color={COLORS.fact} label="Fact" />
         {uiPrefs.showReserved && <LegendItem color={COLORS.factReserved} label="系统 Fact" />}
         <LegendItem color={COLORS.possibility} label="开放方向" dashed shape="diamond" />
@@ -1106,13 +1699,24 @@ export function GraphView({
         <LegendItem color={COLORS.goal} label="Goal" shape="rect" />
         {uiPrefs.showAssets && <LegendItem color={COLORS.asset} label="资产" shape="diamond" />}
         {selectedNode && (
-          <button
-            type="button"
-            onClick={() => onSelectNode(null)}
-            className="pointer-events-auto ml-1 cursor-pointer border-l border-[var(--color-border)] pl-2.5 font-mono text-[10px] text-[var(--color-accent)] hover:underline"
-          >
-            清除选中
-          </button>
+          <div className="pointer-events-auto ml-auto flex items-center gap-2 border-l border-[var(--color-border)] pl-2.5 sm:ml-1">
+            {onOpenInspector && (
+              <button
+                type="button"
+                onClick={onOpenInspector}
+                className="cursor-pointer font-mono text-[10px] font-medium text-[var(--color-text)] hover:text-[var(--color-accent)] lg:hidden"
+              >
+                查看详情
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onSelectNode(null)}
+              className="cursor-pointer font-mono text-[10px] text-[var(--color-accent)] hover:underline"
+            >
+              清除选中
+            </button>
+          </div>
         )}
       </div>
     </div>

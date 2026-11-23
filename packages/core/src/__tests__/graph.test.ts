@@ -631,4 +631,12 @@ describe("graph invariants", () => {
     expect(causalEdges[1]?.sources).toEqual([second.fact.id]);
     expect(causalEdges[1]?.targets).toEqual([third.fact.id]);
   });
+
+  it("lists newly created projects first (newest at top)", () => {
+    const older = graph.createProject("Older Project");
+    const newer = graph.createProject("Newer Project");
+
+    const projects = graph.listProjects();
+    expect(projects.map((p) => p.id)).toEqual([newer.id, older.id]);
+  });
 });

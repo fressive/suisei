@@ -210,7 +210,7 @@ export function Modal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-2 backdrop-blur-[2px] sm:p-4"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -218,9 +218,9 @@ export function Modal({
       <div
         role="dialog"
         aria-modal="true"
-        className={`suisei-modal-enter flex max-h-[88vh] w-full flex-col overflow-hidden rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] shadow-[0_24px_64px_rgba(0,0,0,0.6),inset_0_1px_0_rgba(255,255,255,0.06)] ${widthClass}`}
+        className={`suisei-modal-enter flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] shadow-[0_24px_64px_rgba(0,0,0,0.6),inset_0_1px_0_rgba(255,255,255,0.06)] sm:max-h-[88vh] ${widthClass}`}
       >
-        <div className="flex items-start justify-between gap-3 border-b border-[var(--color-border)] bg-[var(--color-panel-2)]/40 px-4 py-3">
+        <div className="flex items-start justify-between gap-3 border-b border-[var(--color-border)] bg-[var(--color-panel-2)]/40 px-3.5 py-2.5 sm:px-4 sm:py-3">
           <div>
             <h3 className="text-sm font-semibold tracking-tight text-[var(--color-text)]">
               {title}
@@ -237,10 +237,12 @@ export function Modal({
           </button>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3.5">{children}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-3 sm:px-4 sm:py-3.5">
+          {children}
+        </div>
 
         {footer && (
-          <div className="flex items-center justify-end gap-2 border-t border-[var(--color-border)] bg-[var(--color-bg)]/45 px-4 py-2.5">
+          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--color-border)] bg-[var(--color-bg)]/45 px-3.5 py-2.5 sm:px-4">
             {footer}
           </div>
         )}

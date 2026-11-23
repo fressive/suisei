@@ -300,7 +300,7 @@ export function SettingsModal({
                   return null;
                 })()}
 
-                <div className="grid grid-cols-2 gap-2.5">
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                   <Field label="Provider 限流分组名">
                     <TextInput
                       value={form.provider}
@@ -332,7 +332,7 @@ export function SettingsModal({
               <div className="mb-2.5 text-[11px] font-medium text-[var(--color-text)]">
                 三层并发与运行循环预算
               </div>
-              <div className="grid grid-cols-3 gap-2.5">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                 <Field label="全局并发上限">
                   <TextInput
                     type="number"
@@ -374,7 +374,7 @@ export function SettingsModal({
                 </Field>
               </div>
 
-              <div className="mt-2.5 grid grid-cols-3 gap-2.5">
+              <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                 <Field label="单 Agent 超时 (秒, 上限 900)">
                   <TextInput
                     type="number"
@@ -448,7 +448,7 @@ export function SettingsModal({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <Field label="调度队列策略">
                   <Select
                     value={form.schedulePolicy}

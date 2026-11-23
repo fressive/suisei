@@ -23,7 +23,7 @@ interface AgentsPanelProps {
   agents: AgentRunSummary[];
   loading: boolean;
   selectedAgentId: string | null;
-  onSelectAgent: (agentId: string) => void;
+  onSelectAgent: (agentId: string | null) => void;
   onRefresh: () => void;
   onLocateGraphNode?: (node: NonNullable<SelectedNode>) => void;
   focusedToolCall?: FocusedToolCall | null;
@@ -325,9 +325,13 @@ export function AgentsPanel({
   }, [detail?.agent.messages, toolResultsByCallId]);
 
   return (
-    <div className="flex min-h-0 flex-1 overflow-hidden rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] shadow-[inset_0_1px_0_rgba(255,255,255,0.03)]">
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] shadow-[inset_0_1px_0_rgba(255,255,255,0.03)] md:flex-row">
       {/* Left column: Agent hierarchy & derivation list */}
-      <div className="flex min-h-0 w-80 shrink-0 flex-col border-r border-[var(--color-border)] bg-[var(--color-panel)]">
+      <div
+        className={`${
+          selectedAgentId ? "hidden md:flex" : "flex flex-1"
+        } min-h-0 w-full shrink-0 flex-col bg-[var(--color-panel)] md:w-80 md:flex-none md:border-r md:border-[var(--color-border)]`}
+      >
         <div className="shrink-0 space-y-2 border-b border-[var(--color-border)] bg-[var(--color-panel-2)]/25 p-3">
           <div className="flex items-center justify-between gap-2">
             <div>
@@ -512,7 +516,11 @@ export function AgentsPanel({
       </div>
 
       {/* Right column: Detailed lineage & transcript viewer */}
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--color-bg)]/40">
+      <div
+        className={`${
+          selectedAgentId ? "flex" : "hidden md:flex"
+        } min-h-0 min-w-0 flex-1 flex-col bg-[var(--color-bg)]/40`}
+      >
         {!selectedAgentId ? (
           <div className="flex flex-1 items-center justify-center p-6 text-xs text-[var(--color-muted)]">
             从左侧选择任意 Planner 或 Subagent 查看派生关系与详细执行日志。
@@ -522,8 +530,13 @@ export function AgentsPanel({
             正在加载 Agent 执行记录…
           </div>
         ) : detailError && !activeAgent ? (
-          <div className="m-4 rounded border border-[var(--color-danger)]/50 bg-[var(--color-danger)]/10 p-3 text-xs text-[var(--color-danger)]">
-            加载失败: {detailError}
+          <div className="m-4 space-y-2 rounded border border-[var(--color-danger)]/50 bg-[var(--color-danger)]/10 p-3 text-xs text-[var(--color-danger)]">
+            <div className="md:hidden">
+              <Button size="xs" variant="secondary" onClick={() => onSelectAgent(null)}>
+                ← 返回列表
+              </Button>
+            </div>
+            <div>加载失败: {detailError}</div>
           </div>
         ) : activeAgent ? (
           <>
@@ -531,6 +544,14 @@ export function AgentsPanel({
             <div className="shrink-0 space-y-2.5 border-b border-[var(--color-border)] bg-[var(--color-panel)]/70 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() => onSelectAgent(null)}
+                    className="md:hidden"
+                  >
+                    ← 列表
+                  </Button>
                   <span
                     className="rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase"
                     style={{

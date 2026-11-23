@@ -111,7 +111,9 @@ class SqliteProjectRepository implements ProjectRepository {
   }
 
   list(): Project[] {
-    return this.db.all("SELECT * FROM projects ORDER BY created_at ASC").map(toProject);
+    return this.db
+      .all("SELECT * FROM projects ORDER BY created_at DESC, rowid DESC")
+      .map(toProject);
   }
 
   update(

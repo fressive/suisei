@@ -41,6 +41,7 @@ import {
   IconChevronRight,
   IconClose,
   IconCpu,
+  IconFolder,
   IconGraph,
   IconPlay,
   IconPlus,
@@ -50,6 +51,7 @@ import {
   IconStop,
   IconTrash,
   IconUpload,
+  IconWrench,
 } from "./components/icons.tsx";
 import {
   applyEvent,
@@ -111,6 +113,7 @@ export function App(): React.ReactElement {
   const [sidebarStatusFilter, setSidebarStatusFilter] = useState<TaskStatusFilter>("all");
   const [sidebarCategoryFilter, setSidebarCategoryFilter] = useState("all");
   const [mainView, setMainView] = useState<"project" | "task">("task");
+  const [mobilePane, setMobilePane] = useState<"sidebar" | "main" | "inspector">("main");
   const [taskCenterTab, setTaskCenterTab] = useState<"graph" | "agents">("graph");
   const [taskRunning, setTaskRunning] = useState(false);
   const [taskRunInfo, setTaskRunInfo] = useState<TaskRunInfo | null>(null);
@@ -515,6 +518,7 @@ export function App(): React.ReactElement {
       return;
     }
     setMainView("project");
+    setMobilePane("main");
     const matching = tasks.filter((t) => t.projectId === projectId);
     if (!matching.some((t) => t.id === selectedTaskId)) {
       setSelectedTaskId(matching[0]?.id ?? null);
@@ -524,6 +528,7 @@ export function App(): React.ReactElement {
   const handleSelectTask = (taskId: string): void => {
     setSelectedTaskId(taskId);
     setMainView("task");
+    setMobilePane("main");
   };
 
   const handleToggleTaskStatus = async (): Promise<void> => {
@@ -708,6 +713,7 @@ export function App(): React.ReactElement {
       requestKey,
     });
     setTaskCenterTab("agents");
+    setMobilePane("main");
 
     const taskId = selectedTaskIdRef.current;
     if (taskId && source.sourceKind === "agent_summary") {
@@ -742,6 +748,7 @@ export function App(): React.ReactElement {
   }, []);
 
   const isProjectView = mainView === "project" && Boolean(focusedProject);
+  const effectiveMobilePane = isProjectView && mobilePane === "inspector" ? "main" : mobilePane;
   const effectiveSseStatus = selectedTaskId && !isProjectView ? sseStatus : globalSseStatus;
 
   const sseIndicatorColor =
@@ -773,9 +780,9 @@ export function App(): React.ReactElement {
   return (
     <div className="flex h-full flex-col overflow-hidden">
       {/* Header */}
-      <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--color-border)] bg-[var(--color-panel)] px-4 shadow-[inset_0_-1px_0_rgba(255,255,255,0.03)]">
-        <div className="flex min-w-0 items-center gap-3">
-          <div className="flex items-center gap-2">
+      <header className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--color-border)] bg-[var(--color-panel)] px-2.5 py-1.5 shadow-[inset_0_-1px_0_rgba(255,255,255,0.03)] sm:px-4 lg:h-12 lg:flex-nowrap lg:gap-3 lg:py-0">
+        <div className="flex min-w-0 items-center gap-2 sm:gap-3">
+          <div className="flex items-center gap-1.5 sm:gap-2">
             <BrandMark size={19} className="text-[var(--color-accent)]" />
             <span className="font-mono text-[13px] font-semibold tracking-[0.14em] text-[var(--color-text)]">
               SUISEI
@@ -783,31 +790,37 @@ export function App(): React.ReactElement {
           </div>
 
           {focusedProject && (
-            <div className="hidden items-center gap-0.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/80 p-0.5 text-[11px] md:flex">
+            <div className="flex items-center gap-0.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/80 p-0.5 text-[11px]">
               <button
                 type="button"
                 onClick={() => {
                   setSelectedProjectId(focusedProject.id);
                   setMainView("project");
+                  setMobilePane("main");
                 }}
-                className={`cursor-pointer rounded-md px-2.5 py-1 transition-all ${
+                className={`cursor-pointer rounded-md px-2 py-0.5 transition-all sm:px-2.5 sm:py-1 ${
                   mainView === "project"
                     ? "bg-[var(--color-panel-2)] font-medium text-[var(--color-accent)] shadow-xs"
                     : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
                 }`}
               >
-                项目概览
+                <span className="sm:hidden">项目</span>
+                <span className="hidden sm:inline">项目概览</span>
               </button>
               <button
                 type="button"
-                onClick={() => setMainView("task")}
-                className={`cursor-pointer rounded-md px-2.5 py-1 transition-all ${
+                onClick={() => {
+                  setMainView("task");
+                  setMobilePane("main");
+                }}
+                className={`cursor-pointer rounded-md px-2 py-0.5 transition-all sm:px-2.5 sm:py-1 ${
                   mainView === "task"
                     ? "bg-[var(--color-panel-2)] font-medium text-[var(--color-accent)] shadow-xs"
                     : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
                 }`}
               >
-                任务工作台
+                <span className="sm:hidden">任务</span>
+                <span className="hidden sm:inline">任务工作台</span>
               </button>
             </div>
           )}
@@ -827,7 +840,7 @@ export function App(): React.ReactElement {
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
           {!isProjectView && activeTask && (
             <div className="flex items-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/85 px-2 py-1">
               <StatusBadge status={activeTask.status} />
@@ -882,7 +895,7 @@ export function App(): React.ReactElement {
           )}
 
           <div
-            className="hidden items-center gap-1.5 rounded-full border border-[var(--color-border)]/70 bg-[var(--color-bg)]/60 px-2.5 py-1 font-mono text-[10px] text-[var(--color-muted)] sm:flex"
+            className="flex items-center gap-1.5 rounded-full border border-[var(--color-border)]/70 bg-[var(--color-bg)]/60 px-2 py-1 font-mono text-[10px] text-[var(--color-muted)] sm:px-2.5"
             title={`SSE 事件流: ${sseLabel}`}
           >
             <span
@@ -945,14 +958,20 @@ export function App(): React.ReactElement {
         </div>
       )}
 
-      {/* Main layout (2 columns in project view, 3 columns with task inspector in task view) */}
+      {/* Main layout (single active pane on mobile, 2/3 columns on lg+) */}
       <div
         className={`grid min-h-0 flex-1 ${
-          isProjectView ? "grid-cols-[296px_1fr]" : "grid-cols-[296px_1fr_360px]"
+          isProjectView
+            ? "grid-cols-1 lg:grid-cols-[296px_1fr]"
+            : "grid-cols-1 lg:grid-cols-[296px_1fr_360px]"
         }`}
       >
         {/* Left sidebar: Projects + Tasks + Docked Live logs */}
-        <aside className="flex min-h-0 flex-col border-r border-[var(--color-border)] bg-[var(--color-panel)]">
+        <aside
+          className={`${
+            effectiveMobilePane === "sidebar" ? "flex" : "hidden"
+          } min-h-0 flex-col border-[var(--color-border)] bg-[var(--color-panel)] lg:flex lg:border-r`}
+        >
           {/* Projects (independently scrollable & collapsible so long project lists never obscure tasks) */}
           <div className="flex shrink-0 flex-col border-b border-[var(--color-border)]">
             <div className="flex items-center justify-between px-3 pt-2.5 pb-2">
@@ -1234,7 +1253,9 @@ export function App(): React.ReactElement {
                     </>
                   ) : (
                     <>
-                      <p>{projects.length === 0 ? "先创建一个项目再添加任务" : "当前项目下暂无任务"}</p>
+                      <p>
+                        {projects.length === 0 ? "先创建一个项目再添加任务" : "当前项目下暂无任务"}
+                      </p>
                       <button
                         type="button"
                         onClick={() =>
@@ -1330,7 +1351,11 @@ export function App(): React.ReactElement {
         </aside>
 
         {/* Center canvas: Project Overview or Task Graph */}
-        <main className="flex min-h-0 min-w-0 flex-col bg-[var(--color-bg)]">
+        <main
+          className={`${
+            effectiveMobilePane === "main" ? "flex" : "hidden"
+          } min-h-0 min-w-0 flex-col bg-[var(--color-bg)] lg:flex`}
+        >
           {isProjectView && focusedProject ? (
             <ProjectView
               key={`${focusedProject.id}:${projectViewRevision}`}
@@ -1348,7 +1373,7 @@ export function App(): React.ReactElement {
               onError={setError}
             />
           ) : activeTask && graph ? (
-            <div className="flex min-h-0 flex-1 flex-col gap-2.5 p-3">
+            <div className="flex min-h-0 flex-1 flex-col gap-2 p-2 sm:gap-2.5 sm:p-3">
               {/* Task summary strip */}
               <div className="suisei-card flex shrink-0 flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[var(--color-border)] px-3.5 py-2 text-xs">
                 <div className="flex min-w-0 flex-wrap items-center gap-2.5">
@@ -1489,6 +1514,7 @@ export function App(): React.ReactElement {
                   onLocateGraphNode={(node) => {
                     setSelectedNode(node);
                     setTaskCenterTab("graph");
+                    setMobilePane("main");
                   }}
                   focusedToolCall={focusedToolCall}
                   liveRevision={agentDetailRevision}
@@ -1499,6 +1525,7 @@ export function App(): React.ReactElement {
                   graph={graph}
                   selectedNode={selectedNode}
                   onSelectNode={setSelectedNode}
+                  onOpenInspector={() => setMobilePane("inspector")}
                   uiPrefs={uiPrefs}
                   onUpdateUiPrefs={handleUpdateUiPrefs}
                   pathFilter={pathFilter}
@@ -1507,8 +1534,8 @@ export function App(): React.ReactElement {
               )}
             </div>
           ) : (
-            <div className="suisei-canvas-grid flex flex-1 items-center justify-center p-8">
-              <div className="suisei-card max-w-lg rounded-2xl border border-[var(--color-border)] p-6 text-center shadow-xl">
+            <div className="suisei-canvas-grid flex flex-1 items-center justify-center overflow-y-auto p-4 sm:p-8">
+              <div className="suisei-card max-w-lg rounded-2xl border border-[var(--color-border)] p-5 text-center shadow-xl sm:p-6">
                 <div className="inline-flex items-center gap-2 rounded-full border border-[var(--color-accent)]/35 bg-[var(--color-accent)]/10 px-3 py-1 font-mono text-[10px] uppercase tracking-widest text-[var(--color-accent)]">
                   <BrandMark size={13} />
                   <span>Suisei Operator Console</span>
@@ -1519,10 +1546,10 @@ export function App(): React.ReactElement {
                 <p className="mt-1.5 text-xs leading-relaxed text-[var(--color-muted)]">
                   {projects.length === 0
                     ? "项目用于组织评估范围（Scope）、平台同步与默认模型覆盖；任务基于 Fact / Possibility 因果图谱驱动多轮自主探索。"
-                    : "选择左侧任务进入实时因果图谱与 Agent 派生追踪，或新建带 Goal 与初始资产的任务。"}
+                    : "选择任务进入实时因果图谱与 Agent 派生追踪，或新建带 Goal 与初始资产的任务。"}
                 </p>
 
-                <div className="mt-4 grid grid-cols-3 gap-2 text-left text-[11px]">
+                <div className="mt-4 grid grid-cols-1 gap-2 text-left text-[11px] sm:grid-cols-3">
                   <div className="rounded-lg border border-[var(--color-border)]/70 bg-[var(--color-bg)]/55 p-2.5">
                     <div className="font-mono text-[10px] text-[var(--color-accent)]">
                       01 · CONFIG
@@ -1556,7 +1583,14 @@ export function App(): React.ReactElement {
 
                 <div className="mt-5 flex flex-wrap justify-center gap-2">
                   {focusedProject && (
-                    <Button variant="secondary" size="md" onClick={() => setMainView("project")}>
+                    <Button
+                      variant="secondary"
+                      size="md"
+                      onClick={() => {
+                        setMainView("project");
+                        setMobilePane("main");
+                      }}
+                    >
                       打开项目视图
                     </Button>
                   )}
@@ -1596,7 +1630,11 @@ export function App(): React.ReactElement {
 
         {/* Right sidebar: Inspector (task view only) */}
         {!isProjectView && (
-          <aside className="flex min-h-0 flex-col border-l border-[var(--color-border)] bg-[var(--color-panel)]">
+          <aside
+            className={`${
+              effectiveMobilePane === "inspector" ? "flex" : "hidden"
+            } min-h-0 flex-col border-[var(--color-border)] bg-[var(--color-panel)] lg:flex lg:border-l`}
+          >
             <InspectorPanel
               projectId={activeTask?.projectId ?? selectedProjectId}
               task={activeTask}
@@ -1616,6 +1654,65 @@ export function App(): React.ReactElement {
           </aside>
         )}
       </div>
+
+      {/* Mobile bottom pane switcher (lg:hidden) */}
+      <nav
+        aria-label="移动端视图切换"
+        className={`grid shrink-0 border-t border-[var(--color-border)] bg-[var(--color-panel)] px-2 pt-1 pb-[calc(0.25rem+env(safe-area-inset-bottom))] lg:hidden ${
+          isProjectView ? "grid-cols-2" : "grid-cols-3"
+        }`}
+      >
+        <button
+          type="button"
+          onClick={() => setMobilePane("sidebar")}
+          className={`flex cursor-pointer flex-col items-center justify-center gap-0.5 rounded-lg py-1.5 text-[11px] font-medium transition-colors ${
+            effectiveMobilePane === "sidebar"
+              ? "bg-[var(--color-panel-2)] text-[var(--color-accent)]"
+              : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
+          }`}
+        >
+          <span className="relative inline-flex items-center">
+            <IconFolder size={14} />
+            {tasks.some((t) => t.status === "running") && (
+              <span className="absolute -top-0.5 -right-1.5 h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
+            )}
+          </span>
+          <span>列表 ({visibleTasks.length})</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setMobilePane("main")}
+          className={`flex cursor-pointer flex-col items-center justify-center gap-0.5 rounded-lg py-1.5 text-[11px] font-medium transition-colors ${
+            effectiveMobilePane === "main"
+              ? "bg-[var(--color-panel-2)] text-[var(--color-accent)]"
+              : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
+          }`}
+        >
+          <IconGraph size={14} />
+          <span>{isProjectView ? "项目概览" : taskCenterTab === "agents" ? "Agent" : "图谱"}</span>
+        </button>
+
+        {!isProjectView && (
+          <button
+            type="button"
+            onClick={() => setMobilePane("inspector")}
+            className={`flex cursor-pointer flex-col items-center justify-center gap-0.5 rounded-lg py-1.5 text-[11px] font-medium transition-colors ${
+              effectiveMobilePane === "inspector"
+                ? "bg-[var(--color-panel-2)] text-[var(--color-accent)]"
+                : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
+            }`}
+          >
+            <span className="relative inline-flex items-center">
+              <IconWrench size={14} />
+              {selectedNode && (
+                <span className="absolute -top-0.5 -right-1.5 h-1.5 w-1.5 rounded-full bg-[var(--color-accent)]" />
+              )}
+            </span>
+            <span>详情</span>
+          </button>
+        )}
+      </nav>
 
       {/* Modals */}
       <ProjectModal

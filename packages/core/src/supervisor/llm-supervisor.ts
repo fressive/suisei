@@ -189,7 +189,7 @@ export class LlmSupervisor {
       const text = await runAbortablePrompt(handle, prompt, input.signal);
       let snapshot = serializeAgentTranscript(handle.session.messages, model);
       let parsed = parseSupervisorOutput(text, input);
-      const rawFirst = extractJsonObject(text);
+      const rawFirst = extractJsonObject(text, isSupervisorCandidate);
       if ((!rawFirst || typeof rawFirst !== "object") && !input.signal?.aborted) {
         const repaired = await runAbortablePrompt(
           handle,
@@ -197,7 +197,7 @@ export class LlmSupervisor {
           input.signal,
         );
         snapshot = serializeAgentTranscript(handle.session.messages, model);
-        const rawRepaired = extractJsonObject(repaired);
+        const rawRepaired = extractJsonObject(repaired, isSupervisorCandidate);
         if (rawRepaired && typeof rawRepaired === "object") {
           parsed = parseSupervisorOutput(repaired, input);
         }
@@ -354,11 +354,14 @@ function resolveKnownId(candidate: string, allowedIds: readonly string[]): strin
   return allowedIds.find((id) => id === trimmed || id.startsWith(trimmed));
 }
 
+const isSupervisorCandidate = (obj: Record<string, unknown>): boolean =>
+  "terminate" in obj || "replan" in obj || "stalled" in obj || "unaddressedGoals" in obj;
+
 export function parseSupervisorOutput(
   text: string,
   input: Pick<LlmSupervisorInput, "active" | "goals">,
 ): Omit<LlmSupervisorVerdict, "messages" | "model"> {
-  const raw = extractJsonObject(text);
+  const raw = extractJsonObject(text, isSupervisorCandidate);
   if (!raw || typeof raw !== "object") {
     return {
       terminate: [],

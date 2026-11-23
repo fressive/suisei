@@ -29,7 +29,7 @@ function printHelp() {
   2. 停止 TSec 当前进行中/排队中的评测，创建 TSec Benchmark v1 本地评测，下载凭据与 .ovpn
   3. 若指定 --ssh：通过 SSH 上传 .ovpn 到远程机器、重启 OpenVPN 并校验 tun 连通，
      同时自动建立临时 SSH 端口转发连向远程 Suisei（除非显式指定外部 --suisei-url）
-  4. 在 Suisei 新建项目 "TSec v1 YYYY-MM-DD"，同步题目，并将匹配 --enqueue 的题目直接入队
+  4. 在 Suisei 新建项目 "TSec v1 YYYY-MM-DD-<随机后缀>"，同步题目，并将匹配 --enqueue 的题目直接入队
 
 选项:
   --enqueue <pattern>     需要入队的题目匹配模式（支持通配符 * ?，如 b-* 或 a-01；可重复传参或逗号分隔）
@@ -49,7 +49,7 @@ function printHelp() {
   --set-id <id|name>      评测题集 ID 或名称 (默认: 自动匹配 "${DEFAULT_SET_QUERY}" / id=4)
   --agent <id|tag>        指定 TSec Agent ID 或 agent_tag (默认: 使用账号下第一个 Agent)
   --base-model <model>    可选传给 TSec 的 base_model（可重复传参）
-  --project-title <title> 自定义 Suisei 项目名 (默认: "TSec v1 YYYY-MM-DD")
+  --project-title <title> 自定义 Suisei 项目名 (默认: "TSec v1 YYYY-MM-DD-<6位随机后缀>")
   --out-dir <dir>         本地保存凭据与 .ovpn 的目录 (默认: ${DEFAULT_OUT_DIR})
   --state-file <path>     TSec 登录态缓存文件 (默认: ${DEFAULT_STATE_FILE})
   --reuse-latest          跳过 TSec 建任务步骤，直接复用 ${DEFAULT_OUT_DIR}/latest.env 中的凭据与 .ovpn
@@ -902,7 +902,8 @@ function loadLatestLocalRun(outDir) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  const projectTitle = opts.projectTitle.trim() || `TSec v1 ${formatLocalDate()}`;
+  const projectTitle =
+    opts.projectTitle.trim() || `TSec v1 ${formatLocalDate()}-${randomUUID().slice(0, 6)}`;
   const shouldConnectVpn =
     opts.vpnMode === "on" || (opts.vpnMode === "auto" && Boolean(opts.sshTarget));
 

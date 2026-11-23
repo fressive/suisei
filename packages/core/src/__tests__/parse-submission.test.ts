@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { extractJsonObject, parseSubmission } from "../agent/parse-submission.ts";
+import { parsePlan } from "../orchestrator/planner.ts";
 
 /**
  * Robustness of structured-output parsing is a real risk point (spec §4.3):
@@ -118,5 +119,59 @@ describe("parseSubmission", () => {
       banner: "Admin & Console",
     });
     expect(submission?.facts[1]?.banner).toBe("SSH-2.0-OpenSSH_8.9p1");
+  });
+
+  it("skips leading unrelated JSON objects when matching submission fields", () => {
+    const text =
+      '{"type":"thinking","text":"analyze"}\n{"facts":[{"content":"port 80 open","path":"recon/web"}],"possibilities":[]}';
+    const submission = parseSubmission(text);
+    expect(submission?.facts).toHaveLength(1);
+    expect(submission?.facts[0]?.content).toBe("port 80 open");
+  });
+});
+
+describe("parsePlan", () => {
+  it("rejects objects missing declare/dispatch instead of returning an empty plan", () => {
+    expect(
+      parsePlan('{"description":"orphan item","from":["f1"],"path":"recon/web"}'),
+    ).toBeUndefined();
+    expect(parsePlan('{"type":"thinking","closed":true}')).toBeUndefined();
+  });
+
+  it("skips leading unrelated JSON objects before the plan payload", () => {
+    const text =
+      '[{"type":"thinking","closed":true}]\n{"declare":[{"description":"probe 80","from":["f1"],"path":"recon/web"}],"dispatch":["@new:0"],"reasoning":"ok"}';
+    const plan = parsePlan(text);
+    expect(plan).toEqual({
+      declare: [{ description: "probe 80", from: ["f1"], path: "recon/web" }],
+      dispatch: ["@new:0"],
+      reasoning: "ok",
+    });
+  });
+
+  it('recovers plan JSON when streaming proxy clips leading `{` or `{"declare`', () => {
+    const clippedOpenBrace =
+      ' "declare": [{"description":"scan web","from":["f1"],"path":"recon/web"}],"dispatch":["@new:0"],"reasoning":"clipped brace"}';
+    expect(parsePlan(clippedOpenBrace)).toEqual({
+      declare: [{ description: "scan web", from: ["f1"], path: "recon/web" }],
+      dispatch: ["@new:0"],
+      reasoning: "clipped brace",
+    });
+
+    const clippedDeclareKey =
+      '": [\n  {"description":"scan web","from":["f1"],"path":"recon/web"}\n],\n"dispatch": ["@new:0"],\n"reasoning": "clipped key"\n}';
+    expect(parsePlan(clippedDeclareKey)).toEqual({
+      declare: [{ description: "scan web", from: ["f1"], path: "recon/web" }],
+      dispatch: ["@new:0"],
+      reasoning: "clipped key",
+    });
+
+    const chunkLeak =
+      '[{"type":"thinking","thinking":[{"type":"text","text":"plan"}],"closed":true}][{"type":"text","text":"{\\n  \\"declare"}]": [{"description":"scan web","from":["f1"],"path":"recon/web"}],"dispatch":["@new:0"],"reasoning":"chunk leak"}';
+    expect(parsePlan(chunkLeak)).toEqual({
+      declare: [{ description: "scan web", from: ["f1"], path: "recon/web" }],
+      dispatch: ["@new:0"],
+      reasoning: "chunk leak",
+    });
   });
 });

@@ -439,11 +439,59 @@ function buildPlanRepairPrompt(): string {
   ].join("\n");
 }
 
+function isPlanCandidate(obj: Record<string, unknown>): boolean {
+  return Array.isArray(obj["declare"]) || Array.isArray(obj["dispatch"]);
+}
+
+function isRecoveredPlanCandidate(obj: Record<string, unknown>): boolean {
+  if (Array.isArray(obj["dispatch"])) return true;
+  if (!Array.isArray(obj["declare"])) return false;
+  return obj["declare"].some(
+    (entry) =>
+      Boolean(entry) &&
+      typeof entry === "object" &&
+      typeof (entry as Record<string, unknown>)["description"] === "string" &&
+      ((entry as Record<string, unknown>)["description"] as string).trim().length > 0,
+  );
+}
+
+function extractPlanJsonObject(text: string): unknown {
+  const direct = extractJsonObject(text, isPlanCandidate);
+  if (direct !== undefined) return direct;
+
+  // Recover headless plan JSON when an upstream streaming proxy clips the
+  // opening `{` or `{"declare` prefix right after thinking blocks.
+  const declareKeyMatch = /"declare"\s*:\s*\[/.exec(text);
+  if (declareKeyMatch) {
+    const recovered = extractJsonObject(
+      `{${text.slice(declareKeyMatch.index)}`,
+      isRecoveredPlanCandidate,
+    );
+    if (recovered !== undefined) return recovered;
+  }
+
+  const headlessPattern = /(?:^|[\]\s])("\s*:\s*\[)/g;
+  for (const match of text.matchAll(headlessPattern)) {
+    const full = match[0];
+    const group = match[1];
+    if (!group || match.index === undefined) continue;
+    const quoteOffset = match.index + (full.length - group.length);
+    const recovered = extractJsonObject(
+      `{"declare${text.slice(quoteOffset)}`,
+      isRecoveredPlanCandidate,
+    );
+    if (recovered !== undefined) return recovered;
+  }
+
+  return undefined;
+}
+
 /** Parse the planner's output. Tolerates prose around the JSON. */
 export function parsePlan(text: string): Plan | undefined {
-  const raw = extractJsonObject(text);
+  const raw = extractPlanJsonObject(text);
   if (!raw || typeof raw !== "object") return undefined;
   const obj = raw as Record<string, unknown>;
+  if (!isPlanCandidate(obj)) return undefined;
 
   const declare: Plan["declare"] = [];
   if (Array.isArray(obj["declare"])) {

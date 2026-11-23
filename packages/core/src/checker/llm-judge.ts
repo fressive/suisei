@@ -227,7 +227,10 @@ interface JudgeOutput {
  * unambiguously.
  */
 export function parseJudgeOutput(text: string): JudgeOutput | undefined {
-  const raw = extractJsonObject(text);
+  const raw = extractJsonObject(
+    text,
+    (obj) => obj["passed"] !== undefined || obj["verdict"] !== undefined,
+  );
   if (raw && typeof raw === "object") {
     const obj = raw as Record<string, unknown>;
     const passed = normalizeVerdict(obj["passed"] ?? obj["verdict"]);

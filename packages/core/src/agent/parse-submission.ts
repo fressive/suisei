@@ -36,20 +36,33 @@ export interface AgentSubmission {
   possibilities: CandidatePossibility[];
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 /**
- * Extract the first JSON object from arbitrary text.
+ * Extract the first JSON object (optionally matching `predicate`) from arbitrary text.
  *
  * Uses `JSON.raw_decode` at each `{` position so that a JSON object embedded
  * in prose is decoded correctly rather than being truncated at the first
  * internal `}`.
  */
-export function extractJsonObject(text: string): undefined {
+export function extractJsonObject(
+  text: string,
+  predicate?: (obj: Record<string, unknown>) => boolean,
+): unknown {
   const trimmed = text.trim();
   if (!trimmed) return undefined;
 
+  const matches = (candidate: unknown): boolean => {
+    if (!predicate) return true;
+    return isPlainObject(candidate) && predicate(candidate);
+  };
+
   // 1. Whole text.
   try {
-    return JSON.parse(trimmed);
+    const parsed: unknown = JSON.parse(trimmed);
+    if (matches(parsed)) return parsed;
   } catch {
     /* fall through */
   }
@@ -58,14 +71,15 @@ export function extractJsonObject(text: string): undefined {
   const fenced = findFencedBlocks(trimmed);
   for (const block of fenced) {
     try {
-      return JSON.parse(block);
+      const parsed: unknown = JSON.parse(block);
+      if (matches(parsed)) return parsed;
     } catch {
       /* try the next block */
     }
   }
 
   // 4. Scan for a decodable object.
-  return scanForJsonObject(trimmed);
+  return scanForJsonObject(trimmed, predicate);
 }
 
 function findFencedBlocks(text: string): string[] {
@@ -80,12 +94,17 @@ function findFencedBlocks(text: string): string[] {
   return blocks;
 }
 
-function scanForJsonObject(text: string): undefined {
+function scanForJsonObject(
+  text: string,
+  predicate?: (obj: Record<string, unknown>) => boolean,
+): unknown {
   for (let i = 0; i < text.length; i++) {
     if (text[i] !== "{") continue;
     const slice = text.slice(i);
     const decoded = decodeFirst(slice);
-    if (decoded !== undefined) return decoded;
+    if (decoded !== undefined && (!predicate || (isPlainObject(decoded) && predicate(decoded)))) {
+      return decoded;
+    }
   }
   return undefined;
 }
@@ -137,7 +156,10 @@ function decodeFirst(text: string): undefined {
  * the batch (spec §4.3: "any invalid entry discards the whole batch").
  */
 export function parseSubmission(text: string): AgentSubmission | null {
-  const raw = extractJsonObject(text);
+  const raw = extractJsonObject(
+    text,
+    (obj) => Array.isArray(obj["facts"]) || Array.isArray(obj["possibilities"]),
+  );
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
 

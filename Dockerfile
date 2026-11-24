@@ -252,9 +252,10 @@ COPY --from=deps /app/packages/cli/node_modules ./packages/cli/node_modules
 COPY tools.txt /tools.txt
 ENV SUISEI_TOOLS_FILE=/tools.txt
 
-# Built-in Subagent Pi Skills (e.g. password-spray-fuzz + cred_fuzz_gen.py).
+# Built-in Subagent Pi Skills (e.g. password-spray-fuzz + cred_fuzz_gen.py + ssh_spray.py).
 COPY skills /opt/suisei-skills
-RUN chmod 0755 /opt/suisei-skills/password-spray-fuzz/scripts/cred_fuzz_gen.py
+RUN chmod 0755 /opt/suisei-skills/password-spray-fuzz/scripts/cred_fuzz_gen.py \
+    && chmod 0755 /opt/suisei-skills/password-spray-fuzz/scripts/ssh_spray.py
 
 # Landlock fallback for the Subagent sandbox. Landlock is an LSM and needs no
 # namespace, so it keeps the filesystem confined even in a container where

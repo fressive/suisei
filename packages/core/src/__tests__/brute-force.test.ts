@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -198,8 +198,173 @@ describe("brute-force discipline", () => {
       expect(pairs[2]?.startsWith("bob:")).toBe(true);
       expect(pairs).toContain("zhangsan:Dify@123");
       expect(pairs).toContain("bob:Bob@2025!");
+
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+});
+
+const SSH_SPRAY_SCRIPT = () =>
+  join(resolvePasswordSpraySkillDir()!, "scripts", "ssh_spray.py");
+
+describe("ssh_spray executor", () => {
+  it("ships the standard SSH spray executor next to the generator and chmods it in the image", () => {
+    const skillDir = resolvePasswordSpraySkillDir();
+    expect(skillDir).toBeDefined();
+    expect(existsSync(SSH_SPRAY_SCRIPT())).toBe(true);
+
+    // Container copy must be executable, not just present.
+    const dockerfile = readFileSync(
+      resolve(dirname(fileURLToPath(import.meta.url)), "../../../../Dockerfile"),
+      "utf-8",
+    );
+    expect(dockerfile).toContain("chmod 0755 /opt/suisei-skills/password-spray-fuzz/scripts/ssh_spray.py");
+
+    const skillDoc = readFileSync(join(skillDir!, "SKILL.md"), "utf-8");
+    expect(skillDoc).toContain("ssh_spray.py");
+    expect(skillDoc).toContain("绝不把网络拥塞当作「密码错误」计数");
+    expect(skillDoc).toContain("admin`、`root` 永远排在喷洒第一顺位");
+
+    // Probe-before-spray loop is agent-controlled methodology, not baked into the script
+    expect(skillDoc).toContain("喷洒前先探测目标的限速特征");
+    expect(skillDoc).toContain("ssh-keyscan");
+    expect(skillDoc).toContain("宁慢勿封");
+    expect(skillDoc).toContain("probe/cred/<service>");
+    expect(skillDoc).toContain("换梯度 = 换配速");
+
+    const toolsRef = readFileSync(
+      resolve(dirname(fileURLToPath(import.meta.url)), "../../../../tools.txt"),
+      "utf-8",
+    );
+    expect(toolsRef).toContain("ssh_spray.py");
+    expect(toolsRef).toContain("never counted as wrong password");
+    expect(toolsRef).toContain("probe the target's limits first");
+  });
+
+  it("--help answers loss-free / connection-reuse / admin-first guarantees without paramiko installed", () => {
+    const help = execFileSync("python3", [SSH_SPRAY_SCRIPT(), "--help"], {
+      encoding: "utf-8",
+    });
+    expect(help).toContain("Loss-free");
+    expect(help).toContain("--threads");
+    expect(help).toContain("default: 2");
+    expect(help).toContain("--auths-per-conn");
+    expect(help).toContain("default: 5");
+    expect(help).toContain("--max-retries");
+  });
+
+  it("batches single-user blocks (admin/root first) and classifies soft vs hard connect errors", () => {
+    // Requires nothing but stdlib: pure functions inlined via `python3 -c`.
+    const py = `
+import importlib.util, socket
+spec = importlib.util.spec_from_file_location("ssh_spray", ${JSON.stringify(SSH_SPRAY_SCRIPT())})
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+
+# admin/root are hoisted first in user order
+assert m.order_users(["bob", "admin", "root", "carol"]) == ["admin", "root", "bob", "carol"]
+
+# build_batches: password-outer pairs become single-user batches of <=K,
+# block-interleaved so every user's block i runs before anyone's block i+1.
+pairs = [(u, f"p{i}") for i in range(8) for u in ("bob", "carol", "admin")]
+batches = m.build_batches(pairs, 3)
+assert [(b.user, len(b.passwords)) for b in batches] == [
+    ("admin", 3), ("bob", 3), ("carol", 3),
+    ("admin", 3), ("bob", 3), ("carol", 3),
+    ("admin", 2), ("bob", 2), ("carol", 2),
+], batches
+
+# soft (retry) vs hard (definitive) connection error classification
+assert m.is_soft_connection_error(EOFError()) is True
+assert m.is_soft_connection_error(socket.timeout()) is True
+assert m.is_soft_connection_error(ConnectionResetError()) is True
+assert m.is_soft_connection_error(m.SSHException("Error reading SSH protocol banner")) is True
+assert m.is_soft_connection_error(ConnectionRefusedError()) is False
+assert m.is_soft_connection_error(m.SSHException("Authentication failed.")) is False
+assert m.is_soft_connection_error(socket.gaierror()) is False
+print("ok")
+`;
+    const out = execFileSync("python3", ["-c", py], { encoding: "utf-8" });
+    expect(out.trim()).toBe("ok");
+  });
+
+  it.runIf(process.env.SUITE !== "ci-heavy")(
+    "requeues banner-dropped connections instead of counting them as wrong passwords",
+    () => {
+      // In-process paramiko server: first two TCP connections are closed
+      // before the banner (client sees "Error reading SSH protocol banner").
+      const py = `
+import subprocess, socket, sys, threading, time
+import paramiko
+from paramiko import RSAKey
+
+host_key = RSAKey.generate(2048)
+banner_drop = 2
+dropped = 0
+served = []
+
+class Iface(paramiko.ServerInterface):
+    def __init__(self):
+        self.attempts = []
+    def get_allowed_auths(self, username):
+        return "password"
+    def check_auth_password(self, username, password):
+        self.attempts.append((username, password))
+        return paramiko.AUTH_FAILED
+
+lsock = socket.socket()
+lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+lsock.bind(("127.0.0.1", 0))
+lsock.listen(16)
+port = lsock.getsockname()[1]
+
+def accept_loop():
+    global dropped
+    while True:
+        try:
+            conn, _ = lsock.accept()
+        except OSError:
+            return
+        if dropped < banner_drop:
+            dropped += 1
+            conn.close()
+            continue
+        t = paramiko.Transport(conn)
+        iface = Iface()
+        t.add_server_key(host_key)
+        t.start_server(server=iface)
+        threading.Thread(target=t.join, args=(30,), daemon=True).start()
+        served.append(iface)
+
+acceptor = threading.Thread(target=accept_loop, daemon=True)
+acceptor.start()
+
+pairs_file = "/tmp/spray_vitest_pairs.txt"
+with open(pairs_file, "w") as f:
+    f.write("u1:alpha\\nu2:beta\\nu3:gamma\\n")
+
+r = subprocess.run(
+    [sys.executable, ${JSON.stringify(SSH_SPRAY_SCRIPT())}, "127.0.0.1",
+     "--port", str(port), "--pairs", pairs_file, "--threads", "1",
+     "--auths-per-conn", "5", "--backoff", "0.1", "--max-backoff", "0.5"],
+    capture_output=True, text=True, timeout=120,
+)
+out = r.stdout
+assert "tested=3" in out and "hits=0" in out, out
+# 3 single-user batches, 2 of them hit the pre-banner drops and were re-enqueued
+assert "requeued=2" in out, out
+assert "unanswered=0" in out, out
+assert "NOT a wrong-password verdict" not in out, out
+total = sum(len(i.attempts) for i in served)
+assert total == 3, [(i.attempts) for i in served]
+print("ok")
+`;
+      const out = execFileSync("python3", ["-c", py], {
+        encoding: "utf-8",
+        timeout: 180_000,
+      });
+      expect(out.trim()).toBe("ok");
+      rmSync("/tmp/spray_vitest_pairs.txt", { force: true });
+    },
+  );
 });

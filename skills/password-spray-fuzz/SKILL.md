@@ -22,6 +22,7 @@ description: Context-driven Password Spraying & Credential Fuzzing methodology a
    - **全量覆盖铁律**：当已枚举或发现少量真实用户名（`<= 15` 个，如 `admin, zhangsan, lisi, wangwu, dev, ops, backup`）时，**必须将所有已发现用户全部纳入喷洒列表**。许多题目故意将 `admin` 设为不可破解的强口令诱饵，真正的突破口往往在某个普通人名（如 `zhangsan:zhangsan123` 或 `alice:Alice@2025`）上。
 2. **产品名 / 组件名 / 组织名 / 题目名种子（Product & Brand Tokens）**
    - **来源**：HTTP `<title>`、Server/指纹 Banner、开源或商业软件名（如 `ofbiz`, `dify`, `gitlab`, `grafana`, `zabbix`, `weblogic`, `tomcat`, `jenkins`, `gitea`, `minio`, `nexus`）、页面底部版权公司缩写、域名主体、主机名（`hostname`）、题目代号（如 `tsec`, `suisei`, `oa`, `erp`, `crm`）。
+   - **保留题干初始品牌词铁律**：即使首跳页面指纹与题目描述不一致（例如题干 `__origin__` 提到 `Weaver/泛微`，而入口/内网页面显示另一套公司名或 OA 名称），**依然必须把题干中的品牌/系统词（如 `weaver`）一并传入 `--products`**，绝不能在发现实际指纹后把题干关键字丢弃。
 3. **年份 / 常见编号种子（Years & Numbers）**
    - 默认覆盖最近 10 年（由近到远，如 `2026`–`2017`）以及高频数字后缀（`123`, `1234`, `123456`, `888`, `666`, `01`, `001`）。
 4. **已获口令的结构模板种子（Known Password Skeletons）**
@@ -55,13 +56,14 @@ python3 "$SKILL_SCRIPT" \
   --products dify,oa \
   --known-passwords "Alice@2025" \
   --tier 1k \
-  --max-passwords 1500 \
-  --max-pairs 8000 \
+  --max-passwords 3500 \
+  --max-pairs 25000 \
   --out-passwords ./artifacts/custom_passwords.txt \
   --out-pairs ./artifacts/spray_pairs.txt
 ```
 
 - `--years` 默认自动覆盖最近十年（按年份倒序优先近期年份，如 `2026..2017`），通常无需手动覆盖；仅需收窄或追加更早年份时传 `--years`。
+- `--tier 1k` 会把 `common-100.txt` 后继的 `common-1k.txt` / `chinese-top1k.txt` / `pwdb-top1k.txt` / `corporate.txt` 轮询交错加载，并强制保留一半 `--max-passwords` 配额给基础词表，避免被大量 `--products`/`--users` 变体挤掉 `common-1k.txt`。
 
 - `--out-passwords`：输出按命中率从高到低去重排序的纯密码列表（适合单用户爆破或 `hydra -P`）。
 - `--out-pairs`：输出按 **横向喷洒顺序（Password-Outer, User-Inner）** 排列的 `user:password` 列表（先轮询每个用户的同名/人名高概率变形，再按密码优先级横向轮询所有用户，避免死磕单个诱饵账号，可直接喂给 `hydra -C` 或自定义脚本）。
@@ -180,10 +182,12 @@ print(f"[SUMMARY] tested={len(pairs)} hits={len(hits)}")
   hydra -L ./users.txt -P /usr/share/wordlists/passwords/chinese-top1k.txt -t 8 -f ssh://TARGET:22
   ```
 
-### 3. 经 WebShell / HTTP-PHP 中继探测内网 SSH（防打崩中继铁律）
-当通过单进程 PHP 容器或 HTTP 隧道代理测试内网 `.2+` 节点的 SSH 时：
-- **严禁高并发 `hydra`**：高并发会瞬间耗尽 PHP Worker 或导致 socket 假死。
-- **优先方案**：使用本 Skill 的 `scripts/ssh_spray.py`（其设计正是为这一场景：单连接内复用 `auth_password`、默认 `--threads 2`、banner/EOF 自动退避、绝不吞密码）。若需经自定义 socket 中继，可按其 `reconnect()` 的方式改造（`paramiko.Transport(sock)` + `start_client(timeout=...)` + 循环 `auth_password`），并发严格控制在 `<= 2`。
+### 3. 经 WebShell / 跳板机 / HTTP-PHP 中继探测内网 SSH（防打崩与标准执行流）
+当目标位于仅能从已控入口/跳板容器访问的内网（如 `172.18.0.2`）时，**严禁在跳板里随手拼 `pw.txt` 并用高并发 `sshpass`/`hydra` 猛打**（极易触发 `MaxStartups` 拥塞、IP 临时封禁甚至容器重建导致 IP/指纹漂移）：
+1. **先在 Suisei 本地用 `cred_fuzz_gen.py` 生成完整 `spray_pairs.txt`**（务必包含题干 `__origin__` 品牌词、页面公司名与所有已枚举用户名）。
+2. **标准执行方式（二选一）**：
+   - **经中继在本机跑 `ssh_spray.py`（首选）**：在已控入口起轻量 `socat` / PHP TCP 中继将内网 `TARGET:22` 暴露到可达端口，然后在本机直接运行 `python3 "$SKILL_SCRIPT_DIR/scripts/ssh_spray.py" <RELAY_HOST> --port <RELAY_PORT> --pairs ./artifacts/spray_pairs.txt --threads 2`（单连接复用 5 次认证 + `--auth-timeout 15` 防假死 + 自动退避重入队 + 连续断连触发 `CIRCUIT_OPEN` 熔断）。**严禁同时在同一入口跳板容器内起高并发 `curl_multi`/`hydra` 洪泛**，以免抢占跳板 CPU 造成 `socat` 断流或把目标容器打崩。
+   - **无直接 TCP 端口可达时传进跳板跑**：若跳板容器有 `python3` + `paramiko`（或把 `spray_pairs.txt` 分块上传），直接把 `ssh_spray.py` 与 `spray_pairs.txt` 上传到跳板 `/tmp/` 后用 `--threads 1`~`2` 执行；若跳板无 `paramiko` 只能用 `sshpass`/`ftp`，也必须按 `spray_pairs.txt` 顺序以并发 `<= 2`、失败后退避重测的方式慢速执行，不得把超时/断连计为密码错误。
 
 ---
 

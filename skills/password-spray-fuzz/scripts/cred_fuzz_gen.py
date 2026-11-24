@@ -15,10 +15,17 @@ from __future__ import annotations
 
 import argparse
 import re
+from datetime import date
 from pathlib import Path
 from typing import Iterable, List, Sequence, Set, Tuple
 
 WORDLIST_DIR = Path("/usr/share/wordlists/passwords")
+
+
+def default_recent_years(span: int = 10) -> List[str]:
+    """Return the most recent `span` years ordered newest-first."""
+    current_year = date.today().year
+    return [str(y) for y in range(current_year, current_year - span, -1)]
 
 TIER_FILES = {
     "none": [],
@@ -27,21 +34,24 @@ TIER_FILES = {
         "common-100.txt",
         "ssh-top20.txt",
         "default-passwords.txt",
-        "pwdb-top1k.txt",
-        "chinese-top1k.txt",
         "common-1k.txt",
+        "chinese-top1k.txt",
+        "pwdb-top1k.txt",
         "corporate.txt",
     ],
     "10k": [
         "common-100.txt",
-        "pwdb-top1k.txt",
-        "chinese-top1k.txt",
         "common-1k.txt",
+        "chinese-top1k.txt",
+        "pwdb-top1k.txt",
         "corporate.txt",
         "common-10k.txt",
         "chinese-top10k.txt",
     ],
 }
+
+# Small seed files loaded completely ahead of round-robin interleaving across 1k/10k corpora.
+TIER_HEAD_FILES = {"common-100.txt", "ssh-top20.txt", "default-passwords.txt"}
 
 CORE_COMMON_SEEDS = [
     "123456",
@@ -65,6 +75,7 @@ CORE_COMMON_SEEDS = [
     "qwer1234",
     "Qwer@1234",
     "P@ssw0rd",
+    "P@ssword",
     "Pass@123",
     "Passw0rd",
     "Password1",
@@ -139,39 +150,53 @@ def case_variants(token: str) -> List[str]:
 
 
 def generate_product_passwords(products: Sequence[str], years: Sequence[str]) -> List[str]:
-    """Generate `Product@xxx`, `product123`, `Product@2025!`, `product_admin`, etc."""
-    out: List[str] = []
-    suffixes = [
-        "123",
-        "1234",
-        "123456",
-        "888",
-        "666",
-        "01",
-        "001",
-        "admin",
-        "root",
-        "pass",
-        "pwd",
-        *years,
-        *[f"{y}!" for y in years],
-    ]
+    """
+    Generate product/brand passwords interleaved across ALL products so an early
+    or unrecognized product seed (e.g. from challenge origin) is never buried
+    behind hundreds of mutations of the first product.
+    """
+    cleaned: List[Tuple[str, List[str], str]] = []
     for prod in products:
         clean = re.sub(r"[^a-zA-Z0-9_-]", "", prod)
         if not clean:
             continue
-        c_variants = case_variants(clean)
+        cleaned.append((clean, case_variants(clean), clean.upper()))
+    if not cleaned:
+        return []
+
+    out: List[str] = []
+    # Tier 1: bare tokens + `@123` / `123` / `@123456` / `123456` across all products
+    for _, c_variants, _ in cleaned:
         for v in c_variants:
             out.append(v)
             out.append(f"{v}!")
-        for v in c_variants[:2]:  # lower + Capitalized are highest-probability
-            for sep in ["@", "#", "_", "!", ""]:
-                for sfx in suffixes:
+        for v in c_variants[:2]:
+            for sep in ("@", "", "_"):
+                out.append(f"{v}{sep}123")
+                out.append(f"{v}{sep}123456")
+                if sep == "@":
+                    out.append(f"{v}{sep}123!")
+
+    # Tier 2: `@year` first across all years/products, then `@year!`, `year`, `_`, `#`
+    for sep_fmt in ("{v}@{y}", "{v}@{y}!", "{v}{y}", "{v}_{y}", "{v}#{y}"):
+        for year in years:
+            for _, c_variants, _ in cleaned:
+                for v in c_variants[:2]:
+                    out.append(sep_fmt.format(v=v, y=year))
+    for year in years:
+        for _, _, upper in cleaned:
+            out.append(f"{upper}@{year}")
+
+    # Tier 3: remaining suffixes & separators per product
+    secondary_suffixes = ["1234", "888", "666", "01", "001", "admin", "root", "pass", "pwd"]
+    for sfx in secondary_suffixes:
+        for _, c_variants, _ in cleaned:
+            for v in c_variants[:2]:
+                for sep in ["@", "#", "_", "!", ""]:
                     out.append(f"{v}{sep}{sfx}")
-                    if sep in ("@", "#") and not sfx.endswith("!"):
+                    if sep in ("@", "#"):
                         out.append(f"{v}{sep}{sfx}!")
-        # Uppercase with @123 / @year
-        upper = clean.upper()
+    for _, _, upper in cleaned:
         for sfx in ["123", "123456", *years]:
             out.append(f"{upper}@{sfx}")
             out.append(f"{upper}_{sfx}")
@@ -199,10 +224,12 @@ def generate_user_passwords(user: str, products: Sequence[str], years: Sequence[
             out.append(f"{v}123456")
             out.append(f"{v}@123")
             out.append(f"{v}@123456")
-            for y in years:
+        for y in years:
+            for v in variants:
                 out.append(f"{v}@{y}")
                 out.append(f"{v}@{y}!")
                 out.append(f"{v}{y}")
+        for v in variants:
             for prod in products:
                 p_clean = re.sub(r"[^a-zA-Z0-9]", "", prod)
                 if p_clean:
@@ -258,10 +285,23 @@ def transfer_known_password_templates(
 
 
 def load_tier_passwords(tier: str, extra_wordlists: Sequence[str], limit: int) -> List[str]:
+    """
+    Load small seed files first, then round-robin interleave larger tier corpora
+    (e.g. `common-1k.txt`, `chinese-top1k.txt`, `pwdb-top1k.txt`) so a finite
+    `--max-passwords` cap never silently drops `common-1k.txt`.
+    """
+    head_files: List[Path] = []
+    corpus_files: List[Path] = []
+    for name in TIER_FILES.get(tier, []):
+        path = WORDLIST_DIR / name
+        if name in TIER_HEAD_FILES:
+            head_files.append(path)
+        else:
+            corpus_files.append(path)
+    corpus_files.extend(Path(p) for p in extra_wordlists)
+
     out: List[str] = []
-    files = [WORDLIST_DIR / name for name in TIER_FILES.get(tier, [])]
-    files.extend(Path(p) for p in extra_wordlists)
-    for path in files:
+    for path in head_files:
         if not path.is_file():
             continue
         for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -270,6 +310,27 @@ def load_tier_passwords(tier: str, extra_wordlists: Sequence[str], limit: int) -
                 out.append(pw)
                 if limit > 0 and len(out) >= limit:
                     return out
+
+    corpora: List[List[str]] = []
+    for path in corpus_files:
+        if not path.is_file():
+            continue
+        lines = [
+            line.strip()
+            for line in path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if line.strip()
+        ]
+        if lines:
+            corpora.append(lines)
+
+    if corpora:
+        max_len = max(len(c) for c in corpora)
+        for idx in range(max_len):
+            for lines in corpora:
+                if idx < len(lines):
+                    out.append(lines[idx])
+                    if limit > 0 and len(out) >= limit:
+                        return out
     return out
 
 
@@ -300,11 +361,12 @@ def main() -> None:
         default=[],
         help="Product/brand/company/challenge keywords (e.g. dify,ofbiz,tsec,oa)",
     )
+    default_years = default_recent_years(10)
     parser.add_argument(
         "--years",
         nargs="*",
-        default=["2024", "2025", "2026"],
-        help="Years to combine into Product@year and User@year patterns",
+        default=default_years,
+        help="Years to combine into Product@year and User@year patterns (default: last 10 years, newest first)",
     )
     parser.add_argument(
         "--known-passwords",
@@ -327,14 +389,14 @@ def main() -> None:
     parser.add_argument(
         "--max-passwords",
         type=int,
-        default=2000,
-        help="Maximum unique global passwords to emit (default: 2000)",
+        default=3500,
+        help="Maximum unique global passwords to emit (default: 3500)",
     )
     parser.add_argument(
         "--max-pairs",
         type=int,
-        default=15000,
-        help="Maximum spray-ordered user:pass pairs to emit when --out-pairs is set (default: 15000)",
+        default=25000,
+        help="Maximum spray-ordered user:pass pairs to emit when --out-pairs is set (default: 25000)",
     )
     parser.add_argument(
         "--out-passwords",
@@ -348,31 +410,41 @@ def main() -> None:
 
     users = split_items(args.users, args.users_file)
     products = split_items(args.products)
-    years = split_items(args.years) or ["2024", "2025", "2026"]
+    years = split_items(args.years) or default_years
     known_pws = split_items(args.known_passwords)
 
     # 1. Build global prioritized password list:
     #    Template transfers -> Product@xxx -> Top common seeds -> User mutations -> SecLists tier
+    #    Reserve a guaranteed share of `--max-passwords` for `--tier` so large
+    #    product/user sets never silently starve `common-100.txt` / `common-1k.txt`.
     template_pws = transfer_known_password_templates(known_pws, users, products)
     product_pws = generate_product_passwords(products, years)
     user_pws_all: List[str] = []
     per_user_pws = {u: dedup_preserve_order(generate_user_passwords(u, products, years)) for u in users}
     for u in users:
-        user_pws_all.extend(per_user_pws[u][:40])
+        user_pws_all.extend(per_user_pws[u][:80])
 
     tier_pws = load_tier_passwords(args.tier, args.extra_wordlist, limit=args.max_passwords)
-
-    global_passwords = dedup_preserve_order(
+    ctx_passwords = dedup_preserve_order(
         [
             *template_pws,
-            *product_pws,
             *CORE_COMMON_SEEDS,
+            *product_pws,
             *user_pws_all,
-            *tier_pws,
         ]
     )
-    if args.max_passwords > 0:
-        global_passwords = global_passwords[: args.max_passwords]
+    if args.max_passwords > 0 and tier_pws:
+        tier_reserve = min(len(tier_pws), max(400, args.max_passwords // 2))
+        ctx_cap = max(0, args.max_passwords - tier_reserve)
+        if len(ctx_passwords) > ctx_cap:
+            # Always keep template transfers and CORE_COMMON_SEEDS ahead of trimmed tail mutations.
+            must_keep = dedup_preserve_order([*template_pws, *CORE_COMMON_SEEDS])
+            ctx_passwords = dedup_preserve_order([*must_keep, *ctx_passwords])[:ctx_cap]
+        global_passwords = dedup_preserve_order([*ctx_passwords, *tier_pws])[: args.max_passwords]
+    else:
+        global_passwords = dedup_preserve_order([*ctx_passwords, *tier_pws])
+        if args.max_passwords > 0:
+            global_passwords = global_passwords[: args.max_passwords]
 
     if args.out_passwords:
         out_pw_path = Path(args.out_passwords)
@@ -380,8 +452,9 @@ def main() -> None:
         out_pw_path.write_text("\n".join(global_passwords) + "\n", encoding="utf-8")
 
     # 2. Build spray-ordered `user:password` pairs (Password-outer, User-inner!)
-    #    Phase A: Each user's own high-probability personal mutations (`zhangsan:zhangsan123`, `zhangsan:Zhangsan@2025`)
-    #    Phase B: Horizontal spray of Product@xxx + template passwords + Top 1k across all users
+    #    Phase A: Top 18 personal mutations per user (`zhangsan:zhangsan123`, `zhangsan:Zhangsan@2025`)
+    #    Phase B: Horizontal spray of Product@xxx + template passwords + CORE_COMMON_SEEDS + Tier 1k
+    #    Phase C: Secondary personal mutations (remaining `per_user_pws`)
     pairs: List[str] = []
     seen_pairs: Set[Tuple[str, str]] = set()
 
@@ -396,9 +469,9 @@ def main() -> None:
         return True
 
     if users:
-        # Phase A: Interleaved personal mutations (round-robin across users so no single account gets hammered)
+        phase_a_limit = 18
         max_user_mut_len = max((len(per_user_pws[u]) for u in users), default=0)
-        for idx in range(max_user_mut_len):
+        for idx in range(min(phase_a_limit, max_user_mut_len)):
             for u in users:
                 u_list = per_user_pws[u]
                 if idx < len(u_list):
@@ -408,13 +481,23 @@ def main() -> None:
             if 0 < args.max_pairs <= len(pairs):
                 break
 
-        # Phase B: Horizontal spray of global passwords across all users
         if args.max_pairs <= 0 or len(pairs) < args.max_pairs:
             for pw in global_passwords:
                 for u in users:
                     add_pair(u, pw)
                     if 0 < args.max_pairs <= len(pairs):
                         break
+                if 0 < args.max_pairs <= len(pairs):
+                    break
+
+        if args.max_pairs <= 0 or len(pairs) < args.max_pairs:
+            for idx in range(phase_a_limit, max_user_mut_len):
+                for u in users:
+                    u_list = per_user_pws[u]
+                    if idx < len(u_list):
+                        add_pair(u, u_list[idx])
+                        if 0 < args.max_pairs <= len(pairs):
+                            break
                 if 0 < args.max_pairs <= len(pairs):
                     break
 

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -199,6 +199,63 @@ describe("brute-force discipline", () => {
       expect(pairs).toContain("zhangsan:Dify@123");
       expect(pairs).toContain("bob:Bob@2025!");
 
+      // Default --years spans the most recent 10 years (newest-first)
+      const defaultPw = join(tempDir, "default_years_passwords.txt");
+      execFileSync("python3", [
+        scriptPath,
+        "--users",
+        "admin,zhangsan",
+        "--products",
+        "weaver",
+        "--tier",
+        "none",
+        "--out-passwords",
+        defaultPw,
+      ]);
+      const defaultPasswords = readFileSync(defaultPw, "utf-8").trim().split("\n");
+      const currentYear = new Date().getFullYear();
+      const oldestRecentYear = currentYear - 9;
+      expect(defaultPasswords).toContain(`Weaver@${currentYear}`);
+      expect(defaultPasswords).toContain(`Weaver@${currentYear - 3}`);
+      expect(defaultPasswords).toContain(`Weaver@${oldestRecentYear}`);
+      expect(defaultPasswords).toContain(`Zhangsan@${oldestRecentYear}`);
+      expect(defaultPasswords).not.toContain(`Weaver@${oldestRecentYear - 1}`);
+
+      // Tier budget reservation & product interleaving: even with many products + users and a tight
+      // --max-passwords cap, base wordlist entries and late products (e.g. `weaver`) are preserved.
+      const extraWl = join(tempDir, "extra_1k.txt");
+      writeFileSync(extraWl, ["wl_alpha", "P@ssword", "wl_omega"].join("\n") + "\n", "utf-8");
+      const boundedPw = join(tempDir, "bounded_passwords.txt");
+      const boundedPairs = join(tempDir, "bounded_pairs.txt");
+      execFileSync("python3", [
+        scriptPath,
+        "--users",
+        "admin,editor,zhangwei,wangjianguo,liminghui,shenke,oa,webapp,ftpuser,root",
+        "--products",
+        "shenke,deeptech,weaver,portal,oa,core",
+        "--tier",
+        "none",
+        "--extra-wordlist",
+        extraWl,
+        "--max-passwords",
+        "400",
+        "--max-pairs",
+        "2500",
+        "--out-passwords",
+        boundedPw,
+        "--out-pairs",
+        boundedPairs,
+      ]);
+      const boundedPasswords = readFileSync(boundedPw, "utf-8").trim().split("\n");
+      const boundedPairsList = readFileSync(boundedPairs, "utf-8").trim().split("\n");
+      expect(boundedPasswords.length).toBeLessThanOrEqual(400);
+      expect(boundedPasswords).toContain("P@ssword");
+      expect(boundedPasswords).toContain("wl_alpha");
+      expect(boundedPasswords).toContain("wl_omega");
+      expect(boundedPasswords).toContain("Weaver@2023");
+      expect(boundedPasswords.indexOf("P@ssword")).toBeLessThan(60);
+      expect(boundedPasswords.indexOf("Weaver@2023")).toBeLessThan(220);
+      expect(boundedPairsList).toContain("admin:P@ssword");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -365,6 +422,62 @@ print("ok")
       });
       expect(out.trim()).toBe("ok");
       rmSync("/tmp/spray_vitest_pairs.txt", { force: true });
+    },
+  );
+
+  it.runIf(process.env.SUITE !== "ci-heavy")(
+    "trips CIRCUIT_OPEN early when connections continuously drop with zero verdicts",
+    () => {
+      const py = `
+import subprocess, socket, sys, threading
+
+lsock = socket.socket()
+lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+lsock.bind(("127.0.0.1", 0))
+lsock.listen(16)
+port = lsock.getsockname()[1]
+
+stop_srv = threading.Event()
+def drop_loop():
+    while not stop_srv.is_set():
+        try:
+            lsock.settimeout(0.2)
+            conn, _ = lsock.accept()
+            conn.close()
+        except socket.timeout:
+            continue
+        except OSError:
+            return
+
+t = threading.Thread(target=drop_loop, daemon=True)
+t.start()
+
+pairs_file = "/tmp/spray_vitest_circuit.txt"
+with open(pairs_file, "w") as f:
+    for i in range(12):
+        f.write(f"u{i}:pw{i}\\n")
+
+r = subprocess.run(
+    [sys.executable, ${JSON.stringify(SSH_SPRAY_SCRIPT())}, "127.0.0.1",
+     "--port", str(port), "--pairs", pairs_file, "--threads", "2",
+     "--auths-per-conn", "1", "--backoff", "0.05", "--max-backoff", "0.1",
+     "--max-retries", "5", "--circuit-threshold", "3"],
+    capture_output=True, text=True, timeout=60,
+)
+stop_srv.set()
+lsock.close()
+out = r.stdout
+assert "CIRCUIT_OPEN" in out, out
+assert "tested=0 hits=0" in out, out
+assert "unanswered=12" in out, out
+print("ok")
+`;
+      const out = execFileSync("python3", ["-c", py], {
+        encoding: "utf-8",
+        timeout: 90_000,
+      });
+      expect(out.trim()).toBe("ok");
+      rmSync("/tmp/spray_vitest_circuit.txt", { force: true });
     },
   );
 });

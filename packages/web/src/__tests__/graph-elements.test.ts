@@ -4,6 +4,8 @@ import {
   buildAssetElements,
   buildPossibilityElements,
   collectAncestorDerivationPath,
+  computeDerivationPathLayout,
+  estimateLabelBounds,
   layoutDerivationPathNodes,
 } from "../components/GraphView.tsx";
 import { applyEvent } from "../state.ts";
@@ -436,5 +438,77 @@ describe("layoutDerivationPathNodes", () => {
 
     const single = layoutDerivationPathNodes(elements, new Set(["fact:a"]), new Set(), "lr");
     expect(single.get("fact:a")).toEqual({ x: 0, y: 0 });
+  });
+
+  it("wraps wide layers into balanced sub-bands and routes skip-layer edges outward without node overlap", () => {
+    const childIds = Array.from({ length: 8 }, (_, i) => `fact:c${i + 1}`);
+    const elements = [
+      makeNode("fact:root", "靶场容器已就绪，入口地址 10.0.190.24:80"),
+      makeNode("pos:hub", "对入口 10.0.190.24:80 开展 Web 信息收集"),
+      ...childIds.map((id, i) => makeNode(id, `发现第 ${i + 1} 个敏感后台接口路径与认证特征`)),
+      makeNode("fact:join", "汇总认证接口与参数特征完成后台越权访问"),
+      makeNode("fact:target", "读取 /proxy.php SSRF 并获取目标 flag"),
+      makeEdge("e_root", "fact:root", "pos:hub"),
+      ...childIds.map((id, i) => makeEdge(`e_c${i}`, "pos:hub", id)),
+      ...childIds.map((id, i) => makeEdge(`e_j${i}`, id, "fact:join")),
+      makeEdge("e_skip", "fact:root", "fact:join"),
+      makeEdge("e_end", "fact:join", "fact:target"),
+    ];
+    const path = collectAncestorDerivationPath(elements, "fact:target");
+
+    for (const direction of ["tb", "lr"] as const) {
+      const result = computeDerivationPathLayout(elements, path.nodeIds, path.edgeIds, direction);
+      expect(result.positions.size).toBe(12);
+
+      // Wide 8-node layer splits into two sub-bands rather than one ultra-wide/tall line.
+      const childCoords = childIds.map((id) => result.positions.get(id)!);
+      const uniquePrimaryCoords = new Set(
+        childCoords.map((p) => Math.round(direction === "tb" ? p.y : p.x)),
+      );
+      expect(uniquePrimaryCoords.size).toBe(2);
+
+      // Strict layer ordering still holds across wrapped sub-bands.
+      const hubPos = result.positions.get("pos:hub")!;
+      const joinPos = result.positions.get("fact:join")!;
+      for (const p of childCoords) {
+        if (direction === "tb") {
+          expect(p.y).toBeGreaterThan(hubPos.y);
+          expect(p.y).toBeLessThan(joinPos.y);
+        } else {
+          expect(p.x).toBeGreaterThan(hubPos.x);
+          expect(p.x).toBeLessThan(joinPos.x);
+        }
+      }
+
+      // Skip-layer edge from root -> join receives a non-zero outward curve offset.
+      expect(result.skipEdgeCurves.has("e_skip")).toBe(true);
+      expect(Math.abs(result.skipEdgeCurves.get("e_skip")!)).toBeGreaterThanOrEqual(56);
+
+      // Zero label/node bounding-box overlap across all 12 nodes.
+      const boxes = [...result.positions.entries()].map(([id, pos]) => {
+        const node = elements.find((el) => el.group === "nodes" && el.data.id === id);
+        const label = estimateLabelBounds(node?.group === "nodes" ? node.data.label : id);
+        const halfW = Math.max(13, label.width / 2);
+        return {
+          id,
+          x1: pos.x - halfW,
+          x2: pos.x + halfW,
+          y1: pos.y - 13,
+          y2: pos.y + 13 + 6 + label.height,
+        };
+      });
+      for (let i = 0; i < boxes.length; i += 1) {
+        for (let j = i + 1; j < boxes.length; j += 1) {
+          const a = boxes[i]!;
+          const b = boxes[j]!;
+          const overlapX = Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1);
+          const overlapY = Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1);
+          expect(
+            overlapX > 0 && overlapY > 0,
+            `${direction}: ${a.id} and ${b.id} overlap (${overlapX.toFixed(1)} x ${overlapY.toFixed(1)})`,
+          ).toBe(false);
+        }
+      }
+    }
   });
 });

@@ -345,29 +345,103 @@ function getNodeVisualExtent(node: GraphNode | undefined): NodeVisualExtent {
   };
 }
 
+const MAX_NODES_PER_LAYER_BAND = 5;
+
 /**
- * Deterministically lay out the nodes along a highlighted derivation path in
- * topological order, either top-to-bottom ("tb") or left-to-right ("lr"),
- * using wrapped-label bounding boxes to prevent node/label overlap.
+ * Solve minimum-displacement 1D coordinates `x[i]` satisfying
+ * `x[i] - x[i - 1] >= halfAfter[i - 1] + gap + halfBefore[i]` via O(n)
+ * Pool Adjacent Violators (PAV), preventing rightward/downward cluster drift.
  */
-export function layoutDerivationPathNodes(
+function packBandCoordinates(
+  desired: readonly number[],
+  halfBefore: readonly number[],
+  halfAfter: readonly number[],
+  gap: number,
+): number[] {
+  const n = desired.length;
+  if (n === 0) return [];
+  if (n === 1) return [desired[0]!];
+
+  const offsets = new Array<number>(n).fill(0);
+  for (let i = 1; i < n; i += 1) {
+    offsets[i] = offsets[i - 1]! + halfAfter[i - 1]! + gap + halfBefore[i]!;
+  }
+
+  const blocks: Array<{ sum: number; count: number }> = [];
+  for (let i = 0; i < n; i += 1) {
+    blocks.push({ sum: desired[i]! - offsets[i]!, count: 1 });
+    while (blocks.length >= 2) {
+      const last = blocks[blocks.length - 1]!;
+      const prev = blocks[blocks.length - 2]!;
+      if (prev.sum / prev.count <= last.sum / last.count) break;
+      prev.sum += last.sum;
+      prev.count += last.count;
+      blocks.pop();
+    }
+  }
+
+  const result = new Array<number>(n);
+  let idx = 0;
+  for (const block of blocks) {
+    const mean = block.sum / block.count;
+    for (let k = 0; k < block.count; k += 1) {
+      result[idx] = mean + offsets[idx]!;
+      idx += 1;
+    }
+  }
+  return result;
+}
+
+function splitLayerIntoBands(layer: readonly string[], maxPerBand: number): string[][] {
+  if (layer.length <= maxPerBand) return [[...layer]];
+  const bandCount = Math.ceil(layer.length / maxPerBand);
+  const baseSize = Math.floor(layer.length / bandCount);
+  const extra = layer.length % bandCount;
+  const bands: string[][] = [];
+  let cursor = 0;
+  for (let b = 0; b < bandCount; b += 1) {
+    const size = baseSize + (b < extra ? 1 : 0);
+    bands.push(layer.slice(cursor, cursor + size));
+    cursor += size;
+  }
+  return bands;
+}
+
+export interface DerivationPathLayoutResult {
+  positions: Map<string, { x: number; y: number }>;
+  depthById: Map<string, number>;
+  skipEdgeCurves: Map<string, number>;
+}
+
+/**
+ * Lay out highlighted derivation-path nodes in clean topological layers
+ * (top-to-bottom "tb" or left-to-right "lr"), wrapping wide layers into
+ * sub-bands, centering branches via PAV, and bowing skip-layer edges outward.
+ */
+export function computeDerivationPathLayout(
   elements: readonly GraphElement[],
   nodeIds: ReadonlySet<string>,
   edgeIds: ReadonlySet<string>,
   direction: PathLayoutDirection = "tb",
-): Map<string, { x: number; y: number }> {
+): DerivationPathLayoutResult {
   const positions = new Map<string, { x: number; y: number }>();
-  if (nodeIds.size === 0) return positions;
+  const depthById = new Map<string, number>();
+  const skipEdgeCurves = new Map<string, number>();
+  if (nodeIds.size === 0) return { positions, depthById, skipEdgeCurves };
   if (nodeIds.size === 1) {
     const [onlyId] = nodeIds;
-    if (onlyId) positions.set(onlyId, { x: 0, y: 0 });
-    return positions;
+    if (onlyId) {
+      positions.set(onlyId, { x: 0, y: 0 });
+      depthById.set(onlyId, 0);
+    }
+    return { positions, depthById, skipEdgeCurves };
   }
 
   const nodeMap = new Map<string, GraphNode>();
   const orderIndex = new Map<string, number>();
   const rawOutgoing = new Map<string, string[]>();
   const rawInDegree = new Map<string, number>();
+  const pathEdges: GraphEdge[] = [];
 
   for (const id of nodeIds) {
     rawOutgoing.set(id, []);
@@ -384,6 +458,7 @@ export function layoutDerivationPathNodes(
       continue;
     }
     if (!edgeIds.has(el.data.id)) continue;
+    pathEdges.push(el);
     const { source, target } = el.data;
     if (source === target || !nodeIds.has(source) || !nodeIds.has(target)) continue;
     const outs = rawOutgoing.get(source)!;
@@ -433,11 +508,10 @@ export function layoutDerivationPathNodes(
   }
 
   // Kahn topological sort + longest-path layering.
-  const depth = new Map<string, number>();
   const topoOrder: string[] = [];
   const queue: string[] = [];
   for (const id of orderedIds) {
-    depth.set(id, 0);
+    depthById.set(id, 0);
     if ((inDegree.get(id) ?? 0) === 0) {
       queue.push(id);
     }
@@ -445,10 +519,10 @@ export function layoutDerivationPathNodes(
   for (let head = 0; head < queue.length; head += 1) {
     const u = queue[head]!;
     topoOrder.push(u);
-    const uDepth = depth.get(u) ?? 0;
+    const uDepth = depthById.get(u) ?? 0;
     for (const v of dagChildren.get(u) ?? []) {
-      if ((depth.get(v) ?? 0) < uDepth + 1) {
-        depth.set(v, uDepth + 1);
+      if ((depthById.get(v) ?? 0) < uDepth + 1) {
+        depthById.set(v, uDepth + 1);
       }
       const nextDeg = (inDegree.get(v) ?? 0) - 1;
       inDegree.set(v, nextDeg);
@@ -465,18 +539,18 @@ export function layoutDerivationPathNodes(
     if (children.length === 0) continue;
     let minChildDepth = Infinity;
     for (const v of children) {
-      const d = depth.get(v) ?? 0;
+      const d = depthById.get(v) ?? 0;
       if (d < minChildDepth) minChildDepth = d;
     }
     const tightDepth = minChildDepth - 1;
-    if (Number.isFinite(tightDepth) && tightDepth > (depth.get(u) ?? 0)) {
-      depth.set(u, tightDepth);
+    if (Number.isFinite(tightDepth) && tightDepth > (depthById.get(u) ?? 0)) {
+      depthById.set(u, tightDepth);
     }
   }
 
   let minDepth = Infinity;
   let maxDepth = 0;
-  for (const d of depth.values()) {
+  for (const d of depthById.values()) {
     if (d < minDepth) minDepth = d;
     if (d > maxDepth) maxDepth = d;
   }
@@ -485,12 +559,12 @@ export function layoutDerivationPathNodes(
 
   const layers: string[][] = Array.from({ length: maxDepth + 1 }, () => []);
   for (const id of orderedIds) {
-    const normalized = (depth.get(id) ?? 0) - minDepth;
-    depth.set(id, normalized);
+    const normalized = (depthById.get(id) ?? 0) - minDepth;
+    depthById.set(id, normalized);
     layers[normalized]!.push(id);
   }
 
-  // Barycenter sweeps to minimize edge crossings within each layer.
+  // Multi-pass barycenter sweeps to minimize edge crossings within each layer.
   const indexInLayer = new Map<string, number>();
   const syncLayerIndices = (): void => {
     for (const layer of layers) {
@@ -519,14 +593,13 @@ export function layoutDerivationPathNodes(
     syncLayerIndices();
   };
 
-  for (let d = 1; d <= maxDepth; d += 1) {
-    sortLayerByNeighbors(d, (id) => dagParents.get(id) ?? []);
-  }
-  for (let d = maxDepth - 1; d >= 0; d -= 1) {
-    sortLayerByNeighbors(d, (id) => dagChildren.get(id) ?? []);
-  }
-  for (let d = 1; d <= maxDepth; d += 1) {
-    sortLayerByNeighbors(d, (id) => dagParents.get(id) ?? []);
+  for (let pass = 0; pass < 3; pass += 1) {
+    for (let d = 1; d <= maxDepth; d += 1) {
+      sortLayerByNeighbors(d, (id) => dagParents.get(id) ?? []);
+    }
+    for (let d = maxDepth - 1; d >= 0; d -= 1) {
+      sortLayerByNeighbors(d, (id) => dagChildren.get(id) ?? []);
+    }
   }
 
   const extents = new Map<string, NodeVisualExtent>();
@@ -534,49 +607,85 @@ export function layoutDerivationPathNodes(
     extents.set(id, getNodeVisualExtent(nodeMap.get(id)));
   }
 
-  if (direction === "lr") {
-    const gapX = 96;
-    const gapY = 30;
-    const colX: number[] = new Array(maxDepth + 1).fill(0);
-    const maxColHalfW = layers.map((layer) =>
-      Math.max(24, ...layer.map((id) => extents.get(id)!.halfW)),
-    );
-    for (let d = 1; d <= maxDepth; d += 1) {
-      colX[d] = colX[d - 1]! + maxColHalfW[d - 1]! + gapX + maxColHalfW[d]!;
+  // Split wide/tall layers into compact sub-bands while preserving strict layer order.
+  const layerBands = layers.map((layer) => splitLayerIntoBands(layer, MAX_NODES_PER_LAYER_BAND));
+  const flatBands: Array<{ depth: number; nodes: string[] }> = [];
+  for (let d = 0; d <= maxDepth; d += 1) {
+    for (const band of layerBands[d]!) {
+      flatBands.push({ depth: d, nodes: band });
     }
-    const midX = (colX[0]! + colX[maxDepth]!) / 2;
-    for (let d = 0; d <= maxDepth; d += 1) colX[d] = colX[d]! - midX;
+  }
 
-    const yById = new Map<string, number>();
-    for (let d = 0; d <= maxDepth; d += 1) {
-      const col = layers[d]!;
-      const desired = col.map((id, i) => {
-        const parents = (dagParents.get(id) ?? []).filter((p) => yById.has(p));
-        if (parents.length > 0) {
-          return parents.reduce((acc, p) => acc + yById.get(p)!, 0) / parents.length;
+  const alignBands = (
+    initialGap: number,
+    defaultStride: number,
+    beforeExt: (id: string) => number,
+    afterExt: (id: string) => number,
+  ): Map<string, number> => {
+    const coordById = new Map<string, number>();
+
+    const placeBand = (band: string[], neighborFn: (id: string) => string[]): void => {
+      const desired = band.map((id, i) => {
+        const neighbors = neighborFn(id).filter((n) => coordById.has(n));
+        if (neighbors.length > 0) {
+          return neighbors.reduce((acc, n) => acc + coordById.get(n)!, 0) / neighbors.length;
         }
-        return (i - (col.length - 1) / 2) * 100;
+        return (i - (band.length - 1) / 2) * defaultStride;
       });
-      for (let i = 1; i < col.length; i += 1) {
-        const prevExt = extents.get(col[i - 1]!)!;
-        const currExt = extents.get(col[i]!)!;
-        const minY = desired[i - 1]! + prevExt.belowH + gapY + currExt.aboveH;
-        if (desired[i]! < minY) desired[i] = minY;
-      }
-      const targetCenter =
-        desired.length > 0 ? desired.reduce((acc, v) => acc + v, 0) / desired.length : 0;
-      const parentCenter =
-        d === 0
-          ? 0
-          : (() => {
-              const allParents = col.flatMap((id) => dagParents.get(id) ?? []);
-              const coords = allParents.filter((p) => yById.has(p)).map((p) => yById.get(p)!);
-              return coords.length > 0 ? coords.reduce((acc, v) => acc + v, 0) / coords.length : 0;
-            })();
-      const shift = parentCenter - targetCenter;
-      col.forEach((id, i) => yById.set(id, desired[i]! + shift));
-    }
+      const packed = packBandCoordinates(
+        desired,
+        band.map((id) => beforeExt(id)),
+        band.map((id) => afterExt(id)),
+        initialGap,
+      );
+      band.forEach((id, i) => coordById.set(id, packed[i]!));
+    };
 
+    // Pass 1: top-down by parents
+    for (const band of flatBands) {
+      placeBand(band.nodes, (id) => dagParents.get(id) ?? []);
+    }
+    // Pass 2: bottom-up by children + parents so branches center symmetrically
+    for (let b = flatBands.length - 1; b >= 0; b -= 1) {
+      placeBand(flatBands[b]!.nodes, (id) => {
+        const children = dagChildren.get(id) ?? [];
+        const parents = dagParents.get(id) ?? [];
+        return children.length > 0 ? [...children, ...parents] : parents;
+      });
+    }
+    // Pass 3: top-down polish
+    for (const band of flatBands) {
+      placeBand(band.nodes, (id) => {
+        const parents = dagParents.get(id) ?? [];
+        const children = dagChildren.get(id) ?? [];
+        return parents.length > 0 ? [...parents, ...children] : children;
+      });
+    }
+    return coordById;
+  };
+
+  if (direction === "lr") {
+    const layerGapX = 148;
+    const subColGapX = 44;
+    const gapY = 38;
+    const bandX = new Array<number>(flatBands.length).fill(0);
+    const bandHalfW = flatBands.map((band) =>
+      Math.max(24, ...band.nodes.map((id) => extents.get(id)!.halfW)),
+    );
+    for (let b = 1; b < flatBands.length; b += 1) {
+      const sameDepth = flatBands[b]!.depth === flatBands[b - 1]!.depth;
+      const gap = sameDepth ? subColGapX : layerGapX;
+      bandX[b] = bandX[b - 1]! + bandHalfW[b - 1]! + gap + bandHalfW[b]!;
+    }
+    const midX = (bandX[0]! + bandX[flatBands.length - 1]!) / 2;
+    for (let b = 0; b < flatBands.length; b += 1) bandX[b] = bandX[b]! - midX;
+
+    const yById = alignBands(
+      gapY,
+      116,
+      (id) => extents.get(id)!.aboveH,
+      (id) => extents.get(id)!.belowH,
+    );
     let minY = Infinity;
     let maxY = -Infinity;
     for (const y of yById.values()) {
@@ -584,73 +693,139 @@ export function layoutDerivationPathNodes(
       if (y > maxY) maxY = y;
     }
     const midY = Number.isFinite(minY) ? (minY + maxY) / 2 : 0;
-    for (let d = 0; d <= maxDepth; d += 1) {
-      for (const id of layers[d]!) {
-        positions.set(id, { x: colX[d]!, y: (yById.get(id) ?? 0) - midY });
+    flatBands.forEach((band, b) => {
+      for (const id of band.nodes) {
+        positions.set(id, { x: bandX[b]!, y: (yById.get(id) ?? 0) - midY });
       }
-    }
-    return positions;
-  }
-
-  // Default: top-to-bottom ("tb")
-  const gapX = 36;
-  const gapY = 64;
-  const rowY: number[] = new Array(maxDepth + 1).fill(0);
-  const maxRowAboveH = layers.map((layer) =>
-    Math.max(18, ...layer.map((id) => extents.get(id)!.aboveH)),
-  );
-  const maxRowBelowH = layers.map((layer) =>
-    Math.max(32, ...layer.map((id) => extents.get(id)!.belowH)),
-  );
-  for (let d = 1; d <= maxDepth; d += 1) {
-    rowY[d] = rowY[d - 1]! + maxRowBelowH[d - 1]! + gapY + maxRowAboveH[d]!;
-  }
-  const midY = (rowY[0]! + rowY[maxDepth]!) / 2;
-  for (let d = 0; d <= maxDepth; d += 1) rowY[d] = rowY[d]! - midY;
-
-  const xById = new Map<string, number>();
-  for (let d = 0; d <= maxDepth; d += 1) {
-    const row = layers[d]!;
-    const desired = row.map((id, i) => {
-      const parents = (dagParents.get(id) ?? []).filter((p) => xById.has(p));
-      if (parents.length > 0) {
-        return parents.reduce((acc, p) => acc + xById.get(p)!, 0) / parents.length;
-      }
-      return (i - (row.length - 1) / 2) * 140;
     });
-    for (let i = 1; i < row.length; i += 1) {
-      const prevExt = extents.get(row[i - 1]!)!;
-      const currExt = extents.get(row[i]!)!;
-      const minX = desired[i - 1]! + prevExt.halfW + gapX + currExt.halfW;
-      if (desired[i]! < minX) desired[i] = minX;
+  } else {
+    // Default: top-to-bottom ("tb") layered layout
+    const gapX = 44;
+    const layerGapY = 88;
+    const subRowGapY = 28;
+    const bandY = new Array<number>(flatBands.length).fill(0);
+    const bandAboveH = flatBands.map((band) =>
+      Math.max(18, ...band.nodes.map((id) => extents.get(id)!.aboveH)),
+    );
+    const bandBelowH = flatBands.map((band) =>
+      Math.max(32, ...band.nodes.map((id) => extents.get(id)!.belowH)),
+    );
+    for (let b = 1; b < flatBands.length; b += 1) {
+      const sameDepth = flatBands[b]!.depth === flatBands[b - 1]!.depth;
+      const gap = sameDepth ? subRowGapY : layerGapY;
+      bandY[b] = bandY[b - 1]! + bandBelowH[b - 1]! + gap + bandAboveH[b]!;
     }
-    const targetCenter =
-      desired.length > 0 ? desired.reduce((acc, v) => acc + v, 0) / desired.length : 0;
-    const parentCenter =
-      d === 0
-        ? 0
-        : (() => {
-            const allParents = row.flatMap((id) => dagParents.get(id) ?? []);
-            const coords = allParents.filter((p) => xById.has(p)).map((p) => xById.get(p)!);
-            return coords.length > 0 ? coords.reduce((acc, v) => acc + v, 0) / coords.length : 0;
-          })();
-    const shift = parentCenter - targetCenter;
-    row.forEach((id, i) => xById.set(id, desired[i]! + shift));
+    const midY = (bandY[0]! + bandY[flatBands.length - 1]!) / 2;
+    for (let b = 0; b < flatBands.length; b += 1) bandY[b] = bandY[b]! - midY;
+
+    const xById = alignBands(
+      gapX,
+      168,
+      (id) => extents.get(id)!.halfW,
+      (id) => extents.get(id)!.halfW,
+    );
+    let minX = Infinity;
+    let maxX = -Infinity;
+    for (const x of xById.values()) {
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+    }
+    const midX = Number.isFinite(minX) ? (minX + maxX) / 2 : 0;
+    flatBands.forEach((band, b) => {
+      for (const id of band.nodes) {
+        positions.set(id, { x: (xById.get(id) ?? 0) - midX, y: bandY[b]! });
+      }
+    });
   }
 
-  let minX = Infinity;
-  let maxX = -Infinity;
-  for (const x of xById.values()) {
-    if (x < minX) minX = x;
-    if (x > maxX) maxX = x;
-  }
-  const midX = Number.isFinite(minX) ? (minX + maxX) / 2 : 0;
-  for (let d = 0; d <= maxDepth; d += 1) {
-    for (const id of layers[d]!) {
-      positions.set(id, { x: (xById.get(id) ?? 0) - midX, y: rowY[d]! });
+  // Compute outward bezier curves for edges that skip >= 1 intermediate layers
+  // so long derivation arcs route around intermediate nodes instead of cutting across them.
+  const layerSpanBounds = layers.map((layer) => {
+    let minLateral = Infinity;
+    let maxLateral = -Infinity;
+    for (const id of layer) {
+      const pos = positions.get(id);
+      const ext = extents.get(id);
+      if (!pos || !ext) continue;
+      if (direction === "lr") {
+        minLateral = Math.min(minLateral, pos.y - ext.aboveH);
+        maxLateral = Math.max(maxLateral, pos.y + ext.belowH);
+      } else {
+        minLateral = Math.min(minLateral, pos.x - ext.halfW);
+        maxLateral = Math.max(maxLateral, pos.x + ext.halfW);
+      }
     }
+    return { min: minLateral, max: maxLateral };
+  });
+
+  let staggerMinSide = 0;
+  let staggerMaxSide = 0;
+  for (const edge of pathEdges) {
+    const du = depthById.get(edge.data.source);
+    const dv = depthById.get(edge.data.target);
+    if (du === undefined || dv === undefined || dv - du < 2) continue;
+    const p1 = positions.get(edge.data.source);
+    const p2 = positions.get(edge.data.target);
+    if (!p1 || !p2) continue;
+
+    let interMin = Infinity;
+    let interMax = -Infinity;
+    for (let d = du + 1; d < dv; d += 1) {
+      const b = layerSpanBounds[d];
+      if (!b || !Number.isFinite(b.min)) continue;
+      interMin = Math.min(interMin, b.min);
+      interMax = Math.max(interMax, b.max);
+    }
+    if (!Number.isFinite(interMin) || !Number.isFinite(interMax)) continue;
+
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 1) continue;
+
+    const lateralMid = direction === "lr" ? (p1.y + p2.y) / 2 : (p1.x + p2.x) / 2;
+    const lateralSpanLow =
+      direction === "lr" ? Math.min(p1.y, p2.y) - 24 : Math.min(p1.x, p2.x) - 24;
+    const lateralSpanHigh =
+      direction === "lr" ? Math.max(p1.y, p2.y) + 24 : Math.max(p1.x, p2.x) + 24;
+    if (lateralSpanHigh < interMin || lateralSpanLow > interMax) {
+      continue;
+    }
+
+    const interCenter = (interMin + interMax) / 2;
+    const useMinSide = lateralMid <= interCenter;
+    let targetLateral: number;
+    if (useMinSide) {
+      targetLateral = interMin - 54 - staggerMinSide * 26;
+      staggerMinSide += 1;
+    } else {
+      targetLateral = interMax + 54 + staggerMaxSide * 26;
+      staggerMaxSide += 1;
+    }
+
+    // Cytoscape quadratic Bezier midpoint is P_mid + 0.5 * (-dy/len, dx/len) * curveDistance.
+    const normalComponent = direction === "lr" ? dx / len : -dy / len;
+    if (Math.abs(normalComponent) < 0.12) continue;
+    const rawCurveDist = (2 * (targetLateral - lateralMid)) / normalComponent;
+    const clampedDist = Math.sign(rawCurveDist) * Math.min(720, Math.max(56, Math.abs(rawCurveDist)));
+    skipEdgeCurves.set(edge.data.id, Math.round(clampedDist));
   }
-  return positions;
+
+  return { positions, depthById, skipEdgeCurves };
+}
+
+/**
+ * Deterministically lay out the nodes along a highlighted derivation path in
+ * topological order, either top-to-bottom ("tb") or left-to-right ("lr"),
+ * using wrapped-label bounding boxes to prevent node/label overlap.
+ */
+export function layoutDerivationPathNodes(
+  elements: readonly GraphElement[],
+  nodeIds: ReadonlySet<string>,
+  edgeIds: ReadonlySet<string>,
+  direction: PathLayoutDirection = "tb",
+): Map<string, { x: number; y: number }> {
+  return computeDerivationPathLayout(elements, nodeIds, edgeIds, direction).positions;
 }
 
 const COLORS = {
@@ -810,11 +985,27 @@ const STYLESHEET: cytoscape.StylesheetStyle[] = [
   {
     selector: "edge.path-highlight",
     style: {
-      width: 2.4,
+      width: 2.2,
       "line-color": "#38bdf8",
       "target-arrow-color": "#38bdf8",
       color: "#e2e8f0",
+      "font-size": 8.5,
+      "text-rotation": "none",
+      "text-max-width": "108px",
+      "text-background-color": "#0f141d",
+      "text-background-opacity": 0.92,
+      "text-background-padding": "2px",
+      "text-background-shape": "roundrectangle",
       "z-index": 20,
+    },
+  },
+  {
+    selector: "edge.path-skip",
+    style: {
+      "curve-style": "unbundled-bezier",
+      "control-point-distances": "data(curveDistance)",
+      "control-point-weights": 0.5,
+      opacity: 0.82,
     },
   },
   {
@@ -1392,7 +1583,8 @@ export function GraphView({
     const cyId = selectedNode ? toCyId(selectedNode) : null;
     if (!cyId) {
       cy.batch(() => {
-        cy.elements().removeClass("dimmed path-highlight");
+        cy.elements().removeClass("dimmed path-highlight path-skip");
+        cy.edges().removeData("curveDistance");
         cy.elements(":selected").unselect();
       });
       if (restoreSavedPositions() && uiPrefs.autoFit) {
@@ -1404,7 +1596,8 @@ export function GraphView({
     const target = cy.getElementById(cyId);
     if (target.length === 0) {
       cy.batch(() => {
-        cy.elements().removeClass("dimmed path-highlight");
+        cy.elements().removeClass("dimmed path-highlight path-skip");
+        cy.edges().removeData("curveDistance");
         cy.elements(":selected").unselect();
       });
       if (restoreSavedPositions() && uiPrefs.autoFit) {
@@ -1419,7 +1612,8 @@ export function GraphView({
     if (nodeIds.size === 1) {
       const restored = restoreSavedPositions();
       cy.batch(() => {
-        cy.elements().removeClass("dimmed path-highlight");
+        cy.elements().removeClass("dimmed path-highlight path-skip");
+        cy.edges().removeData("curveDistance");
         cy.elements(":selected").unselect();
         target.select();
         cy.elements().forEach((el) => {
@@ -1453,7 +1647,7 @@ export function GraphView({
       });
     }
 
-    const pathPositions = layoutDerivationPathNodes(
+    const { positions: pathPositions, skipEdgeCurves } = computeDerivationPathLayout(
       elements,
       nodeIds,
       edgeIds,
@@ -1471,7 +1665,7 @@ export function GraphView({
       if (pos.y > pathMaxY) pathMaxY = pos.y;
     }
 
-    const clearPad = 140;
+    const clearPad = 160;
     const saved = savedPositionsRef.current;
     let minConflictY = Infinity;
     const conflictingDimmedIds = new Set<string>();
@@ -1491,7 +1685,8 @@ export function GraphView({
     });
 
     cy.batch(() => {
-      cy.elements().removeClass("dimmed path-highlight");
+      cy.elements().removeClass("dimmed path-highlight path-skip");
+      cy.edges().removeData("curveDistance");
       cy.elements(":selected").unselect();
       target.select();
 
@@ -1506,7 +1701,7 @@ export function GraphView({
         if (conflictingDimmedIds.has(id)) {
           node.position({
             x: base.x,
-            y: pathMaxY + 180 + (base.y - minConflictY),
+            y: pathMaxY + 200 + (base.y - minConflictY),
           });
         } else {
           node.position({ x: base.x, y: base.y });
@@ -1518,6 +1713,13 @@ export function GraphView({
         const inPath = el.isNode() ? nodeIds.has(id) : edgeIds.has(id);
         if (inPath) {
           el.addClass("path-highlight");
+          if (el.isEdge()) {
+            const curve = skipEdgeCurves.get(id);
+            if (curve !== undefined) {
+              el.data("curveDistance", curve);
+              el.addClass("path-skip");
+            }
+          }
         } else {
           el.addClass("dimmed");
         }
@@ -1528,19 +1730,50 @@ export function GraphView({
       .elements()
       .filter((el) => (el.isNode() ? nodeIds.has(el.id()) : edgeIds.has(el.id())));
     if (highlighted.length > 0) {
+      const MIN_READABLE_ZOOM = 0.68;
+      const MAX_HIGHLIGHT_ZOOM = 1.35;
       cy.fit(highlighted, 56);
-      if (cy.zoom() > 1.35) {
+      const fittedZoom = cy.zoom();
+      if (fittedZoom > MAX_HIGHLIGHT_ZOOM) {
         cy.zoom({
-          level: 1.35,
+          level: MAX_HIGHLIGHT_ZOOM,
           renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 },
         });
         cy.center(highlighted);
+      } else if (fittedZoom < MIN_READABLE_ZOOM) {
+        const zoom = MIN_READABLE_ZOOM;
+        const vw = cy.width();
+        const vh = cy.height();
+        const bb = highlighted.boundingBox({ includeLabels: true });
+        const targetPos = target.position();
+        const midX = (bb.x1 + bb.x2) / 2;
+        const midY = (bb.y1 + bb.y2) / 2;
+        const fitsW = bb.w * zoom <= vw - 96;
+        const fitsH = bb.h * zoom <= vh - 96;
+
+        cy.zoom(zoom);
+        if (uiPrefs.pathDirection === "lr") {
+          const panX = fitsW ? vw / 2 - midX * zoom : vw - 96 - targetPos.x * zoom;
+          const panY = fitsH ? vh / 2 - midY * zoom : vh / 2 - targetPos.y * zoom;
+          cy.pan({ x: panX, y: panY });
+        } else {
+          const panX = fitsW ? vw / 2 - midX * zoom : vw / 2 - targetPos.x * zoom;
+          const panY = fitsH ? vh / 2 - midY * zoom : vh - 104 - targetPos.y * zoom;
+          cy.pan({ x: panX, y: panY });
+        }
       }
     }
   }, [cyReady, elements, relayoutTick, selectedNode, uiPrefs.autoFit, uiPrefs.pathDirection]);
 
   const handleFit = (): void => {
-    cyRef.current?.fit(undefined, 40);
+    const cy = cyRef.current;
+    if (!cy) return;
+    const highlighted = cy.elements(".path-highlight");
+    if (highlighted.length > 0) {
+      cy.fit(highlighted, 48);
+      return;
+    }
+    cy.fit(undefined, 40);
   };
 
   const handleZoom = (factor: number): void => {

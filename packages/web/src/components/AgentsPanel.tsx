@@ -53,6 +53,7 @@ const AGENT_KIND_META: Record<AgentKind, { label: string; color: string }> = {
   supervisor: { label: "Supervisor", color: "#fbbf24" },
   subagent: { label: "Subagent", color: "var(--color-accent)" },
   judge: { label: "Judge", color: "#34d399" },
+  reporter: { label: "Report", color: "#f472b6" },
 };
 
 function formatDuration(ms: number | null | undefined): string {
@@ -284,6 +285,7 @@ export function AgentsPanel({
     let supervisors = 0;
     let subagents = 0;
     let judges = 0;
+    let reporters = 0;
     let running = 0;
     for (const a of agents) {
       if (a.kind === "planner") planners += 1;
@@ -291,9 +293,10 @@ export function AgentsPanel({
       else if (a.kind === "supervisor") supervisors += 1;
       else if (a.kind === "subagent") subagents += 1;
       else if (a.kind === "judge") judges += 1;
+      else if (a.kind === "reporter") reporters += 1;
       if (a.status === "running") running += 1;
     }
-    return { planners, summarizers, supervisors, subagents, judges, running };
+    return { planners, summarizers, supervisors, subagents, judges, reporters, running };
   }, [agents]);
 
   const totalAgentTokens = useMemo(
@@ -345,6 +348,7 @@ export function AgentsPanel({
                 {counts.supervisors > 0 ? ` · Supervisor ${counts.supervisors}` : ""} · Subagent{" "}
                 {counts.subagents}
                 {counts.judges > 0 ? ` · Judge ${counts.judges}` : ""}
+                {counts.reporters > 0 ? ` · Report ${counts.reporters}` : ""}
                 {counts.running > 0 ? ` · 运行中 ${counts.running}` : ""}
               </div>
               {totalAgentTokens.total.totalTokens > 0 && (

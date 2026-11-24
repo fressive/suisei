@@ -8,7 +8,7 @@
  * Never edit an applied migration in place.
  */
 
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 
 export const MIGRATIONS: string[] = [
   // --- v1: initial schema -------------------------------------------------
@@ -326,5 +326,20 @@ CREATE UNIQUE INDEX idx_tasks_external_id
   // causal-depth and wasted-possibility metrics.
   `
 ALTER TABLE possibilities ADD COLUMN superseded_at TEXT;
+`,
+  // --- v13: per-task generated Markdown reports ----------------------------
+  `
+CREATE TABLE task_reports (
+    task_id        TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    project_id     TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    status         TEXT NOT NULL DEFAULT 'generating',
+    markdown       TEXT NOT NULL DEFAULT '',
+    model          TEXT,
+    agent_run_id   TEXT,
+    error          TEXT,
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL
+);
+CREATE INDEX idx_task_reports_project ON task_reports(project_id);
 `,
 ];

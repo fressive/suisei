@@ -21,6 +21,8 @@ import type {
   ReflogEntry,
   Task,
   TaskMeta,
+  TaskReport,
+  TaskReportStatus,
   TaskStatus,
   TokenUsageSummary,
 } from "../../types.ts";
@@ -288,5 +290,19 @@ export function summarizeAgentRun(run: AgentRunRecord): AgentRunSummary {
     totalTokens: tokenUsage.total.totalTokens,
     tokenUsage,
     durationMs,
+  };
+}
+
+export function toTaskReport(row: Row): TaskReport {
+  return {
+    taskId: str(row, "task_id"),
+    projectId: str(row, "project_id"),
+    status: (str(row, "status") || "generating") as TaskReportStatus,
+    markdown: str(row, "markdown"),
+    model: strOrNull(row, "model"),
+    agentRunId: strOrNull(row, "agent_run_id"),
+    error: strOrNull(row, "error"),
+    createdAt: str(row, "created_at"),
+    updatedAt: str(row, "updated_at"),
   };
 }

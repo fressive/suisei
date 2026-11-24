@@ -18,6 +18,7 @@ import type {
   ReflogEntry,
   Task,
   TaskMeta,
+  TaskReport,
   TaskStatus,
   TokenUsageSummary,
 } from "../../types.ts";
@@ -33,6 +34,7 @@ import type {
   Repositories,
   SchedulerQueueRepository,
   SeenFactRepository,
+  TaskReportRepository,
   SettingsRepository,
   StoredQueueEntry,
   TaskRepository,
@@ -51,6 +53,7 @@ import {
   toRef,
   toReflogEntry,
   toTask,
+  toTaskReport,
 } from "./mappers.ts";
 
 /**
@@ -1297,6 +1300,55 @@ class SqliteSchedulerQueueRepository implements SchedulerQueueRepository {
   }
 }
 
+class SqliteTaskReportRepository implements TaskReportRepository {
+  private readonly db: Database;
+
+  constructor(db: Database) {
+    this.db = db;
+  }
+
+  get(taskId: string): TaskReport | undefined {
+    const row = this.db.get("SELECT * FROM task_reports WHERE task_id = ?", taskId);
+    return row ? toTaskReport(row) : undefined;
+  }
+
+  listByProject(projectId: string): TaskReport[] {
+    return this.db
+      .all("SELECT * FROM task_reports WHERE project_id = ? ORDER BY updated_at DESC", projectId)
+      .map(toTaskReport);
+  }
+
+  upsert(report: TaskReport): void {
+    this.db.run(
+      `INSERT INTO task_reports (
+        task_id, project_id, status, markdown, model, agent_run_id, error, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(task_id) DO UPDATE SET
+        project_id = excluded.project_id,
+        status = excluded.status,
+        markdown = excluded.markdown,
+        model = excluded.model,
+        agent_run_id = excluded.agent_run_id,
+        error = excluded.error,
+        updated_at = excluded.updated_at`,
+      report.taskId,
+      report.projectId,
+      report.status,
+      report.markdown,
+      report.model,
+      report.agentRunId,
+      report.error,
+      report.createdAt,
+      report.updatedAt,
+    );
+  }
+
+  delete(taskId: string): boolean {
+    const info = this.db.run("DELETE FROM task_reports WHERE task_id = ?", taskId);
+    return info.changes > 0;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Factory
 // ---------------------------------------------------------------------------
@@ -1316,6 +1368,7 @@ export function createSqliteRepositories(db: Database): Repositories {
     settings: new SqliteSettingsRepository(db),
     agentRuns: new SqliteAgentRunRepository(db),
     schedulerQueue: new SqliteSchedulerQueueRepository(db),
+    taskReports: new SqliteTaskReportRepository(db),
     transaction: <T>(fn: () => T) => db.transaction(fn),
   };
 }

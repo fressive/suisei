@@ -16,6 +16,7 @@ import type {
   ReflogEntry,
   Task,
   TaskMeta,
+  TaskReport,
   TaskStatus,
   TokenUsageSummary,
 } from "../types.ts";
@@ -256,6 +257,13 @@ export interface SchedulerQueueRepository {
   markQueued(taskId: string): void;
 }
 
+export interface TaskReportRepository {
+  get(taskId: string): TaskReport | undefined;
+  listByProject(projectId: string): TaskReport[];
+  upsert(report: TaskReport): void;
+  delete(taskId: string): boolean;
+}
+
 // ---------------------------------------------------------------------------
 // Aggregated repository set
 // ---------------------------------------------------------------------------
@@ -273,6 +281,7 @@ export interface Repositories {
   settings: SettingsRepository;
   agentRuns: AgentRunRepository;
   schedulerQueue: SchedulerQueueRepository;
+  taskReports: TaskReportRepository;
   /** Run multiple repository mutations inside a single atomic transaction when supported. */
   transaction?: <T>(fn: () => T) => T;
 }

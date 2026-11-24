@@ -51,6 +51,9 @@ export function ProjectModal({
   const [plannerModel, setPlannerModel] = useState("");
   const [supervisorModel, setSupervisorModel] = useState("");
   const [judgeModel, setJudgeModel] = useState("");
+  const [autoReportEnabled, setAutoReportEnabled] = useState(false);
+  const [reportTemplate, setReportTemplate] = useState("");
+  const [loadingDefaultTemplate, setLoadingDefaultTemplate] = useState(false);
 
   // Platform plugin state
   const [platformKind, setPlatformKind] = useState("none");
@@ -90,6 +93,8 @@ export function ProjectModal({
       setPlannerModel(project.settings.plannerModel ?? "");
       setSupervisorModel(project.settings.supervisorModel ?? "");
       setJudgeModel(project.settings.judgeModel ?? "");
+      setAutoReportEnabled(Boolean(project.settings.autoReportEnabled));
+      setReportTemplate(project.settings.reportTemplate ?? "");
       setPlatformKind(project.settings.platform?.kind ?? "none");
       setPlatformBaseUrl(project.settings.platform?.baseUrl ?? "");
       setPlatformTeamId(project.settings.platform?.teamId ?? "");
@@ -110,6 +115,8 @@ export function ProjectModal({
       setPlannerModel("");
       setSupervisorModel("");
       setJudgeModel("");
+      setAutoReportEnabled(false);
+      setReportTemplate("");
       setPlatformKind("none");
       setPlatformBaseUrl("");
       setPlatformTeamId("");
@@ -141,6 +148,8 @@ export function ProjectModal({
       plannerModel: plannerModel.trim(),
       supervisorModel: supervisorModel.trim(),
       judgeModel: judgeModel.trim(),
+      autoReportEnabled,
+      reportTemplate: reportTemplate.trim(),
     };
 
     if (platformKind === "none") {
@@ -702,6 +711,72 @@ export function ProjectModal({
                     />
                   </Field>
                 </div>
+              </div>
+
+              <div className="border-t border-[var(--color-border)] pt-3 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-medium text-[var(--color-text)]">
+                      自动报告生成 (ReportAgent)
+                    </div>
+                    <div className="text-[11px] text-[var(--color-muted)]">
+                      任务 finished 释放容器与调度占位后，自动沿 Goal 因果路径提炼 Markdown 报告。
+                    </div>
+                  </div>
+                  <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-panel-2)] px-2.5 py-1.5 text-xs text-[var(--color-text)]">
+                    <input
+                      type="checkbox"
+                      checked={autoReportEnabled}
+                      onChange={(e) => setAutoReportEnabled(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-[var(--color-border)] accent-[var(--color-accent)]"
+                    />
+                    <span>默认自动生成报告</span>
+                  </label>
+                </div>
+
+                <Field
+                  label="项目报告模板（Markdown，留空使用内置默认模板）"
+                  hint="ReportAgent 会依据该模板的章节结构，严格结合 Goal 达成路径上的 Fact、Possibility 与工具证据生成报告。"
+                >
+                  <div className="mb-1.5 flex items-center gap-2">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="secondary"
+                      disabled={loadingDefaultTemplate}
+                      onClick={async () => {
+                        setLoadingDefaultTemplate(true);
+                        try {
+                          const res = await api.defaultReportTemplate();
+                          setReportTemplate(res.template);
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : String(err));
+                        } finally {
+                          setLoadingDefaultTemplate(false);
+                        }
+                      }}
+                    >
+                      {loadingDefaultTemplate ? "加载中…" : "填入默认模板"}
+                    </Button>
+                    {reportTemplate.trim().length > 0 && (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => setReportTemplate("")}
+                      >
+                        清空（恢复默认模板）
+                      </Button>
+                    )}
+                  </div>
+                  <TextArea
+                    rows={8}
+                    value={reportTemplate}
+                    onChange={(e) => setReportTemplate(e.target.value)}
+                    placeholder="留空时自动使用系统内置 Markdown 渗透/解题复盘模板…"
+                    className="font-mono text-[11px]"
+                  />
+                </Field>
               </div>
             </div>
           )}

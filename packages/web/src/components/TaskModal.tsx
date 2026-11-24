@@ -63,6 +63,7 @@ export function TaskModal({
   const [requiresContainerMode, setRequiresContainerMode] = useState<"auto" | "true" | "false">(
     "auto",
   );
+  const [generateReportMode, setGenerateReportMode] = useState<"auto" | "true" | "false">("auto");
   const [goals, setGoals] = useState<GoalDraft[]>([]);
   const [assets, setAssets] = useState<AssetDraft[]>([]);
   const [creating, setCreating] = useState(false);
@@ -80,6 +81,7 @@ export function TaskModal({
     setOrigin("");
     setInitialStatus("pending");
     setRequiresContainerMode("auto");
+    setGenerateReportMode("auto");
     setGoals([emptyGoalFromProject(project)]);
     setAssets([]);
     setError(null);
@@ -150,14 +152,19 @@ export function TaskModal({
     setCreating(true);
     setError(null);
     try {
+      const metaPayload: { requiresContainer?: boolean; generateReport?: boolean } = {};
+      if (requiresContainerMode !== "auto") {
+        metaPayload.requiresContainer = requiresContainerMode === "true";
+      }
+      if (generateReportMode !== "auto") {
+        metaPayload.generateReport = generateReportMode === "true";
+      }
       const task = await api.createTask({
         projectId,
         title: trimmedTitle,
         origin: origin.trim() || trimmedTitle,
         status: initialStatus,
-        ...(requiresContainerMode !== "auto"
-          ? { meta: { requiresContainer: requiresContainerMode === "true" } }
-          : {}),
+        ...(Object.keys(metaPayload).length > 0 ? { meta: metaPayload } : {}),
         goals: validGoals.map((g) => ({
           description: g.description.trim(),
           checkerKind: g.checkerKind,
@@ -252,21 +259,40 @@ export function TaskModal({
             </Field>
           </div>
 
-          <Field
-            label="自动调度环境分类"
-            hint="用于自动调度并发名额计算（含远程环境任务受平台最大容器数限制）"
-          >
-            <Select
-              value={requiresContainerMode}
-              onChange={(e) =>
-                setRequiresContainerMode(e.target.value as "auto" | "true" | "false")
-              }
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field
+              label="自动调度环境分类"
+              hint="用于自动调度并发名额计算（含远程环境任务受平台最大容器数限制）"
             >
-              <option value="auto">自动识别（依据关联资产 / 平台容器插件）</option>
-              <option value="true">含远程环境 / 需要容器</option>
-              <option value="false">不含远程环境（本地静态分析）</option>
-            </Select>
-          </Field>
+              <Select
+                value={requiresContainerMode}
+                onChange={(e) =>
+                  setRequiresContainerMode(e.target.value as "auto" | "true" | "false")
+                }
+              >
+                <option value="auto">自动识别（依据关联资产 / 平台容器插件）</option>
+                <option value="true">含远程环境 / 需要容器</option>
+                <option value="false">不含远程环境（本地静态分析）</option>
+              </Select>
+            </Field>
+
+            <Field
+              label="完成后自动报告 (ReportAgent)"
+              hint="可覆盖项目的自动报告默认设置；任务 finished 释放槽位后触发"
+            >
+              <Select
+                value={generateReportMode}
+                onChange={(e) => setGenerateReportMode(e.target.value as "auto" | "true" | "false")}
+              >
+                <option value="auto">
+                  跟随项目设置（
+                  {activeProject?.settings.autoReportEnabled ? "当前：开启" : "当前：关闭"}）
+                </option>
+                <option value="true">强制开启（finished 后生成）</option>
+                <option value="false">强制关闭（仅允许手动生成）</option>
+              </Select>
+            </Field>
+          </div>
 
           <Field
             label="任务起点 (Origin)"

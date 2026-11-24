@@ -13,6 +13,7 @@ import {
   type Task,
   type TaskGraph,
   type TaskPlatformInfo,
+  type TaskReport,
   type TaskRunInfo,
   type TaskStatus,
   type TokenUsageSummary,
@@ -100,6 +101,19 @@ function formatEventLog(event: GraphEvent): LogEntry | null {
         message: `Agent ${event.agent.id.slice(0, 12)} (${event.agent.kind}) → ${event.agent.status}`,
         at,
       };
+    case "task_report_updated":
+      return {
+        level: event.report.status === "failed" ? "error" : "info",
+        message:
+          event.report.status === "ready"
+            ? "ReportAgent 报告已生成"
+            : event.report.status === "generating"
+              ? "ReportAgent 正在生成报告…"
+              : event.report.status === "failed"
+                ? `ReportAgent 生成失败: ${event.report.error ?? "未知错误"}`
+                : "任务报告已更新",
+        at,
+      };
     default:
       return null;
   }
@@ -120,6 +134,7 @@ export function App(): React.ReactElement {
   const [taskRunInfo, setTaskRunInfo] = useState<TaskRunInfo | null>(null);
   const [taskPlatform, setTaskPlatform] = useState<TaskPlatformInfo | null>(null);
   const [taskTokenSnapshot, setTaskTokenSnapshot] = useState<TokenUsageSummary | null>(null);
+  const [taskReport, setTaskReport] = useState<TaskReport | null>(null);
   const [showTaskTokens, setShowTaskTokens] = useState(false);
   const [projectsCollapsed, setProjectsCollapsed] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
@@ -269,9 +284,7 @@ export function App(): React.ReactElement {
       setProjects((prev) =>
         JSON.stringify(prev) === JSON.stringify(projectList) ? prev : projectList,
       );
-      setTasks((prev) =>
-        JSON.stringify(prev) === JSON.stringify(taskList) ? prev : taskList,
-      );
+      setTasks((prev) => (JSON.stringify(prev) === JSON.stringify(taskList) ? prev : taskList));
       setSelectedProjectId((curr) =>
         curr && !projectList.some((p) => p.id === curr) ? null : curr,
       );
@@ -297,7 +310,9 @@ export function App(): React.ReactElement {
           setTaskRunInfo(detail.runInfo ?? null);
           setTaskTokenSnapshot(detail.tokenUsage ?? null);
           setTaskPlatform(detail.platform ?? null);
-          setGraph((prev) => (prev && JSON.stringify(prev) === JSON.stringify(snapshot) ? prev : snapshot));
+          setGraph((prev) =>
+            prev && JSON.stringify(prev) === JSON.stringify(snapshot) ? prev : snapshot,
+          );
           if (agentsRes) {
             setTaskAgents((prev) =>
               JSON.stringify(prev) === JSON.stringify(agentsRes.agents) ? prev : agentsRes.agents,
@@ -430,6 +445,7 @@ export function App(): React.ReactElement {
       setTaskRunInfo(null);
       setTaskTokenSnapshot(null);
       setTaskPlatform(null);
+      setTaskReport(null);
       return;
     }
 
@@ -443,16 +459,18 @@ export function App(): React.ReactElement {
     setPathFilter("");
     setLogs([]);
     setTaskTokenSnapshot(null);
+    setTaskReport(null);
 
     void (async () => {
       try {
-        const [detail, snapshot, agentsRes, sourcesRes] = await Promise.all([
+        const [detail, snapshot, agentsRes, sourcesRes, reportRes] = await Promise.all([
           api.task(selectedTaskId),
           api.graph(selectedTaskId),
           api.taskAgents(selectedTaskId).catch(() => ({ agents: [] as AgentRunSummary[] })),
           api
             .taskFactSources(selectedTaskId)
             .catch(() => ({ sources: {} as Record<string, FactSourceLink> })),
+          api.taskReport(selectedTaskId).catch(() => null),
         ]);
         if (cancelled) return;
         setTasks((prev) => prev.map((t) => (t.id === detail.task.id ? detail.task : t)));
@@ -463,6 +481,7 @@ export function App(): React.ReactElement {
         setGraph(snapshot);
         setTaskAgents(agentsRes.agents);
         setFactSources(sourcesRes.sources);
+        setTaskReport(reportRes?.report ?? null);
       } catch (err) {
         if (!cancelled) {
           setError(err instanceof Error ? err.message : String(err));
@@ -498,6 +517,8 @@ export function App(): React.ReactElement {
           ) {
             scheduleFactSourcesRefresh(selectedTaskId);
           }
+        } else if (event.type === "task_report_updated" && event.report.taskId === selectedTaskId) {
+          setTaskReport(event.report);
         } else if (
           event.type === "fact_added" ||
           event.type === "possibility_concluded" ||
@@ -1782,11 +1803,21 @@ export function App(): React.ReactElement {
           >
             <InspectorPanel
               projectId={activeTask?.projectId ?? selectedProjectId}
+              projectSettings={activeProject?.settings ?? null}
               task={activeTask}
               graph={graph}
               agents={taskAgents}
               factSources={factSources}
+              liveReport={taskReport}
               onJumpToToolCall={handleJumpToFactToolCall}
+              onJumpToAgentRun={(agentId) => {
+                setSelectedAgentId(agentId);
+                setTaskCenterTab("agents");
+                setMobilePane("main");
+              }}
+              onTaskUpdated={(updatedTask) => {
+                setTasks((prev) => prev.map((t) => (t.id === updatedTask.id ? updatedTask : t)));
+              }}
               selectedNode={selectedNode}
               onSelectNode={setSelectedNode}
               pathFilter={pathFilter}

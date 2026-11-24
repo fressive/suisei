@@ -454,6 +454,28 @@ export {
 } from "./models/model-service.ts";
 
 export {
+  DEFAULT_REPORT_TEMPLATE,
+  ReportAgent,
+  buildProjectCombinedMarkdown,
+  buildProjectReportsDownloadNames,
+  buildProjectReportsZip,
+  buildReportPrompt,
+  buildTaskReportDownloadNames,
+  extractGoalReportContext,
+  resolveReportTemplate,
+  sanitizeReportFilenameBase,
+  shouldAutoGenerateReport,
+  type GoalPathStep,
+  type GoalReportContext,
+  type GoalReportSection,
+  type ReportAgentOptions,
+  type ReportPromptRunner,
+  type ReportPromptRunnerInput,
+  type TaskReportExportItem,
+  type WinningEvidenceSnippet,
+} from "./reporting/index.ts";
+
+export {
   FileCredentialStore,
   defaultCredentialPath,
   migrateDatabaseCredentials,

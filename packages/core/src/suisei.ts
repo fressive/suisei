@@ -30,6 +30,11 @@ import {
 } from "./plugins/types.ts";
 import { createVollectionPlugin, VollectionService } from "./plugins/vollection.ts";
 import { exportProjectBundle, importProjectBundle } from "./export/project-archive.ts";
+import {
+  ReportAgent,
+  shouldAutoGenerateReport,
+  type ReportPromptRunner,
+} from "./reporting/index.ts";
 import { loadRuntimeSettings, saveRuntimeSettings } from "./settings.ts";
 import { now } from "./ids.ts";
 import type {
@@ -40,6 +45,7 @@ import type {
   ProjectExportBundle,
   RuntimeSettings,
   SchedulerState,
+  TaskReport,
   TaskRunInfo,
   TaskRunPhase,
   ThinkingLevel,
@@ -115,6 +121,8 @@ export interface SuiseiOptions {
   vollectionMode?: VollectionLookupMode;
   /** Optional OSV advisory API endpoint for package fallback lookups (set `null` to disable). */
   osvApiUrl?: string | null;
+  /** Optional custom runner for ReportAgent (primarily for tests). */
+  reportRunner?: ReportPromptRunner;
   log?: (level: "info" | "warn" | "error", message: string) => void;
 }
 
@@ -132,6 +140,7 @@ export class Suisei {
   readonly vollection: VollectionService;
   readonly models: ModelService;
   readonly scheduler: TaskScheduler;
+  readonly reportAgent: ReportAgent;
   private readonly planner: LlmPlanner;
   private readonly factSummarizer: LlmFactSummarizer;
   private readonly llmSupervisor: LlmSupervisor;
@@ -234,8 +243,9 @@ export class Suisei {
           const res = await this.models.completePromptText({
             ...(model ? { model } : {}),
             prompt,
-            maxTokens: 512,
-            timeoutMs: 15_000,
+            maxTokens: 1024,
+            reasoningMaxTokens: 4096,
+            timeoutMs: 30_000,
           });
           return res.text;
         },
@@ -245,6 +255,46 @@ export class Suisei {
     const emitAgentUpdate = (run: AgentRunRecord): void => {
       this.api?.emit({ type: "agent_updated", agent: summarizeAgentRun(run) });
     };
+    this.reportAgent = new ReportAgent({
+      repos: this.repos,
+      resolveModel: (taskId) => {
+        const task = this.graph.getTask(taskId);
+        const project = task ? this.graph.getProject(task.projectId) : undefined;
+        return (
+          project?.settings.plannerModel ||
+          this.runtimeSettings.plannerModel ||
+          project?.settings.agentModel ||
+          this.runtimeSettings.agentModel ||
+          undefined
+        );
+      },
+      runPrompt:
+        options.reportRunner ??
+        ((input) =>
+          this.models.completePromptText({
+            ...(input.model ? { model: input.model } : {}),
+            prompt: input.prompt,
+            ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+            ...(input.reasoningMaxTokens !== undefined
+              ? { reasoningMaxTokens: input.reasoningMaxTokens }
+              : {}),
+            ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+          })),
+      onEvent: (event) => this.api?.emit(event),
+      onAgentUpdate: emitAgentUpdate,
+      log: (level, message, context) => {
+        emitLog(level, message);
+        if (context?.taskId || context?.projectId) {
+          this.api?.emit({
+            type: "log",
+            level,
+            message,
+            ...(context.taskId ? { taskId: context.taskId } : {}),
+            ...(context.projectId ? { projectId: context.projectId } : {}),
+          });
+        }
+      },
+    });
     this.checker = new CheckerService(this.graph, this.repos, this.checkerRegistry);
 
     // Register a default LLM judge so `checkerKind = "llm"` works out of the box
@@ -481,6 +531,7 @@ export class Suisei {
           this.scheduler.notifyContainerReleased(taskId, released),
         getBroadcastStats: (taskId) => this.orchestrator.getBroadcastStats(taskId),
         stopProjectTasks: (projectId) => this.stopAllProjectTasks(projectId),
+        generateTaskReport: (taskId, opts) => this.triggerTaskReport(taskId, opts),
       },
       ...(options.webRoot ? { webRoot: options.webRoot } : {}),
       ...(options.webAccessConfigPath ? { webAccessConfigPath: options.webAccessConfigPath } : {}),
@@ -723,10 +774,38 @@ export class Suisei {
               ? { preserveOnShutdown: true }
               : {},
         );
+        // Trigger ReportAgent asynchronously AFTER container release, running slot
+        // cleanup, and scheduler pump so the next queued task is never blocked.
+        if (!this.shuttingDown && finalStatus === "finished" && current) {
+          const project = this.graph.getProject(current.projectId);
+          if (shouldAutoGenerateReport(current, project)) {
+            void this.triggerTaskReport(taskId, { reason: "auto_on_finished" }).catch(() => {
+              // Error already persisted in task_reports and emitted to logs/SSE.
+            });
+          }
+        }
       });
 
     this.runningTasks.set(taskId, runPromise);
     this.api?.emit({ type: "scheduler_updated", state: this.scheduler.getState() });
+  }
+
+  /** Trigger ReportAgent for a `finished`/`completed` Task (either awaited or background). */
+  async triggerTaskReport(
+    taskId: string,
+    options?: { templateOverride?: string; reason?: "auto_on_finished" | "manual"; wait?: boolean },
+  ): Promise<TaskReport> {
+    const promise = this.reportAgent.generateTaskReport({
+      taskId,
+      ...(options?.templateOverride ? { templateOverride: options.templateOverride } : {}),
+      reason: options?.reason ?? "manual",
+    });
+    if (options?.wait === false) {
+      void promise.catch(() => {});
+      const current = this.repos.taskReports.get(taskId);
+      if (current) return current;
+    }
+    return promise;
   }
 
   /**
@@ -828,6 +907,18 @@ export class Suisei {
           finishedAt: now(),
           error: "进程异常中断",
         });
+      }
+    }
+    for (const project of this.graph.listProjects()) {
+      for (const report of this.repos.taskReports.listByProject(project.id)) {
+        if (report.status === "generating") {
+          this.repos.taskReports.upsert({
+            ...report,
+            status: "failed",
+            error: "进程异常中断",
+            updatedAt: now(),
+          });
+        }
       }
     }
     this.scheduler.recoverStaleEntries();

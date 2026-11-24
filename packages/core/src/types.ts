@@ -22,7 +22,7 @@
  */
 export type TaskStatus = "pending" | "active" | "running" | "stopped" | "completed" | "finished";
 
-export type AgentKind = "planner" | "subagent" | "judge" | "supervisor" | "summarizer";
+export type AgentKind = "planner" | "subagent" | "judge" | "supervisor" | "summarizer" | "reporter";
 export type AgentRunStatus = "running" | "completed" | "failed" | "timeout";
 
 export type AgentMessageBlock =
@@ -238,6 +238,11 @@ export interface TaskMeta {
   lastContainerAddresses?: string[];
   /** ISO timestamp of the latest container restart/reset. */
   containerRestartedAt?: string;
+  /**
+   * Optional per-task override controlling automatic ReportAgent generation
+   * when this Task reaches `finished` (`undefined` inherits Project's `autoReportEnabled`).
+   */
+  generateReport?: boolean;
 }
 
 export type QueueEntryStatus = "queued" | "dispatched";
@@ -286,7 +291,26 @@ export interface ProjectSettings {
   defaultCheckerName?: string;
   defaultCriteria?: string;
   scope?: string;
+  /** Automatically run ReportAgent after a Task in this Project reaches `finished`. */
+  autoReportEnabled?: boolean;
+  /** Custom Markdown report template for Tasks in this Project (uses built-in default when omitted/empty). */
+  reportTemplate?: string;
   platform?: ProjectPlatformConfig;
+}
+
+export type TaskReportStatus = "generating" | "ready" | "failed";
+
+/** Persisted Markdown penetration-test / writeup report distilled for a finished Task. */
+export interface TaskReport {
+  taskId: string;
+  projectId: string;
+  status: TaskReportStatus;
+  markdown: string;
+  model: string | null;
+  agentRunId: string | null;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 /** Runtime mode for the Vollection vulnerability/PoC knowledge plugin. */
@@ -537,6 +561,7 @@ export type GraphEvent =
   | { type: "task_status"; status: TaskStatus; taskId?: string }
   | { type: "task_run"; taskId: string; running: boolean; runInfo?: TaskRunInfo }
   | { type: "agent_updated"; agent: AgentRunSummary }
+  | { type: "task_report_updated"; taskId: string; projectId: string; report: TaskReport }
   | { type: "scheduler_updated"; state: SchedulerState }
   | {
       type: "log";

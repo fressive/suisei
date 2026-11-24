@@ -41,8 +41,8 @@ describe("possibility supersede", () => {
   };
 
   it("has a schema version for the superseded column", () => {
-    expect(SCHEMA_VERSION).toBe(12);
-    expect(MIGRATIONS.length).toBe(12);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(12);
+    expect(MIGRATIONS.length).toBe(SCHEMA_VERSION);
   });
 
   it("supersedes only the unclaimed directions that were not kept", () => {

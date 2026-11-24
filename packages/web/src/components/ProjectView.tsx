@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
+  triggerBrowserDownload,
   type GraphEvent,
   type Project,
   type ProjectActivityItem,
   type ProjectActivityKind,
   type ProjectContainerInfo,
   type ProjectOverview,
+  type ProjectReportsResponse,
   type ProjectTaskSummary,
   type SchedulePolicy,
   type SchedulerState,
@@ -208,6 +210,23 @@ function eventToActivity(
             : "后台编排运行已启动"
           : "后台编排运行已结束",
       };
+    case "task_report_updated":
+      return {
+        id,
+        at: event.report.updatedAt || at,
+        kind: "log",
+        level: event.report.status === "failed" ? "error" : "info",
+        taskId: event.report.taskId,
+        taskTitle: taskTitleMap.get(event.report.taskId) ?? null,
+        summary:
+          event.report.status === "ready"
+            ? "ReportAgent 已生成任务报告"
+            : event.report.status === "generating"
+              ? "ReportAgent 正在提炼任务报告…"
+              : event.report.status === "failed"
+                ? `报告生成失败: ${event.report.error ?? "未知错误"}`
+                : "任务报告状态已更新",
+      };
     default:
       return null;
   }
@@ -231,9 +250,14 @@ export function ProjectView({
   onError,
 }: ProjectViewProps): React.ReactElement {
   const [overview, setOverview] = useState<ProjectOverview | null>(null);
+  const [reportsSummary, setReportsSummary] = useState<ProjectReportsResponse | null>(null);
   const [schedulerState, setSchedulerState] = useState<SchedulerState | null>(null);
   const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(() => new Set());
   const [schedulerBusy, setSchedulerBusy] = useState(false);
+  const [togglingAutoReport, setTogglingAutoReport] = useState(false);
+  const [exportingReportFormat, setExportingReportFormat] = useState<"zip" | "markdown" | null>(
+    null,
+  );
   const [loading, setLoading] = useState(true);
   const [refreshingContainers, setRefreshingContainers] = useState(false);
   const [activeTab, setActiveTab] = useState<ProjectTab>("tasks");
@@ -261,11 +285,15 @@ export function ProjectView({
         }
       }
       try {
-        const [next, nextScheduler] = await Promise.all([
+        const [next, nextScheduler, nextReports] = await Promise.all([
           api.projectOverview(project.id, { includeContainers }),
           api.getSchedulerState(),
+          api.projectReports(project.id).catch(() => null),
         ]);
         setSchedulerState(nextScheduler);
+        if (nextReports) {
+          setReportsSummary(nextReports);
+        }
         onTasksSyncedRef.current?.(
           project.id,
           next.tasks.map((item) => item.task),
@@ -342,7 +370,11 @@ export function ProjectView({
 
   const lastRefreshSeqRef = useRef(refreshSignal?.seq ?? 0);
   useEffect(() => {
-    if (!refreshSignal || refreshSignal.seq === 0 || refreshSignal.seq === lastRefreshSeqRef.current) {
+    if (
+      !refreshSignal ||
+      refreshSignal.seq === 0 ||
+      refreshSignal.seq === lastRefreshSeqRef.current
+    ) {
       return;
     }
     lastRefreshSeqRef.current = refreshSignal.seq;
@@ -435,7 +467,8 @@ export function ProjectView({
         event.type === "asset_updated" ||
         event.type === "task_status" ||
         event.type === "task_run" ||
-        event.type === "agent_updated"
+        event.type === "agent_updated" ||
+        event.type === "task_report_updated"
       ) {
         scheduleLightRefresh();
       }
@@ -548,6 +581,60 @@ export function ProjectView({
     }
   };
 
+  const activeProject = overview?.project ?? project;
+  const autoReportEnabled = Boolean(activeProject.settings.autoReportEnabled);
+  const readyReportCount =
+    reportsSummary?.reports.filter(
+      (item) => item.report?.status === "ready" && item.report.markdown.trim().length > 0,
+    ).length ?? 0;
+
+  const handleToggleAutoReport = async (): Promise<void> => {
+    if (togglingAutoReport) return;
+    setTogglingAutoReport(true);
+    onError(null);
+    const nextEnabled = !autoReportEnabled;
+    try {
+      const updated = await api.updateProject(activeProject.id, {
+        settings: { autoReportEnabled: nextEnabled },
+      });
+      setOverview((prev) => (prev ? { ...prev, project: updated } : prev));
+      onLog(
+        "info",
+        nextEnabled
+          ? "已一键开启项目自动报告（任务 finished 释放资源后自动进入 ReportAgent）"
+          : "已关闭项目自动报告（仍可在任务面板手动生成）",
+      );
+      await Promise.all([
+        loadOverview({ includeContainers: false, silent: true }),
+        onTaskStateChanged(),
+      ]);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTogglingAutoReport(false);
+    }
+  };
+
+  const handleExportReports = async (format: "zip" | "markdown"): Promise<void> => {
+    if (exportingReportFormat) return;
+    setExportingReportFormat(format);
+    onError(null);
+    try {
+      const { blob, filename } = await api.exportProjectReportsDownload(activeProject.id, format);
+      triggerBrowserDownload(blob, filename);
+      onLog(
+        "info",
+        format === "zip"
+          ? `已导出所有任务报告打包 ZIP: ${filename}`
+          : `已合并导出所有任务报告 Markdown: ${filename}`,
+      );
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setExportingReportFormat(null);
+    }
+  };
+
   const stats = overview?.stats;
   const tasks = overview?.tasks ?? [];
   const containers = overview?.containers ?? [];
@@ -653,14 +740,7 @@ export function ProjectView({
           queue: queueFilter,
         },
       ),
-    [
-      effectiveCategoryFilter,
-      executionFilter,
-      queueFilter,
-      statusFilter,
-      taskSearchQuery,
-      tasks,
-    ],
+    [effectiveCategoryFilter, executionFilter, queueFilter, statusFilter, taskSearchQuery, tasks],
   );
 
   const syncOverviewQueueFields = useCallback((nextState: SchedulerState) => {
@@ -778,10 +858,7 @@ export function ProjectView({
       const res = await api.stopAllProjectTasks(project.id);
       setSchedulerState(res.state);
       syncOverviewQueueFields(res.state);
-      onLog(
-        "info",
-        `已停止 ${res.stoppedCount} 个运行中任务，并暂停自动调度（排队顺序已保留）`,
-      );
+      onLog("info", `已停止 ${res.stoppedCount} 个运行中任务，并暂停自动调度（排队顺序已保留）`);
       await Promise.all([
         loadOverview({ includeContainers: true, silent: true }),
         onTaskStateChanged(),
@@ -1020,8 +1097,7 @@ export function ProjectView({
                 size="sm"
                 variant="danger"
                 disabled={
-                  schedulerBusy ||
-                  (runningTasks.length === 0 && schedulerState?.enabled === false)
+                  schedulerBusy || (runningTasks.length === 0 && schedulerState?.enabled === false)
                 }
                 onClick={() => void handleStopAllAndPause()}
                 title="一键停止当前项目所有运行中任务，并暂停自动调度（保留排队顺序）"
@@ -1053,6 +1129,54 @@ export function ProjectView({
                 <IconRefresh size={12} className={refreshingContainers ? "animate-spin" : ""} />
                 <span>{refreshingContainers ? "刷新中…" : "刷新"}</span>
               </Button>
+              <Button
+                size="sm"
+                variant={autoReportEnabled ? "primary" : "secondary"}
+                disabled={togglingAutoReport}
+                onClick={() => void handleToggleAutoReport()}
+                title="一键切换项目级默认设置：任务 finished 释放资源后是否自动召唤 ReportAgent 生成报告"
+              >
+                <IconCheck size={12} />
+                <span>
+                  {togglingAutoReport
+                    ? "切换中…"
+                    : autoReportEnabled
+                      ? "自动报告: 开"
+                      : "自动报告: 关"}
+                </span>
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={readyReportCount === 0 || exportingReportFormat !== null}
+                onClick={() => void handleExportReports("zip")}
+                title={
+                  readyReportCount > 0
+                    ? `将已生成的 ${readyReportCount} 份任务报告打包导出为 .zip`
+                    : "当前项目暂无可导出的已完成报告"
+                }
+              >
+                <IconDownload size={12} />
+                <span>
+                  {exportingReportFormat === "zip"
+                    ? "打包中…"
+                    : `报告 ZIP${readyReportCount > 0 ? ` (${readyReportCount})` : ""}`}
+                </span>
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={readyReportCount === 0 || exportingReportFormat !== null}
+                onClick={() => void handleExportReports("markdown")}
+                title={
+                  readyReportCount > 0
+                    ? `将已生成的 ${readyReportCount} 份任务报告合并导出为单个 .md`
+                    : "当前项目暂无可导出的已完成报告"
+                }
+              >
+                <IconDownload size={12} />
+                <span>{exportingReportFormat === "markdown" ? "合并中…" : "合并报告 MD"}</span>
+              </Button>
               {onExportProject && (
                 <Button
                   size="sm"
@@ -1061,7 +1185,7 @@ export function ProjectView({
                   title="导出该项目数据为 .suisei.json.gz / .suisei.json"
                 >
                   <IconDownload size={12} />
-                  <span>导出</span>
+                  <span>导出项目</span>
                 </Button>
               )}
               <Button

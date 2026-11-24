@@ -20,6 +20,7 @@ export interface TaskMeta {
   score?: number;
   solveCount?: number;
   category?: string;
+  generateReport?: boolean;
 }
 
 export type QueueEntryStatus = "queued" | "dispatched";
@@ -77,7 +78,45 @@ export interface ProjectSettings {
   defaultCheckerName?: string;
   defaultCriteria?: string;
   scope?: string;
+  autoReportEnabled?: boolean;
+  reportTemplate?: string;
   platform?: ProjectPlatformConfig;
+}
+
+export type TaskReportStatus = "generating" | "ready" | "failed";
+
+export interface TaskReport {
+  taskId: string;
+  projectId: string;
+  status: TaskReportStatus;
+  markdown: string;
+  model: string | null;
+  agentRunId: string | null;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TaskReportResponse {
+  taskId: string;
+  report: TaskReport | null;
+  effectiveAutoReport: boolean;
+  hasCustomTemplate: boolean;
+}
+
+export interface ProjectReportsResponse {
+  projectId: string;
+  autoReportEnabled: boolean;
+  hasCustomTemplate: boolean;
+  defaultTemplate: string;
+  reports: Array<{
+    taskId: string;
+    taskTitle: string;
+    taskStatus: TaskStatus;
+    generateReport: boolean | null;
+    effectiveAutoReport: boolean;
+    report: TaskReport | null;
+  }>;
 }
 
 export interface Project {
@@ -113,7 +152,7 @@ export interface ImportProjectResult {
 
 export type TaskStatus = "pending" | "active" | "running" | "stopped" | "completed" | "finished";
 
-export type AgentKind = "planner" | "subagent" | "judge" | "supervisor" | "summarizer";
+export type AgentKind = "planner" | "subagent" | "judge" | "supervisor" | "summarizer" | "reporter";
 export type AgentRunStatus = "running" | "completed" | "failed" | "timeout";
 
 export type AgentMessageBlock =
@@ -1096,6 +1135,7 @@ export type GraphEvent =
   | { type: "task_status"; status: TaskStatus; taskId?: string }
   | { type: "task_run"; taskId: string; running: boolean; runInfo?: TaskRunInfo }
   | { type: "agent_updated"; agent: AgentRunSummary }
+  | { type: "task_report_updated"; taskId: string; projectId: string; report: TaskReport }
   | { type: "scheduler_updated"; state: SchedulerState }
   | {
       type: "log";
@@ -1465,11 +1505,73 @@ export const api = {
       body: JSON.stringify(input),
     }),
 
-  updateTaskMeta: (taskId: string, meta: Partial<TaskMeta>) =>
+  updateTaskMeta: (
+    taskId: string,
+    meta: Partial<Omit<TaskMeta, "generateReport">> & { generateReport?: boolean | null },
+  ) =>
     request<Task>(`/api/tasks/${taskId}/meta`, {
       method: "PATCH",
       body: JSON.stringify(meta),
     }),
+
+  defaultReportTemplate: () => request<{ template: string }>("/api/reports/default-template"),
+
+  taskReport: (taskId: string) =>
+    request<TaskReportResponse>(`/api/tasks/${encodeURIComponent(taskId)}/report`),
+
+  generateTaskReport: (taskId: string, options?: { template?: string; wait?: boolean }) =>
+    request<{ ok: boolean; report: TaskReport }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/report`,
+      {
+        method: "POST",
+        body: JSON.stringify(options ?? { wait: false }),
+      },
+    ),
+
+  downloadTaskReport: async (
+    taskId: string,
+    fallbackTitle?: string,
+  ): Promise<{ blob: Blob; filename: string }> => {
+    const response = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/report/download`);
+    if (!response.ok) {
+      const body = (await response.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(body?.error ?? `${response.status} ${response.statusText}`);
+    }
+    const blob = await response.blob();
+    const disposition = response.headers.get("Content-Disposition") ?? "";
+    const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
+    const plainMatch = /filename="([^"]+)"/i.exec(disposition);
+    const fallbackName = `${fallbackTitle?.trim() || taskId}.md`;
+    const filename = utf8Match?.[1]
+      ? decodeURIComponent(utf8Match[1])
+      : (plainMatch?.[1] ?? fallbackName);
+    return { blob, filename };
+  },
+
+  projectReports: (projectId: string) =>
+    request<ProjectReportsResponse>(`/api/projects/${encodeURIComponent(projectId)}/reports`),
+
+  exportProjectReportsDownload: async (
+    projectId: string,
+    format: "zip" | "markdown",
+  ): Promise<{ blob: Blob; filename: string }> => {
+    const response = await fetch(
+      `/api/projects/${encodeURIComponent(projectId)}/reports/export?format=${format}`,
+    );
+    if (!response.ok) {
+      const body = (await response.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(body?.error ?? `${response.status} ${response.statusText}`);
+    }
+    const blob = await response.blob();
+    const disposition = response.headers.get("Content-Disposition") ?? "";
+    const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
+    const plainMatch = /filename="([^"]+)"/i.exec(disposition);
+    const fallbackName = `${projectId}-reports.${format === "zip" ? "zip" : "md"}`;
+    const filename = utf8Match?.[1]
+      ? decodeURIComponent(utf8Match[1])
+      : (plainMatch?.[1] ?? fallbackName);
+    return { blob, filename };
+  },
 
   setTaskStatus: (taskId: string, status: TaskStatus) =>
     request<Task>(`/api/tasks/${taskId}/status`, {
@@ -1777,3 +1879,14 @@ export const api = {
     return subscribeEventSource(`/api/events${query}`, onEvent, onStatus);
   },
 };
+
+export function triggerBrowserDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}

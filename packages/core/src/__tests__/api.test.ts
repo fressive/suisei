@@ -382,6 +382,7 @@ describe("api server", () => {
       dataRoot: tempDir,
       log: () => undefined,
     });
+    app.updateRuntimeSettings({ factDedupEnabled: false });
 
     let startedCount = 0;
     let closedCount = 0;
@@ -739,6 +740,7 @@ describe("api server", () => {
       dataRoot: tempDir,
       log: () => undefined,
     });
+    app.updateRuntimeSettings({ factDedupEnabled: false });
     const { port } = await app.serve(0, "127.0.0.1");
     const base = `http://127.0.0.1:${port}`;
 
@@ -1102,6 +1104,7 @@ describe("api server", () => {
       dataRoot: tempDir,
       log: () => undefined,
     });
+    app.updateRuntimeSettings({ factDedupEnabled: false });
     const { port } = await app.serve(0, "127.0.0.1");
     const base = `http://127.0.0.1:${port}`;
 
@@ -2361,6 +2364,7 @@ describe("api server", () => {
       dataRoot: tempDir,
       log: () => undefined,
     });
+    app.updateRuntimeSettings({ factDedupEnabled: false });
 
     try {
       const { port } = await app.serve(0, "127.0.0.1");

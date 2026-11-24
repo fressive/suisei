@@ -40,6 +40,16 @@ import {
   importProjectBundle,
   serializeProjectBundle,
 } from "../export/project-archive.ts";
+import {
+  DEFAULT_REPORT_TEMPLATE,
+  ReportAgent,
+  buildProjectCombinedMarkdown,
+  buildProjectReportsDownloadNames,
+  buildProjectReportsZip,
+  buildTaskReportDownloadNames,
+  shouldAutoGenerateReport,
+  type TaskReportExportItem,
+} from "../reporting/index.ts";
 import { loadRuntimeSettings, saveRuntimeSettings } from "../settings.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import { summarizeAgentRun } from "../repositories/sqlite/mappers.ts";
@@ -74,6 +84,7 @@ import type {
   SchedulerState,
   Task,
   TaskMeta,
+  TaskReport,
   TaskRunInfo,
   TaskStatus,
   VollectionLookupMode,
@@ -118,6 +129,10 @@ export interface ApiRuntimeHooks {
     autoScheduleEnabled: boolean;
     state: SchedulerState;
   };
+  generateTaskReport?: (
+    taskId: string,
+    options?: { templateOverride?: string; reason?: "auto_on_finished" | "manual"; wait?: boolean },
+  ) => Promise<TaskReport>;
 }
 
 export interface ApiOptions {
@@ -208,6 +223,7 @@ export class ApiServer {
   private readonly options: ApiOptions;
   private readonly models: ModelService;
   private readonly fallbackScheduler: TaskScheduler | undefined;
+  private readonly fallbackReportAgent: ReportAgent | undefined;
   private fallbackVollection: VollectionService | undefined;
 
   constructor(options: ApiOptions) {
@@ -241,6 +257,37 @@ export class ApiServer {
         onStateChange: (state) => {
           this.emit({ type: "scheduler_updated", state });
         },
+      });
+    }
+    if (!options.runtime?.generateTaskReport) {
+      this.fallbackReportAgent = new ReportAgent({
+        repos: options.repos,
+        resolveModel: (taskId) => {
+          const task = options.graph.getTask(taskId);
+          const project = task ? options.graph.getProject(task.projectId) : undefined;
+          const runtimeSettings = options.runtime
+            ? options.runtime.getSettings()
+            : loadRuntimeSettings(options.repos.settings);
+          return (
+            project?.settings.plannerModel ||
+            runtimeSettings.plannerModel ||
+            project?.settings.agentModel ||
+            runtimeSettings.agentModel ||
+            undefined
+          );
+        },
+        runPrompt: (input) =>
+          this.models.completePromptText({
+            ...(input.model ? { model: input.model } : {}),
+            prompt: input.prompt,
+            ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+            ...(input.reasoningMaxTokens !== undefined
+              ? { reasoningMaxTokens: input.reasoningMaxTokens }
+              : {}),
+            ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+          }),
+        onEvent: (event) => this.emit(event),
+        onAgentUpdate: (run) => this.emit({ type: "agent_updated", agent: summarizeAgentRun(run) }),
       });
     }
     this.registerRoutes();
@@ -574,6 +621,77 @@ export class ApiServer {
           `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
       }
       ctx.res.writeHead(200, headers);
+      ctx.res.end(payload);
+      return undefined;
+    });
+
+    this.route("GET", "/api/reports/default-template", () => ({
+      template: DEFAULT_REPORT_TEMPLATE,
+    }));
+
+    this.route("GET", "/api/projects/:pid/reports", (ctx) => {
+      const projectId = ctx.params["pid"] as string;
+      const project = this.options.graph.getProject(projectId);
+      if (!project) throw new HttpError(404, "project not found");
+      const tasks = this.options.graph.listTasks(projectId);
+      const reportByTaskId = new Map(
+        this.options.repos.taskReports.listByProject(projectId).map((r) => [r.taskId, r]),
+      );
+      return {
+        projectId,
+        autoReportEnabled: Boolean(project.settings.autoReportEnabled),
+        hasCustomTemplate: Boolean(project.settings.reportTemplate?.trim()),
+        defaultTemplate: DEFAULT_REPORT_TEMPLATE,
+        reports: tasks.map((task) => ({
+          taskId: task.id,
+          taskTitle: task.title,
+          taskStatus: task.status,
+          generateReport:
+            typeof task.meta?.generateReport === "boolean" ? task.meta.generateReport : null,
+          effectiveAutoReport: shouldAutoGenerateReport(task, project),
+          report: reportByTaskId.get(task.id) ?? null,
+        })),
+      };
+    });
+
+    this.route("GET", "/api/projects/:pid/reports/export", (ctx) => {
+      const projectId = ctx.params["pid"] as string;
+      const project = this.options.graph.getProject(projectId);
+      if (!project) throw new HttpError(404, "project not found");
+
+      const rawFormat = (ctx.query.get("format") ?? "zip").trim().toLowerCase();
+      const format = rawFormat === "md" || rawFormat === "markdown" ? "markdown" : rawFormat;
+      if (format !== "zip" && format !== "markdown") {
+        throw new HttpError(400, 'format 仅支持 "zip" 或 "markdown"');
+      }
+
+      const tasks = this.options.graph.listTasks(projectId);
+      const reportByTaskId = new Map(
+        this.options.repos.taskReports.listByProject(projectId).map((r) => [r.taskId, r]),
+      );
+      const items: TaskReportExportItem[] = [];
+      for (const task of tasks) {
+        const report = reportByTaskId.get(task.id);
+        if (report && report.status === "ready" && report.markdown.trim()) {
+          items.push({ task, report });
+        }
+      }
+      if (items.length === 0) {
+        throw new HttpError(400, "当前项目暂无已生成的报告，请先为已完成任务生成报告");
+      }
+
+      const { filename, asciiFallback } = buildProjectReportsDownloadNames(project.title, format);
+      const payload =
+        format === "zip"
+          ? buildProjectReportsZip(items)
+          : Buffer.from(buildProjectCombinedMarkdown(project, items), "utf8");
+
+      ctx.res.writeHead(200, {
+        "Content-Type":
+          format === "zip" ? "application/zip" : "text/markdown; charset=utf-8",
+        "Content-Length": payload.length,
+        "Content-Disposition": `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+      });
       ctx.res.end(payload);
       return undefined;
     });
@@ -1037,6 +1155,60 @@ export class ApiServer {
       return metrics;
     });
 
+    this.route("GET", "/api/tasks/:tid/report", (ctx) => {
+      const taskId = ctx.params["tid"] as string;
+      const task = this.options.graph.getTask(taskId);
+      if (!task) throw new HttpError(404, "task not found");
+      const project = this.options.graph.getProject(task.projectId);
+      return {
+        taskId,
+        report: this.options.repos.taskReports.get(taskId) ?? null,
+        effectiveAutoReport: shouldAutoGenerateReport(task, project),
+        hasCustomTemplate: Boolean(project?.settings.reportTemplate?.trim()),
+      };
+    });
+
+    this.route("POST", "/api/tasks/:tid/report", async (ctx) => {
+      const taskId = ctx.params["tid"] as string;
+      const task = this.options.graph.getTask(taskId);
+      if (!task) throw new HttpError(404, "task not found");
+      if (task.status !== "finished" && task.status !== "completed") {
+        throw new HttpError(409, `仅可为 finished/completed 任务生成报告，当前状态为 ${task.status}`);
+      }
+      const body = (ctx.body as { template?: string; wait?: boolean } | undefined) ?? {};
+      const wait = body.wait === true || ctx.query.get("wait") === "1";
+      const templateOverride =
+        typeof body.template === "string" && body.template.trim()
+          ? body.template.trim()
+          : undefined;
+
+      const report = await this.triggerTaskReportGeneration(taskId, {
+        ...(templateOverride ? { templateOverride } : {}),
+        reason: "manual",
+        wait,
+      });
+      return { ok: true, report };
+    });
+
+    this.route("GET", "/api/tasks/:tid/report/download", (ctx) => {
+      const taskId = ctx.params["tid"] as string;
+      const task = this.options.graph.getTask(taskId);
+      if (!task) throw new HttpError(404, "task not found");
+      const report = this.options.repos.taskReports.get(taskId);
+      if (!report || report.status !== "ready" || !report.markdown.trim()) {
+        throw new HttpError(404, "该任务尚无已生成的报告");
+      }
+      const payload = Buffer.from(`${report.markdown.trimEnd()}\n`, "utf8");
+      const { filename, asciiFallback } = buildTaskReportDownloadNames(task.title);
+      ctx.res.writeHead(200, {
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Content-Length": payload.length,
+        "Content-Disposition": `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+      });
+      ctx.res.end(payload);
+      return undefined;
+    });
+
     this.route("GET", "/api/tasks/:tid/platform/status", async (ctx) => {
       const taskId = ctx.params["tid"] as string;
       const { task, plugin } = this.requireTaskPlatformPlugin(taskId);
@@ -1301,7 +1473,7 @@ export class ApiServer {
       if (!body || typeof body !== "object") {
         throw new HttpError(400, "meta payload is required");
       }
-      const patch = sanitizeTaskMeta(body) ?? {};
+      const patch = sanitizeTaskMeta(body, true) ?? {};
       const updated = this.options.graph.updateTaskMeta(taskId, patch);
       this.emit({ type: "scheduler_updated", state: this.getSchedulerState() });
       return updated;
@@ -1331,6 +1503,7 @@ export class ApiServer {
         await this.ensureTerminalTaskContainerClosed(taskId);
       }
       this.fallbackScheduler?.onTaskStatusChanged(taskId, status);
+      this.maybeAutoTriggerReportOnFinished(taskId);
       return this.options.graph.getTask(taskId);
     });
 
@@ -1443,6 +1616,7 @@ export class ApiServer {
         ...(body?.detail ? { detail: body.detail } : {}),
       });
       await this.ensureTerminalTaskContainerClosed(taskId);
+      this.maybeAutoTriggerReportOnFinished(taskId);
       return outcome;
     });
 
@@ -1469,6 +1643,7 @@ export class ApiServer {
         checkedBy: "operator",
       });
       await this.ensureTerminalTaskContainerClosed(taskId);
+      this.maybeAutoTriggerReportOnFinished(taskId);
       return outcome;
     });
 
@@ -2302,6 +2477,9 @@ export class ApiServer {
   }
 
   private eventBelongsToProject(event: GraphEvent, projectId: string): boolean {
+    if (event.type === "task_report_updated") {
+      return event.projectId === projectId;
+    }
     if (event.type === "asset_updated") {
       return event.asset.projectId === projectId;
     }
@@ -2431,6 +2609,45 @@ export class ApiServer {
     }
   }
 
+  private maybeAutoTriggerReportOnFinished(taskId: string): void {
+    if (this.options.runtime?.isTaskRunning(taskId)) return;
+    const task = this.options.graph.getTask(taskId);
+    if (!task || task.status !== "finished") return;
+    const project = this.options.graph.getProject(task.projectId);
+    if (!shouldAutoGenerateReport(task, project)) return;
+    void this.triggerTaskReportGeneration(taskId, {
+      reason: "auto_on_finished",
+      wait: false,
+    }).catch(() => {});
+  }
+
+  private async triggerTaskReportGeneration(
+    taskId: string,
+    options: {
+      templateOverride?: string;
+      reason: "auto_on_finished" | "manual";
+      wait?: boolean;
+    },
+  ): Promise<TaskReport> {
+    if (this.options.runtime?.generateTaskReport) {
+      return this.options.runtime.generateTaskReport(taskId, options);
+    }
+    if (!this.fallbackReportAgent) {
+      throw new HttpError(501, "report agent is not configured");
+    }
+    const promise = this.fallbackReportAgent.generateTaskReport({
+      taskId,
+      ...(options.templateOverride ? { templateOverride: options.templateOverride } : {}),
+      reason: options.reason,
+    });
+    if (options.wait === false) {
+      void promise.catch(() => {});
+      const current = this.options.repos.taskReports.get(taskId);
+      if (current) return current;
+    }
+    return promise;
+  }
+
   private requireVollection(): VollectionService {
     if (this.options.vollection) return this.options.vollection;
     if (this.fallbackVollection) return this.fallbackVollection;
@@ -2497,6 +2714,8 @@ function eventTaskId(event: GraphEvent): string | undefined {
       return event.taskId;
     case "agent_updated":
       return event.agent.taskId;
+    case "task_report_updated":
+      return event.taskId;
     case "asset_updated":
       return event.asset.taskId ?? undefined;
     case "scheduler_updated":
@@ -2526,18 +2745,25 @@ function resolveWithin(root: string, relative: string): string | null {
 
 /** Validate and normalize incoming ProjectSettings (e.g. `platform.maxContainers`). */
 function normalizeProjectSettings(settings: ProjectSettings): ProjectSettings {
-  const platform = settings.platform;
-  if (!platform) return settings;
-  if (!("maxContainers" in platform)) return settings;
+  const next: ProjectSettings = { ...settings };
+  if ("autoReportEnabled" in next) {
+    next.autoReportEnabled = Boolean(next.autoReportEnabled);
+  }
+  if ("reportTemplate" in next && typeof next.reportTemplate === "string") {
+    next.reportTemplate = next.reportTemplate.trim();
+  }
+  const platform = next.platform;
+  if (!platform) return next;
+  if (!("maxContainers" in platform)) return next;
   const rawMax = (platform as unknown as Record<string, unknown>)["maxContainers"];
   if (rawMax === undefined || rawMax === null) {
-    return { ...settings, platform: { ...platform, maxContainers: undefined } };
+    return { ...next, platform: { ...platform, maxContainers: undefined } };
   }
   if (typeof rawMax !== "number" || !Number.isFinite(rawMax) || rawMax < 1) {
     throw new HttpError(400, "platform.maxContainers must be a positive integer >= 1");
   }
   return {
-    ...settings,
+    ...next,
     platform: {
       ...platform,
       maxContainers: Math.floor(rawMax),
@@ -2546,7 +2772,7 @@ function normalizeProjectSettings(settings: ProjectSettings): ProjectSettings {
 }
 
 /** Pick recognized TaskMeta fields safely. */
-function sanitizeTaskMeta(raw: unknown): TaskMeta | undefined {
+function sanitizeTaskMeta(raw: unknown, allowReset = false): TaskMeta | undefined {
   if (!raw || typeof raw !== "object") return undefined;
   const input = raw as Record<string, unknown>;
   const meta: TaskMeta = {};
@@ -2567,6 +2793,11 @@ function sanitizeTaskMeta(raw: unknown): TaskMeta | undefined {
   }
   if (typeof input["category"] === "string" && input["category"].trim()) {
     meta.category = input["category"].trim();
+  }
+  if (typeof input["generateReport"] === "boolean") {
+    meta.generateReport = input["generateReport"];
+  } else if (allowReset && input["generateReport"] === null) {
+    meta.generateReport = undefined;
   }
   return Object.keys(meta).length > 0 ? meta : undefined;
 }

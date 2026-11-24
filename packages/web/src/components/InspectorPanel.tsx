@@ -12,11 +12,14 @@ import {
   type FactSourceLink,
   type Goal,
   type Possibility,
+  type ProjectSettings,
   type ReflogEntry,
   type SettingsResponse,
   type Task,
   type TaskGraph,
+  type TaskReport,
 } from "../api.ts";
+import { ReportTab } from "./ReportTab.tsx";
 import { resolveFactJumpTarget, type SelectedNode } from "../state.ts";
 import { Button, SectionTitle, Select, TextArea, TextInput } from "./ui.tsx";
 import {
@@ -37,11 +40,15 @@ export interface LogEntry {
 
 interface InspectorPanelProps {
   projectId: string | null;
+  projectSettings?: ProjectSettings | null;
   task: Task | null;
   graph: TaskGraph | null;
   agents?: AgentRunSummary[];
   factSources?: Record<string, FactSourceLink>;
+  liveReport?: TaskReport | null;
   onJumpToToolCall?: (source: FactSourceLink) => void;
+  onJumpToAgentRun?: (agentId: string) => void;
+  onTaskUpdated?: (updatedTask: Task) => void;
   selectedNode: SelectedNode;
   onSelectNode: (node: SelectedNode) => void;
   pathFilter: string;
@@ -65,23 +72,29 @@ function formatAgentSourceLabel(source: FactSourceLink): string {
           ? "Summarizer"
           : source.agentKind === "supervisor"
             ? "Supervisor"
-            : "Judge";
+            : source.agentKind === "reporter"
+              ? "Report"
+              : "Judge";
   const roundSuffix = source.round !== null ? ` R${source.round}` : "";
   return `${kindLabel}${roundSuffix} · ${source.agentId.slice(0, 12)}`;
 }
 
-type InspectorTab = "goals" | "facts" | "assets" | "trace";
+type InspectorTab = "goals" | "facts" | "assets" | "report" | "trace";
 
 const ASSET_STATES: AssetState[] = ["unknown", "alive", "suspicious", "compromised"];
 const ASSET_KINDS: AssetKind[] = ["host", "domain", "url", "service", "credential"];
 
 export function InspectorPanel({
   projectId,
+  projectSettings = null,
   task,
   graph,
   agents = EMPTY_AGENTS,
   factSources = EMPTY_FACT_SOURCES,
+  liveReport = null,
   onJumpToToolCall,
+  onJumpToAgentRun,
+  onTaskUpdated,
   selectedNode,
   onSelectNode,
   pathFilter,
@@ -162,6 +175,22 @@ export function InspectorPanel({
           }
         />
         <TabButton
+          active={tab === "report"}
+          onClick={() => setTab("report")}
+          label="报告"
+          badge={
+            liveReport && liveReport.taskId === task.id
+              ? liveReport.status === "generating"
+                ? "…"
+                : liveReport.status === "ready"
+                  ? "✓"
+                  : liveReport.status === "failed"
+                    ? "!"
+                    : undefined
+              : undefined
+          }
+        />
+        <TabButton
           active={tab === "trace"}
           onClick={() => setTab("trace")}
           label="Trace"
@@ -213,6 +242,19 @@ export function InspectorPanel({
             onSelectNode={onSelectNode}
             onGraphMutated={onGraphMutated}
             onRefreshAll={onRefreshAll}
+            onError={setActionError}
+          />
+        )}
+        {tab === "report" && (
+          <ReportTab
+            task={task}
+            projectSettings={projectSettings}
+            liveReport={liveReport}
+            onTaskUpdated={(updatedTask) => {
+              onTaskUpdated?.(updatedTask);
+              void onRefreshAll();
+            }}
+            onJumpToAgentRun={onJumpToAgentRun}
             onError={setActionError}
           />
         )}

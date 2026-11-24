@@ -249,16 +249,31 @@ export function rowTokenUsageSummary(row: Row): TokenUsageSummary {
   return summarizeMessagesTokenUsage(messages, strOrNull(row, "model"));
 }
 
-export function summarizeAgentRun(run: AgentRunRecord): AgentRunSummary {
+export interface AgentMessageCounts {
+  messageCount: number;
+  thinkingCount: number;
+  toolCallCount: number;
+}
+
+export function computeMessageCounts(
+  messages: readonly AgentTranscriptMessage[],
+): AgentMessageCounts {
   let thinkingCount = 0;
   let toolCallCount = 0;
-  for (const msg of run.messages) {
+  for (const msg of messages) {
     for (const block of msg.blocks) {
       if (block.type === "thinking") thinkingCount += 1;
       else if (block.type === "toolCall") toolCallCount += 1;
     }
   }
-  const tokenUsage = run.tokenUsage ?? summarizeMessagesTokenUsage(run.messages, run.model);
+  return { messageCount: messages.length, thinkingCount, toolCallCount };
+}
+
+function buildAgentRunSummary(
+  run: Omit<AgentRunRecord, "messages">,
+  counts: AgentMessageCounts,
+  tokenUsage: TokenUsageSummary,
+): AgentRunSummary {
   const startMs = Date.parse(run.startedAt);
   const endMs = run.finishedAt ? Date.parse(run.finishedAt) : Number.NaN;
   const durationMs =
@@ -284,13 +299,115 @@ export function summarizeAgentRun(run: AgentRunRecord): AgentRunSummary {
     factIds: run.factIds,
     spawnedPossibilityIds: run.spawnedPossibilityIds,
     claimedGoalIds: run.claimedGoalIds,
-    messageCount: run.messages.length,
-    thinkingCount,
-    toolCallCount,
+    messageCount: counts.messageCount,
+    thinkingCount: counts.thinkingCount,
+    toolCallCount: counts.toolCallCount,
     totalTokens: tokenUsage.total.totalTokens,
     tokenUsage,
     durationMs,
   };
+}
+
+export function summarizeAgentRun(run: AgentRunRecord): AgentRunSummary {
+  const counts = computeMessageCounts(run.messages);
+  const tokenUsage = run.tokenUsage ?? summarizeMessagesTokenUsage(run.messages, run.model);
+  return buildAgentRunSummary(run, counts, tokenUsage);
+}
+
+/**
+ * Map a SQLite `agent_runs` row to `AgentRunSummary` without loading or parsing
+ * `messages` when `summary_counts` and `token_usage` are already cached.
+ */
+export function rowAgentRunSummary(row: Row): {
+  summary: AgentRunSummary;
+  needsCountsBackfill: boolean;
+  needsTokenBackfill: boolean;
+} {
+  let counts: AgentMessageCounts | null = null;
+  const rawCounts = row["summary_counts"];
+  if (typeof rawCounts === "string" && rawCounts.length > 0) {
+    try {
+      const parsed = JSON.parse(rawCounts) as Partial<AgentMessageCounts>;
+      if (
+        parsed &&
+        typeof parsed.messageCount === "number" &&
+        typeof parsed.thinkingCount === "number" &&
+        typeof parsed.toolCallCount === "number"
+      ) {
+        counts = {
+          messageCount: parsed.messageCount,
+          thinkingCount: parsed.thinkingCount,
+          toolCallCount: parsed.toolCallCount,
+        };
+      }
+    } catch {
+      counts = null;
+    }
+  }
+
+  let tokenUsage: TokenUsageSummary | null = null;
+  const rawTokens = row["token_usage"];
+  if (typeof rawTokens === "string" && rawTokens.length > 0) {
+    try {
+      const parsed = JSON.parse(rawTokens) as Partial<TokenUsageSummary>;
+      if (parsed && typeof parsed === "object" && parsed.total && Array.isArray(parsed.byModel)) {
+        tokenUsage = parsed as TokenUsageSummary;
+      }
+    } catch {
+      tokenUsage = null;
+    }
+  }
+
+  let parsedMessages: AgentTranscriptMessage[] | null = null;
+  const getMessages = (): AgentTranscriptMessage[] => {
+    if (!parsedMessages) {
+      parsedMessages = parseJsonArray<AgentTranscriptMessage>(row["messages"]);
+    }
+    return parsedMessages;
+  };
+
+  const needsCountsBackfill = counts === null;
+  if (!counts) {
+    counts = computeMessageCounts(getMessages());
+  }
+
+  const model = strOrNull(row, "model");
+  const needsTokenBackfill = tokenUsage === null;
+  if (!tokenUsage) {
+    tokenUsage = summarizeMessagesTokenUsage(getMessages(), model);
+  }
+
+  const possibilityDescription = strOrNull(row, "possibility_description");
+  const possibilityPath = strOrNull(row, "possibility_path");
+  const derivedFromCreator = strOrNull(row, "derived_from_creator");
+  const error = strOrNull(row, "error");
+  const roundRaw = row["round"];
+
+  const summary = buildAgentRunSummary(
+    {
+      id: str(row, "id"),
+      taskId: str(row, "task_id"),
+      kind: str(row, "kind") as AgentRunRecord["kind"],
+      parentAgentId: strOrNull(row, "parent_agent_id"),
+      possibilityId: strOrNull(row, "possibility_id"),
+      ...(possibilityDescription !== null ? { possibilityDescription } : {}),
+      ...(possibilityPath !== null ? { possibilityPath } : {}),
+      ...(derivedFromCreator !== null ? { derivedFromCreator } : {}),
+      round: typeof roundRaw === "number" ? roundRaw : null,
+      model,
+      status: str(row, "status") as AgentRunStatus,
+      startedAt: str(row, "started_at"),
+      finishedAt: strOrNull(row, "finished_at"),
+      ...(error !== null ? { error } : {}),
+      factIds: parseJsonArray<string>(row["fact_ids"]),
+      spawnedPossibilityIds: parseJsonArray<string>(row["spawned_possibility_ids"]),
+      claimedGoalIds: parseJsonArray<string>(row["claimed_goal_ids"]),
+    },
+    counts,
+    tokenUsage,
+  );
+
+  return { summary, needsCountsBackfill, needsTokenBackfill };
 }
 
 export function toTaskReport(row: Row): TaskReport {

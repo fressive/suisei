@@ -2,6 +2,7 @@ import { mergeTokenUsageSummaries, summarizeMessagesTokenUsage } from "../../age
 import type { Database } from "../../db/database.ts";
 import type {
   AgentRunRecord,
+  AgentRunSummary,
   AgentTranscriptMessage,
   Asset,
   AssetKind,
@@ -40,6 +41,8 @@ import type {
   TaskRepository,
 } from "../interfaces.ts";
 import {
+  computeMessageCounts,
+  rowAgentRunSummary,
   rowTokenUsageSummary,
   stringifyMeta,
   toAgentRun,
@@ -508,11 +511,42 @@ class SqlitePossibilityRepository implements PossibilityRepository {
 
   listByTaskWithSources(taskId: string): PossibilityWithSources[] {
     const possibilities = this.listByTask(taskId);
-    return possibilities.map((p) => ({
-      ...p,
-      sources: this.listSources(p.id),
-      targets: this.listTargets(p.id),
-    }));
+    if (possibilities.length === 0) return [];
+
+    const sourceRows = this.db.all<Record<string, unknown>>(
+      "SELECT possibility_id, fact_id FROM possibility_sources WHERE task_id = ? ORDER BY rowid ASC",
+      taskId,
+    );
+    const sourcesByPos = new Map<string, string[]>();
+    for (const row of sourceRows) {
+      const posId = String(row["possibility_id"]);
+      const factId = String(row["fact_id"]);
+      const list = sourcesByPos.get(posId);
+      if (list) list.push(factId);
+      else sourcesByPos.set(posId, [factId]);
+    }
+
+    const targetRows = this.db.all<Record<string, unknown>>(
+      "SELECT possibility_id, fact_id FROM possibility_targets WHERE task_id = ? ORDER BY rowid ASC",
+      taskId,
+    );
+    const targetsByPos = new Map<string, string[]>();
+    for (const row of targetRows) {
+      const posId = String(row["possibility_id"]);
+      const factId = String(row["fact_id"]);
+      const list = targetsByPos.get(posId);
+      if (list) list.push(factId);
+      else targetsByPos.set(posId, [factId]);
+    }
+
+    return possibilities.map((p) => {
+      const targets = targetsByPos.get(p.id);
+      return {
+        ...p,
+        sources: sourcesByPos.get(p.id) ?? [],
+        targets: targets && targets.length > 0 ? targets : p.toFactId ? [p.toFactId] : [],
+      };
+    });
   }
 
   listUnclaimed(taskId: string): Possibility[] {
@@ -898,13 +932,15 @@ class SqliteAgentRunRepository implements AgentRunRepository {
   create(run: AgentRunRecord): void {
     const messages = run.messages ?? [];
     const tokenUsage = run.tokenUsage ?? summarizeMessagesTokenUsage(messages, run.model);
+    const summaryCounts = computeMessageCounts(messages);
     this.db.run(
       `INSERT INTO agent_runs (
         id, task_id, kind, parent_agent_id, possibility_id,
         possibility_description, possibility_path, derived_from_creator,
         round, model, status, started_at, finished_at, error,
-        fact_ids, spawned_possibility_ids, claimed_goal_ids, messages, token_usage
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        fact_ids, spawned_possibility_ids, claimed_goal_ids, messages, token_usage,
+        summary_counts, msg_rev
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
       run.id,
       run.taskId,
       run.kind,
@@ -924,6 +960,7 @@ class SqliteAgentRunRepository implements AgentRunRepository {
       JSON.stringify(run.claimedGoalIds ?? []),
       JSON.stringify(messages),
       JSON.stringify(tokenUsage),
+      JSON.stringify(summaryCounts),
     );
   }
 
@@ -990,6 +1027,9 @@ class SqliteAgentRunRepository implements AgentRunRepository {
     if (patch.messages !== undefined) {
       sets.push("messages = ?");
       params.push(JSON.stringify(patch.messages));
+      sets.push("summary_counts = ?");
+      params.push(JSON.stringify(computeMessageCounts(patch.messages)));
+      sets.push("msg_rev = msg_rev + 1");
     }
     if (patch.tokenUsage !== undefined) {
       sets.push("token_usage = ?");
@@ -1038,6 +1078,107 @@ class SqliteAgentRunRepository implements AgentRunRepository {
 
   listAll(): AgentRunRecord[] {
     return this.db.all("SELECT * FROM agent_runs ORDER BY started_at ASC").map(toAgentRun);
+  }
+
+  private mapAndBackfillSummaries(rows: Record<string, unknown>[]): AgentRunSummary[] {
+    if (rows.length === 0) return [];
+    const results: AgentRunSummary[] = [];
+    const backfills: Array<{
+      id: string;
+      countsJson: string | null;
+      tokenJson: string | null;
+    }> = [];
+
+    for (const row of rows) {
+      const mapped = rowAgentRunSummary(row);
+      results.push(mapped.summary);
+      if (mapped.needsCountsBackfill || mapped.needsTokenBackfill) {
+        backfills.push({
+          id: mapped.summary.id,
+          countsJson: mapped.needsCountsBackfill
+            ? JSON.stringify({
+                messageCount: mapped.summary.messageCount,
+                thinkingCount: mapped.summary.thinkingCount,
+                toolCallCount: mapped.summary.toolCallCount,
+              })
+            : null,
+          tokenJson: mapped.needsTokenBackfill ? JSON.stringify(mapped.summary.tokenUsage) : null,
+        });
+      }
+    }
+
+    if (backfills.length > 0) {
+      this.db.transaction(() => {
+        for (const entry of backfills) {
+          this.db.run(
+            `UPDATE agent_runs
+             SET summary_counts = COALESCE(summary_counts, ?),
+                 token_usage = COALESCE(token_usage, ?)
+             WHERE id = ?`,
+            entry.countsJson,
+            entry.tokenJson,
+            entry.id,
+          );
+        }
+      });
+    }
+
+    return results;
+  }
+
+  private static readonly SUMMARY_COLUMNS = `
+    id, task_id, kind, parent_agent_id, possibility_id,
+    possibility_description, possibility_path, derived_from_creator,
+    round, model, status, started_at, finished_at, error,
+    fact_ids, spawned_possibility_ids, claimed_goal_ids,
+    token_usage, summary_counts,
+    CASE WHEN summary_counts IS NULL OR token_usage IS NULL THEN messages ELSE NULL END AS messages
+  `;
+
+  getSummary(id: string): AgentRunSummary | undefined {
+    const row = this.db.get<Record<string, unknown>>(
+      `SELECT ${SqliteAgentRunRepository.SUMMARY_COLUMNS} FROM agent_runs WHERE id = ?`,
+      id,
+    );
+    return row ? this.mapAndBackfillSummaries([row])[0] : undefined;
+  }
+
+  listSummariesByTask(taskId: string): AgentRunSummary[] {
+    const rows = this.db.all<Record<string, unknown>>(
+      `SELECT ${SqliteAgentRunRepository.SUMMARY_COLUMNS}
+       FROM agent_runs
+       WHERE task_id = ?
+       ORDER BY started_at ASC`,
+      taskId,
+    );
+    return this.mapAndBackfillSummaries(rows);
+  }
+
+  listChildSummaries(parentAgentId: string): AgentRunSummary[] {
+    const rows = this.db.all<Record<string, unknown>>(
+      `SELECT ${SqliteAgentRunRepository.SUMMARY_COLUMNS}
+       FROM agent_runs
+       WHERE parent_agent_id = ?
+       ORDER BY started_at ASC`,
+      parentAgentId,
+    );
+    return this.mapAndBackfillSummaries(rows);
+  }
+
+  getTaskSignature(taskId: string): string {
+    const rows = this.db.all<Record<string, unknown>>(
+      `SELECT id, status, finished_at, fact_ids, msg_rev
+       FROM agent_runs
+       WHERE task_id = ?
+       ORDER BY rowid ASC`,
+      taskId,
+    );
+    if (rows.length === 0) return "0";
+    let out = String(rows.length);
+    for (const row of rows) {
+      out += `|${String(row["id"])}:${String(row["status"])}:${String(row["finished_at"] ?? "")}:${String(row["fact_ids"] ?? "")}:${String(row["msg_rev"] ?? 0)}`;
+    }
+    return out;
   }
 
   summarizeTokenUsageByTask(taskId: string): TokenUsageSummary {

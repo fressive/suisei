@@ -632,4 +632,112 @@ describe("agent runs and transcript serialization", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("computes lightweight agent summaries without parsing messages and lazily backfills legacy rows", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-agent-summary-"));
+    try {
+      const dbPath = join(tempDir, "summary.db");
+      const app = new Suisei({
+        databasePath: dbPath,
+        dataRoot: join(tempDir, "data"),
+        log: () => undefined,
+      });
+      const proj = app.graph.createProject("Summary Perf Project");
+      const task = app.graph.createTask({
+        projectId: proj.id,
+        title: "Summary Task",
+        origin: "root",
+        goals: [{ description: "goal", checkerKind: "manual" }],
+      });
+
+      const richMessages = [
+        {
+          role: "assistant" as const,
+          timestamp: 1,
+          blocks: [
+            { type: "thinking" as const, text: "thinking step" },
+            { type: "toolCall" as const, id: "c1", name: "bash", arguments: { cmd: "id" } },
+          ],
+        },
+        {
+          role: "toolResult" as const,
+          timestamp: 2,
+          toolCallId: "c1",
+          toolName: "bash",
+          isError: false,
+          blocks: [{ type: "text" as const, text: "uid=0(root)" }],
+        },
+      ];
+
+      app.repos.agentRuns.create({
+        id: "parent_run",
+        taskId: task.id,
+        kind: "planner",
+        parentAgentId: null,
+        possibilityId: null,
+        round: 1,
+        model: "anthropic/claude-sonnet-4-5",
+        status: "completed",
+        startedAt: "2026-11-24T00:00:00.000Z",
+        finishedAt: "2026-11-24T00:00:05.000Z",
+        factIds: [],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [],
+        messages: richMessages,
+      });
+
+      app.repos.agentRuns.create({
+        id: "child_run",
+        taskId: task.id,
+        kind: "subagent",
+        parentAgentId: "parent_run",
+        possibilityId: null,
+        round: 1,
+        model: "anthropic/claude-sonnet-4-5",
+        status: "running",
+        startedAt: "2026-11-24T00:01:00.000Z",
+        finishedAt: null,
+        factIds: [],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [],
+        messages: [],
+      });
+
+      const sigBefore = app.repos.agentRuns.getTaskSignature?.(task.id);
+      app.repos.agentRuns.update("child_run", {
+        status: "completed",
+        finishedAt: "2026-11-24T00:01:10.000Z",
+        messages: richMessages,
+      });
+      const sigAfter = app.repos.agentRuns.getTaskSignature?.(task.id);
+      expect(sigAfter).not.toBe(sigBefore);
+
+      // Clear summary_counts directly to simulate a pre-v14 row and verify lazy backfill.
+      app.db.run("UPDATE agent_runs SET summary_counts = NULL WHERE id = 'parent_run'");
+
+      const summaries = app.repos.agentRuns.listSummariesByTask?.(task.id) ?? [];
+      expect(summaries).toHaveLength(2);
+      expect(summaries[0]).toMatchObject({
+        id: "parent_run",
+        messageCount: 2,
+        thinkingCount: 1,
+        toolCallCount: 1,
+      });
+
+      // Verify summary_counts was backfilled onto SQLite.
+      const row = app.db.get<{ summary_counts: string | null }>(
+        "SELECT summary_counts FROM agent_runs WHERE id = 'parent_run'",
+      );
+      expect(row?.summary_counts).toBeTruthy();
+
+      expect(app.repos.agentRuns.getSummary?.("parent_run")?.toolCallCount).toBe(1);
+      const children = app.repos.agentRuns.listChildSummaries?.("parent_run") ?? [];
+      expect(children.map((c) => c.id)).toEqual(["child_run"]);
+      expect(children[0]).toMatchObject({ messageCount: 2, thinkingCount: 1, toolCallCount: 1 });
+
+      await app.close();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

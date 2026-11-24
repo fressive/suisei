@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, statSync } from "node:fs";
 import { resolve, sep } from "node:path";
+import { gzipSync, constants as zlibConstants } from "node:zlib";
 import { GraphService } from "../graph/graph-service.ts";
 import { CheckerService } from "../checker/checker-service.ts";
 import { CheckerRegistry } from "../checker/types.ts";
@@ -74,6 +75,7 @@ import type {
   AssetState,
   CheckerKind,
   Fact,
+  FactSourceLink,
   GraphEvent,
   ImportConflictStrategy,
   ImportProjectOptions,
@@ -225,6 +227,22 @@ export class ApiServer {
   private readonly fallbackScheduler: TaskScheduler | undefined;
   private readonly fallbackReportAgent: ReportAgent | undefined;
   private fallbackVollection: VollectionService | undefined;
+  private readonly staticCache = new Map<
+    string,
+    {
+      mtimeMs: number;
+      size: number;
+      contentType: string;
+      etag: string;
+      immutable: boolean;
+      raw: Buffer;
+      gzip: Buffer | null;
+    }
+  >();
+  private readonly factSourcesCache = new Map<
+    string,
+    { signature: string; sources: Record<string, FactSourceLink> }
+  >();
 
   constructor(options: ApiOptions) {
     this.options = options;
@@ -1765,7 +1783,9 @@ export class ApiServer {
       if (!this.options.graph.getTask(taskId)) {
         throw new HttpError(404, "task not found");
       }
-      const agents = this.options.repos.agentRuns.listByTask(taskId).map(summarizeAgentRun);
+      const agents =
+        this.options.repos.agentRuns.listSummariesByTask?.(taskId) ??
+        this.options.repos.agentRuns.listByTask(taskId).map(summarizeAgentRun);
       return {
         agents,
         tokenUsage: mergeTokenUsageSummaries(agents.map((item) => item.tokenUsage)),
@@ -1777,7 +1797,9 @@ export class ApiServer {
       if (!this.options.graph.getTask(taskId)) {
         throw new HttpError(404, "task not found");
       }
-      const agents = this.options.repos.agentRuns.listByTask(taskId).map(summarizeAgentRun);
+      const agents =
+        this.options.repos.agentRuns.listSummariesByTask?.(taskId) ??
+        this.options.repos.agentRuns.listByTask(taskId).map(summarizeAgentRun);
       return {
         taskId,
         tokenUsage: mergeTokenUsageSummaries(agents.map((item) => item.tokenUsage)),
@@ -1802,14 +1824,19 @@ export class ApiServer {
       if (!agent || agent.taskId !== taskId) {
         throw new HttpError(404, "agent run not found");
       }
-      const allRuns = this.options.repos.agentRuns.listByTask(taskId);
-      const parentRaw = agent.parentAgentId
-        ? (allRuns.find((item) => item.id === agent.parentAgentId) ??
-          this.options.repos.agentRuns.get(agent.parentAgentId))
-        : undefined;
-      const childAgents = allRuns
-        .filter((item) => item.parentAgentId === agent.id)
-        .map(summarizeAgentRun);
+      const parentAgent = agent.parentAgentId
+        ? (this.options.repos.agentRuns.getSummary?.(agent.parentAgentId) ??
+          (() => {
+            const parentRaw = this.options.repos.agentRuns.get(agent.parentAgentId);
+            return parentRaw ? summarizeAgentRun(parentRaw) : null;
+          })())
+        : null;
+      const childAgents =
+        this.options.repos.agentRuns.listChildSummaries?.(agent.id) ??
+        this.options.repos.agentRuns
+          .listByTask(taskId)
+          .filter((item) => item.parentAgentId === agent.id)
+          .map(summarizeAgentRun);
       const possibility = agent.possibilityId
         ? (this.options.graph.getPossibility(agent.possibilityId) ?? null)
         : null;
@@ -1822,7 +1849,7 @@ export class ApiServer {
 
       return {
         agent,
-        parentAgent: parentRaw ? summarizeAgentRun(parentRaw) : null,
+        parentAgent,
         childAgents,
         possibility,
         producedFacts,
@@ -1835,9 +1862,7 @@ export class ApiServer {
       if (!this.options.graph.getTask(taskId)) {
         throw new HttpError(404, "task not found");
       }
-      const facts = this.options.repos.facts.listByTask(taskId);
-      const runs = this.options.repos.agentRuns.listByTask(taskId);
-      return { sources: resolveTaskFactSources(facts, runs) };
+      return { sources: this.getCachedTaskFactSources(taskId) };
     });
 
     this.route("GET", "/api/tasks/:tid/facts/:fid/source", (ctx) => {
@@ -2352,9 +2377,9 @@ export class ApiServer {
       // Fall back to the static web app only for non-API GET routes.
       const isApiPath = url.pathname === "/api" || url.pathname.startsWith("/api/");
       if (!isApiPath && req.method === "GET" && this.options.webRoot) {
-        if (this.serveStatic(url.pathname, res)) return;
+        if (this.serveStatic(url.pathname, res, req)) return;
       }
-      this.sendJson(res, 404, { error: "not found" });
+      this.sendJson(res, 404, { error: "not found" }, req);
       return;
     }
 
@@ -2379,14 +2404,14 @@ export class ApiServer {
       // A handler that took over the response (the SSE stream) has already
       // written to it; sending a JSON body on top would throw.
       if (res.headersSent || res.writableEnded) return;
-      this.sendJson(res, route.status, result ?? { ok: true });
+      this.sendJson(res, route.status, result ?? { ok: true }, req);
     } catch (error) {
       if (error instanceof HttpError) {
-        this.sendJson(res, error.status, { error: error.message });
+        this.sendJson(res, error.status, { error: error.message }, req);
         return;
       }
       this.log("error", `request failed: ${String(error)}`);
-      this.sendJson(res, 500, { error: String(error) });
+      this.sendJson(res, 500, { error: String(error) }, req);
     }
   }
 
@@ -2417,13 +2442,62 @@ export class ApiServer {
     }
   }
 
-  private sendJson(res: ServerResponse, status: number, payload: unknown): void {
-    const body = JSON.stringify(payload);
+  private getCachedTaskFactSources(taskId: string): Record<string, FactSourceLink> {
+    const facts = this.options.repos.facts.listByTask(taskId);
+    const runSignature = this.options.repos.agentRuns.getTaskSignature?.(taskId);
+    if (!runSignature) {
+      const runs = this.options.repos.agentRuns.listByTask(taskId);
+      return resolveTaskFactSources(facts, runs);
+    }
+
+    const lastFact = facts[facts.length - 1];
+    const signature = `${facts.length}:${lastFact?.seq ?? 0}:${lastFact?.id ?? ""}|${runSignature}`;
+    const cached = this.factSourcesCache.get(taskId);
+    if (cached && cached.signature === signature) {
+      // Refresh LRU insertion order.
+      this.factSourcesCache.delete(taskId);
+      this.factSourcesCache.set(taskId, cached);
+      return cached.sources;
+    }
+
+    const runs = this.options.repos.agentRuns.listByTask(taskId);
+    const sources = resolveTaskFactSources(facts, runs);
+    if (this.factSourcesCache.size >= 64) {
+      const oldestKey = this.factSourcesCache.keys().next().value;
+      if (oldestKey !== undefined) this.factSourcesCache.delete(oldestKey);
+    }
+    this.factSourcesCache.set(taskId, { signature, sources });
+    return sources;
+  }
+
+  private acceptsGzip(req?: IncomingMessage): boolean {
+    const header = req?.headers["accept-encoding"];
+    return typeof header === "string" && /\bgzip\b/i.test(header);
+  }
+
+  private sendJson(
+    res: ServerResponse,
+    status: number,
+    payload: unknown,
+    req?: IncomingMessage,
+  ): void {
+    const raw = Buffer.from(JSON.stringify(payload), "utf8");
+    if (raw.length >= 1024 && this.acceptsGzip(req)) {
+      const gz = gzipSync(raw, { level: zlibConstants.Z_BEST_SPEED });
+      res.writeHead(status, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Encoding": "gzip",
+        Vary: "Accept-Encoding",
+        "Content-Length": gz.length,
+      });
+      res.end(gz);
+      return;
+    }
     res.writeHead(status, {
       "Content-Type": "application/json; charset=utf-8",
-      "Content-Length": Buffer.byteLength(body),
+      "Content-Length": raw.length,
     });
-    res.end(body);
+    res.end(raw);
   }
 
   /**
@@ -2499,34 +2573,82 @@ export class ApiServer {
   }
 
   /** Serve the built web app. Returns false when the path does not match. */
-  private serveStatic(pathname: string, res: ServerResponse): boolean {
+  private serveStatic(pathname: string, res: ServerResponse, req?: IncomingMessage): boolean {
     const root = this.options.webRoot;
     if (!root) return false;
     const relative = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
     const resolved = resolveWithin(root, relative);
     if (!resolved) {
-      this.sendJson(res, 403, { error: "forbidden" });
+      this.sendJson(res, 403, { error: "forbidden" }, req);
       return true;
     }
     try {
-      if (!existsSync(resolved)) {
+      let targetPath = resolved;
+      let requestPath = pathname;
+      if (!existsSync(targetPath)) {
         // SPA fallback.
         const indexPath = resolveWithin(root, "index.html");
         if (!indexPath || !existsSync(indexPath)) {
-          this.sendJson(res, 404, { error: "not found" });
+          this.sendJson(res, 404, { error: "not found" }, req);
           return true;
         }
-        const html = readFileSync(indexPath);
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(html);
+        targetPath = indexPath;
+        requestPath = "/index.html";
+      }
+
+      const stat = statSync(targetPath);
+      if (!stat.isFile()) return false;
+
+      let entry = this.staticCache.get(targetPath);
+      if (!entry || entry.mtimeMs !== stat.mtimeMs || entry.size !== stat.size) {
+        const raw = readFileSync(targetPath);
+        const type = contentType(targetPath);
+        const isHtml = requestPath === "/" || requestPath.endsWith(".html");
+        const immutable = !isHtml && requestPath.startsWith("/assets/");
+        const etag = `"${stat.size.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}"`;
+        const gzip =
+          raw.length >= 1024 ? gzipSync(raw, { level: zlibConstants.Z_BEST_SPEED }) : null;
+        if (this.staticCache.size >= 256) {
+          const oldestKey = this.staticCache.keys().next().value;
+          if (oldestKey !== undefined) this.staticCache.delete(oldestKey);
+        }
+        entry = { mtimeMs: stat.mtimeMs, size: stat.size, contentType: type, etag, immutable, raw, gzip };
+        this.staticCache.set(targetPath, entry);
+      }
+
+      const cacheControl = entry.immutable ? "public, max-age=31536000, immutable" : "no-cache";
+      const ifNoneMatch = req?.headers["if-none-match"];
+      if (typeof ifNoneMatch === "string" && ifNoneMatch.trim() === entry.etag) {
+        res.writeHead(304, {
+          ETag: entry.etag,
+          "Cache-Control": cacheControl,
+          Vary: "Accept-Encoding",
+        });
+        res.end();
         return true;
       }
-      const content = readFileSync(resolved);
+
+      if (entry.gzip && this.acceptsGzip(req)) {
+        res.writeHead(200, {
+          "Content-Type": entry.contentType,
+          "Content-Encoding": "gzip",
+          Vary: "Accept-Encoding",
+          ETag: entry.etag,
+          "Cache-Control": cacheControl,
+          "Content-Length": entry.gzip.length,
+        });
+        res.end(entry.gzip);
+        return true;
+      }
+
       res.writeHead(200, {
-        "Content-Type": contentType(resolved),
-        "Content-Length": content.length,
+        "Content-Type": entry.contentType,
+        Vary: "Accept-Encoding",
+        ETag: entry.etag,
+        "Cache-Control": cacheControl,
+        "Content-Length": entry.raw.length,
       });
-      res.end(content);
+      res.end(entry.raw);
       return true;
     } catch {
       return false;

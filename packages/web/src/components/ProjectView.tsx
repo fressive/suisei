@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   triggerBrowserDownload,
@@ -24,7 +24,9 @@ import {
   TokenUsageCard,
   type TaskTokenRow,
 } from "./TokenUsagePanel.tsx";
-import { ProjectMetricsPanel } from "./ProjectMetricsPanel.tsx";
+const ProjectMetricsPanel = lazy(() =>
+  import("./ProjectMetricsPanel.tsx").then((m) => ({ default: m.ProjectMetricsPanel })),
+);
 import { Button, ContainerStatusBadge, SectionTitle, StatusBadge } from "./ui.tsx";
 import {
   IconArrowDown,
@@ -277,7 +279,10 @@ export function ProjectView({
   onTasksSyncedRef.current = onTasksSynced;
 
   const loadOverview = useCallback(
-    async (options?: { includeContainers?: boolean; silent?: boolean }) => {
+    async (options?: {
+      includeContainers?: boolean;
+      silent?: boolean;
+    }): Promise<ProjectOverview | null> => {
       const includeContainers = options?.includeContainers ?? true;
       if (!options?.silent) {
         if (includeContainers) {
@@ -285,15 +290,23 @@ export function ProjectView({
         }
       }
       try {
-        const [next, nextScheduler, nextReports] = await Promise.all([
-          api.projectOverview(project.id, { includeContainers }),
-          api.getSchedulerState(),
-          api.projectReports(project.id).catch(() => null),
-        ]);
-        setSchedulerState(nextScheduler);
-        if (nextReports) {
-          setReportsSummary(nextReports);
-        }
+        // Fetch scheduler & reports in parallel without delaying project overview render.
+        void api
+          .getSchedulerState()
+          .then((nextScheduler) => {
+            setSchedulerState(nextScheduler);
+          })
+          .catch(() => undefined);
+        void api
+          .projectReports(project.id)
+          .then((nextReports) => {
+            if (nextReports) {
+              setReportsSummary(nextReports);
+            }
+          })
+          .catch(() => undefined);
+
+        const next = await api.projectOverview(project.id, { includeContainers });
         onTasksSyncedRef.current?.(
           project.id,
           next.tasks.map((item) => item.task),
@@ -343,10 +356,12 @@ export function ProjectView({
           }
           return next;
         });
+        return next;
       } catch (err) {
         if (!options?.silent) {
           onError(err instanceof Error ? err.message : String(err));
         }
+        return null;
       } finally {
         setLoading(false);
         setRefreshingContainers(false);
@@ -356,6 +371,7 @@ export function ProjectView({
   );
 
   useEffect(() => {
+    let cancelled = false;
     setLoading(true);
     setOverview(null);
     setSelectedTaskIds(new Set());
@@ -365,7 +381,16 @@ export function ProjectView({
     setCategoryFilter("all");
     setExecutionFilter("all");
     setQueueFilter("all");
-    void loadOverview({ includeContainers: true });
+    // Fast initial DB render first, then reconcile live remote container states in the background.
+    void loadOverview({ includeContainers: false }).then((initial) => {
+      if (cancelled) return;
+      if (initial?.platform?.supportsContainer && initial.platform.configured) {
+        void loadOverview({ includeContainers: true });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [loadOverview]);
 
   const lastRefreshSeqRef = useRef(refreshSignal?.seq ?? 0);
@@ -2005,11 +2030,17 @@ export function ProjectView({
             )}
 
             {activeTab === "metrics" && (
-              <ProjectMetricsPanel
-                projectId={project.id}
-                onSelectTask={onSelectTask}
-                onError={onError}
-              />
+              <Suspense
+                fallback={
+                  <div className="p-4 text-xs text-[var(--color-muted)]">正在加载统计分析…</div>
+                }
+              >
+                <ProjectMetricsPanel
+                  projectId={project.id}
+                  onSelectTask={onSelectTask}
+                  onError={onError}
+                />
+              </Suspense>
             )}
           </>
         )}

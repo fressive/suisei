@@ -1,6 +1,8 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { get as httpGet } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 import { Database } from "../db/database.ts";
 import { createSqliteRepositories } from "../repositories/sqlite/index.ts";
@@ -2647,6 +2649,153 @@ describe("api server", () => {
       stopAgentsSpy.mockRestore();
     } finally {
       await app.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("compresses large JSON and static responses with gzip, serves immutable cache headers + 304 ETag, and invalidates cached fact-sources", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-perf-http-"));
+    const webRoot = join(tempDir, "web");
+    mkdirSync(join(webRoot, "assets"), { recursive: true });
+    const bigJs = `export const payload = "${"x".repeat(4096)}";\n`;
+    const html = `<!doctype html><html><script type="module" src="/assets/app-12345.js"></script></html>`;
+    writeFileSync(join(webRoot, "index.html"), html, "utf8");
+    writeFileSync(join(webRoot, "assets", "app-12345.js"), bigJs, "utf8");
+
+    const db = new Database(":memory:");
+    const repos = createSqliteRepositories(db);
+    const graph = new GraphService(repos);
+    const checkers = new CheckerService(repos, new CheckerRegistry());
+    const server = new ApiServer({ graph, repos, checkers, webRoot });
+
+    const rawGet = (url: string, headers: Record<string, string> = {}) =>
+      new Promise<{
+        status: number;
+        headers: Record<string, string | string[] | undefined>;
+        body: Buffer;
+      }>((resolve, reject) => {
+        const req = httpGet(url, { headers }, (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+          res.on("end", () =>
+            resolve({
+              status: res.statusCode ?? 0,
+              headers: res.headers,
+              body: Buffer.concat(chunks),
+            }),
+          );
+        });
+        req.on("error", reject);
+      });
+
+    try {
+      const { port } = await server.listen(0, "127.0.0.1");
+      const base = `http://127.0.0.1:${port}`;
+
+      // Hashed asset: gzip + immutable cache + ETag + 304 on If-None-Match.
+      const assetRes = await rawGet(`${base}/assets/app-12345.js`, {
+        "Accept-Encoding": "gzip",
+      });
+      expect(assetRes.status).toBe(200);
+      expect(assetRes.headers["content-encoding"]).toBe("gzip");
+      expect(assetRes.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
+      expect(gunzipSync(assetRes.body).toString("utf8")).toBe(bigJs);
+
+      const etag = String(assetRes.headers["etag"]);
+      expect(etag).toBeTruthy();
+      const notModified = await rawGet(`${base}/assets/app-12345.js`, {
+        "If-None-Match": etag,
+        "Accept-Encoding": "gzip",
+      });
+      expect(notModified.status).toBe(304);
+
+      // HTML entry uses no-cache.
+      const htmlRes = await rawGet(`${base}/`, { "Accept-Encoding": "gzip" });
+      expect(htmlRes.status).toBe(200);
+      expect(htmlRes.headers["cache-control"]).toBe("no-cache");
+
+      // Large JSON endpoint is gzip-compressed on the wire when client accepts gzip.
+      const project = graph.createProject("Perf Project");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "Perf Task",
+        origin: "root",
+        goals: [{ description: "goal", checkerKind: "manual" }],
+      });
+      let trackedFactId = "";
+      for (let i = 0; i < 15; i += 1) {
+        const added = graph.addFact({
+          taskId: task.id,
+          content: `Fact ${i} with repeated details ${"abc".repeat(40)}`,
+          path: "recon/http",
+          discoveredBy: "agent_perf_1",
+        });
+        if (i === 0) trackedFactId = added.id;
+      }
+      const graphWire = await rawGet(`${base}/api/tasks/${task.id}/graph`, {
+        "Accept-Encoding": "gzip",
+      });
+      expect(graphWire.status).toBe(200);
+      expect(graphWire.headers["content-encoding"]).toBe("gzip");
+      expect(graphWire.headers["vary"]).toBe("Accept-Encoding");
+      const parsedGraph = JSON.parse(gunzipSync(graphWire.body).toString("utf8")) as {
+        facts: Array<{ id: string }>;
+      };
+      expect(parsedGraph.facts.length).toBeGreaterThanOrEqual(15);
+
+      // Fact-sources cache hits cleanly and invalidates as soon as a new Fact/run mutation occurs.
+      repos.agentRuns.create({
+        id: "agent_perf_1",
+        taskId: task.id,
+        kind: "subagent",
+        parentAgentId: null,
+        possibilityId: null,
+        round: 1,
+        model: "anthropic/claude-sonnet-4-5",
+        status: "completed",
+        startedAt: "2026-11-24T00:00:00.000Z",
+        finishedAt: "2026-11-24T00:00:05.000Z",
+        factIds: [],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [],
+        messages: [],
+      });
+
+      const firstSources = (await (
+        await fetch(`${base}/api/tasks/${task.id}/fact-sources`)
+      ).json()) as { sources: Record<string, { agentId: string }> };
+      expect(firstSources.sources[trackedFactId]?.agentId).toBe("agent_perf_1");
+
+      const lateFact = graph.addFact({
+        taskId: task.id,
+        content: "Late discovered fact",
+        path: "recon/late",
+        discoveredBy: "agent_perf_2",
+      });
+      repos.agentRuns.create({
+        id: "agent_perf_2",
+        taskId: task.id,
+        kind: "subagent",
+        parentAgentId: null,
+        possibilityId: null,
+        round: 2,
+        model: "anthropic/claude-sonnet-4-5",
+        status: "completed",
+        startedAt: "2026-11-24T00:01:00.000Z",
+        finishedAt: "2026-11-24T00:01:05.000Z",
+        factIds: [lateFact.id],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [],
+        messages: [],
+      });
+
+      const refreshedSources = (await (
+        await fetch(`${base}/api/tasks/${task.id}/fact-sources`)
+      ).json()) as { sources: Record<string, { agentId: string }> };
+      expect(refreshedSources.sources[lateFact.id]?.agentId).toBe("agent_perf_2");
+    } finally {
+      await server.close();
+      db.close();
       rmSync(tempDir, { recursive: true, force: true });
     }
   });

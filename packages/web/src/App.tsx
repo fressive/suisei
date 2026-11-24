@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   type AgentRunSummary,
@@ -18,16 +18,38 @@ import {
   type TaskStatus,
   type TokenUsageSummary,
 } from "./api.ts";
-import { AgentsPanel } from "./components/AgentsPanel.tsx";
 import { GraphView } from "./components/GraphView.tsx";
 import { InspectorPanel, type LogEntry } from "./components/InspectorPanel.tsx";
-import { ModelsModal } from "./components/ModelsModal.tsx";
-import { ProjectModal } from "./components/ProjectModal.tsx";
-import { ProjectExportModal, ProjectImportModal } from "./components/ProjectTransferModals.tsx";
-import { ProjectView } from "./components/ProjectView.tsx";
-import { SettingsModal } from "./components/SettingsModal.tsx";
-import { TaskModal } from "./components/TaskModal.tsx";
 import { TaskPlatformBar } from "./components/TaskPlatformBar.tsx";
+
+const AgentsPanel = lazy(() =>
+  import("./components/AgentsPanel.tsx").then((m) => ({ default: m.AgentsPanel })),
+);
+const ModelsModal = lazy(() =>
+  import("./components/ModelsModal.tsx").then((m) => ({ default: m.ModelsModal })),
+);
+const ProjectModal = lazy(() =>
+  import("./components/ProjectModal.tsx").then((m) => ({ default: m.ProjectModal })),
+);
+const ProjectExportModal = lazy(() =>
+  import("./components/ProjectTransferModals.tsx").then((m) => ({
+    default: m.ProjectExportModal,
+  })),
+);
+const ProjectImportModal = lazy(() =>
+  import("./components/ProjectTransferModals.tsx").then((m) => ({
+    default: m.ProjectImportModal,
+  })),
+);
+const ProjectView = lazy(() =>
+  import("./components/ProjectView.tsx").then((m) => ({ default: m.ProjectView })),
+);
+const SettingsModal = lazy(() =>
+  import("./components/SettingsModal.tsx").then((m) => ({ default: m.SettingsModal })),
+);
+const TaskModal = lazy(() =>
+  import("./components/TaskModal.tsx").then((m) => ({ default: m.TaskModal })),
+);
 import {
   EMPTY_TOKEN_SUMMARY,
   mergeTokenUsageSummaries,
@@ -187,6 +209,12 @@ export function App(): React.ReactElement {
   const refreshInFlightRef = useRef(false);
   const sseStatusRef = useRef<SseStatus>(sseStatus);
   sseStatusRef.current = sseStatus;
+  const globalSseStatusRef = useRef<SseStatus>(globalSseStatus);
+  globalSseStatusRef.current = globalSseStatus;
+  const lastFullListRefreshAtRef = useRef(0);
+  const modelCatalogRef = useRef<ModelCatalogResponse | null>(modelCatalog);
+  modelCatalogRef.current = modelCatalog;
+  const modelCatalogPromiseRef = useRef<Promise<ModelCatalogResponse | null> | null>(null);
   const taskRunningRef = useRef(taskRunning);
   taskRunningRef.current = taskRunning;
   const isProjectViewRef = useRef(false);
@@ -206,28 +234,52 @@ export function App(): React.ReactElement {
   }, []);
 
   const refreshModelCatalog = useCallback(async (): Promise<ModelCatalogResponse | null> => {
-    try {
-      const catalog = await api.models();
-      setModelCatalog(catalog);
-      return catalog;
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-      return null;
+    if (modelCatalogPromiseRef.current) {
+      return modelCatalogPromiseRef.current;
     }
+    const pending = api
+      .models()
+      .then((catalog) => {
+        setModelCatalog(catalog);
+        return catalog;
+      })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : String(err));
+        return null;
+      })
+      .finally(() => {
+        modelCatalogPromiseRef.current = null;
+      });
+    modelCatalogPromiseRef.current = pending;
+    return pending;
   }, []);
+
+  const ensureModelCatalog = useCallback(async (): Promise<ModelCatalogResponse | null> => {
+    if (modelCatalogRef.current) return modelCatalogRef.current;
+    return refreshModelCatalog();
+  }, [refreshModelCatalog]);
+
+  useEffect(() => {
+    if (settingsModalOpen || modelsModalOpen || projectModal.open) {
+      void ensureModelCatalog();
+    }
+  }, [ensureModelCatalog, modelsModalOpen, projectModal.open, settingsModalOpen]);
 
   const loadOverview = useCallback(async () => {
     try {
-      const [projectList, taskList, settings, catalog] = await Promise.all([
-        api.projects(),
-        api.tasks(),
-        api.settings().catch(() => null),
-        api.models().catch(() => null),
-      ]);
+      // Load settings in parallel without blocking sidebar/project/task initialization,
+      // and defer the large model catalog until a settings/project/models modal opens.
+      void api
+        .settings()
+        .then((settings) => {
+          setSettingsMeta(settings);
+        })
+        .catch(() => null);
+
+      const [projectList, taskList] = await Promise.all([api.projects(), api.tasks()]);
+      lastFullListRefreshAtRef.current = Date.now();
       setProjects(projectList);
       setTasks(taskList);
-      if (settings) setSettingsMeta(settings);
-      if (catalog) setModelCatalog(catalog);
       setSelectedProjectId((curr) =>
         curr && !projectList.some((p) => p.id === curr) ? null : curr,
       );
@@ -280,24 +332,33 @@ export function App(): React.ReactElement {
     const manual = Boolean(options?.manual);
     if (manual) setRefreshingHome(true);
     try {
-      const [projectList, taskList] = await Promise.all([api.projects(), api.tasks()]);
-      setProjects((prev) =>
-        JSON.stringify(prev) === JSON.stringify(projectList) ? prev : projectList,
-      );
-      setTasks((prev) => (JSON.stringify(prev) === JSON.stringify(taskList) ? prev : taskList));
-      setSelectedProjectId((curr) =>
-        curr && !projectList.some((p) => p.id === curr) ? null : curr,
-      );
-      setSelectedTaskId((curr) => {
-        if (curr && taskList.some((t) => t.id === curr)) return curr;
-        return curr ? (taskList[0]?.id ?? null) : null;
-      });
+      const nowMs = Date.now();
+      const shouldSyncLists =
+        manual ||
+        globalSseStatusRef.current !== "open" ||
+        nowMs - lastFullListRefreshAtRef.current >= 30_000;
+
+      if (shouldSyncLists) {
+        const [projectList, taskList] = await Promise.all([api.projects(), api.tasks()]);
+        lastFullListRefreshAtRef.current = Date.now();
+        setProjects((prev) =>
+          JSON.stringify(prev) === JSON.stringify(projectList) ? prev : projectList,
+        );
+        setTasks((prev) => (JSON.stringify(prev) === JSON.stringify(taskList) ? prev : taskList));
+        setSelectedProjectId((curr) =>
+          curr && !projectList.some((p) => p.id === curr) ? null : curr,
+        );
+        setSelectedTaskId((curr) => {
+          if (curr && taskList.some((t) => t.id === curr)) return curr;
+          return curr ? (taskList[0]?.id ?? null) : null;
+        });
+      }
 
       if (isProjectViewRef.current) {
         setProjectRefreshSignal((curr) => ({ seq: curr.seq + 1, includeContainers: manual }));
       } else {
         const taskId = selectedTaskIdRef.current;
-        if (taskId && (manual || taskRunningRef.current || sseStatusRef.current !== "open")) {
+        if (taskId && (manual || sseStatusRef.current !== "open")) {
           const [detail, snapshot, agentsRes, sourcesRes] = await Promise.all([
             api.task(taskId),
             api.graph(taskId),
@@ -462,31 +523,57 @@ export function App(): React.ReactElement {
     setTaskReport(null);
 
     void (async () => {
-      try {
-        const [detail, snapshot, agentsRes, sourcesRes, reportRes] = await Promise.all([
-          api.task(selectedTaskId),
-          api.graph(selectedTaskId),
-          api.taskAgents(selectedTaskId).catch(() => ({ agents: [] as AgentRunSummary[] })),
-          api
-            .taskFactSources(selectedTaskId)
-            .catch(() => ({ sources: {} as Record<string, FactSourceLink> })),
-          api.taskReport(selectedTaskId).catch(() => null),
-        ]);
-        if (cancelled) return;
-        setTasks((prev) => prev.map((t) => (t.id === detail.task.id ? detail.task : t)));
-        setTaskRunning(Boolean(detail.running));
-        setTaskRunInfo(detail.runInfo ?? null);
-        setTaskTokenSnapshot(detail.tokenUsage ?? null);
-        setTaskPlatform(detail.platform ?? null);
-        setGraph(snapshot);
-        setTaskAgents(agentsRes.agents);
-        setFactSources(sourcesRes.sources);
-        setTaskReport(reportRes?.report ?? null);
-      } catch (err) {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      }
+      await Promise.all([
+        api
+          .task(selectedTaskId)
+          .then((detail) => {
+            if (cancelled) return;
+            setTasks((prev) => prev.map((t) => (t.id === detail.task.id ? detail.task : t)));
+            setTaskRunning(Boolean(detail.running));
+            setTaskRunInfo(detail.runInfo ?? null);
+            setTaskTokenSnapshot(detail.tokenUsage ?? null);
+            setTaskPlatform(detail.platform ?? null);
+          })
+          .catch((err) => {
+            if (!cancelled) {
+              setError(err instanceof Error ? err.message : String(err));
+            }
+          }),
+        api
+          .graph(selectedTaskId)
+          .then((snapshot) => {
+            if (!cancelled) setGraph(snapshot);
+          })
+          .catch((err) => {
+            if (!cancelled) {
+              setError(err instanceof Error ? err.message : String(err));
+            }
+          }),
+        api
+          .taskAgents(selectedTaskId)
+          .then((agentsRes) => {
+            if (!cancelled) setTaskAgents(agentsRes.agents);
+          })
+          .catch(() => {
+            if (!cancelled) setTaskAgents([]);
+          }),
+        api
+          .taskFactSources(selectedTaskId)
+          .then((sourcesRes) => {
+            if (!cancelled) setFactSources(sourcesRes.sources);
+          })
+          .catch(() => {
+            if (!cancelled) setFactSources({});
+          }),
+        api
+          .taskReport(selectedTaskId)
+          .then((reportRes) => {
+            if (!cancelled) setTaskReport(reportRes?.report ?? null);
+          })
+          .catch(() => {
+            if (!cancelled) setTaskReport(null);
+          }),
+      ]);
     })();
 
     const unsubscribe = api.subscribe(
@@ -1522,22 +1609,28 @@ export function App(): React.ReactElement {
           } min-h-0 min-w-0 flex-col bg-[var(--color-bg)] lg:flex`}
         >
           {isProjectView && focusedProject ? (
-            <ProjectView
-              key={`${focusedProject.id}:${projectViewRevision}`}
-              project={focusedProject}
-              onSelectTask={(taskId) => handleSelectTask(taskId)}
-              onOpenProjectSettings={(project) => setProjectModal({ open: true, project })}
-              onExportProject={(project) => setExportProjectTarget(project)}
-              onOpenSchedulerSettings={() => setSettingsModalOpen(true)}
-              onCreateTask={() => setTaskModalOpen(true)}
-              onSyncProject={(project) => handleQuickSyncProject(project)}
-              syncingProject={syncingProjectId === focusedProject.id}
-              onTaskStateChanged={refreshTasksOnly}
-              onTasksSynced={handleProjectTasksSynced}
-              refreshSignal={projectRefreshSignal}
-              onLog={appendLog}
-              onError={setError}
-            />
+            <Suspense
+              fallback={
+                <div className="p-6 text-xs text-[var(--color-muted)]">正在加载项目概览…</div>
+              }
+            >
+              <ProjectView
+                key={`${focusedProject.id}:${projectViewRevision}`}
+                project={focusedProject}
+                onSelectTask={(taskId) => handleSelectTask(taskId)}
+                onOpenProjectSettings={(project) => setProjectModal({ open: true, project })}
+                onExportProject={(project) => setExportProjectTarget(project)}
+                onOpenSchedulerSettings={() => setSettingsModalOpen(true)}
+                onCreateTask={() => setTaskModalOpen(true)}
+                onSyncProject={(project) => handleQuickSyncProject(project)}
+                syncingProject={syncingProjectId === focusedProject.id}
+                onTaskStateChanged={refreshTasksOnly}
+                onTasksSynced={handleProjectTasksSynced}
+                refreshSignal={projectRefreshSignal}
+                onLog={appendLog}
+                onError={setError}
+              />
+            </Suspense>
           ) : activeTask && graph ? (
             <div className="flex min-h-0 flex-1 flex-col gap-2 p-2 sm:gap-2.5 sm:p-3">
               {/* Task summary strip */}
@@ -1667,24 +1760,32 @@ export function App(): React.ReactElement {
               )}
 
               {taskCenterTab === "agents" ? (
-                <AgentsPanel
-                  taskId={activeTask.id}
-                  agents={taskAgents}
-                  loading={agentsLoading}
-                  selectedAgentId={selectedAgentId}
-                  onSelectAgent={(id) => {
-                    setSelectedAgentId(id);
-                    setFocusedToolCall((curr) => (curr && curr.agentId === id ? curr : null));
-                  }}
-                  onRefresh={() => void refreshTaskAgents(activeTask.id)}
-                  onLocateGraphNode={(node) => {
-                    setSelectedNode(node);
-                    setTaskCenterTab("graph");
-                    setMobilePane("main");
-                  }}
-                  focusedToolCall={focusedToolCall}
-                  liveRevision={agentDetailRevision}
-                />
+                <Suspense
+                  fallback={
+                    <div className="p-6 text-xs text-[var(--color-muted)]">
+                      正在加载 Agent 面板…
+                    </div>
+                  }
+                >
+                  <AgentsPanel
+                    taskId={activeTask.id}
+                    agents={taskAgents}
+                    loading={agentsLoading}
+                    selectedAgentId={selectedAgentId}
+                    onSelectAgent={(id) => {
+                      setSelectedAgentId(id);
+                      setFocusedToolCall((curr) => (curr && curr.agentId === id ? curr : null));
+                    }}
+                    onRefresh={() => void refreshTaskAgents(activeTask.id)}
+                    onLocateGraphNode={(node) => {
+                      setSelectedNode(node);
+                      setTaskCenterTab("graph");
+                      setMobilePane("main");
+                    }}
+                    focusedToolCall={focusedToolCall}
+                    liveRevision={agentDetailRevision}
+                  />
+                </Suspense>
               ) : (
                 <GraphView
                   taskId={activeTask.id}
@@ -1891,79 +1992,103 @@ export function App(): React.ReactElement {
       </nav>
 
       {/* Modals */}
-      <ProjectModal
-        open={projectModal.open}
-        project={projectModal.project}
-        taskCount={
-          projectModal.project ? (taskCountsByProject.get(projectModal.project.id) ?? 0) : 0
-        }
-        settingsMeta={settingsMeta}
-        modelCatalog={modelCatalog}
-        onClose={() => {
-          setProjectModal({ open: false, project: null });
-          setReopenTaskAfterProject(false);
-        }}
-        onSaved={handleProjectSaved}
-        onSynced={(result) => void handlePlatformSynced(result)}
-        onExport={(target) => {
-          setProjectModal({ open: false, project: null });
-          setExportProjectTarget(target);
-        }}
-        onDeleted={handleProjectDeleted}
-      />
+      {projectModal.open && (
+        <Suspense fallback={null}>
+          <ProjectModal
+            open={projectModal.open}
+            project={projectModal.project}
+            taskCount={
+              projectModal.project ? (taskCountsByProject.get(projectModal.project.id) ?? 0) : 0
+            }
+            settingsMeta={settingsMeta}
+            modelCatalog={modelCatalog}
+            onClose={() => {
+              setProjectModal({ open: false, project: null });
+              setReopenTaskAfterProject(false);
+            }}
+            onSaved={handleProjectSaved}
+            onSynced={(result) => void handlePlatformSynced(result)}
+            onExport={(target) => {
+              setProjectModal({ open: false, project: null });
+              setExportProjectTarget(target);
+            }}
+            onDeleted={handleProjectDeleted}
+          />
+        </Suspense>
+      )}
 
-      <ProjectExportModal
-        open={Boolean(exportProjectTarget)}
-        project={exportProjectTarget}
-        onClose={() => setExportProjectTarget(null)}
-        onExported={(project, filename, sizeBytes) => {
-          appendLog(
-            "info",
-            `已导出项目 "${project.title}" → ${filename} (${(sizeBytes / 1024).toFixed(1)} KB)`,
-          );
-        }}
-      />
+      {Boolean(exportProjectTarget) && (
+        <Suspense fallback={null}>
+          <ProjectExportModal
+            open={Boolean(exportProjectTarget)}
+            project={exportProjectTarget}
+            onClose={() => setExportProjectTarget(null)}
+            onExported={(project, filename, sizeBytes) => {
+              appendLog(
+                "info",
+                `已导出项目 "${project.title}" → ${filename} (${(sizeBytes / 1024).toFixed(1)} KB)`,
+              );
+            }}
+          />
+        </Suspense>
+      )}
 
-      <ProjectImportModal
-        open={importProjectModalOpen}
-        onClose={() => setImportProjectModalOpen(false)}
-        onImported={(result) => void handleProjectImported(result)}
-      />
+      {importProjectModalOpen && (
+        <Suspense fallback={null}>
+          <ProjectImportModal
+            open={importProjectModalOpen}
+            onClose={() => setImportProjectModalOpen(false)}
+            onImported={(result) => void handleProjectImported(result)}
+          />
+        </Suspense>
+      )}
 
-      <TaskModal
-        open={taskModalOpen}
-        projects={projects}
-        defaultProjectId={selectedProjectId ?? activeProject?.id ?? null}
-        settingsMeta={settingsMeta}
-        onClose={() => setTaskModalOpen(false)}
-        onCreated={handleTaskCreated}
-        onRequestCreateProject={() => {
-          setTaskModalOpen(false);
-          setReopenTaskAfterProject(true);
-          setProjectModal({ open: true, project: null });
-        }}
-      />
+      {taskModalOpen && (
+        <Suspense fallback={null}>
+          <TaskModal
+            open={taskModalOpen}
+            projects={projects}
+            defaultProjectId={selectedProjectId ?? activeProject?.id ?? null}
+            settingsMeta={settingsMeta}
+            onClose={() => setTaskModalOpen(false)}
+            onCreated={handleTaskCreated}
+            onRequestCreateProject={() => {
+              setTaskModalOpen(false);
+              setReopenTaskAfterProject(true);
+              setProjectModal({ open: true, project: null });
+            }}
+          />
+        </Suspense>
+      )}
 
-      <SettingsModal
-        open={settingsModalOpen}
-        settingsMeta={settingsMeta}
-        modelCatalog={modelCatalog}
-        uiPrefs={uiPrefs}
-        onUpdateUiPrefs={handleUpdateUiPrefs}
-        onSettingsSaved={setSettingsMeta}
-        onRefreshSettings={refreshSettings}
-        onOpenModels={() => setModelsModalOpen(true)}
-        onClose={() => setSettingsModalOpen(false)}
-      />
+      {settingsModalOpen && (
+        <Suspense fallback={null}>
+          <SettingsModal
+            open={settingsModalOpen}
+            settingsMeta={settingsMeta}
+            modelCatalog={modelCatalog}
+            uiPrefs={uiPrefs}
+            onUpdateUiPrefs={handleUpdateUiPrefs}
+            onSettingsSaved={setSettingsMeta}
+            onRefreshSettings={refreshSettings}
+            onOpenModels={() => setModelsModalOpen(true)}
+            onClose={() => setSettingsModalOpen(false)}
+          />
+        </Suspense>
+      )}
 
-      <ModelsModal
-        open={modelsModalOpen}
-        catalog={modelCatalog}
-        settingsMeta={settingsMeta}
-        onRefreshCatalog={refreshModelCatalog}
-        onSettingsSaved={setSettingsMeta}
-        onClose={() => setModelsModalOpen(false)}
-      />
+      {modelsModalOpen && (
+        <Suspense fallback={null}>
+          <ModelsModal
+            open={modelsModalOpen}
+            catalog={modelCatalog}
+            settingsMeta={settingsMeta}
+            onRefreshCatalog={refreshModelCatalog}
+            onSettingsSaved={setSettingsMeta}
+            onClose={() => setModelsModalOpen(false)}
+          />
+        </Suspense>
+      )}
 
       <ConfirmModal
         open={deleteTaskConfirmOpen}

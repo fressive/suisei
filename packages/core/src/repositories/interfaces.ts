@@ -1,5 +1,6 @@
 import type {
   AgentRunRecord,
+  AgentRunSummary,
   Asset,
   AssetKind,
   AssetState,
@@ -229,6 +230,10 @@ export interface AgentRunRepository {
   listAll(): AgentRunRecord[];
   summarizeTokenUsageByTask(taskId: string): TokenUsageSummary;
   summarizeTokenUsageByProject(projectId: string): Map<string, TokenUsageSummary>;
+  getSummary?(id: string): AgentRunSummary | undefined;
+  listSummariesByTask?(taskId: string): AgentRunSummary[];
+  listChildSummaries?(parentAgentId: string): AgentRunSummary[];
+  getTaskSignature?(taskId: string): string;
 }
 
 export interface StoredQueueEntry {

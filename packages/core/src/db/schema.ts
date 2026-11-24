@@ -8,7 +8,7 @@
  * Never edit an applied migration in place.
  */
 
-export const SCHEMA_VERSION = 13;
+export const SCHEMA_VERSION = 14;
 
 export const MIGRATIONS: string[] = [
   // --- v1: initial schema -------------------------------------------------
@@ -341,5 +341,13 @@ CREATE TABLE task_reports (
     updated_at     TEXT NOT NULL
 );
 CREATE INDEX idx_task_reports_project ON task_reports(project_id);
+`,
+  // --- v14: possibility edge task indexes & cached agent summary counts ----
+  `
+CREATE INDEX IF NOT EXISTS idx_ps_task ON possibility_sources(task_id);
+CREATE INDEX IF NOT EXISTS idx_pt_task ON possibility_targets(task_id);
+
+ALTER TABLE agent_runs ADD COLUMN summary_counts TEXT;
+ALTER TABLE agent_runs ADD COLUMN msg_rev INTEGER NOT NULL DEFAULT 0;
 `,
 ];

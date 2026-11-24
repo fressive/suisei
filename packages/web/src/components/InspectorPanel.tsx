@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { Suspense, lazy, useEffect, useMemo, useState } from "react";
 import {
   api,
   getAssetDetails,
@@ -19,7 +19,9 @@ import {
   type TaskGraph,
   type TaskReport,
 } from "../api.ts";
-import { ReportTab } from "./ReportTab.tsx";
+const ReportTab = lazy(() =>
+  import("./ReportTab.tsx").then((m) => ({ default: m.ReportTab })),
+);
 import { resolveFactJumpTarget, type SelectedNode } from "../state.ts";
 import { Button, SectionTitle, Select, TextArea, TextInput } from "./ui.tsx";
 import {
@@ -246,17 +248,23 @@ export function InspectorPanel({
           />
         )}
         {tab === "report" && (
-          <ReportTab
-            task={task}
-            projectSettings={projectSettings}
-            liveReport={liveReport}
-            onTaskUpdated={(updatedTask) => {
-              onTaskUpdated?.(updatedTask);
-              void onRefreshAll();
-            }}
-            onJumpToAgentRun={onJumpToAgentRun}
-            onError={setActionError}
-          />
+          <Suspense
+            fallback={
+              <div className="p-4 text-xs text-[var(--color-muted)]">正在加载报告面板…</div>
+            }
+          >
+            <ReportTab
+              task={task}
+              projectSettings={projectSettings}
+              liveReport={liveReport}
+              onTaskUpdated={(updatedTask) => {
+                onTaskUpdated?.(updatedTask);
+                void onRefreshAll();
+              }}
+              onJumpToAgentRun={onJumpToAgentRun}
+              onError={setActionError}
+            />
+          </Suspense>
         )}
         {tab === "trace" && (
           <TraceTab task={task} graph={graph} logs={logs} onError={setActionError} />

@@ -1083,5 +1083,12 @@ describe("metrics engine (causal difficulty, cost breakdown, outliers, compariso
     expect(metrics.costBreakdown.productiveCost).toBe(0);
     expect(metrics.costBreakdown.winningLineCost).toBeCloseTo(0.2, 6);
     expect(metrics.costBreakdown.wasteRatio).toBeCloseTo(0.8, 4);
+    // Orchestration aborts (convergence / supervisor stall) must not inflate llmErrorRuns.
+    expect(metrics.llmErrorRuns).toEqual({
+      quotaExhausted: 0,
+      retryExhausted: 0,
+      authError: 0,
+      other: 0,
+    });
   });
 });

@@ -1464,6 +1464,7 @@ export class Orchestrator {
       let steeredForLoop = false;
       let steeredForRepeatedFailure = false;
       let steeredForConvergence = false;
+      let steeredForCapConvergence = false;
       const maxToolCallsWithoutFact = this.options.maxToolCallsWithoutFact ?? 30;
       const maxTotalTokens = this.options.maxTotalTokens ?? 1_500_000;
       const maybeSteerRepeatedFailure = (): void => {
@@ -1526,13 +1527,14 @@ export class Orchestrator {
         void Promise.resolve(
           steerFn.call(
             handle!.session,
-            "收敛提醒：你已连续多步操作未产出新的已验证 Fact。请先停下来核查脚本报错、版本漏洞或框架底层组件；若当前单一假设族多次未命中，应立即切换思路或写明覆盖边界的负结论并收敛，禁止无休止拉取或通读源码。",
+            "收敛提醒：你已连续多步操作未产出新的已验证 Fact，继续试错即将触发系统强制回收并作废本次进展。请立即先调用 `record_fact` 写入已确认事实或已排除负边界（注意切勿把超时/断连计为密码错误），再决定切换思路或收敛结题。",
           ),
         ).catch(() => undefined);
       };
-      const maybeSteerConvergence = (): void => {
+      const maybeSteerConvergence = (isCapWarning = false): void => {
+        const alreadySent = isCapWarning ? steeredForCapConvergence : steeredForConvergence;
         if (
-          steeredForConvergence ||
+          alreadySent ||
           entry.stopReason ||
           entry.controller.signal.aborted ||
           this.areAllTaskGoalsCovered(possibility.taskId) ||
@@ -1543,13 +1545,15 @@ export class Orchestrator {
         const steerFn = (handle?.session as { steer?: (text: string) => Promise<void> } | undefined)
           ?.steer;
         if (typeof steerFn !== "function") return;
-        steeredForConvergence = true;
-        void Promise.resolve(
-          steerFn.call(
-            handle!.session,
-            "轮次收敛提醒：当前已执行较多轮工具调用，上下文已显著膨胀。除非即将完成 Goal 验证，否则请立即停止发散试错，调用 `record_fact` 写明已确认事实与已排除边界后直接输出最终 JSON 收工。",
-          ),
-        ).catch(() => undefined);
+        if (isCapWarning) {
+          steeredForCapConvergence = true;
+        } else {
+          steeredForConvergence = true;
+        }
+        const message = isCapWarning
+          ? "硬上限预警：当前工具调用或 Token 消耗已接近单 Subagent 硬上限，再继续发散将被强行中止。请立即停止新试错，马上调用 `record_fact` 写入全部已确认事实与已排除边界，并输出最终 JSON 收工。"
+          : "轮次收敛提醒：当前已执行较多轮工具调用，上下文已显著膨胀。除非即将完成 Goal 验证，否则请立即停止发散试错，调用 `record_fact` 写明已确认事实与已排除边界后直接输出最终 JSON 收工。";
+        void Promise.resolve(steerFn.call(handle!.session, message)).catch(() => undefined);
       };
       const checkSubagentBudget = (): void => {
         if (
@@ -1563,14 +1567,12 @@ export class Orchestrator {
         const totalTokens = computeSessionTotalTokens(handle?.session.messages ?? []);
         const nearToolCap =
           maxTotalToolCalls > 0 &&
-          toolExecutionCount >= Math.max(1, Math.floor(maxTotalToolCalls * 0.8));
-        const nearTokenCap = maxTotalTokens > 0 && totalTokens >= Math.floor(maxTotalTokens * 0.8);
-        if (
-          (toolExecutionCount >= 25 && toolCallsSinceLastFact >= 10) ||
-          nearToolCap ||
-          nearTokenCap
-        ) {
-          maybeSteerConvergence();
+          toolExecutionCount >= Math.max(1, Math.floor(maxTotalToolCalls * 0.75));
+        const nearTokenCap = maxTotalTokens > 0 && totalTokens >= Math.floor(maxTotalTokens * 0.75);
+        if (nearToolCap || nearTokenCap) {
+          maybeSteerConvergence(true);
+        } else if (toolExecutionCount >= 25 && toolCallsSinceLastFact >= 10) {
+          maybeSteerConvergence(false);
         }
         if (maxToolCallsWithoutFact > 0 && toolCallsSinceLastFact >= maxToolCallsWithoutFact) {
           this.log(

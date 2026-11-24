@@ -830,10 +830,24 @@ export class ModelService {
     prompt: string,
     options: { maxTokens?: number; reasoningMaxTokens?: number; timeoutMs: number },
   ) {
-    const runAttempt = async (targetModel: PiModel, reasoning: PiReasoningLevel | undefined) => {
-      const maxTokens = reasoning
-        ? Math.min(options.reasoningMaxTokens ?? 1024, targetModel.maxTokens || 1024)
+    const computeMaxTokens = (
+      targetModel: PiModel,
+      reasoning: PiReasoningLevel | undefined,
+      reasoningBudgetOverride?: number,
+    ): number =>
+      reasoning
+        ? Math.min(
+            reasoningBudgetOverride ?? options.reasoningMaxTokens ?? 4096,
+            targetModel.maxTokens || 4096,
+          )
         : (options.maxTokens ?? 256);
+
+    const runAttempt = async (
+      targetModel: PiModel,
+      reasoning: PiReasoningLevel | undefined,
+      reasoningBudgetOverride?: number,
+    ) => {
+      const maxTokens = computeMaxTokens(targetModel, reasoning, reasoningBudgetOverride);
       return runtime.completeSimple(
         targetModel,
         {
@@ -854,7 +868,9 @@ export class ModelService {
     };
 
     const initialReasoning = pickMinimalReasoningLevel(model);
-    const response = await runAttempt(model, initialReasoning);
+    let activeModel = model;
+    let activeReasoning = initialReasoning;
+    let response = await runAttempt(activeModel, activeReasoning);
 
     // Some endpoints (e.g. MiniMax-M3.1-Flash or misconfigured custom models)
     // reject thinking.type="disabled" unless adaptive thinking is explicitly sent.
@@ -867,9 +883,31 @@ export class ModelService {
           (model.compat as { forceAdaptiveThinking?: boolean } | undefined)
             ?.forceAdaptiveThinking !== true))
     ) {
-      const adaptiveModel = withAdaptiveThinkingSupport(model) as PiModel;
-      return runAttempt(adaptiveModel, initialReasoning ?? "low");
+      activeModel = withAdaptiveThinkingSupport(model) as PiModel;
+      activeReasoning = initialReasoning ?? "low";
+      response = await runAttempt(activeModel, activeReasoning);
     }
+
+    // Reasoning-enabled models may exhaust a tight max_tokens budget on thinking
+    // alone and emit an empty reply (e.g. "cut at its length, the whole output
+    // spent on reasoning"); retry once with a larger reasoning budget.
+    if (activeReasoning) {
+      const usedMaxTokens = computeMaxTokens(activeModel, activeReasoning);
+      const text = extractTextContent(
+        response.content as ReadonlyArray<{ type: string; text?: string }>,
+      );
+      const isReasoningLengthCutoff =
+        (response.stopReason === "length" && !text) ||
+        ((response.stopReason === "error" || response.stopReason === "aborted") &&
+          Boolean(response.errorMessage) &&
+          /cut at its length|spent on reasoning|empty reply/i.test(response.errorMessage ?? ""));
+      const modelCap = activeModel.maxTokens || 8192;
+      const expandedBudget = Math.min(Math.max(usedMaxTokens * 2, 8192), modelCap);
+      if (isReasoningLengthCutoff && expandedBudget > usedMaxTokens) {
+        response = await runAttempt(activeModel, activeReasoning, expandedBudget);
+      }
+    }
+
     return response;
   }
 
@@ -881,6 +919,7 @@ export class ModelService {
     model?: string;
     prompt: string;
     maxTokens?: number;
+    reasoningMaxTokens?: number;
     timeoutMs?: number;
   }): Promise<{ text: string; modelRef: string }> {
     const runtime = await this.getRuntime();
@@ -917,7 +956,7 @@ export class ModelService {
 
     const response = await this.completeWithAdaptiveThinking(runtime, targetModel, input.prompt, {
       ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
-      reasoningMaxTokens: Math.max(input.maxTokens ?? 1024, 1536),
+      reasoningMaxTokens: Math.max(input.reasoningMaxTokens ?? 0, input.maxTokens ?? 1024, 4096),
       timeoutMs,
     });
     if (response.stopReason === "error" || response.stopReason === "aborted") {

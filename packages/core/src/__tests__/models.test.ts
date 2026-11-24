@@ -398,4 +398,98 @@ describe("ModelService", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("raises completePromptText reasoning budget to 4096+ and retries on reasoning length cutoff", async () => {
+    const seenMaxTokens: number[] = [];
+    const server = createServer((req, res) => {
+      if (req.url?.startsWith("/v1/chat/completions") && req.method === "POST") {
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
+        req.on("end", () => {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+            max_tokens?: number;
+            max_completion_tokens?: number;
+          };
+          const maxTokens = parsed.max_completion_tokens ?? parsed.max_tokens ?? 0;
+          seenMaxTokens.push(maxTokens);
+          if (seenMaxTokens.length === 1) {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                error: {
+                  message:
+                    "server_error: Mistral Vibe Code: an empty reply (the model answered nothing; try again) — cut at its length, the whole output spent on reasoning",
+                },
+              }),
+            );
+            return;
+          }
+          const sse = [
+            `data: ${JSON.stringify({
+              id: "chatcmpl-dedup",
+              object: "chat.completion.chunk",
+              created: 1700000000,
+              model: "reasoning-flash",
+              choices: [
+                { index: 0, delta: { content: '{"duplicateOf": null}' }, finish_reason: null },
+              ],
+            })}\n\n`,
+            `data: ${JSON.stringify({
+              id: "chatcmpl-dedup",
+              object: "chat.completion.chunk",
+              created: 1700000000,
+              model: "reasoning-flash",
+              choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+              usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
+            })}\n\n`,
+            "data: [DONE]\n\n",
+          ].join("");
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.end(sse);
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") {
+      throw new Error("expected tcp address");
+    }
+    const baseUrl = `http://127.0.0.1:${addr.port}/v1`;
+
+    const db = new Database(":memory:");
+    const repos = createSqliteRepositories(db);
+    const cwd = mkdtempSync(join(tmpdir(), "suisei-prompt-budget-"));
+    const service = new ModelService({
+      settings: repos.settings,
+      authPath: join(cwd, "auth.json"),
+      modelsPath: null,
+      refreshOnCreate: false,
+    });
+
+    try {
+      await service.saveCustomProvider({
+        id: "reasoning-mock",
+        name: "Reasoning Mock",
+        baseUrl,
+        api: "openai-completions",
+        apiKey: "sk-reasoning-mock",
+        models: [{ id: "reasoning-flash", reasoning: true, maxTokens: 16_384 }],
+      });
+
+      const result = await service.completePromptText({
+        model: "reasoning-mock/reasoning-flash",
+        prompt: "Check duplicate fact",
+        maxTokens: 1024,
+      });
+      expect(result.text).toBe('{"duplicateOf": null}');
+      expect(seenMaxTokens).toEqual([4096, 8192]);
+    } finally {
+      server.close();
+      db.close();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
 });

@@ -181,6 +181,16 @@ export function isConvergenceFailureReason(
   return typeof error === "string" && CONVERGENCE_FAILURE_ERROR_RE.test(error.trim());
 }
 
+const ORCHESTRATION_STOP_ERROR_RE =
+  /^(?:任务已停止|程序停止，任务已暂停|task_stopped|task_paused)/i;
+
+function isOrchestrationStopError(error: string | null | undefined): boolean {
+  if (!error) return false;
+  return (
+    isConvergenceFailureReason(undefined, error) || ORCHESTRATION_STOP_ERROR_RE.test(error.trim())
+  );
+}
+
 function classifyLlmError(
   error: string | null | undefined,
 ): "quota" | "auth" | "retry" | "other" | null {
@@ -317,7 +327,7 @@ export function computeTaskMetrics(input: ComputeTaskMetricsInput): TaskMetrics 
     if (run.status === "timeout") {
       timeoutRuns += 1;
     }
-    if (run.status === "failed" && run.error) {
+    if (run.status === "failed" && run.error && !isOrchestrationStopError(run.error)) {
       const kind = classifyLlmError(run.error);
       if (kind === "quota") llmErrorRuns.quotaExhausted += 1;
       else if (kind === "auth") llmErrorRuns.authError += 1;

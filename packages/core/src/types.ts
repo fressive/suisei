@@ -296,6 +296,12 @@ export interface ProjectSettings {
   autoReportEnabled?: boolean;
   /** Custom Markdown report template for Tasks in this Project (uses built-in default when omitted/empty). */
   reportTemplate?: string;
+  /** Project override: auto-fetch platform hint after active minutes exceed this (`null`/`undefined` inherits global, `0` disables). */
+  autoHintAfterMinutes?: number | null;
+  /** Project override: auto-fetch platform hint after task rounds exceed this (`null`/`undefined` inherits global, `0` disables). */
+  autoHintAfterRounds?: number | null;
+  /** Project override: auto-fetch platform hint after total tokens (in millions, M) exceed this (`null`/`undefined` inherits global, `0` disables). */
+  autoHintAfterTokensM?: number | null;
   platform?: ProjectPlatformConfig;
 }
 
@@ -354,6 +360,12 @@ export interface RuntimeSettings {
   maxConcurrentRemoteTasks: number;
   /** Maximum concurrent Tasks without a remote environment (customizable, must be <= maxConcurrentTasks). */
   maxConcurrentLocalTasks: number;
+  /** Auto-fetch platform hint once active task duration reaches this many minutes (`0` disables). */
+  autoHintAfterMinutes: number;
+  /** Auto-fetch platform hint once task rounds exceed this count (`0` disables). */
+  autoHintAfterRounds: number;
+  /** Auto-fetch platform hint once cumulative task tokens reach this many millions (`M`, `0` disables). */
+  autoHintAfterTokensM: number;
 }
 
 /**

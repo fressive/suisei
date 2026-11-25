@@ -66,11 +66,11 @@ describe("captcha-solver skill", () => {
     );
   });
 
-  it("includes captcha strategy in discovery prompts for both text-only and vision-capable models", () => {
+  it("keeps captcha-solving playbooks inside captcha-solver skill rather than bloating main discovery prompts", () => {
     const sysPrompt = buildDiscoverySystemPrompt({ taskId: "t1", webAccessEnabled: true });
-    expect(sysPrompt).toContain("验证码识别分流");
-    expect(sysPrompt).toContain("ddddocr");
-    expect(sysPrompt).toContain("preprocess_captcha.py");
+    expect(sysPrompt).not.toContain("验证码");
+    expect(sysPrompt).not.toContain("ddddocr");
+    expect(sysPrompt).not.toContain("dot_matrix_wave");
 
     const baseInput = {
       possibility,
@@ -83,11 +83,14 @@ describe("captcha-solver skill", () => {
 
     const visionPrompt = buildDiscoveryPrompt({ ...baseInput, supportsImages: true });
     expect(visionPrompt).toContain("支持视觉识别");
-    expect(visionPrompt).toContain("preprocess_captcha.py");
+    expect(visionPrompt).not.toContain("验证码");
+    expect(visionPrompt).not.toContain("ddddocr");
+    expect(visionPrompt).not.toContain("preprocess_captcha.py");
 
     const textOnlyPrompt = buildDiscoveryPrompt({ ...baseInput, supportsImages: false });
     expect(textOnlyPrompt).toContain("不支持图片视觉输入");
-    expect(textOnlyPrompt).toContain("ddddocr");
+    expect(textOnlyPrompt).not.toContain("验证码");
+    expect(textOnlyPrompt).not.toContain("ddddocr");
   });
 
   it("preprocess_captcha.py converts BMPs into raw/clean upscaled PNGs and suppresses isolated specks", () => {

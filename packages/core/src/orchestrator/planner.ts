@@ -296,10 +296,7 @@ export function buildPlanPrompt(
         "- **围绕二进制本体与服务突破**：若入口 HTTP 仅用于静态下载样本且程序无网络交互，禁止再声明或派发 `vuln/known-cve`、Web 字典爆破（`ffuf`/`dirsearch`）或全端口/UDP 扫描；交互式二进制服务优先派发 checksec/协议解析逆向、缺陷定位与泄露/利用验证。",
         "- **约束建模优先于盲目猜解**：发现自研 VM/字节码、被裁减/死代码 handler 或多组常量表时，优先派发联合全部已知表与死操作数/常量的等价表达式与仿真求解，兼容大小写前缀（`FLAG{`/`flag{`）。",
       ]
-    : [
-        "- **过滤宿主网桥网关噪音**：除非配置明确指向，勿把 Docker 网桥网关 IP（如 `172.x.0.1` 宿主机 SSH/评测 `/api/v1/ranges`）当作待攻破靶机；横向优先同网段末段 `>= 2` 节点。",
-        "- **反代版本防错配、枚举用户覆盖与跳板并发控制**：多跳代理中须区分入口代理与内网服务自身指纹，勿把外层代理（如 `nginx/1.18.0`）版本号拼接到未暴露版本的内网组件（如 `gunicorn`）查 CVE；已枚举出少量用户名（如 `ssh_users.txt` / 员工表）且认证未突破时，口令方向须覆盖全量已枚举用户名并逐级扩表（必含 `common-1k.txt` 及 `chinese-top10k.txt` / `ncsc-100k.txt`），避免只单盯注释提到的单一账号；同时强制保留题目初始背景中的全部品牌/系统关键词（如 `Weaver`）作为上下文口令种子，使用 `cred_fuzz_gen.py` + `ssh_spray.py`；**同一轮内禁止对同一内网节点或共用同一入口跳板同时派发多个重型口令爆破 Subagent**（防止把跳板 CPU 或靶机 `MaxStartups`/fail2ban 打崩）；若已识别内网节点突发 `Connection refused` 或指纹突变，优先重扫 `/24` 按服务指纹重定位。",
-      ];
+    : [];
 
   // Place static rules and output format at the very front, followed by
   // append-only stepped Facts, and push mutable fields (Assets, Progress,

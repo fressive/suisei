@@ -1477,6 +1477,25 @@ function validateProjectBundle(raw: unknown): ProjectExportBundle {
 }
 
 function validateProjectSettings(settings: ProjectSettings): void {
+  const normalizeOptionalNumber = (
+    field: "autoHintAfterMinutes" | "autoHintAfterRounds" | "autoHintAfterTokensM",
+    integerOnly: boolean,
+  ): void => {
+    if (!(field in settings)) return;
+    const raw = (settings as unknown as Record<string, unknown>)[field];
+    if (raw === undefined || raw === null) {
+      delete settings[field];
+      return;
+    }
+    if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
+      throw new ProjectImportValidationError(`project.settings.${field} 必须为 >= 0 的数字`);
+    }
+    settings[field] = integerOnly ? Math.floor(raw) : raw;
+  };
+  normalizeOptionalNumber("autoHintAfterMinutes", false);
+  normalizeOptionalNumber("autoHintAfterRounds", true);
+  normalizeOptionalNumber("autoHintAfterTokensM", false);
+
   const platform = settings.platform;
   if (!platform) return;
   if ("maxContainers" in platform) {

@@ -1825,6 +1825,7 @@ export function App(): React.ReactElement {
                   task={activeTask}
                   platform={taskPlatform}
                   assets={graph.assets}
+                  facts={graph.facts}
                   onRefreshTask={() => refreshTaskDetail(activeTask.id)}
                   onOpenProjectSettings={() => {
                     if (activeProject) {

@@ -554,6 +554,7 @@ export class Orchestrator {
   }
 
   private formatBroadcastSource(fact: Fact): string {
+    if (fact.path.startsWith("hint/") || fact.discoveredBy === "auto-hint") return "平台提示";
     if (fact.path.startsWith("validation/")) return "平台验证";
     if (fact.path.startsWith("container/")) return "容器状态";
     if (fact.discoveredBy === "operator") return "人工补充";

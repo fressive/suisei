@@ -1,6 +1,6 @@
 ---
 name: captcha-solver
-description: Practical CAPTCHA solving decision tree and preprocessing workflow — zero-cost bypass checks first, script automation for high-frequency recognition (>5 requests), and vision-model `read` with PNG upscaling/denoising for low-frequency hard CAPTCHAs (1–5 requests).
+description: Practical CAPTCHA solving decision tree, built-in dot-matrix template solver (solve_captcha.py / dot_matrix_wave), PNG preprocessing (preprocess_captcha.py), ddddocr automation for high-frequency recognition (>5 requests), and vision fallback (inspect_image / read) for low-frequency hard CAPTCHAs (1–5 requests).
 ---
 
 # 验证码识别与绕过 Skill (`captcha-solver`)

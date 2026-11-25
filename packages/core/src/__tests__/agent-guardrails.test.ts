@@ -777,7 +777,8 @@ describe("agent guardrails & lifecycle isolation", () => {
       expect(capturedPrompt).toContain("vuln/known-cve");
       expect(capturedPrompt).toContain("[Apache OFBiz 18.12]");
       expect(capturedPrompt).not.toContain("禁止在无明显提示下规划爆破方向");
-      expect(capturedPrompt).toContain("过滤宿主网桥网关噪音");
+      expect(capturedPrompt).not.toContain("过滤宿主网桥网关噪音");
+      expect(capturedPrompt).not.toContain("反代版本防错配");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

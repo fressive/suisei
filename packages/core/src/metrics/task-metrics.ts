@@ -260,7 +260,9 @@ export function computeTaskMetrics(input: ComputeTaskMetricsInput): TaskMetrics 
     task.status === "finished" ||
     task.status === "completed" ||
     (totalGoals > 0 && satisfiedGoals === totalGoals);
-  const usedHint = facts.some((fact) => fact.path.startsWith("hint/"));
+  const usedHint = facts.some(
+    (fact) => fact.path.startsWith("hint/") || fact.content.startsWith("平台提示 ("),
+  );
   const unaidedSolved = solved && !usedHint;
   const goalCompletionRate = totalGoals > 0 ? round4(satisfiedGoals / totalGoals) : solved ? 1 : 0;
 

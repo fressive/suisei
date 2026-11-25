@@ -40,6 +40,14 @@ import type { WorkspaceManager } from "./workspace.ts";
  *      round budget is exhausted
  */
 
+export interface AutoHintCheckContext {
+  taskId: string;
+  round: number;
+  runStartedAtMs: number;
+  sessionPlannerIds: ReadonlySet<string>;
+  signal?: AbortSignal;
+}
+
 export interface TaskRunnerOptions {
   graph: GraphService;
   repos: Repositories;
@@ -50,6 +58,8 @@ export interface TaskRunnerOptions {
   factSummarizer?: FactSummarizer;
   /** Runs the supervisor between rounds and as an in-round watchdog. */
   supervisor?: SupervisorRuntime;
+  /** Optional callback evaluated per round and on watchdog ticks to auto-fetch platform hints when thresholds trigger. */
+  maybeAutoFetchHint?: (ctx: AutoHintCheckContext) => Promise<unknown>;
   /** Task workspaces, used to surface recent `progress.log` context into the Planner. */
   workspaces?: WorkspaceManager;
   /** Interval (ms) for periodic supervisor watchdog checks while Subagents run. Set `<= 0` to disable. */
@@ -214,6 +224,8 @@ export class TaskRunner {
         ...(this.options.log ? { log: this.options.log } : {}),
       });
 
+    const runStartedAtMs = Date.now();
+    const sessionPlannerIds = new Set<string>();
     let rounds = 0;
     let factsAdded = 0;
     let possibilitiesDeclared = 0;
@@ -248,17 +260,34 @@ export class TaskRunner {
       }
 
       // --- 1. Read the graph ------------------------------------------------
-      const state = orchestrator.readTaskState(taskId);
       const openGoals = orchestrator.openGoals(taskId);
       if (openGoals.length === 0) {
         graph.syncTaskCompletion(taskId);
         break;
       }
+      if (this.options.maybeAutoFetchHint) {
+        await this.options
+          .maybeAutoFetchHint({
+            taskId,
+            round: rounds,
+            runStartedAtMs,
+            sessionPlannerIds,
+            signal,
+          })
+          .catch((err) => {
+            this.log(
+              "warn",
+              `auto-hint check failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          });
+      }
+      const state = orchestrator.readTaskState(taskId);
 
       // --- 2. Plan ----------------------------------------------------------
       emitPhase("planning", rounds, `规划第 ${rounds} 轮探索`);
       const project = graph.getProject(task.projectId);
       const plannerAgentId = newId("planner");
+      sessionPlannerIds.add(plannerAgentId);
       const activePlanner =
         planner ??
         new LlmPlanner({
@@ -632,6 +661,7 @@ export class TaskRunner {
       const watchdogMs = this.options.watchdogIntervalMs ?? 20_000;
       let watchdogTimer: NodeJS.Timeout | undefined;
       let watchdogInFlight = false;
+      let autoHintInFlight = false;
       const stopWatchdog = (): void => {
         if (watchdogTimer) {
           clearInterval(watchdogTimer);
@@ -641,6 +671,26 @@ export class TaskRunner {
       signal.addEventListener("abort", stopWatchdog, { once: true });
       if (watchdogMs > 0 && Number.isFinite(watchdogMs) && !signal.aborted) {
         watchdogTimer = setInterval(() => {
+          if (this.options.maybeAutoFetchHint && !autoHintInFlight && !this.isHalted(taskId, signal)) {
+            autoHintInFlight = true;
+            void this.options
+              .maybeAutoFetchHint({
+                taskId,
+                round: rounds,
+                runStartedAtMs,
+                sessionPlannerIds,
+                signal,
+              })
+              .catch((err) => {
+                this.log(
+                  "warn",
+                  `auto-hint watchdog failed: ${err instanceof Error ? err.message : String(err)}`,
+                );
+              })
+              .finally(() => {
+                autoHintInFlight = false;
+              });
+          }
           if (watchdogInFlight || this.isHalted(taskId, signal)) return;
           watchdogInFlight = true;
           void supervisor

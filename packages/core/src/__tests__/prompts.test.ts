@@ -742,7 +742,8 @@ describe("interrupted summary prompt", () => {
     );
     expect(planPrompt).toContain("#1 `flag{aaa111}`（来源: Web /challenge/flag1.txt）");
     expect(planPrompt).toContain("避免重复派发这些位置");
-    expect(planPrompt).toContain("反代版本防错配与枚举用户覆盖");
+    expect(planPrompt).not.toContain("过滤宿主网桥网关噪音");
+    expect(planPrompt).not.toContain("反代版本防错配");
     expect(planPrompt).toContain("规划优先与防打崩/前置校验");
     expect(planPrompt).toContain("容器实例状态");
     expect(planPrompt).toContain("第 2 个容器实例");

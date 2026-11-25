@@ -41,6 +41,9 @@ export function SettingsModal({
   const [tab, setTab] = useState<SettingsTab>("runtime");
   const [form, setForm] = useState<RuntimeSettings | null>(null);
   const [timeoutSeconds, setTimeoutSeconds] = useState("720");
+  const [autoHintMinutesInput, setAutoHintMinutesInput] = useState("0");
+  const [autoHintRoundsInput, setAutoHintRoundsInput] = useState("0");
+  const [autoHintTokensMInput, setAutoHintTokensMInput] = useState("0");
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -53,6 +56,9 @@ export function SettingsModal({
     if (settingsMeta) {
       setForm({ ...settingsMeta.runtime });
       setTimeoutSeconds(String(Math.round(settingsMeta.runtime.timeoutMs / 1000)));
+      setAutoHintMinutesInput(String(settingsMeta.runtime.autoHintAfterMinutes ?? 0));
+      setAutoHintRoundsInput(String(settingsMeta.runtime.autoHintAfterRounds ?? 0));
+      setAutoHintTokensMInput(String(settingsMeta.runtime.autoHintAfterTokensM ?? 0));
     }
   }, [open, settingsMeta]);
 
@@ -98,6 +104,29 @@ export function SettingsModal({
       return;
     }
 
+    const parsedHintMinutes =
+      autoHintMinutesInput.trim() === "" ? 0 : Number(autoHintMinutesInput.trim());
+    const parsedHintRounds =
+      autoHintRoundsInput.trim() === "" ? 0 : Number(autoHintRoundsInput.trim());
+    const parsedHintTokensM =
+      autoHintTokensMInput.trim() === "" ? 0 : Number(autoHintTokensMInput.trim());
+    if (!Number.isFinite(parsedHintMinutes) || parsedHintMinutes < 0) {
+      setError("自动获取提示的超过分钟数必须 >= 0（0 表示关闭）");
+      return;
+    }
+    if (
+      !Number.isFinite(parsedHintRounds) ||
+      parsedHintRounds < 0 ||
+      !Number.isInteger(parsedHintRounds)
+    ) {
+      setError("自动获取提示的超过轮数必须为 >= 0 的整数（0 表示关闭）");
+      return;
+    }
+    if (!Number.isFinite(parsedHintTokensM) || parsedHintTokensM < 0) {
+      setError("自动获取提示的超过 Token 数（M）必须 >= 0（0 表示关闭）");
+      return;
+    }
+
     setSaving(true);
     setError(null);
     setNotice(null);
@@ -105,6 +134,9 @@ export function SettingsModal({
       const payload: Partial<RuntimeSettings> = {
         ...form,
         timeoutMs: Math.round(timeoutSecNum * 1000),
+        autoHintAfterMinutes: parsedHintMinutes,
+        autoHintAfterRounds: parsedHintRounds,
+        autoHintAfterTokensM: parsedHintTokensM,
       };
       const result = await api.updateSettings(payload);
       const nextMeta: SettingsResponse = settingsMeta
@@ -119,6 +151,9 @@ export function SettingsModal({
       onSettingsSaved(nextMeta);
       setForm({ ...result.runtime });
       setTimeoutSeconds(String(Math.round(result.runtime.timeoutMs / 1000)));
+      setAutoHintMinutesInput(String(result.runtime.autoHintAfterMinutes ?? 0));
+      setAutoHintRoundsInput(String(result.runtime.autoHintAfterRounds ?? 0));
+      setAutoHintTokensMInput(String(result.runtime.autoHintAfterTokensM ?? 0));
       setNotice("运行设置已保存并立即生效");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -417,6 +452,47 @@ export function SettingsModal({
                         maxDispatchPerRound: Math.max(1, Number(e.target.value) || 1),
                       })
                     }
+                  />
+                </Field>
+              </div>
+            </div>
+
+            <div className="rounded border border-[var(--color-border)] bg-[var(--color-bg)]/50 p-3">
+              <div className="mb-1 text-[11px] font-medium text-[var(--color-text)]">
+                平台提示自动获取策略 (Auto Hint)
+              </div>
+              <p className="mb-2.5 text-[10px] text-[var(--color-muted)]">
+                当支持提示的平台题目在运行期间超过任一设定阈值且尚未获取提示时，系统将自动向平台获取提示、写入 Fact 图谱并实时广播给探索中的 Agent（0 表示关闭该项触发）。
+              </p>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                <Field label="超过运行分钟数 (分钟)" hint="按任务累计活跃运行时间计算，0 为关闭">
+                  <TextInput
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={autoHintMinutesInput}
+                    onChange={(e) => setAutoHintMinutesInput(e.target.value)}
+                    placeholder="0"
+                  />
+                </Field>
+                <Field label="超过探索轮数 (轮)" hint="跑完设定轮数并进入下一轮时触发，0 为关闭">
+                  <TextInput
+                    type="number"
+                    min={0}
+                    step={1}
+                    value={autoHintRoundsInput}
+                    onChange={(e) => setAutoHintRoundsInput(e.target.value)}
+                    placeholder="0"
+                  />
+                </Field>
+                <Field label="超过 Token 数 (M)" hint="单位为百万 Token (1M = 1,000,000)，0 为关闭">
+                  <TextInput
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={autoHintTokensMInput}
+                    onChange={(e) => setAutoHintTokensMInput(e.target.value)}
+                    placeholder="0"
                   />
                 </Field>
               </div>

@@ -47,6 +47,9 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   maxConcurrentTasks: 4,
   maxConcurrentRemoteTasks: 2,
   maxConcurrentLocalTasks: 2,
+  autoHintAfterMinutes: 0,
+  autoHintAfterRounds: 0,
+  autoHintAfterTokensM: 0,
 };
 
 function keyFor(field: keyof RuntimeSettings): string {
@@ -58,6 +61,13 @@ function readPositiveInt(raw: string | undefined, fallback: number, min = 1): nu
   const parsed = Number(raw);
   if (!Number.isFinite(parsed) || parsed < min) return fallback;
   return Math.floor(parsed);
+}
+
+function readNonNegativeNumber(raw: string | undefined, fallback: number): number {
+  if (raw === undefined) return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return fallback;
+  return parsed;
 }
 
 function readBoolean(raw: string | undefined, fallback: boolean): boolean {
@@ -210,6 +220,19 @@ export function loadRuntimeSettings(
       base.maxConcurrentLocalTasks,
       0,
     ),
+    autoHintAfterMinutes: readNonNegativeNumber(
+      stored[keyFor("autoHintAfterMinutes")],
+      base.autoHintAfterMinutes,
+    ),
+    autoHintAfterRounds: readPositiveInt(
+      stored[keyFor("autoHintAfterRounds")],
+      base.autoHintAfterRounds,
+      0,
+    ),
+    autoHintAfterTokensM: readNonNegativeNumber(
+      stored[keyFor("autoHintAfterTokensM")],
+      base.autoHintAfterTokensM,
+    ),
   };
 }
 
@@ -253,7 +276,8 @@ export function saveRuntimeSettings(
       | "platformMaxContainers"
       | "maxConcurrentTasks"
       | "maxConcurrentRemoteTasks"
-      | "maxConcurrentLocalTasks",
+      | "maxConcurrentLocalTasks"
+      | "autoHintAfterRounds",
     value: unknown,
     min = 1,
     max?: number,
@@ -268,6 +292,18 @@ export function saveRuntimeSettings(
     }
     candidate[field] = floored;
     writes.push([keyFor(field), String(floored)]);
+  };
+
+  const checkNonNegativeNumber = (
+    field: "autoHintAfterMinutes" | "autoHintAfterTokensM",
+    value: unknown,
+  ): void => {
+    if (value === undefined) return;
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+      throw new Error(`${field} must be a number >= 0`);
+    }
+    candidate[field] = value;
+    writes.push([keyFor(field), String(value)]);
   };
 
   checkString("agentModel", patch.agentModel);
@@ -365,6 +401,9 @@ export function saveRuntimeSettings(
   checkInt("maxConcurrentTasks", patch.maxConcurrentTasks, 1);
   checkInt("maxConcurrentRemoteTasks", patch.maxConcurrentRemoteTasks, 0);
   checkInt("maxConcurrentLocalTasks", patch.maxConcurrentLocalTasks, 0);
+  checkNonNegativeNumber("autoHintAfterMinutes", patch.autoHintAfterMinutes);
+  checkInt("autoHintAfterRounds", patch.autoHintAfterRounds, 0);
+  checkNonNegativeNumber("autoHintAfterTokensM", patch.autoHintAfterTokensM);
 
   validateSchedulerSettings(candidate);
 

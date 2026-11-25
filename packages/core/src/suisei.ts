@@ -21,6 +21,7 @@ import { resolveRoleThinkingLevel } from "./agent/thinking-policy.ts";
 import { ApiServer } from "./api/server.ts";
 import { ModelService } from "./models/model-service.ts";
 import { closeTaskContainerIfActive, prepareTaskContainer } from "./plugins/sync.ts";
+import { maybeAutoFetchTaskHint } from "./plugins/auto-hint.ts";
 import {
   createPluginRegistry,
   registerIntelPlugin,
@@ -154,6 +155,8 @@ export class Suisei {
     string,
     { promise: Promise<boolean>; force: boolean }
   >();
+  private readonly autoHintInFlight = new Set<string>();
+  private readonly autoHintEmptyTasks = new Set<string>();
 
   private readonly options: SuiseiOptions;
   private readonly initialSettings: Partial<RuntimeSettings>;
@@ -425,6 +428,37 @@ export class Suisei {
       planner: this.planner,
       factSummarizer: this.factSummarizer,
       supervisor: this.supervisor,
+      maybeAutoFetchHint: (ctx) =>
+        maybeAutoFetchTaskHint({
+          graph: this.graph,
+          repos: this.repos,
+          plugins: this.plugins,
+          taskId: ctx.taskId,
+          currentRound: ctx.round,
+          currentRunStartedAtMs: ctx.runStartedAtMs,
+          sessionPlannerIds: ctx.sessionPlannerIds,
+          hintsDisabled: Boolean(this.options.hintsDisabled),
+          runtimeSettings: this.getRuntimeSettings(),
+          inFlightTasks: this.autoHintInFlight,
+          emptyHintTasks: this.autoHintEmptyTasks,
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+          log: (level, message) => {
+            const task = this.graph.getTask(ctx.taskId);
+            if (options.log) {
+              options.log(level, message);
+            } else {
+              const prefix = level === "error" ? "✖" : level === "warn" ? "▲" : "•";
+              console.error(`${prefix} ${message}`);
+            }
+            this.api?.emit({
+              type: "log",
+              level,
+              taskId: ctx.taskId,
+              ...(task ? { projectId: task.projectId } : {}),
+              message,
+            });
+          },
+        }),
       workspaces: this.workspaces,
       maxRounds: this.runtimeSettings.maxRounds,
       maxDispatchPerRound: this.runtimeSettings.maxDispatchPerRound,
@@ -650,6 +684,7 @@ export class Suisei {
       lastMessage: "正在初始化运行环境",
     };
     this.terminalCloseStates.delete(taskId);
+    this.autoHintEmptyTasks.delete(taskId);
     this.activeRuns.set(taskId, initialRunInfo);
     const queuedEntry = this.repos.schedulerQueue.get(taskId);
     if (queuedEntry?.status === "queued") {

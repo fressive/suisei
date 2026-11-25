@@ -1379,7 +1379,7 @@ export class ApiServer {
           await this.options.graph.addAnchoredFactAsync({
             taskId: task.id,
             content: `平台提示 (${task.externalId}): ${hint}`,
-            path: `recon/${task.externalId}`,
+            path: `hint/${task.externalId}`,
             origin: "external",
             discoveredBy: "operator",
             edgeDescription: "获取平台题目提示",
@@ -2874,6 +2874,25 @@ function normalizeProjectSettings(settings: ProjectSettings): ProjectSettings {
   if ("reportTemplate" in next && typeof next.reportTemplate === "string") {
     next.reportTemplate = next.reportTemplate.trim();
   }
+  const normalizeAutoHintNumber = (
+    field: "autoHintAfterMinutes" | "autoHintAfterRounds" | "autoHintAfterTokensM",
+    integerOnly: boolean,
+  ): void => {
+    if (!(field in next)) return;
+    const raw = (next as unknown as Record<string, unknown>)[field];
+    if (raw === undefined || raw === null) {
+      next[field] = undefined;
+      return;
+    }
+    if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
+      throw new HttpError(400, `${field} must be a non-negative number >= 0`);
+    }
+    next[field] = integerOnly ? Math.floor(raw) : raw;
+  };
+  normalizeAutoHintNumber("autoHintAfterMinutes", false);
+  normalizeAutoHintNumber("autoHintAfterRounds", true);
+  normalizeAutoHintNumber("autoHintAfterTokensM", false);
+
   const platform = next.platform;
   if (!platform) return next;
   if (!("maxContainers" in platform)) return next;

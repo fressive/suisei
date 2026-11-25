@@ -1252,6 +1252,15 @@ export function resolveReferences(knownIds: string[], references: string[]): str
 
 function mergeProjectSettings(existing: ProjectSettings, patch: ProjectSettings): ProjectSettings {
   const next: ProjectSettings = { ...existing, ...patch };
+  for (const field of [
+    "autoHintAfterMinutes",
+    "autoHintAfterRounds",
+    "autoHintAfterTokensM",
+  ] as const) {
+    if (field in patch && (patch[field] === null || patch[field] === undefined)) {
+      delete next[field];
+    }
+  }
   if (patch.platform === undefined) {
     return next;
   }

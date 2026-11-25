@@ -256,6 +256,18 @@ export function createContainerTool(
           }
         }
         const result = await plugin.getHint(externalId);
+        if (result && result.trim()) {
+          const facts = options.graph.listFacts(taskId);
+          if (!facts.some((f) => f.path.startsWith("hint/"))) {
+            options.graph.addFact({
+              taskId,
+              content: `平台提示 (${externalId}): ${result.trim()}`,
+              path: `hint/${externalId}`,
+              origin: "external",
+              discoveredBy: "agent",
+            });
+          }
+        }
         return {
           content: [
             {

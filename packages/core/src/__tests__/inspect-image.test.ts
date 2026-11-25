@@ -309,16 +309,16 @@ img.save(${JSON.stringify(outsidePngPath)}, format="PNG")
     });
     expect(textPlusInspect).toContain("不支持直接用 `read` 读取图片");
     expect(textPlusInspect).toContain("inspect_image");
-    expect(textPlusInspect).toContain("ddddocr");
+    expect(textPlusInspect).not.toContain("验证码");
 
     const multimodalPlusInspect = buildDiscoveryPrompt({
       ...baseInput,
       supportsImages: true,
       hasInspectImageTool: true,
     });
-    expect(multimodalPlusInspect).toContain("支持视觉");
+    expect(multimodalPlusInspect).toContain("支持视觉识别");
     expect(multimodalPlusInspect).toContain("inspect_image");
-    expect(multimodalPlusInspect).toContain("preprocess_captcha.py");
+    expect(multimodalPlusInspect).not.toContain("验证码");
 
     const multimodalOnly = buildDiscoveryPrompt({
       ...baseInput,

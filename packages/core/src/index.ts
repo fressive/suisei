@@ -344,6 +344,19 @@ export {
   type HintPolicy,
 } from "./plugins/hint-policy.ts";
 export {
+  evaluateAutoHintTrigger,
+  hasFetchedPlatformHint,
+  maybeAutoFetchTaskHint,
+  measureTaskAutoHintUsage,
+  resolveAutoHintThresholds,
+  type AutoFetchTaskHintOptions,
+  type AutoFetchTaskHintResult,
+  type AutoHintThresholds,
+  type AutoHintTriggerEvaluation,
+  type AutoHintUsageSnapshot,
+  type MeasureAutoHintUsageOptions,
+} from "./plugins/auto-hint.ts";
+export {
   applyChainRules,
   classifyFact,
   openDirectionsByKind,

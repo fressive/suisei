@@ -81,6 +81,9 @@ export interface ProjectSettings {
   scope?: string;
   autoReportEnabled?: boolean;
   reportTemplate?: string;
+  autoHintAfterMinutes?: number | null;
+  autoHintAfterRounds?: number | null;
+  autoHintAfterTokensM?: number | null;
   platform?: ProjectPlatformConfig;
 }
 
@@ -543,6 +546,9 @@ export interface RuntimeSettings {
   maxConcurrentTasks: number;
   maxConcurrentRemoteTasks: number;
   maxConcurrentLocalTasks: number;
+  autoHintAfterMinutes: number;
+  autoHintAfterRounds: number;
+  autoHintAfterTokensM: number;
 }
 
 export interface PlatformProviderMeta {

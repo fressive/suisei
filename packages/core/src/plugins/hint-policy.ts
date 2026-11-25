@@ -1,5 +1,6 @@
 import type { GraphService } from "../graph/graph-service.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
+import { hasFetchedPlatformHint } from "./auto-hint.ts";
 
 /**
  * Hint policy — a hint is a last resort, not a first move.
@@ -169,7 +170,7 @@ export function evaluateHintGate(options: {
   const rawScore = task?.meta?.["score"];
   const score = typeof rawScore === "number" ? rawScore : undefined;
 
-  const alreadyFetched = facts.some((fact) => fact.path.startsWith("hint/"));
+  const alreadyFetched = hasFetchedPlatformHint(facts);
 
   return decideHint({
     factCount: facts.length,

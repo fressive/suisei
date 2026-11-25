@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   api,
   type Asset,
+  type Fact,
   type Task,
   type TaskPlatformInfo,
   type TaskPlatformStatus,
@@ -13,6 +14,7 @@ interface TaskPlatformBarProps {
   task: Task;
   platform: TaskPlatformInfo;
   assets: Asset[];
+  facts?: Fact[];
   onRefreshTask: () => Promise<void>;
   onOpenProjectSettings: () => void;
   onLog: (level: "info" | "warn" | "error", message: string) => void;
@@ -23,6 +25,7 @@ export function TaskPlatformBar({
   task,
   platform,
   assets,
+  facts = [],
   onRefreshTask,
   onOpenProjectSettings,
   onLog,
@@ -31,16 +34,23 @@ export function TaskPlatformBar({
   const [statusInfo, setStatusInfo] = useState<TaskPlatformStatus | null>(null);
   const [busyAction, setBusyAction] = useState<"status" | "start" | "close" | "hint" | null>(null);
   const [hintText, setHintText] = useState<string | null>(null);
+  const [hintDismissed, setHintDismissed] = useState(false);
   const [hintConfirmOpen, setHintConfirmOpen] = useState(false);
   const [copiedAddr, setCopiedAddr] = useState<string | null>(null);
 
   useEffect(() => {
     setStatusInfo(null);
     setHintText(null);
+    setHintDismissed(false);
     setHintConfirmOpen(false);
     setBusyAction(null);
     setCopiedAddr(null);
   }, [task.id]);
+
+  const recordedHintFact = facts.find(
+    (fact) => fact.path.startsWith("hint/") || fact.content.startsWith("平台提示 ("),
+  );
+  const displayedHint = !hintDismissed ? (hintText ?? recordedHintFact?.content ?? null) : null;
 
   const handleCopyAddress = async (addr: string): Promise<void> => {
     try {
@@ -150,6 +160,7 @@ export function TaskPlatformBar({
     onError(null);
     try {
       const result = await api.fetchTaskPlatformHint(task.id);
+      setHintDismissed(false);
       setHintText(result.hint ?? "该题目在平台上未提供提示内容。");
       setHintConfirmOpen(false);
       onLog("info", result.hint ? `已获取平台提示并写入 Fact 图谱` : "平台返回无可用提示");
@@ -251,9 +262,15 @@ export function TaskPlatformBar({
                       size="xs"
                       variant="ghost"
                       disabled={busyAction !== null}
-                      onClick={() => setHintConfirmOpen(true)}
+                      onClick={() => {
+                        if (recordedHintFact) {
+                          setHintDismissed((prev) => !prev);
+                        } else {
+                          setHintConfirmOpen(true);
+                        }
+                      }}
                     >
-                      获取提示
+                      {recordedHintFact ? (displayedHint ? "已获取提示" : "查看提示") : "获取提示"}
                     </Button>
                   )}
                 </>
@@ -262,15 +279,20 @@ export function TaskPlatformBar({
           </div>
         </div>
 
-        {hintText && (
+        {displayedHint && (
           <div className="flex items-start justify-between gap-2 rounded border border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 px-2.5 py-1.5 text-[11px] text-[var(--color-text)]">
             <div>
-              <span className="mr-1.5 font-mono text-[10px] text-[var(--color-warn)]">HINT:</span>
-              <span>{hintText}</span>
+              <span className="mr-1.5 font-mono text-[10px] text-[var(--color-warn)]">
+                {recordedHintFact?.discoveredBy === "auto-hint" ? "AUTO HINT:" : "HINT:"}
+              </span>
+              <span>{displayedHint}</span>
             </div>
             <button
               type="button"
-              onClick={() => setHintText(null)}
+              onClick={() => {
+                setHintDismissed(true);
+                setHintText(null);
+              }}
               className="cursor-pointer font-mono text-[10px] text-[var(--color-muted)] hover:text-[var(--color-text)]"
             >
               收起

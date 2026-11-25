@@ -62,6 +62,9 @@ export function ProjectModal({
   const [platformToken, setPlatformToken] = useState("");
   const [platformTeamId, setPlatformTeamId] = useState("");
   const [platformMaxContainers, setPlatformMaxContainers] = useState("");
+  const [autoHintAfterMinutes, setAutoHintAfterMinutes] = useState("");
+  const [autoHintAfterRounds, setAutoHintAfterRounds] = useState("");
+  const [autoHintAfterTokensM, setAutoHintAfterTokensM] = useState("");
   const [showToken, setShowToken] = useState(false);
   const [syncOnCreate, setSyncOnCreate] = useState(true);
   const [syncing, setSyncing] = useState(false);
@@ -106,6 +109,24 @@ export function ProjectModal({
           ? String(project.settings.platform.maxContainers)
           : "",
       );
+      setAutoHintAfterMinutes(
+        project.settings.autoHintAfterMinutes !== undefined &&
+          project.settings.autoHintAfterMinutes !== null
+          ? String(project.settings.autoHintAfterMinutes)
+          : "",
+      );
+      setAutoHintAfterRounds(
+        project.settings.autoHintAfterRounds !== undefined &&
+          project.settings.autoHintAfterRounds !== null
+          ? String(project.settings.autoHintAfterRounds)
+          : "",
+      );
+      setAutoHintAfterTokensM(
+        project.settings.autoHintAfterTokensM !== undefined &&
+          project.settings.autoHintAfterTokensM !== null
+          ? String(project.settings.autoHintAfterTokensM)
+          : "",
+      );
     } else {
       setTitle("");
       setDescription("");
@@ -124,6 +145,9 @@ export function ProjectModal({
       setPlatformBaseUrl("");
       setPlatformTeamId("");
       setPlatformMaxContainers("");
+      setAutoHintAfterMinutes("");
+      setAutoHintAfterRounds("");
+      setAutoHintAfterTokensM("");
     }
   }, [open, project]);
 
@@ -142,6 +166,23 @@ export function ProjectModal({
         : [];
 
   const buildSettingsPayload = (): ProjectSettings => {
+    const parseOptionalThreshold = (
+      raw: string,
+      label: string,
+      integerOnly = false,
+    ): number | null => {
+      const trimmed = raw.trim();
+      if (!trimmed) return null;
+      const num = Number(trimmed);
+      if (!Number.isFinite(num) || num < 0 || (integerOnly && !Number.isInteger(num))) {
+        setTab("platform");
+        throw new Error(
+          integerOnly ? `${label}需为 >= 0 的整数（留空继承全局）` : `${label}需为 >= 0 的数字（留空继承全局）`,
+        );
+      }
+      return num;
+    };
+
     const base: ProjectSettings = {
       scope: scope.trim(),
       defaultCheckerKind,
@@ -154,6 +195,21 @@ export function ProjectModal({
       visionModel: visionModel.trim(),
       autoReportEnabled,
       reportTemplate: reportTemplate.trim(),
+      autoHintAfterMinutes: parseOptionalThreshold(
+        autoHintAfterMinutes,
+        "自动获取提示分钟数",
+        false,
+      ),
+      autoHintAfterRounds: parseOptionalThreshold(
+        autoHintAfterRounds,
+        "自动获取提示轮数",
+        true,
+      ),
+      autoHintAfterTokensM: parseOptionalThreshold(
+        autoHintAfterTokensM,
+        "自动获取提示 Token 数 (M)",
+        false,
+      ),
     };
 
     if (platformKind === "none") {
@@ -562,6 +618,58 @@ export function ProjectModal({
                         }
                       />
                     </Field>
+                  )}
+
+                  {selectedProvider?.supportsHint !== false && (
+                    <div className="space-y-2 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)]/35 p-2.5">
+                      <div className="text-[11px] font-medium text-[var(--color-text)]">
+                        自动获取提示覆盖配置（留空继承全局系统设置，填 0 表示在本项目中关闭）
+                      </div>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                        <Field label="超过分钟数 (分钟)">
+                          <TextInput
+                            type="number"
+                            min={0}
+                            step="any"
+                            value={autoHintAfterMinutes}
+                            onChange={(e) => setAutoHintAfterMinutes(e.target.value)}
+                            placeholder={
+                              settingsMeta?.runtime.autoHintAfterMinutes
+                                ? `继承全局: ${settingsMeta.runtime.autoHintAfterMinutes} 分钟`
+                                : "继承全局 (关闭)"
+                            }
+                          />
+                        </Field>
+                        <Field label="超过轮数 (轮)">
+                          <TextInput
+                            type="number"
+                            min={0}
+                            step={1}
+                            value={autoHintAfterRounds}
+                            onChange={(e) => setAutoHintAfterRounds(e.target.value)}
+                            placeholder={
+                              settingsMeta?.runtime.autoHintAfterRounds
+                                ? `继承全局: ${settingsMeta.runtime.autoHintAfterRounds} 轮`
+                                : "继承全局 (关闭)"
+                            }
+                          />
+                        </Field>
+                        <Field label="超过 Token (M)">
+                          <TextInput
+                            type="number"
+                            min={0}
+                            step="any"
+                            value={autoHintAfterTokensM}
+                            onChange={(e) => setAutoHintAfterTokensM(e.target.value)}
+                            placeholder={
+                              settingsMeta?.runtime.autoHintAfterTokensM
+                                ? `继承全局: ${settingsMeta.runtime.autoHintAfterTokensM} M`
+                                : "继承全局 (关闭)"
+                            }
+                          />
+                        </Field>
+                      </div>
+                    </div>
                   )}
 
                   {!effectiveProject ? (

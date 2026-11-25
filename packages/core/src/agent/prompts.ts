@@ -130,7 +130,6 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
     // so every Task and Subagent shares the static system prefix in KV cache.
     "- 严禁读写或执行框架自身源码、配置及 SQLite 数据库。",
     "- **常用词表与凭据测试**：Web/SSH/FTP 凭据测试优先用 `/opt/suisei-skills/password-spray-fuzz/scripts/cred_fuzz_gen.py`（`--products` 须保留题目初始描述中的全部品牌/系统关键词与现场指纹，禁手写几十条残缺口令表替代）生成上下文口令，内网 SSH/FTP 优先通过中继或跳板跑 `ssh_spray.py`（禁手写高并发 `sshpass` 打崩靶机）。基础口令词表位于 `/usr/share/wordlists/passwords/`（按 `common-100.txt` → `common-1k.txt` → `chinese-top10k.txt`/`common-10k.txt` → `ncsc-100k.txt`/`common-100k.txt` 逐级扩大，不可跳过 `common-1k.txt`），用户名词表位于 `/usr/share/wordlists/usernames/`，默认凭据位于 `/usr/share/wordlists/default-creds/all.txt`（`user:pass`）；Web 路径词表用 `onelistforall*.txt`。已枚举出少量用户名（`<= 10` 个）时须覆盖全量已枚举用户名（防单一诱饵账号）；批量试错脚本须静默失败输出，仅打印命中与总计数。",
-    "- **验证码识别分流（防盲写死循环）**：遇到验证码先查复用/空参/响应泄露等绕过；需要高频批量识别（>5 次）时按 `/opt/suisei-skills/captcha-solver` 写轻量化脚本，优先用 `ddddocr` + `Pillow/cv2` 去噪预处理（或先查内置模板 `scripts/solve_captcha.py --list`，如 `dot_matrix_wave` 点阵直接 `<1s` 匹配）；仅需低频识别（1~5 次）且无匹配模板时，若支持视觉则用 `inspect_image` 或 `preprocess_captcha.py` 转 PNG 后 `read`，禁止无止境迭代十几个盲猜脚本。",
     "- **并发与长驻进程控制**：扫描/爆破并发 `<= 10`，命令带超时（如 `--max-time 8`）；hydra 并发 `<= 8`（`-t 8 -f`，仅明确限速/封锁时加 `-W`）。需跨 `bash` 保留本地隧道/中继/SOCKS 代理或监听服务时优先使用 `background_process` 工具（任务结束自动清理）；**共享跳板保护铁律**：经已控入口容器（如 PHP/nginx 跳板 `socat`）攻击内网时，严禁在跳板容器内跑高并发 `curl_multi`/`hydra` 洪泛压榨 CPU 或 `php-fpm` worker，`ssh_spray.py` 经中继严格 `--threads <= 2`（遇 `CIRCUIT_OPEN` 或连续 drop 立即停手降档/重扫 `/24`）。",
     "- **容器重启与 IP/指纹漂移识别**：若已确认过服务指纹的内网节点（如 `21/22` 文件服务器）在高并发试错后突发 `Connection refused` 或同一 IP 骤变为完全不同的服务（如突然返回 Web 页面），优先判断为容器重启/IP 漂移或短暂冷却封禁——立即重扫内网 `/24` 按服务指纹重新定位，勿误当新攻击面深挖或错判为永久网络不可达。",
     "- **过滤宿主机网关诱饵**：容器内网 `.1` 网关（如 `172.x.0.1` 返回纯文本 `404 page not found`、`/api/v1/ranges` 或 `/dashboard` 401）通常是宿主基础设施而非靶机，禁止耗费轮次穷举其令牌，优先探测并推进 `.2+` 业务与跳板节点。",
@@ -329,26 +328,24 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
   if (input.supportsImages === false && input.hasInspectImageTool) {
     parts.push(
       [
-        "## 模型能力与验证码策略",
-        "- 主模型**不支持直接用 `read` 读取图片**，但已为你挂载专门的 **`inspect_image` 工具**（底层调用独立视觉模型，会自动将 `.bmp`/小图转为放大去噪 PNG 并仅返回简洁文本，不污染长上下文）。",
-        "- **低频（1~5 次）难解验证码**：直接用 `inspect_image`（`prompt` 请写客观字符转录要求如「Transcribe the monospace characters left to right」，勿出现 `captcha`/`验证码`/`bypass` 等触发词）；若宽图首次差 1~2 位未中，**禁止**退回写大量像素脚本，应将图左右裁切/放大或 `--close` 闭合后再调用 `inspect_image`。",
-        "- **高频批量（>5 次）**：严格按 `captcha-solver` 编写 `ddddocr`/本地脚本全自动批跑；**严禁**用 `inspect_image` 逐张人工读图或复核（最多抽样 **1** 张探查字符格式）。",
+        "## 模型视觉能力",
+        "- 主模型**不支持直接用 `read` 读取图片**，但已挂载 **`inspect_image` 工具**（调用独立视觉模型，自动将 `.bmp`/小图转为放大去噪 PNG 并仅返回简洁文本，不污染长上下文）；如需查看或转录本地图片，请直接调用 `inspect_image`。",
       ].join("\n"),
     );
   } else if (input.supportsImages === false) {
     parts.push(
       [
-        "## 模型能力与验证码策略",
-        "- 当前模型**不支持图片视觉输入**，勿用 `read` 读取 `.png/.jpg/.gif/.bmp`；优先查接口绕过/JS/响应/Cookie，或按 `captcha-solver` 编写 `ddddocr`/去噪预处理/像素模板脚本识别。",
+        "## 模型视觉能力",
+        "- 当前模型**不支持图片视觉输入**，请勿用 `read` 读取 `.png/.jpg/.gif/.bmp` 等图片文件。",
       ].join("\n"),
     );
   } else if (input.supportsImages === true) {
     parts.push(
       [
-        "## 模型能力与验证码策略",
+        "## 模型视觉能力",
         input.hasInspectImageTool
-          ? "- 当前模型支持视觉，且同时挂载了 **`inspect_image` 工具**（单轮隔离识图 + 自动 `.bmp→PNG` 去噪放大，不残留大图进后续 `cacheRead` 上下文）：\n  - **低频（1~5 次）难解验证码**：优先用 `inspect_image`（`prompt` 用客观转录表述，勿写 `captcha`/`验证码`）或用 `preprocess_captcha.py` 转 PNG 放大后 `read`；首次差 1~2 位未中时，应**局部裁切左右半区/加 `--close` 闭合后再次视觉核对**，**禁止**退回写一串像素猜解脚本。\n  - **高频批量（>5 次）**：编写 `ddddocr`/预处理脚本全自动批跑提交，**严禁**对批量每张图逐一调用 `inspect_image` 或 `read`（最多抽样 **1** 张定性）。"
-          : "- 当前模型**支持视觉识别**：低频（1~5 次）且常规 OCR 难解的验证码，优先用 `preprocess_captcha.py` 转 PNG 并放大/去噪后直接 `read` 看图（勿直接传 `.bmp` 原图，且首次未中时禁止盲写一串像素脚本）；需高频批量识别（>5 次）则用脚本（优先 `ddddocr` + 预处理，最多用视觉看 **1** 张图定性，勿逐张读图）。",
+          ? "- 当前模型**支持视觉识别**，且同时挂载了 **`inspect_image` 工具**（单轮隔离识图 + 自动 `.bmp→PNG` 去噪放大，不残留大图进后续 `cacheRead` 上下文）；如需识图或转录，可直接调用 `inspect_image` 或 `read`。"
+          : "- 当前模型**支持视觉识别**，可通过 `read` 查看本地 PNG/JPEG 等图片细节（若需处理 `.bmp` 原图或局部放大可配合图像处理脚本转为 PNG 后再 `read`）。",
       ].join("\n"),
     );
   }

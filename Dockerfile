@@ -96,7 +96,6 @@ RUN printf 'path-exclude=/usr/share/doc/*\npath-exclude=/usr/share/man/*\npath-e
       ltrace \
       lz4 \
       make \
-      musl-tools \
       nasm \
       netcat-openbsd \
       nmap \
@@ -249,6 +248,7 @@ RUN chmod 0755 /usr/local/bin/install-wordlists.sh \
 RUN apt-get update && apt-get install -y --no-install-recommends \
       libfuse-dev \
       linux-libc-dev \
+      musl-tools \
     && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/*
 
 COPY --from=build /tmp/node /usr/local/bin/node

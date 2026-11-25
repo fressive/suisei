@@ -2175,6 +2175,9 @@ export class ApiServer {
       if (body.autoScheduleEnabled !== undefined) {
         patch.autoScheduleEnabled = body.autoScheduleEnabled;
       }
+      if (body.requeueOnMaxRounds !== undefined) {
+        patch.requeueOnMaxRounds = body.requeueOnMaxRounds;
+      }
       if (body.schedulePolicy !== undefined) {
         patch.schedulePolicy = body.schedulePolicy;
       }

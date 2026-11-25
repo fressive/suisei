@@ -536,6 +536,7 @@ export interface RuntimeSettings {
   maxRounds: number;
   maxDispatchPerRound: number;
   autoScheduleEnabled: boolean;
+  requeueOnMaxRounds?: boolean;
   factDedupEnabled: boolean;
   webAccessEnabled?: boolean;
   dynamicSubagentBudget?: boolean;
@@ -1847,6 +1848,7 @@ export const api = {
       stoppedTaskIds: string[];
       stoppedCount: number;
       autoScheduleEnabled: boolean;
+  requeueOnMaxRounds?: boolean;
       state: SchedulerState;
     }>(`/api/projects/${encodeURIComponent(projectId)}/stop-all`, {
       method: "POST",

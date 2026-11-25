@@ -340,6 +340,8 @@ export interface RuntimeSettings {
   maxDispatchPerRound: number;
   /** Automatically dispatch queued Tasks within concurrency limits. */
   autoScheduleEnabled: boolean;
+  /** Re-queue an unfinished Task to the tail of the scheduler queue when it exhausts `maxRounds`. */
+  requeueOnMaxRounds?: boolean;
   /** Enable pure-LLM semantic deduplication for non-reserved Facts. */
   factDedupEnabled: boolean;
   /** Enable the bundled `pi-web-access` Pi extension (`web_search`, `fetch_content`, etc.) on DiscoverAgents. */

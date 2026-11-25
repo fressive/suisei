@@ -987,4 +987,97 @@ describe("TaskScheduler dispatching & constraints", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("re-queues tasks to the tail on maxRoundsExhausted only when requeueOnMaxRounds is enabled", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-requeue-max-rounds-"));
+    const app = new Suisei({
+      databasePath: join(tempDir, "suisei.db"),
+      dataRoot: join(tempDir, "data"),
+      recoverStale: false,
+      log: () => undefined,
+    });
+    try {
+      const proj = app.graph.createProject("RequeueProj");
+      const t1 = app.graph.createTask({
+        projectId: proj.id,
+        title: "t-one",
+        origin: "chal-1",
+        goals: [{ description: "flag", checkerKind: "manual" }],
+      });
+      const t2 = app.graph.createTask({
+        projectId: proj.id,
+        title: "t-two",
+        origin: "chal-2",
+        goals: [{ description: "flag", checkerKind: "manual" }],
+      });
+
+      const runOrder: string[] = [];
+      let t1Runs = 0;
+
+      // 1) Default (requeueOnMaxRounds = false): exhausting maxRounds drops from queue cleanly.
+      expect(app.getRuntimeSettings().requeueOnMaxRounds).toBe(false);
+      app.updateRuntimeSettings({
+        autoScheduleEnabled: true,
+        maxConcurrentTasks: 1,
+        maxConcurrentRemoteTasks: 1,
+        maxConcurrentLocalTasks: 1,
+      });
+
+      app.taskRunner.run = async (taskId) => {
+        runOrder.push(taskId);
+        if (taskId === t1.id) {
+          t1Runs += 1;
+          if (t1Runs === 1) {
+            return {
+              taskId,
+              rounds: 10,
+              completed: false,
+              maxRoundsExhausted: true,
+              factsAdded: 1,
+              possibilitiesDeclared: 1,
+              goalsSatisfied: [],
+            };
+          }
+          if (t1Runs === 2) {
+            return {
+              taskId,
+              rounds: 10,
+              completed: false,
+              maxRoundsExhausted: true,
+              factsAdded: 0,
+              possibilitiesDeclared: 0,
+              goalsSatisfied: [],
+            };
+          }
+        }
+        app.graph.setTaskStatus(taskId, "finished");
+        return {
+          taskId,
+          rounds: 2,
+          completed: true,
+          factsAdded: 1,
+          possibilitiesDeclared: 0,
+          goalsSatisfied: [],
+        };
+      };
+
+      app.scheduler.enqueue([t1.id]);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(runOrder).toEqual([t1.id]);
+      expect(app.scheduler.getState().queue).toHaveLength(0);
+
+      // 2) Enabled (requeueOnMaxRounds = true): t1 hits maxRoundsExhausted -> moves behind t2 -> t2 finishes -> t1 runs again & finishes.
+      runOrder.length = 0;
+      app.updateRuntimeSettings({ requeueOnMaxRounds: true });
+      app.scheduler.enqueue([t1.id, t2.id]);
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect(runOrder).toEqual([t1.id, t2.id, t1.id]);
+      expect(app.graph.getTask(t1.id)?.status).toBe("finished");
+      expect(app.graph.getTask(t2.id)?.status).toBe("finished");
+      expect(app.scheduler.getState().queue).toHaveLength(0);
+    } finally {
+      await app.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

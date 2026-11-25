@@ -729,6 +729,7 @@ export class Suisei {
     this.runControllers.set(taskId, runController);
     let deferredReason: string | undefined;
     let deferredErrorKind: "retry_exhausted" | "quota_exhausted" | undefined;
+    let maxRoundsExhausted = false;
     let hadProgress = false;
 
     const runPromise = this.taskRunner
@@ -749,6 +750,9 @@ export class Suisei {
         if (summary.deferredReason) {
           deferredReason = summary.deferredReason;
           deferredErrorKind = summary.deferredErrorKind;
+        }
+        if (summary.maxRoundsExhausted) {
+          maxRoundsExhausted = true;
         }
         this.api?.emit({
           type: "log",
@@ -830,7 +834,9 @@ export class Suisei {
               }
             : this.shuttingDown
               ? { preserveOnShutdown: true }
-              : {},
+              : maxRoundsExhausted
+                ? { requeueOnMaxRounds: true }
+                : {},
         );
         // Trigger ReportAgent asynchronously AFTER container release, running slot
         // cleanup, and scheduler pump so the next queued task is never blocked.

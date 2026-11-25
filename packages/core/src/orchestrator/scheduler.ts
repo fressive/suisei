@@ -577,6 +577,7 @@ export class TaskScheduler {
     taskId: string,
     options?: {
       deferToBack?: boolean;
+      requeueOnMaxRounds?: boolean;
       llmQuotaExhausted?: boolean;
       preserveOnShutdown?: boolean;
       hadProgress?: boolean;
@@ -627,6 +628,34 @@ export class TaskScheduler {
         if (options.llmQuotaExhausted) {
           this.pauseLlmForQuota(options.reason);
         }
+        this.emitState();
+        this.pump();
+        return;
+      }
+    }
+
+    if (options?.requeueOnMaxRounds && !this.disposed) {
+      const task = this.options.graph.getTask(taskId);
+      const existing = this.options.repos.schedulerQueue.get(taskId);
+      const settings = this.options.getSettings();
+      if (
+        (settings.requeueOnMaxRounds ?? false) &&
+        task &&
+        isRunnableTaskStatus(task.status) &&
+        (existing || settings.autoScheduleEnabled)
+      ) {
+        this.options.repos.schedulerQueue.requeueToBack({
+          taskId: task.id,
+          projectId: task.projectId,
+          addedAt: now(),
+        });
+        this.resetLlmDeferralCount(task.id);
+        this.clearLlmDeferral(task.id);
+        this.options.onLog?.(
+          "info",
+          `任务 "${task.title}" 已达最大轮数上限，已按配置重新移至调度队列末尾等待继续运行`,
+          { taskId: task.id, projectId: task.projectId },
+        );
         this.emitState();
         this.pump();
         return;

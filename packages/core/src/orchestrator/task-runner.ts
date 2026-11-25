@@ -104,6 +104,8 @@ export interface RunSummary {
   deferredReason?: string;
   /** Distinguishes provider quota exhaustion from generic transient retries. */
   deferredErrorKind?: "retry_exhausted" | "quota_exhausted";
+  /** True when the run stopped specifically because it reached the `maxRounds` ceiling with open goals. */
+  maxRoundsExhausted?: boolean;
 }
 
 export class TaskRunner {
@@ -241,6 +243,7 @@ export class TaskRunner {
     let deferredReason: string | undefined;
     let deferredErrorKind: "retry_exhausted" | "quota_exhausted" | undefined;
     let fatalLlmError = false;
+    let stoppedOnNoCandidates = false;
     let consecutivePlannerErrors = 0;
     let prevRoundRuns = 0;
     let prevRoundEffectiveRuns = 0;
@@ -715,6 +718,7 @@ export class TaskRunner {
           );
           continue;
         }
+        stoppedOnNoCandidates = true;
         this.log("warn", `task ${taskId}: 没有可派发的探索方向`);
         break;
       }
@@ -926,6 +930,14 @@ export class TaskRunner {
 
     const finalTask = this.options.graph.getTask(taskId);
     const completed = finalTask?.status === "completed" || finalTask?.status === "finished";
+    const maxRoundsExhausted =
+      !completed &&
+      !signal.aborted &&
+      !fatalLlmError &&
+      !deferredReason &&
+      !stoppedOnNoCandidates &&
+      !this.isHalted(taskId, signal) &&
+      rounds >= maxRounds;
     (
       orchestrator as { stopTaskBackgroundProcesses?: (id: string) => number }
     ).stopTaskBackgroundProcesses?.(taskId);
@@ -936,6 +948,7 @@ export class TaskRunner {
       factsAdded,
       possibilitiesDeclared,
       goalsSatisfied,
+      ...(maxRoundsExhausted ? { maxRoundsExhausted: true } : {}),
       ...(!completed && !signal.aborted && !fatalLlmError && deferredReason
         ? { deferredReason, ...(deferredErrorKind ? { deferredErrorKind } : {}) }
         : {}),

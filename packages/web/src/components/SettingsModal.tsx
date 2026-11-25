@@ -512,6 +512,14 @@ export function SettingsModal({
                 />
                 <div className="border-t border-[var(--color-border)]/50 pt-1.5">
                   <ToggleRow
+                    label="超过最大轮数后自动重排至队尾"
+                    description="开启后，任务跑满 maxRounds 仍未完成时（未被手动暂停/停止或触发熔断），自动移至调度队列末尾等待空余槽位继续运行；默认关闭"
+                    checked={form.requeueOnMaxRounds ?? false}
+                    onChange={(checked) => setForm({ ...form, requeueOnMaxRounds: checked })}
+                  />
+                </div>
+                <div className="border-t border-[var(--color-border)]/50 pt-1.5">
+                  <ToggleRow
                     label="启用 Fact 内容 LLM 语义去重"
                     description="开启后，写入非保留路径 Fact 时由 LLM 判断是否与同任务已有事实等价（重复则复用既有 Fact ID）；关闭后仅保留精确文本去重"
                     checked={form.factDedupEnabled}

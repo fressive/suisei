@@ -2799,4 +2799,46 @@ describe("api server", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("persists requeueOnMaxRounds via PATCH /api/scheduler/config", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-requeue-cfg-"));
+    const app = new Suisei({
+      databasePath: join(tempDir, "suisei.db"),
+      dataRoot: join(tempDir, "data"),
+      recoverStale: false,
+      log: () => undefined,
+    });
+    try {
+      const { port } = await app.serve(0, "127.0.0.1");
+      const base = `http://127.0.0.1:${port}`;
+      const initialRes = await fetch(`${base}/api/settings`);
+      expect(initialRes.status).toBe(200);
+      const initialJson = (await initialRes.json()) as {
+        runtime: { requeueOnMaxRounds?: boolean };
+      };
+      expect(initialJson.runtime.requeueOnMaxRounds).toBe(false);
+
+      const patchRes = await fetch(`${base}/api/scheduler/config`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ requeueOnMaxRounds: true }),
+      });
+      expect(patchRes.status).toBe(200);
+      const patchJson = (await patchRes.json()) as {
+        runtime: { requeueOnMaxRounds?: boolean };
+      };
+      expect(patchJson.runtime.requeueOnMaxRounds).toBe(true);
+      expect(app.getRuntimeSettings().requeueOnMaxRounds).toBe(true);
+
+      const badRes = await fetch(`${base}/api/scheduler/config`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ requeueOnMaxRounds: "yes" }),
+      });
+      expect(badRes.status).toBe(400);
+    } finally {
+      await app.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

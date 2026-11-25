@@ -37,6 +37,7 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   maxRounds: 10,
   maxDispatchPerRound: 3,
   autoScheduleEnabled: true,
+  requeueOnMaxRounds: false,
   factDedupEnabled: true,
   webAccessEnabled: true,
   dynamicSubagentBudget: true,
@@ -188,6 +189,10 @@ export function loadRuntimeSettings(
       stored[keyFor("autoScheduleEnabled")],
       base.autoScheduleEnabled,
     ),
+    requeueOnMaxRounds: readBoolean(
+      stored[keyFor("requeueOnMaxRounds")],
+      base.requeueOnMaxRounds ?? false,
+    ),
     factDedupEnabled: readBoolean(stored[keyFor("factDedupEnabled")], base.factDedupEnabled),
     webAccessEnabled: readBoolean(
       stored[keyFor("webAccessEnabled")],
@@ -329,6 +334,7 @@ export function saveRuntimeSettings(
   const checkBoolean = (
     field:
       | "autoScheduleEnabled"
+      | "requeueOnMaxRounds"
       | "factDedupEnabled"
       | "webAccessEnabled"
       | "dynamicSubagentBudget",
@@ -343,6 +349,7 @@ export function saveRuntimeSettings(
   };
 
   checkBoolean("autoScheduleEnabled", patch.autoScheduleEnabled);
+  checkBoolean("requeueOnMaxRounds", patch.requeueOnMaxRounds);
   checkBoolean("factDedupEnabled", patch.factDedupEnabled);
   checkBoolean("webAccessEnabled", patch.webAccessEnabled);
   checkBoolean("dynamicSubagentBudget", patch.dynamicSubagentBudget);

@@ -60,6 +60,7 @@ export function isBruteForceSuccess(content: string): boolean {
 
 let cachedDefaultPasswordSpraySkillDir: string | null | undefined;
 let cachedDefaultCaptchaSkillDir: string | null | undefined;
+let cachedDefaultLinuxPrivescSkillDir: string | null | undefined;
 
 function resolveBuiltinSkillDir(skillName: string, repoRoot?: string): string | undefined {
   const candidates: string[] = [`/opt/suisei-skills/${skillName}`];
@@ -100,5 +101,19 @@ export function resolveCaptchaSkillDir(repoRoot?: string): string | undefined {
   }
   const found = resolveBuiltinSkillDir("captcha-solver", repoRoot);
   if (!repoRoot) cachedDefaultCaptchaSkillDir = found ?? null;
+  return found;
+}
+
+/**
+ * Resolve the built-in `linux-exploit-suggester` Pi Skill directory (`SKILL.md` +
+ * `scripts/privesc_enum.sh` + `scripts/linux-exploit-suggester.sh` + `scripts/poc_build.sh`)
+ * from `/opt/suisei-skills` or `<repoRoot>/skills/linux-exploit-suggester`.
+ */
+export function resolveLinuxExploitSuggesterSkillDir(repoRoot?: string): string | undefined {
+  if (!repoRoot && cachedDefaultLinuxPrivescSkillDir !== undefined) {
+    return cachedDefaultLinuxPrivescSkillDir ?? undefined;
+  }
+  const found = resolveBuiltinSkillDir("linux-exploit-suggester", repoRoot);
+  if (!repoRoot) cachedDefaultLinuxPrivescSkillDir = found ?? null;
   return found;
 }

@@ -613,6 +613,15 @@ class SqlitePossibilityRepository implements PossibilityRepository {
     this.db.run("UPDATE possibilities SET owner = NULL, claimed_at = NULL WHERE id = ?", id);
   }
 
+  supersede(id: string, at: string): boolean {
+    const result = this.db.run(
+      "UPDATE possibilities SET owner = NULL, superseded_at = ? WHERE id = ? AND to_fact_id IS NULL AND to_goal_id IS NULL AND superseded_at IS NULL",
+      at,
+      id,
+    );
+    return result > 0;
+  }
+
   touch(id: string, at: string): void {
     this.db.run("UPDATE possibilities SET last_seen_at = ? WHERE id = ?", at, id);
   }

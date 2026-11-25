@@ -214,11 +214,35 @@ export interface CoverageReport {
   tried: SurfaceFamily[];
 }
 
-/** Whether a path belongs to a family (prefix match on the first segment). */
+const SUB_PATH_TO_FAMILY: ReadonlyArray<{ pattern: RegExp; familyId: string }> = [
+  { pattern: /(?:sqli|sql|ssti|template|inject|xpath|ldap|xxe|nosql|crlf|eval)/i, familyId: "injection" },
+  { pattern: /(?:lfi|file|upload|traversal|source|backup|read|phar|path)/i, familyId: "file" },
+  { pattern: /(?:rce|exec|shell|deserial|unserialize|pop-chain|gadget|known-cve|cve-|command|code)/i, familyId: "rce" },
+  { pattern: /(?:waf|bypass|boundary|smuggl|filter|encoding|parse|rate-limit|whitelist)/i, familyId: "waf" },
+  { pattern: /(?:auth|cred|login|session|jwt|role|rbac|idor|oauth|token|bypass-auth)/i, familyId: "auth" },
+  { pattern: /(?:enum|authed|admin|post|logic|api-surface|workflow|race)/i, familyId: "enum" },
+  { pattern: /(?:recon|probe|fingerprint|port|vhost|subnet|routes|endpoint|js|bundle)/i, familyId: "recon" },
+  { pattern: /(?:lateral|privesc|internal|tunnel|pivot|ssrf)/i, familyId: "lateral" },
+  { pattern: /(?:harvest|flag|validation)/i, familyId: "harvest" },
+];
+
+/** Whether a path belongs to a family (direct head match or mapped sub-path / negative prefix). */
 function pathInFamily(path: string, family: SurfaceFamily): boolean {
-  const head = path.split("/")[0]?.toLowerCase() ?? "";
+  const normalized = path.trim().toLowerCase().replace(/^negative\//, "");
+  const segments = normalized.split("/").filter(Boolean);
+  const head = segments[0] ?? "";
   if (!head) return false;
-  return family.namespaces.some((namespace) => namespace.toLowerCase() === head);
+  if (family.namespaces.some((namespace) => namespace.toLowerCase() === head)) {
+    return true;
+  }
+  const rest = segments.slice(1).join("/");
+  const probe = rest || normalized;
+  for (const rule of SUB_PATH_TO_FAMILY) {
+    if (rule.pattern.test(probe)) {
+      return family.id === rule.familyId;
+    }
+  }
+  return false;
 }
 
 const INTERNAL_LATERAL_HINT_RE =
@@ -346,7 +370,7 @@ export function renderCoverageSection(report: CoverageReport): string[] {
   }
 
   lines.push(
-    "规划纪律：已有高置信可利用线索时优先深挖利用；确需拓展视角再把 `untried` 的族开成新 Possibility；`tried` 的族只有拿到**新事实**（新凭据/新接口/新主机）时才重开。",
+    "规划纪律：已有高置信可利用线索时优先深挖利用；确需拓展视角再把 `untried` 的族开成新 Possibility；`tried` 的族只有拿到**新事实**（新凭据/新接口/新主机）时才重开。切忌为了填满 `untried` 边缘面（如盲扫上传/SSTI/备份）而忽略对已知核心入口（JS bundle、源码、现有接口前置条件）的深入审计。",
   );
 
   return lines;

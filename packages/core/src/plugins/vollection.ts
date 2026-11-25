@@ -824,7 +824,16 @@ export class VollectionService {
         "",
       );
       if (upstreamBody) {
-        lines.push("## Upstream Bundle Reference", "", upstreamBody, "");
+        if (upstreamBody.length <= 1500) {
+          lines.push("## Upstream Bundle Reference", "", upstreamBody, "");
+        } else {
+          lines.push(
+            "## Upstream Bundle Reference (On-Demand)",
+            "",
+            `Read \`${upstreamPath}\` with \`read\` if you need the full upstream bundle CLI reference.`,
+            "",
+          );
+        }
       }
     }
 

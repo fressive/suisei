@@ -2,7 +2,7 @@ import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { GraphService } from "../graph/graph-service.ts";
 import type { Fact } from "../types.ts";
-import { markContainerAssetsStopped } from "./sync.ts";
+import { isPlatformRunFinishedError, markContainerAssetsStopped } from "./sync.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import { evaluateHintGate, type HintPolicy } from "./hint-policy.ts";
 import type {
@@ -69,6 +69,8 @@ export interface ContainerToolOptions {
   shouldShortCircuitClose?: (taskId: string) => string | undefined;
   /** Optional hook invoked after a container closes cleanly. */
   onClosed?: (taskId: string) => void;
+  /** Optional hook invoked when `container(start)` fails because the platform run already ended. */
+  onPlatformRunFinished?: (taskId: string, reason: string) => void;
   /**
    * Repositories, so the hint gate can count the Task's spent effort.
    *
@@ -280,10 +282,19 @@ export function createContainerTool(
           details: { ok: true, hint: result },
         };
       } catch (error) {
-        return fail(
-          `操作失败: ${error instanceof Error ? error.message : String(error)}`,
-          error instanceof Error ? error.message : String(error),
-        );
+        const message = error instanceof Error ? error.message : String(error);
+        if (params.action === "start" && isPlatformRunFinishedError(error)) {
+          const task = options.graph.getTask(options.taskId);
+          if (task) {
+            markContainerAssetsStopped(options.graph, task);
+          }
+          options.onPlatformRunFinished?.(options.taskId, message);
+          return fail(
+            `靶场容器已不可恢复（平台运行已结束），系统已触发熔断并停止任务：${message}`,
+            message,
+          );
+        }
+        return fail(`操作失败: ${message}`, message);
       }
     },
   };

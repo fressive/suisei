@@ -1,5 +1,7 @@
 import { now } from "../ids.ts";
 import type { GraphService } from "../graph/graph-service.ts";
+import { isPlatformRunFinishedError } from "../plugins/sync.ts";
+import { tripTargetCircuitBreaker } from "../plugins/target-circuit-breaker.ts";
 import type { PlatformProvider } from "../plugins/types.ts";
 import type { Repositories, StoredQueueEntry } from "../repositories/interfaces.ts";
 import type {
@@ -851,6 +853,16 @@ export class TaskScheduler {
           `平台远程容器数已达上限，已暂停继续派发远程任务并将 "${task.title}" 退回队列等待空闲槽位: ${msg}`,
           { taskId: task.id, projectId: task.projectId },
         );
+      } else if (requiresRemote && isPlatformRunFinishedError(err)) {
+        tripTargetCircuitBreaker({
+          graph: this.options.graph,
+          taskId: task.id,
+          reason: msg,
+          kind: "platform_finished",
+          log: (level, message) =>
+            this.options.onLog?.(level, message, { taskId: task.id, projectId: task.projectId }),
+        });
+        this.options.repos.schedulerQueue.remove([task.id]);
       } else {
         this.options.onLog?.("error", `自动调度准备任务 "${task.title}" 失败，已移出队列: ${msg}`, {
           taskId: task.id,

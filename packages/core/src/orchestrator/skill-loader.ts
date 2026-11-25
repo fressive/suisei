@@ -1,0 +1,283 @@
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { Type, type TSchema } from "typebox";
+import type { PromptAsset } from "../agent/prompts.ts";
+import { assertSandboxPathAllowed, type SubagentSandboxOptions } from "../agent/sandbox-tools.ts";
+import type { VulnerabilityIntelPlugin } from "../plugins/types.ts";
+import type { Fact, Possibility } from "../types.ts";
+import {
+  resolveCaptchaSkillDir,
+  resolveLinuxExploitSuggesterSkillDir,
+  resolvePasswordSpraySkillDir,
+} from "./brute-force.ts";
+import { isBinaryCategory } from "./category.ts";
+
+export type BuiltinSkillName =
+  | "password-spray-fuzz"
+  | "captcha-solver"
+  | "linux-exploit-suggester";
+
+export interface BuiltinSkillDescriptor {
+  name: BuiltinSkillName;
+  dir: string;
+  skillMdPath: string;
+  triggerSummary: string;
+}
+
+export interface SelectOnDemandSkillsInput {
+  category?: string;
+  possibility: Pick<Possibility, "description" | "path">;
+  facts: readonly Fact[];
+  assets: readonly PromptAsset[];
+  taskOrigin?: string;
+  intelPlugins?: readonly VulnerabilityIntelPlugin[];
+  repoRoot?: string;
+}
+
+export interface OnDemandSkillSelection {
+  /** Skill paths/files mounted into Pi's `<available_skills>` for this Subagent. */
+  additionalSkillPaths: string[];
+  /** Built-in skills NOT pre-mounted, available via `load_skill` on demand. */
+  deferredSkills: BuiltinSkillDescriptor[];
+  /** All skill & intel directories allowed for read/exec inside the sandbox. */
+  extraReadOnlyPaths: string[];
+  /** Names of built-in skills pre-mounted for this run. */
+  mountedBuiltinNames: BuiltinSkillName[];
+}
+
+const AUTH_SPRAY_SIGNAL_RE =
+  /(?:\b(?:ssh|ftp|smb|rdp|ldap|mysql|postgres|postgresql|redis|login|signin|auth|oauth|admin|password|passwd|cred|credential|spray|brute|wordlist|user(?:name)?s?)\b|口令|密码|凭据|爆破|喷洒|登录|后台|认证|弱口令|邀请制)/i;
+
+const CAPTCHA_SIGNAL_RE =
+  /(?:\b(?:captcha|ocr|ddddocr|tesseract|dot_matrix|glcdfont|verify.?code|promo.?code)\b|\.bmp\b|验证码|图形验证|点阵|滑块|识图)/i;
+
+const LINUX_PRIVESC_SIGNAL_RE =
+  /(?:\b(?:privesc|priv.?esc|suid|sgid|sudo|pkexec|polkit|dirtypipe|dirtycow|pwnkit|kernel|uname|linux-exploit|linpeas|foothold|webshell|reverse.?shell|rce|www-data|uid=\d+|capabilities|getcap|docker\.sock|gtfobins|lpe)\b|提权|内核|低权限|立足点|反弹\s*shell)/i;
+
+const INTEL_SKILL_SIGNAL_RE =
+  /(?:\b(?:cve-\d{4}-\d+|poc|exploit|vollection|search_vulns|framework|middleware|spring|tomcat|nginx|flask|django|bottle|next\.?js|react|dify|ofbiz|sharepoint|jenkins|gitlab|grafana|weblogic|struts|jackson)\b|组件|版本|指纹|漏洞库|历史漏洞)/i;
+
+function buildSignalCorpus(input: SelectOnDemandSkillsInput): string {
+  const chunks: string[] = [input.possibility.description, input.possibility.path];
+  if (input.taskOrigin) chunks.push(input.taskOrigin);
+  for (const fact of input.facts) {
+    chunks.push(fact.path, fact.content);
+  }
+  for (const asset of input.assets) {
+    chunks.push(asset.kind, asset.name);
+    const product = asset.meta?.["product"];
+    const version = asset.meta?.["version"];
+    const banner = asset.meta?.["banner"];
+    if (typeof product === "string" && product) chunks.push(product);
+    if (typeof version === "string" && version) chunks.push(version);
+    if (typeof banner === "string" && banner) chunks.push(banner);
+  }
+  return chunks.join("\n");
+}
+
+function hasIdentifiedProductAsset(assets: readonly PromptAsset[]): boolean {
+  return assets.some(
+    (asset) =>
+      asset.meta?.["container_status"] !== "stopped" &&
+      typeof asset.meta?.["product"] === "string" &&
+      asset.meta["product"].trim().length > 0,
+  );
+}
+
+/**
+ * Select which built-in and plugin Skills belong in the Subagent's initial
+ * `<available_skills>` prompt based on task category, Possibility, Facts, and Assets.
+ *
+ * Unmatched built-in skills stay out of the system prompt (`deferredSkills`) and
+ * remain readable on demand via `load_skill` + `extraReadOnlyPaths`.
+ */
+export function selectOnDemandSkills(input: SelectOnDemandSkillsInput): OnDemandSkillSelection {
+  const canUseWebVulnIntel = !isBinaryCategory(input.category);
+  const corpus = buildSignalCorpus(input);
+  const pathLower = input.possibility.path.trim().toLowerCase();
+
+  const resolved: BuiltinSkillDescriptor[] = [];
+  const sprayDir = resolvePasswordSpraySkillDir(input.repoRoot);
+  if (sprayDir) {
+    resolved.push({
+      name: "password-spray-fuzz",
+      dir: sprayDir,
+      skillMdPath: join(sprayDir, "SKILL.md"),
+      triggerSummary: "Web/SSH/FTP/DB 口令喷洒、上下文密码合成与限速退避",
+    });
+  }
+  const captchaDir = resolveCaptchaSkillDir(input.repoRoot);
+  if (captchaDir) {
+    resolved.push({
+      name: "captcha-solver",
+      dir: captchaDir,
+      skillMdPath: join(captchaDir, "SKILL.md"),
+      triggerSummary: "图形/点阵验证码绕过、ddddocr 批量识别、模板求解与视觉读图",
+    });
+  }
+  const privescDir = resolveLinuxExploitSuggesterSkillDir(input.repoRoot);
+  if (privescDir) {
+    resolved.push({
+      name: "linux-exploit-suggester",
+      dir: privescDir,
+      skillMdPath: join(privescDir, "SKILL.md"),
+      triggerSummary: "Linux 本地提权错配枚举、LES 内核评估与离线静态 PoC 编译投递",
+    });
+  }
+
+  const shouldMount = (name: BuiltinSkillName): boolean => {
+    switch (name) {
+      case "password-spray-fuzz":
+        return (
+          canUseWebVulnIntel &&
+          (input.category === "pentest" ||
+            pathLower.startsWith("cred") ||
+            pathLower.startsWith("auth") ||
+            pathLower.startsWith("lateral") ||
+            AUTH_SPRAY_SIGNAL_RE.test(corpus))
+        );
+      case "captcha-solver":
+        return (
+          canUseWebVulnIntel &&
+          (pathLower.includes("captcha") ||
+            pathLower.includes("ocr") ||
+            CAPTCHA_SIGNAL_RE.test(corpus))
+        );
+      case "linux-exploit-suggester":
+        return (
+          pathLower.startsWith("privesc") ||
+          pathLower.startsWith("lateral") ||
+          pathLower.startsWith("post-exploit") ||
+          LINUX_PRIVESC_SIGNAL_RE.test(corpus)
+        );
+    }
+  };
+
+  const additionalSkillPaths: string[] = [];
+  const deferredSkills: BuiltinSkillDescriptor[] = [];
+  const mountedBuiltinNames: BuiltinSkillName[] = [];
+
+  const intelPlugins = canUseWebVulnIntel ? (input.intelPlugins ?? []) : [];
+  const mountIntelSkill =
+    canUseWebVulnIntel &&
+    (hasIdentifiedProductAsset(input.assets) ||
+      input.facts.length > 3 ||
+      INTEL_SKILL_SIGNAL_RE.test(corpus));
+  if (mountIntelSkill) {
+    for (const plugin of intelPlugins) {
+      for (const skillPath of plugin.getSkillPaths?.() ?? []) {
+        if (skillPath && !additionalSkillPaths.includes(skillPath)) {
+          additionalSkillPaths.push(skillPath);
+        }
+      }
+    }
+  }
+
+  for (const skill of resolved) {
+    if (shouldMount(skill.name)) {
+      additionalSkillPaths.push(skill.dir);
+      mountedBuiltinNames.push(skill.name);
+    } else {
+      deferredSkills.push(skill);
+    }
+  }
+
+  const extraReadOnlyPaths = Array.from(
+    new Set([
+      ...intelPlugins.flatMap((plugin) => plugin.getReadOnlyPaths?.() ?? []),
+      ...resolved.map((skill) => skill.dir),
+    ]),
+  );
+
+  return {
+    additionalSkillPaths,
+    deferredSkills,
+    extraReadOnlyPaths,
+    mountedBuiltinNames,
+  };
+}
+
+function listSkillSupportingFiles(skillDir: string, subdir: "references" | "scripts"): string[] {
+  const targetDir = join(skillDir, subdir);
+  if (!existsSync(targetDir)) return [];
+  try {
+    return readdirSync(targetDir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && !entry.name.endsWith(".pyc"))
+      .map((entry) => join(targetDir, entry.name))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+export interface LoadSkillToolOptions {
+  skills: readonly BuiltinSkillDescriptor[];
+  cwd: string;
+  sandbox?: SubagentSandboxOptions;
+}
+
+/**
+ * Create a lightweight `load_skill` tool for deferred built-in skills so a
+ * Subagent can load an unmounted skill on demand mid-run without paying its
+ * prompt footprint upfront.
+ */
+export function createLoadSkillTool(options: LoadSkillToolOptions): ToolDefinition<TSchema> {
+  const byName = new Map(options.skills.map((s) => [s.name, s]));
+  const nameSchema =
+    options.skills.length === 1
+      ? Type.Literal(options.skills[0]!.name)
+      : Type.Union(options.skills.map((s) => Type.Literal(s.name)));
+  const paramsSchema = Type.Object({
+    name: nameSchema,
+  });
+
+  const summaryList = options.skills
+    .map((s) => `${s.name}（${s.triggerSummary}）`)
+    .join("；");
+
+  return {
+    name: "load_skill",
+    label: "Load Skill",
+    description: `按需加载未预挂载的内置技能手册（${summaryList}）。仅在实测确实遇到对应场景时调用，切勿提前全量加载。`,
+    promptSnippet: "load_skill(name)",
+    parameters: paramsSchema,
+    async execute(_toolCallId, params) {
+      const name = String((params as { name?: unknown }).name ?? "") as BuiltinSkillName;
+      const skill = byName.get(name);
+      if (!skill) {
+        return {
+          content: [{ type: "text", text: `未知或未安装的技能: ${name}` }],
+          details: { ok: false, name },
+          isError: true,
+        };
+      }
+      if (options.sandbox) {
+        assertSandboxPathAllowed(skill.skillMdPath, "read", options.cwd, options.sandbox);
+      }
+      if (!existsSync(skill.skillMdPath)) {
+        return {
+          content: [{ type: "text", text: `技能手册不存在: ${skill.skillMdPath}` }],
+          details: { ok: false, name, path: skill.skillMdPath },
+          isError: true,
+        };
+      }
+
+      const content = readFileSync(skill.skillMdPath, "utf-8").trim();
+      const refs = listSkillSupportingFiles(skill.dir, "references");
+      const scripts = listSkillSupportingFiles(skill.dir, "scripts");
+      const footerLines = [`\n\n---\nSkill 目录: \`${skill.dir}\``];
+      if (refs.length > 0) {
+        footerLines.push(`按需参考文档（可用 \`read\` 读取）:\n${refs.map((p) => `- \`${p}\``).join("\n")}`);
+      }
+      if (scripts.length > 0) {
+        footerLines.push(`配套脚本:\n${scripts.map((p) => `- \`${p}\``).join("\n")}`);
+      }
+
+      return {
+        content: [{ type: "text", text: `${content}${footerLines.join("\n")}` }],
+        details: { ok: true, name, dir: skill.dir, path: skill.skillMdPath },
+      };
+    },
+  };
+}

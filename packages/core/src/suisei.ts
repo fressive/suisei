@@ -23,6 +23,10 @@ import { ModelService } from "./models/model-service.ts";
 import { closeTaskContainerIfActive, prepareTaskContainer } from "./plugins/sync.ts";
 import { maybeAutoFetchTaskHint } from "./plugins/auto-hint.ts";
 import {
+  createTaskTargetHealthChecker,
+  type ProbeTargetEndpointsFn,
+} from "./plugins/target-circuit-breaker.ts";
+import {
   createPluginRegistry,
   registerIntelPlugin,
   registerPlatformProvider as registerProviderInRegistry,
@@ -126,6 +130,8 @@ export interface SuiseiOptions {
   osvApiUrl?: string | null;
   /** Optional custom runner for ReportAgent (primarily for tests). */
   reportRunner?: ReportPromptRunner;
+  /** Optional target endpoint TCP probe override (primarily for tests). */
+  probeTargetEndpoints?: ProbeTargetEndpointsFn;
   log?: (level: "info" | "warn" | "error", message: string) => void;
 }
 
@@ -460,6 +466,14 @@ export class Suisei {
           },
         }),
       workspaces: this.workspaces,
+      checkTargetHealth: createTaskTargetHealthChecker({
+        graph: this.graph,
+        repos: this.repos,
+        plugins: this.plugins,
+        workspaces: this.workspaces,
+        ...(options.probeTargetEndpoints ? { probeEndpoints: options.probeTargetEndpoints } : {}),
+        log: emitLog,
+      }),
       maxRounds: this.runtimeSettings.maxRounds,
       maxDispatchPerRound: this.runtimeSettings.maxDispatchPerRound,
       dynamicSubagentBudget: this.runtimeSettings.dynamicSubagentBudget ?? true,

@@ -6,6 +6,7 @@ import type { Repositories } from "../repositories/interfaces.ts";
 import { LlmSupervisor } from "../supervisor/llm-supervisor.ts";
 import {
   decide,
+  findHistoricalDuplicate,
   originFactIds,
   shouldSkipDuplicateAtDispatch,
   type SupervisorDecision,
@@ -507,6 +508,10 @@ export class SupervisorRuntime {
     const open = possibilities.filter(
       (p) => !p.toFactId && !p.toGoalId && !p.owner && !p.supersededAt,
     );
+    const historicalPossibilities = possibilities.filter(
+      (p) => Boolean(p.concludedAt || p.toFactId || (p.supersededAt && p.claimedAt)),
+    );
+    const factsById = new Map((facts ?? []).map((f) => [f.id, f]));
     const suppressed = this.suppressedDuplicatesByTask.get(taskId);
     const ignoredSourceIds = originFactIds(facts);
     const selected: PossibilityWithSources[] = [];
@@ -523,6 +528,21 @@ export class SupervisorRuntime {
           id: candidate.id,
           description: candidate.description,
           reason: "已被 Supervisor 判定为重复方向并终止，跳过再次派发",
+        });
+        return;
+      }
+
+      const histDup = findHistoricalDuplicate({
+        candidate,
+        historicalPossibilities,
+        factsById,
+        ignoredSourceIds,
+      });
+      if (histDup) {
+        droppedDuplicates.push({
+          id: candidate.id,
+          description: candidate.description,
+          reason: histDup.reason,
         });
         return;
       }
@@ -612,9 +632,15 @@ export class SupervisorRuntime {
       if (possibility?.owner) {
         this.orchestrator.stopSubagent(taskId, possibility.owner, reason);
       }
-      // Release the claim so the line can be re-explored and does not stay
-      // orphaned if the agent wasn't tracked in-memory (e.g. after recovery).
-      this.graph.releasePossibility(id);
+      if (reason === "supervisor_terminated") {
+        // Duplicate lines must leave the open candidate pool instead of being
+        // released back as unclaimed `open` possibilities on the next round.
+        this.graph.supersedePossibility(id);
+      } else {
+        // Release stalled claims so the line can be retried/re-evaluated and
+        // does not stay orphaned if the agent wasn't tracked in-memory.
+        this.graph.releasePossibility(id);
+      }
     }
   }
 

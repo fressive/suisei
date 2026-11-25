@@ -4,6 +4,7 @@ import { recordAgentFact, type AssetResolveDetails } from "../agent/fact-tool.ts
 import { parseSubmission, type AgentSubmission } from "../agent/parse-submission.ts";
 import {
   descriptionSimilarity,
+  findHistoricalDuplicate,
   originFactIds,
   shouldSkipDuplicateAtDispatch,
 } from "../supervisor/supervisor.ts";
@@ -55,6 +56,8 @@ export interface CommitOptions {
    * freed slot immediately).
    */
   onFactsCommitted?: (written: Fact[]) => void;
+  /** Maximum number of new Possibilities one Subagent turn may declare (default: 2). */
+  maxPossibilities?: number;
 }
 
 export async function commitCandidates(options: CommitOptions): Promise<CommitResult> {
@@ -96,12 +99,34 @@ export async function commitCandidates(options: CommitOptions): Promise<CommitRe
   // Now that this turn's facts are in the graph, the agent's references to
   // them resolve. Skip directions that replicate an already open/active line.
   const { repos } = options;
-  const ignoredSourceIds = originFactIds(graph.listFacts(taskId));
-  const activeOrOpen: PossibilityWithSources[] = repos.possibilities
-    .listByTaskWithSources(taskId)
-    .filter((p) => !p.toFactId && !p.toGoalId && !p.supersededAt);
+  const maxPossibilities = Math.max(0, options.maxPossibilities ?? 2);
+  const allFacts = graph.listFacts(taskId);
+  const factsById = new Map(allFacts.map((f) => [f.id, f]));
+  const ignoredSourceIds = originFactIds(allFacts);
+  const allTaskPossibilities = repos.possibilities.listByTaskWithSources(taskId);
+  const activeOrOpen: PossibilityWithSources[] = allTaskPossibilities.filter(
+    (p) => !p.toFactId && !p.toGoalId && !p.supersededAt,
+  );
+  const historicalPossibilities: PossibilityWithSources[] = allTaskPossibilities.filter(
+    (p) => Boolean(p.concludedAt || p.toFactId || (p.supersededAt && p.claimedAt)),
+  );
+  // Prioritize directions grounded in Facts committed in this turn so the
+  // per-turn cap keeps high-signal follow-ups first.
+  const orderedPossibilities = [...submission.possibilities].sort((a, b) => {
+    const aHasNew = a.from.some((ref) =>
+      result.written.some((f) => f.id === ref || f.id.startsWith(ref)),
+    );
+    const bHasNew = b.from.some((ref) =>
+      result.written.some((f) => f.id === ref || f.id.startsWith(ref)),
+    );
+    if (aHasNew !== bHasNew) return aHasNew ? -1 : 1;
+    return 0;
+  });
 
-  for (const candidate of submission.possibilities) {
+  for (const candidate of orderedPossibilities) {
+    if (result.possibilities.length >= maxPossibilities) {
+      break;
+    }
     if (!candidate.description.trim()) {
       result.rejections.push({ content: candidate.description, reason: "描述为空" });
       continue;
@@ -161,6 +186,15 @@ export async function commitCandidates(options: CommitOptions): Promise<CommitRe
       return false;
     });
     if (isDuplicate) {
+      continue;
+    }
+    const histDup = findHistoricalDuplicate({
+      candidate: syntheticCand,
+      historicalPossibilities,
+      factsById,
+      ignoredSourceIds,
+    });
+    if (histDup) {
       continue;
     }
     try {

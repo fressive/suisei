@@ -406,7 +406,7 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
         `第 ${input.containerEpoch ?? 2} 次容器实例` +
           `${entrypoints.length > 0 ? `（可用入口: ${entrypoints.join(", ")}）` : ""}` +
           `${taskContainerScope.stoppedEntrypoints.length > 0 ? `；旧入口 ${taskContainerScope.stoppedEntrypoints.join(", ")} 已停用` : ""}。` +
-          "旧内网 IP（如 172.x，同网段节点角色与 IP 可能重新分配）与内存/临时 webshell、中继脚本可能已失效，须在新实例重测确认；但**已验收关卡对应的同源位置若再生出新随机 flag 仍属同一关卡，禁止重复读取或提交**，请直接推进剩余未解关卡。",
+          "旧内网 IP（如 172.x，同网段节点角色与 IP 可能重新分配）与内存/临时 webshell、中继脚本等**动态状态**可能已失效，须在新实例重测确认；但**镜像内的静态代码逻辑、路由、过滤规则与已证伪攻击向量不会因重启容器而变化**，禁止重新测试已排除方向；**已验收关卡对应的同源位置若再生出新随机 flag 仍属同一关卡，禁止重复读取或提交**，请直接推进剩余未解关卡。",
       ].join("\n"),
     );
   }
@@ -572,7 +572,8 @@ export function buildInterruptedSummaryPrompt(input: InterruptedSummaryPromptInp
 function renderDiscoverySubmissionRules(taskId: string): string {
   return [
     "## 输出格式",
-    `- 当前任务 \`task_id\`: \`${taskId}\`；\`possibilities.from\` 引用上下文前 8 位 fact id 或 \`record_fact\` 返回的 id，仅在确有关键下一步时写入 \`possibilities\`。`,
+    `- 当前任务 \`task_id\`: \`${taskId}\`；\`possibilities.from\` 引用上下文前 8 位 fact id 或 \`record_fact\` 返回的 id，仅在确有高收益关键下一步时写入 \`possibilities\`（每轮最多 1-2 个，避免把同一接口的参数/编码变体拆成多个分支）。`,
+    "- **矩阵批测与否定归一**：测试某接口的编码、请求头、方法或正则绕过时，用单次脚本批量矩阵验证后直接给出结论，不要留“再试 X 变体”的零碎方向；明确被封死或不存在的向量用 `negative/<path>` 记录以便系统去重。",
     "- 发现应已通过 `record_fact` 实时落库；最终回复**只包含 JSON**（无新内容则数组留空）：",
     "```json",
     '{ "facts": [], "possibilities": [{ "from": ["fact_id"], "description": "...", "path": "lateral/host-b" }] }',

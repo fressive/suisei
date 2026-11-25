@@ -42,11 +42,12 @@ import { isSameProgressEntry, ProgressLog, type ProgressEntry } from "../agent/p
 import { createSubmitResultTool } from "../checker/submit-result-tool.ts";
 import { createContainerTool, createSubmitFlagTool } from "../plugins/container-tool.ts";
 import { recordContainerAddresses } from "../plugins/sync.ts";
+import { tripTargetCircuitBreaker } from "../plugins/target-circuit-breaker.ts";
 import type { HintPolicy } from "../plugins/hint-policy.ts";
 import { commitCandidates } from "./commit-candidates.ts";
 import { applyChainRules } from "./chain-rules.ts";
-import { resolveCaptchaSkillDir, resolvePasswordSpraySkillDir } from "./brute-force.ts";
 import { inferTaskCategory, isBinaryCategory } from "./category.ts";
+import { createLoadSkillTool, selectOnDemandSkills } from "./skill-loader.ts";
 import { computeCoverage, renderCoverageDiscipline } from "./coverage.ts";
 import {
   extractAcceptedFlags,
@@ -111,7 +112,8 @@ export type TaskStopReason =
   | "turn_budget_exhausted"
   | "llm_retry_exhausted"
   | "llm_quota_exhausted"
-  | "llm_auth_error";
+  | "llm_auth_error"
+  | "target_unavailable";
 
 interface PendingJudgment {
   goalId: string;
@@ -281,6 +283,8 @@ export interface DispatchResult {
   llmRetryExhausted?: boolean;
   /** Structured classification when the Subagent stopped due to an LLM API failure. */
   llmErrorKind?: "retry_exhausted" | "quota_exhausted" | "auth_error";
+  /** True when bash tool calls observed persistent target network timeout/unreachable errors. */
+  hadNetworkOutage?: boolean;
 }
 
 export class Orchestrator {
@@ -845,6 +849,19 @@ export class Orchestrator {
               : {}),
           });
         },
+        onClosed: (id) => {
+          this.log("info", `task ${id} 容器已关闭`);
+        },
+        onPlatformRunFinished: (id, message) => {
+          tripTargetCircuitBreaker({
+            graph: this.options.graph,
+            taskId: id,
+            reason: message,
+            kind: "platform_finished",
+            log: this.log,
+          });
+          this.stopTaskAgents(id, "target_unavailable");
+        },
         // The hint gate needs the run history to tell "barely started" from
         // "stuck". Without it the gate fails closed — safe, but it would
         // never open.
@@ -966,6 +983,7 @@ export class Orchestrator {
     let repeatedBashStreak = 0;
     let lastBashSignature = "";
     let recordedBashInSandbox = false;
+    let networkOutageHits = 0;
     const updateBashRepeatStreak = (command: string): void => {
       const sig = command.trim().replace(/\s+/g, " ").slice(0, 160);
       if (!sig) return;
@@ -1159,23 +1177,18 @@ export class Orchestrator {
       });
       const canUseWebVulnIntel = !isBinaryCategory(category);
       const intelPlugins = canUseWebVulnIntel ? this.activeIntelPlugins() : [];
-      const passwordSpraySkillDir = canUseWebVulnIntel
-        ? resolvePasswordSpraySkillDir(this.options.repoRoot)
-        : undefined;
-      const captchaSkillDir = canUseWebVulnIntel
-        ? resolveCaptchaSkillDir(this.options.repoRoot)
-        : undefined;
-      const builtinSkillDirs = [passwordSpraySkillDir, captchaSkillDir].filter((dir): dir is string =>
-        Boolean(dir),
-      );
-      const additionalSkillPaths = [
-        ...intelPlugins.flatMap((plugin) => plugin.getSkillPaths?.() ?? []),
-        ...builtinSkillDirs,
-      ];
-      const extraReadOnlyPaths = [
-        ...intelPlugins.flatMap((plugin) => plugin.getReadOnlyPaths?.() ?? []),
-        ...builtinSkillDirs,
-      ];
+      const taskOriginFact = taskFactsForScope.find((fact) => fact.path === "__origin__");
+      const skillSelection = selectOnDemandSkills({
+        ...(category ? { category } : {}),
+        possibility,
+        facts: taskFactsForScope,
+        assets,
+        ...(taskOriginFact ? { taskOrigin: taskOriginFact.content } : {}),
+        intelPlugins,
+        ...(this.options.repoRoot ? { repoRoot: this.options.repoRoot } : {}),
+      });
+      const additionalSkillPaths = skillSelection.additionalSkillPaths;
+      const extraReadOnlyPaths = skillSelection.extraReadOnlyPaths;
       const intelHints = canUseWebVulnIntel ? this.collectIntelHints(intelPlugins) : [];
       const agentWorkspace = workspace;
       const intelTools = intelPlugins
@@ -1263,11 +1276,22 @@ export class Orchestrator {
               }),
             ]
           : [];
+      const loadSkillTools: ToolDefinition[] =
+        skillSelection.deferredSkills.length > 0
+          ? [
+              createLoadSkillTool({
+                skills: skillSelection.deferredSkills,
+                cwd: workspace,
+                sandbox: sandboxOptions,
+              }),
+            ]
+          : [];
       const dispatchStartedAtMs = Date.now();
       handle = await createSubagentSession({
         cwd: workspace,
         systemPrompt,
         enableWebAccess: webAccessEnabled,
+        disableAmbientSkills: true,
         ...(additionalSkillPaths.length > 0 ? { additionalSkillPaths } : {}),
         sandbox: sandboxOptions,
         ...(model ? { model } : {}),
@@ -1400,6 +1424,7 @@ export class Orchestrator {
           ...this.platformTools(possibility.taskId, goals, agentKey),
           ...intelTools,
           ...inspectImageTools,
+          ...loadSkillTools,
         ],
       });
       entry.handle = handle;
@@ -1655,8 +1680,25 @@ export class Orchestrator {
                   toolName?: unknown;
                   isError?: unknown;
                   args?: { command?: unknown };
-                  result?: { isError?: unknown };
+                  result?: { isError?: unknown; content?: Array<{ type?: unknown; text?: unknown }> };
                 };
+                if (ev.toolName === "bash") {
+                  const outText = Array.isArray(ev.result?.content)
+                    ? ev.result.content
+                        .map((c) => (typeof c?.text === "string" ? c.text : ""))
+                        .join("\n")
+                    : "";
+                  if (
+                    /(?:connection\s+timed\s+out|100%\s+packet\s+loss|network\s+is\s+unreachable|host\s+is\s+unreachable|no\s+route\s+to\s+host)/i.test(
+                      outText,
+                    )
+                  ) {
+                    networkOutageHits += 1;
+                    if (networkOutageHits >= 2) {
+                      result.hadNetworkOutage = true;
+                    }
+                  }
+                }
                 const isErr = ev.isError === true || ev.result?.isError === true;
                 if (isErr) {
                   consecutiveToolErrors += 1;
@@ -2556,6 +2598,8 @@ export class Orchestrator {
         return "同任务 Agent 触发 LLM 配额/用量上限，已中止本轮执行";
       case "llm_auth_error":
         return "同任务 Agent 触发 LLM 鉴权失败，已中止本轮执行";
+      case "target_unavailable":
+        return entry?.stopDetail ?? "靶机熔断：目标容器不可达或平台运行已结束";
       case "goal_satisfied":
         return undefined;
     }
@@ -2601,6 +2645,7 @@ export class Orchestrator {
       options.reason !== "llm_retry_exhausted" &&
       options.reason !== "llm_quota_exhausted" &&
       options.reason !== "llm_auth_error" &&
+      options.reason !== "target_unavailable" &&
       options.runStarted &&
       options.workspace !== undefined &&
       !this.areAllTaskGoalsCovered(options.possibility.taskId) &&

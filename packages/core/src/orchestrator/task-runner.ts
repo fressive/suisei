@@ -2,9 +2,14 @@ import type { Repositories } from "../repositories/interfaces.ts";
 import { GraphService } from "../graph/graph-service.ts";
 import { CheckerService } from "../checker/checker-service.ts";
 import { newId, now } from "../ids.ts";
-import type { AgentRunRecord, PossibilityWithSources, TaskRunPhase } from "../types.ts";
+import type { AgentRunRecord, Fact, PossibilityWithSources, TaskRunPhase } from "../types.ts";
+import type {
+  TargetHealthCheckInput,
+  TargetHealthCheckResult,
+} from "../plugins/target-circuit-breaker.ts";
 import {
   descriptionSimilarity,
+  findHistoricalDuplicate,
   originFactIds,
   shouldSkipDuplicateAtDispatch,
   type SupervisorDecision,
@@ -60,6 +65,8 @@ export interface TaskRunnerOptions {
   supervisor?: SupervisorRuntime;
   /** Optional callback evaluated per round and on watchdog ticks to auto-fetch platform hints when thresholds trigger. */
   maybeAutoFetchHint?: (ctx: AutoHintCheckContext) => Promise<unknown>;
+  /** Optional target/container health check & circuit breaker evaluated before planning round >= 2. */
+  checkTargetHealth?: (ctx: TargetHealthCheckInput) => Promise<TargetHealthCheckResult>;
   /** Task workspaces, used to surface recent `progress.log` context into the Planner. */
   workspaces?: WorkspaceManager;
   /** Interval (ms) for periodic supervisor watchdog checks while Subagents run. Set `<= 0` to disable. */
@@ -237,6 +244,10 @@ export class TaskRunner {
     let consecutivePlannerErrors = 0;
     let prevRoundRuns = 0;
     let prevRoundEffectiveRuns = 0;
+    let prevRoundTimeoutRuns = 0;
+    let prevRoundNetworkOutages = 0;
+    let prevRoundFactCount = 0;
+    let prevRoundStartFactSeq = 0;
     let lastFactSummary: FactSummaryResult | undefined;
 
     while (rounds < maxRounds) {
@@ -265,6 +276,38 @@ export class TaskRunner {
         graph.syncTaskCompletion(taskId);
         break;
       }
+      if (rounds >= 2 && this.options.checkTargetHealth) {
+        try {
+          const allFacts = graph.listFacts(taskId);
+          const recentFacts: Fact[] = allFacts.filter((f) => f.seq > prevRoundStartFactSeq);
+          const recentRuns = this.options.repos.agentRuns
+            .listByTask(taskId)
+            .filter((r) => r.kind === "subagent" && r.round === rounds - 1);
+          const health = await this.options.checkTargetHealth({
+            taskId,
+            round: rounds,
+            previousRoundFactCount: prevRoundFactCount,
+            previousRoundEffectiveRuns: prevRoundEffectiveRuns,
+            previousRoundTimeoutRuns: prevRoundTimeoutRuns,
+            previousRoundNetworkOutages: prevRoundNetworkOutages,
+            recentFacts,
+            recentRuns,
+            signal,
+          });
+          if (!health.healthy && health.tripped) {
+            this.log(
+              "error",
+              `task ${taskId} 在第 ${rounds} 轮前触发靶机熔断，终止任务: ${health.reason ?? "target unavailable"}`,
+            );
+            break;
+          }
+        } catch (healthErr) {
+          this.log(
+            "warn",
+            `target health check failed: ${healthErr instanceof Error ? healthErr.message : String(healthErr)}`,
+          );
+        }
+      }
       if (this.options.maybeAutoFetchHint) {
         await this.options
           .maybeAutoFetchHint({
@@ -282,6 +325,7 @@ export class TaskRunner {
           });
       }
       const state = orchestrator.readTaskState(taskId);
+      const roundStartFactSeq = state.facts.reduce((max, f) => Math.max(max, f.seq), 0);
 
       // --- 2. Plan ----------------------------------------------------------
       emitPhase("planning", rounds, `规划第 ${rounds} 轮探索`);
@@ -433,9 +477,14 @@ export class TaskRunner {
       // the direction keeps its identity across rounds.
       // Deduplicate planner declarations against both unclaimed open AND active lines.
       const ignoredSourceIds = originFactIds(taskFacts);
-      const liveOrOpen = this.options.repos.possibilities
-        .listByTaskWithSources(taskId)
-        .filter((p) => !p.toFactId && !p.toGoalId && !p.supersededAt);
+      const taskFactsById = new Map(taskFacts.map((f) => [f.id, f]));
+      const allTaskPossibilities = this.options.repos.possibilities.listByTaskWithSources(taskId);
+      const liveOrOpen = allTaskPossibilities.filter(
+        (p) => !p.toFactId && !p.toGoalId && !p.supersededAt,
+      );
+      const historicalPossibilities = allTaskPossibilities.filter(
+        (p) => Boolean(p.concludedAt || p.toFactId || (p.supersededAt && p.claimedAt)),
+      );
       const openOrActiveByPath = new Map<string, PossibilityWithSources>();
       for (const possibility of liveOrOpen) {
         const key = possibility.path.trim().toLowerCase();
@@ -520,6 +569,20 @@ export class TaskRunner {
             } else {
               declareIndexToId.push(undefined);
             }
+            continue;
+          }
+          const histDup = findHistoricalDuplicate({
+            candidate: syntheticDecl,
+            historicalPossibilities,
+            factsById: taskFactsById,
+            ignoredSourceIds,
+          });
+          if (histDup) {
+            declareIndexToId.push(undefined);
+            this.log(
+              "info",
+              `task ${taskId} 跳过重复历史方向 "${declaration.description.slice(0, 60)}": ${histDup.reason}`,
+            );
             continue;
           }
           const created = graph.declarePossibility({
@@ -797,9 +860,20 @@ export class TaskRunner {
 
       prevRoundRuns = results.length;
       prevRoundEffectiveRuns = 0;
+      prevRoundTimeoutRuns = 0;
+      prevRoundNetworkOutages = 0;
+      prevRoundFactCount = 0;
+      prevRoundStartFactSeq = roundStartFactSeq;
       for (const result of results) {
         factsAdded += result.committed.length;
+        prevRoundFactCount += result.committed.length;
         possibilitiesDeclared += result.newPossibilities.length;
+        if (result.timedOut || result.stopReason === "timeout") {
+          prevRoundTimeoutRuns += 1;
+        }
+        if (result.hadNetworkOutage) {
+          prevRoundNetworkOutages += 1;
+        }
         const isConvergenceFailure = isConvergenceFailureReason(result.stopReason, result.error);
         const advancedGoalOrCriticalPath =
           result.claimedGoalIds.length > 0 ||

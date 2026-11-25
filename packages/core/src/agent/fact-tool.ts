@@ -24,7 +24,8 @@ const factSchema = Type.Object({
       "已经过命令输出、文件内容或工具返回值证实的客观事实结论（例如开放端口、有效路由、源码定位、可用凭据或已复现漏洞）。不要写入猜测或计划。",
   }),
   path: Type.String({
-    description: "事实分类标签，例如 recon/host-a、cred/db、vuln/sqli、exploit/rce。必须显式指定。",
+    description:
+      "事实分类标签，例如 recon/host-a、cred/db、vuln/sqli、exploit/rce；若为已排除/均失败/无果的负结论，请使用 negative/<原路径>（如 negative/vuln/sqli）。必须显式指定。",
   }),
   asset: Type.Optional(
     Type.String({
@@ -82,6 +83,35 @@ export type RecordFactOutcome =
   | { ok: true; fact: Fact; created: boolean }
   | { ok: false; reason: string };
 
+const NEGATIVE_FACT_CONTENT_RE =
+  /^(?:负结论|已排除|全面负结论)|(?:负结论|已排除(?:该面|方向|边界)|全部?\s*404|均返回\s*404|均未命中|全部失败|全负(?:[，。:：\s）)]|$)|爆破失败|定向测试为负|测试全负|无法利用|不可利用|无果)/i;
+
+const POSITIVE_FACT_OVERRIDE_RE =
+  /(?:flag\{|平台接受|成功取得|取得\s*(?:RCE|shell|flag|凭据)|拿到\s*(?:RCE|shell|flag|凭据)|登录成功|爆破成功|命中.*凭据|可利用|存在.*漏洞)/i;
+
+/**
+ * Normalize clear negative/excluded findings onto `negative/<path>` so
+ * prompt negative-boundary sections, coverage tracking, and historical
+ * dedup see them consistently even when an agent omitted the prefix.
+ */
+export function normalizeNegativeFactPath(rawPath: string, content: string): string {
+  const path = rawPath.trim();
+  if (
+    !path ||
+    path.startsWith("negative/") ||
+    path.startsWith("__") ||
+    path.startsWith("validation/") ||
+    path.startsWith("container/") ||
+    path.startsWith("hint/")
+  ) {
+    return path;
+  }
+  if (NEGATIVE_FACT_CONTENT_RE.test(content) && !POSITIVE_FACT_OVERRIDE_RE.test(content)) {
+    return `negative/${path}`;
+  }
+  return path;
+}
+
 /**
  * Validate and persist a single agent-discovered Fact into the Fact graph.
  *
@@ -93,10 +123,11 @@ export async function recordAgentFact(input: RecordFactInput): Promise<RecordFac
   if (!content) {
     return { ok: false, reason: "内容为空" };
   }
-  const path = input.path.trim();
-  if (!path) {
+  const rawPath = input.path.trim();
+  if (!rawPath) {
     return { ok: false, reason: "缺少 path" };
   }
+  const path = normalizeNegativeFactPath(rawPath, content);
 
   const assetRef = input.asset?.trim();
   if (input.validateFact) {

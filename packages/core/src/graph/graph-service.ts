@@ -1010,6 +1010,14 @@ export class GraphService {
     this.repos.possibilities.release(id);
   }
 
+  /**
+   * Retire an unconcluded Possibility (e.g. Supervisor terminated it as a
+   * duplicate) so it cannot re-enter the `open` dispatch pool on the next round.
+   */
+  supersedePossibility(id: string): boolean {
+    return this.repos.possibilities.supersede(id, now());
+  }
+
   touchPossibility(id: string): void {
     this.repos.possibilities.touch(id, now());
   }

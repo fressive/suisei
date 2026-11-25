@@ -305,6 +305,7 @@ export function buildPlanPrompt(
   const taskSteps = [
     "1. `declare`：声明新方向（`from` 引用已存在的 fact id）。**你的声明代表当前意图**，本轮未保留在 `declare`/`dispatch` 中的未认领旧方向会被系统替换出队列（想继续保留请原样重声明）。",
     `2. \`dispatch\`：按优先级选 <=${maxDispatch} 个立即派发（写已有 id 前 8 位或 ${newRefHint}；不补满即尊重暂缓）；全部 Goal 满足时返回 \`[]\`。`,
+    "3. **合并批量探测与源码优先**：同一接口的参数/编码/请求头/WAF绕过变体必须在同一个 Possibility 中通过脚本做矩阵批测，禁止按单个 payload 拆轮次；若存在前端 JS bundle（`/assets/*.js` 等）或已拿 shell/文件读权限，优先安排源码/配置审计以提取硬编码凭据、隐藏路由与过滤逻辑，避免盲扫。",
   ];
   const exampleJson = `{ "declare": [{ "description": "...", "from": ["fact_id"], "path": "${isBinary ? "binary/analysis" : "cred/ssh"}" }], "dispatch": ["@new:0"], "reasoning": "..." }`;
 
@@ -362,7 +363,7 @@ export function buildPlanPrompt(
 
   const epochWarning =
     input.containerEpoch && input.containerEpoch > 1
-      ? `> 容器实例变更: 当前第 ${input.containerEpoch} 个容器实例，优先 \`alive\` 入口；同网段 \`172.x\` 服务 IP 角色可能重分配，勿沿用停用容器内网 IP、webshell 或中继脚本。`
+      ? `> 容器实例变更: 当前第 ${input.containerEpoch} 个容器实例，优先 \`alive\` 入口；**仅动态状态失效**（内存/临时 webshell、中继脚本、同网段 \`172.x\` IP 角色需重测），**静态镜像内的代码逻辑、路由表、WAF 规则与已验证无效向量依然无效**，严禁因重启容器而重新派发已证伪向量。`
       : null;
 
   if (input.assets && input.assets.length > 0) {

@@ -48,6 +48,7 @@ export type ChainRuleKind =
   | "session" // an authenticated session exists -> enumerate behind it
   | "execution" // code execution -> harvest the objective
   | "read" // arbitrary file read -> harvest the objective
+  | "audit" // frontend JS bundle or leaked source discovered -> audit it before blind probing
   | "host"; // a new reachable host -> reconnoiter it
 
 export interface ChainRule {
@@ -104,6 +105,10 @@ const READ_HINT =
 const READ_NEGATIVE_HINT =
   /(?:定向)?测试为负|均不存在|均未读取到|未读取到|全部\s*404|不可读取|不包含可回显内容/i;
 const HOST_HINT = /(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})/;
+const SOURCE_BUNDLE_HINT =
+  /(?:\/assets\/[\w.-]+\.js\b|\/static\/js\/[\w.-]+\.js\b|[\w.-]+\.(?:bundle|chunk)\.js\b|\.js\.map\b|\/\.git\/HEAD\b|源码(?:泄漏|泄露|压缩包|备份|下载))/i;
+const SOURCE_BUNDLE_NEGATIVE_HINT =
+  /(?:已审计|已完成.{0,8}审计|未发现.{0,12}(?:源码|bundle|敏感|硬编码)|404|不存在)/i;
 
 /** Does the Fact describe something that *is* a secret to be used? */
 function looksLikeCredential(content: string): boolean {
@@ -145,7 +150,7 @@ export const CHAIN_RULES: readonly ChainRule[] = [
       !EXECUTION_NEGATIVE_HINT.test(fact.content),
     path: () => "harvest/exec",
     describe: () =>
-      "已获得命令/代码执行 —— 立即在目标上定位并读取 flag（常见位置：根目录、/flag*、网站根目录、环境变量、数据库），并检查网卡与内网段准备横向",
+      "已获得命令/代码执行 —— 立即在目标上定位并读取 flag（根目录、/flag*、网站根目录、环境变量、数据库），若存在本地应用源码或配置（/srv/app、/app、/var/www 等）优先直接审计核心路由、鉴权与配置，并检查网卡与内网段准备横向",
   },
   {
     kind: "read",
@@ -157,6 +162,18 @@ export const CHAIN_RULES: readonly ChainRule[] = [
     path: () => "harvest/read",
     describe: () =>
       "已获得任意文件读取/数据库读取 —— 用同一手法直接读取 flag 与凭据（先查 /flag*、/challenge/flag*、/root/、应用配置与 /etc/shadow；若常规路径未命中，立即读取 /proc/self/mountinfo、/proc/1/environ、/proc/self/cmdline 定位挂载与启动路径，读 /proc 返回 0 字节时用 raw socket 或忽略 Content-Length），不要另起无关路线",
+  },
+  {
+    kind: "audit",
+    matches: (fact) =>
+      !fact.path.startsWith("negative/") &&
+      !fact.path.startsWith("source/") &&
+      !fact.path.startsWith("harvest/") &&
+      SOURCE_BUNDLE_HINT.test(fact.content) &&
+      !SOURCE_BUNDLE_NEGATIVE_HINT.test(fact.content),
+    path: () => "source/audit",
+    describe: () =>
+      "发现前端 JS bundle / 源码线索 —— 立即拉取并审计源码、API 路由、硬编码凭据、鉴权校验与隐藏参数，不要盲目字典猜解",
   },
   {
     kind: "host",
@@ -371,6 +388,7 @@ export function openDirectionsByKind(
     session: [],
     execution: [],
     read: [],
+    audit: [],
     host: [],
   };
   for (const possibility of possibilities) {
@@ -391,6 +409,8 @@ export function pathToKind(path: string): ChainRuleKind | null {
       return "session";
     case "harvest":
       return "execution";
+    case "source":
+      return "audit";
     case "recon":
       return "host";
     default:

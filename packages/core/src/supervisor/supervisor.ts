@@ -1,4 +1,4 @@
-import { RESERVED_PATHS, type Goal, type PossibilityWithSources } from "../types.ts";
+import { RESERVED_PATHS, type Fact, type Goal, type PossibilityWithSources } from "../types.ts";
 
 /**
  * Supervisor — decides whether running Subagents should coexist (spec §3,
@@ -504,4 +504,125 @@ export function shouldSkipDuplicateAtDispatch(
   }
 
   return { skip: true, score, signals };
+}
+
+const EMPTY_OR_NEGATIVE_OUTCOME_RE =
+  /^(?:已完成方向\s*\[pos_|经核查未发现新增有效线索|负结论|已排除|全面负结论)/i;
+
+function normalizePathWithoutNegative(path: string): string {
+  const trimmed = path.trim().toLowerCase();
+  return trimmed.startsWith("negative/") ? trimmed.slice("negative/".length) : trimmed;
+}
+
+function isFalsifiedOrTerminatedHistory(
+  possibility: PossibilityWithSources,
+  factsById: ReadonlyMap<string, Pick<Fact, "id" | "path" | "content" | "seq">>,
+): { eligible: boolean; cutoffSeq: number; reason: string } {
+  if (possibility.toGoalId) {
+    return { eligible: false, cutoffSeq: 0, reason: "" };
+  }
+
+  // A claimed line that Supervisor terminated & retired (`supersededAt` set, no target Fact).
+  if (possibility.supersededAt && possibility.claimedAt && !possibility.toFactId) {
+    return {
+      eligible: true,
+      cutoffSeq: possibility.seq,
+      reason: "历史重复线曾被 Supervisor 终止",
+    };
+  }
+
+  // A concluded line whose target Facts are all negative / no-new-finding conclusions.
+  const targetIds =
+    possibility.targets && possibility.targets.length > 0
+      ? possibility.targets
+      : possibility.toFactId
+        ? [possibility.toFactId]
+        : [];
+  if (!possibility.concludedAt && targetIds.length === 0) {
+    return { eligible: false, cutoffSeq: 0, reason: "" };
+  }
+  if (targetIds.length === 0) {
+    return { eligible: false, cutoffSeq: 0, reason: "" };
+  }
+
+  let cutoffSeq = possibility.seq;
+  for (const tid of targetIds) {
+    const fact = factsById.get(tid);
+    if (!fact) return { eligible: false, cutoffSeq: 0, reason: "" };
+    if (fact.seq > cutoffSeq) cutoffSeq = fact.seq;
+    const isNegativeTarget =
+      fact.path.startsWith("negative/") || EMPTY_OR_NEGATIVE_OUTCOME_RE.test(fact.content.trim());
+    if (!isNegativeTarget) {
+      return { eligible: false, cutoffSeq: 0, reason: "" };
+    }
+  }
+
+  return {
+    eligible: true,
+    cutoffSeq,
+    reason: "历史相同方向已结题为负结论/无新增线索",
+  };
+}
+
+export interface HistoricalDuplicateMatch {
+  matchedPossibilityId: string;
+  reason: string;
+}
+
+/**
+ * Detect whether `candidate` repeats a previously falsified (negative-concluded)
+ * or Supervisor-terminated exploration line without citing any new positive
+ * breakthrough Fact discovered strictly after that line concluded.
+ */
+export function findHistoricalDuplicate(input: {
+  candidate: Pick<PossibilityWithSources, "path" | "description" | "sources">;
+  historicalPossibilities: readonly PossibilityWithSources[];
+  factsById: ReadonlyMap<string, Pick<Fact, "id" | "path" | "content" | "seq">>;
+  ignoredSourceIds?: ReadonlySet<string>;
+}): HistoricalDuplicateMatch | null {
+  const candPath = normalizePathWithoutNegative(input.candidate.path ?? "");
+  const candDesc = input.candidate.description.trim();
+  if (!candDesc) return null;
+
+  for (const hist of input.historicalPossibilities) {
+    const check = isFalsifiedOrTerminatedHistory(hist, input.factsById);
+    if (!check.eligible) continue;
+
+    // Exempt if the candidate cites any positive Fact discovered strictly AFTER `hist` concluded.
+    const hasPostBreakthroughSource = (input.candidate.sources ?? []).some((srcId) => {
+      if (input.ignoredSourceIds?.has(srcId)) return false;
+      const srcFact = input.factsById.get(srcId);
+      if (!srcFact) return false;
+      if (srcFact.path.startsWith("negative/")) return false;
+      return srcFact.seq > check.cutoffSeq;
+    });
+    if (hasPostBreakthroughSource) continue;
+
+    if (candDesc.toLowerCase() === hist.description.trim().toLowerCase()) {
+      return {
+        matchedPossibilityId: hist.id,
+        reason: `${check.reason} (${hist.id.slice(0, 8)} 完全同描述)`,
+      };
+    }
+
+    const histPath = normalizePathWithoutNegative(hist.path ?? "");
+    const sim = descriptionSimilarity(candDesc, hist.description);
+    if (sim.minSize >= 6 && sim.jaccard >= 0.45) {
+      return {
+        matchedPossibilityId: hist.id,
+        reason: `${check.reason} (${hist.id.slice(0, 8)}, jaccard=${sim.jaccard.toFixed(2)})`,
+      };
+    }
+
+    const sameSpecificPath =
+      Boolean(candPath && histPath && candPath === histPath && candPath.includes("/"));
+    if (sameSpecificPath && (sim.sharedCount >= 3 || sim.jaccard >= 0.25)) {
+      return {
+        matchedPossibilityId: hist.id,
+        reason: `${check.reason} (${hist.id.slice(0, 8)}, 同路径 ${candPath})`,
+      };
+    }
+  }
+
+  return null;
 }

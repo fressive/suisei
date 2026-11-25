@@ -149,6 +149,8 @@ export interface PossibilityRepository {
   claim(id: string, owner: string, at: string): boolean;
   /** Release a claim (timeout, crash, abort). */
   release(id: string): void;
+  /** Mark a single unconcluded Possibility as superseded (retired from open pool) and release any claim. */
+  supersede(id: string, at: string): boolean;
   /** Keep-alive for stall detection. */
   touch(id: string, at: string): void;
   /**

@@ -80,6 +80,8 @@ export interface PiSessionOptions {
   additionalExtensionPaths?: string[];
   /** Additional Pi Skill file/directory paths (`SKILL.md`) to load for this session. */
   additionalSkillPaths?: string[];
+  /** Disable auto-discovery of ambient user/workspace skills so only `additionalSkillPaths` load. */
+  disableAmbientSkills?: boolean;
   /** Whether to persist the session to disk. Defaults to false. */
   persist?: boolean;
 }
@@ -176,7 +178,13 @@ export async function createSubagentSession(
       }
     }
   }
-  if (trimmedSystemPrompt || disableTools || extensionPaths.length > 0 || skillPaths.length > 0) {
+  if (
+    trimmedSystemPrompt ||
+    disableTools ||
+    extensionPaths.length > 0 ||
+    skillPaths.length > 0 ||
+    options.disableAmbientSkills
+  ) {
     resourceLoader = new DefaultResourceLoader({
       cwd: options.cwd,
       agentDir: getAgentDir(),
@@ -192,6 +200,7 @@ export async function createSubagentSession(
               "You are a focused reasoning assistant. Follow the user instructions carefully and output strictly in the requested format.",
           }
         : {
+            ...(options.disableAmbientSkills ? { noSkills: true } : {}),
             ...(extensionPaths.length > 0 ? { additionalExtensionPaths: extensionPaths } : {}),
             ...(skillPaths.length > 0 ? { additionalSkillPaths: skillPaths } : {}),
             ...(trimmedSystemPrompt

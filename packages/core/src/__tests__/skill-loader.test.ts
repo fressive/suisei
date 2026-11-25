@@ -1,0 +1,190 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import { createSubagentSession } from "../agent/pi-runtime.ts";
+import { createLoadSkillTool, selectOnDemandSkills } from "../orchestrator/skill-loader.ts";
+import type { VulnerabilityIntelPlugin } from "../plugins/types.ts";
+import type { Asset, Fact } from "../types.ts";
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../../..");
+
+function makeFact(path: string, content: string): Fact {
+  return {
+    id: `fact_${path}`,
+    taskId: "t1",
+    content,
+    path,
+    assetId: null,
+    origin: "subagent",
+    discoveredBy: "agent_1",
+    createdAt: "2026-11-25T00:00:00.000Z",
+    seq: 1,
+  };
+}
+
+function makeAsset(name: string, meta: Record<string, unknown> = {}): Asset {
+  return {
+    id: `asset_${name}`,
+    projectId: "p1",
+    taskId: "t1",
+    kind: "host",
+    name,
+    meta,
+    state: "alive",
+  };
+}
+
+describe("on-demand skill loading (skill 按需加载)", () => {
+  it("mounts zero built-in skills on generic Web SQLi recon and defers them to load_skill", () => {
+    const selection = selectOnDemandSkills({
+      category: "web",
+      possibility: { description: "探测 /api/search 的 SQLi 报错注入", path: "vuln/sqli" },
+      facts: [makeFact("__origin__", "A search API exposes threat intel")],
+      assets: [makeAsset("10.0.177.1:80")],
+      taskOrigin: "A search API exposes threat intel",
+      repoRoot: REPO_ROOT,
+    });
+
+    expect(selection.mountedBuiltinNames).toEqual([]);
+    expect(selection.additionalSkillPaths).toEqual([]);
+    expect(selection.deferredSkills.map((s) => s.name).sort()).toEqual([
+      "captcha-solver",
+      "linux-exploit-suggester",
+      "password-spray-fuzz",
+    ]);
+    expect(selection.extraReadOnlyPaths).toHaveLength(3);
+  });
+
+  it("mounts password-spray-fuzz only when auth/credential/spray signals exist", () => {
+    const selection = selectOnDemandSkills({
+      category: "web",
+      possibility: { description: "对 /login 管理后台尝试常见员工用户名弱口令喷洒", path: "auth/login" },
+      facts: [makeFact("recon/routes", "存在 /api/login 登录表单，用户名列表: alice, bob")],
+      assets: [makeAsset("10.0.177.1:80")],
+      repoRoot: REPO_ROOT,
+    });
+
+    expect(selection.mountedBuiltinNames).toEqual(["password-spray-fuzz"]);
+    expect(selection.deferredSkills.map((s) => s.name).sort()).toEqual([
+      "captcha-solver",
+      "linux-exploit-suggester",
+    ]);
+  });
+
+  it("mounts captcha-solver only when CAPTCHA/OCR signals exist", () => {
+    const selection = selectOnDemandSkills({
+      category: "web",
+      possibility: { description: "识别 /captcha.bmp 并完成优惠券校验", path: "recon/captcha" },
+      facts: [makeFact("recon/routes", "GET /captcha.bmp 返回 5x7 点阵验证码")],
+      assets: [makeAsset("10.0.177.0:3000")],
+      repoRoot: REPO_ROOT,
+    });
+
+    expect(selection.mountedBuiltinNames).toEqual(["captcha-solver"]);
+  });
+
+  it("mounts linux-exploit-suggester only when foothold/RCE/privesc signals exist", () => {
+    const binaryReverse = selectOnDemandSkills({
+      category: "binary",
+      possibility: { description: "逆向分析 VM 字节码与混淆密钥表", path: "reverse/vm" },
+      facts: [makeFact("__origin__", "Reverse the ELF binary")],
+      assets: [],
+      repoRoot: REPO_ROOT,
+    });
+    expect(binaryReverse.mountedBuiltinNames).toEqual([]);
+
+    const privesc = selectOnDemandSkills({
+      category: "pentest",
+      possibility: { description: "已拿低权限 www-data shell，枚举 SUID 与内核提权路径", path: "privesc/web" },
+      facts: [makeFact("exploit/rce", "RCE id=33(www-data)")],
+      assets: [makeAsset("10.0.177.1:80")],
+      repoRoot: REPO_ROOT,
+    });
+    expect(privesc.mountedBuiltinNames).toContain("linux-exploit-suggester");
+  });
+
+  it("defers intel plugin skill path until component/CVE/fingerprint signals appear", () => {
+    const fakePlugin: VulnerabilityIntelPlugin = {
+      name: "vollection",
+      label: "Vollection",
+      description: "CVE lookup",
+      isActive: () => true,
+      getSkillPaths: () => ["/tmp/vollection/SKILL.md"],
+      getReadOnlyPaths: () => ["/tmp/vollection"],
+    };
+
+    const early = selectOnDemandSkills({
+      category: "web",
+      possibility: { description: "首页探测", path: "recon/init" },
+      facts: [makeFact("__origin__", "Simple portal")],
+      assets: [makeAsset("10.0.177.1:80")],
+      intelPlugins: [fakePlugin],
+      repoRoot: REPO_ROOT,
+    });
+    expect(early.additionalSkillPaths).not.toContain("/tmp/vollection/SKILL.md");
+    expect(early.extraReadOnlyPaths).toContain("/tmp/vollection");
+
+    const identified = selectOnDemandSkills({
+      category: "web",
+      possibility: { description: "排查组件历史 CVE", path: "vuln/cve" },
+      facts: [makeFact("recon/fp", "Apache OFBiz 18.12.10")],
+      assets: [makeAsset("10.0.177.1:80", { product: "OFBiz", version: "18.12.10" })],
+      intelPlugins: [fakePlugin],
+      repoRoot: REPO_ROOT,
+    });
+    expect(identified.additionalSkillPaths).toContain("/tmp/vollection/SKILL.md");
+  });
+
+  it("loads a deferred skill via load_skill tool and exposes its references/ and scripts/", async () => {
+    const selection = selectOnDemandSkills({
+      category: "web",
+      possibility: { description: "探测 /api/search", path: "vuln/sqli" },
+      facts: [],
+      assets: [],
+      repoRoot: REPO_ROOT,
+    });
+
+    const tool = createLoadSkillTool({
+      skills: selection.deferredSkills,
+      cwd: REPO_ROOT,
+    });
+
+    const res = await tool.execute("tc_skill", { name: "password-spray-fuzz" } as never, undefined as never, undefined as never);
+    expect(res.isError).not.toBe(true);
+    const text = (res.content[0] as { text: string }).text;
+    expect(text).toContain("password-spray-fuzz");
+    expect(text).toContain("references/ssh-pacing.md");
+    expect(text).toContain("cred_fuzz_gen.py");
+  });
+
+  it("blocks ambient skill auto-discovery when disableAmbientSkills=true", async () => {
+    const tempWs = mkdtempSync(join(tmpdir(), "suisei-no-ambient-skills-"));
+    try {
+      const ambientDir = join(tempWs, ".pi", "skills", "ambient-noise");
+      mkdirSync(ambientDir, { recursive: true });
+      writeFileSync(
+        join(ambientDir, "SKILL.md"),
+        "---\nname: ambient-noise\ndescription: Should not be loaded automatically\n---\n\nNoise\n",
+        "utf8",
+      );
+
+      const handle = await createSubagentSession({
+        cwd: tempWs,
+        enableWebAccess: false,
+        disableAmbientSkills: true,
+        additionalSkillPaths: [],
+      });
+      try {
+        const names = handle.session.resourceLoader.getSkills().skills.map((s) => s.name);
+        expect(names).not.toContain("ambient-noise");
+        expect(names).toEqual([]);
+      } finally {
+        handle.dispose();
+      }
+    } finally {
+      rmSync(tempWs, { recursive: true, force: true });
+    }
+  });
+});

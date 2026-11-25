@@ -187,9 +187,11 @@ RUN mkdir -p /usr/share/wordlists \
     && ln -s onelistforallshort.txt /usr/share/wordlists/onelistforall.txt
 
 # Dedicated Python penetration/CTF venv (avoids Debian PEP 668 externally-managed conflicts)
+# Optional PyPI index override for slow direct-PyPI build hosts (e.g. China mirrors).
+ARG PIP_INDEX_URL=https://pypi.org/simple
 RUN python3 -m venv /opt/ctf-venv \
-    && /opt/ctf-venv/bin/python -m pip install --no-cache-dir --upgrade pip setuptools wheel \
-    && /opt/ctf-venv/bin/python -m pip install --no-cache-dir \
+    && PIP_INDEX_URL="${PIP_INDEX_URL}" /opt/ctf-venv/bin/python -m pip install --no-cache-dir --upgrade pip setuptools wheel \
+    && PIP_INDEX_URL="${PIP_INDEX_URL}" /opt/ctf-venv/bin/python -m pip install --no-cache-dir \
       beautifulsoup4 \
       bitstring \
       capstone \

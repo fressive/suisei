@@ -14,6 +14,15 @@ const require = createRequire(import.meta.url);
 const DEFAULT_TSEC_URL = "https://tsecbench.zc.tencent.com";
 const DEFAULT_SUISEI_URL = "http://127.0.0.1:4317";
 const DEFAULT_SET_QUERY = "Tsecbench v1";
+const PRESET_BENCHMARK_SETS = [
+  { id: "4", name: "Tsecbench v1", projectPrefix: "TSec v1", aliases: ["v1", "tsecbench-v1", "4"] },
+  {
+    id: "9",
+    name: "bctf-2026",
+    projectPrefix: "TSec bctf-2026",
+    aliases: ["bctf", "bctf-2026", "9"],
+  },
+];
 const DEFAULT_STATE_FILE = join(homedir(), ".suisei", "tsec-auth.json");
 const DEFAULT_PROFILE_DIR = join(homedir(), ".suisei", "tsec-browser-profile");
 const DEFAULT_OUT_DIR = join(homedir(), ".suisei", "tsec-runs");
@@ -26,10 +35,10 @@ function printHelp() {
 
 功能:
   1. 获取/复用 TSec 登录凭证（默认唤起系统日常浏览器登录，避免自动化浏览器触发验证码风控）
-  2. 停止 TSec 当前进行中/排队中的评测，创建 TSec Benchmark v1 本地评测，下载凭据与 .ovpn
+  2. 停止 TSec 当前进行中/排队中的评测，创建指定靶场（默认 Tsecbench v1 / id=4；支持 id=9 bctf-2026 或自定义靶场 ID）的本地评测，下载凭据与 .ovpn
   3. 若指定 --ssh：通过 SSH 上传 .ovpn 到远程机器、重启 OpenVPN 并校验 tun 连通，
      同时自动建立临时 SSH 端口转发连向远程 Suisei（除非显式指定外部 --suisei-url）
-  4. 在 Suisei 新建项目 "TSec v1 YYYY-MM-DD-<随机后缀>"，同步题目，并将匹配 --enqueue 的题目直接入队
+  4. 在 Suisei 新建项目（默认 "TSec <靶场> YYYY-MM-DD-<随机后缀>"），同步题目，并将匹配 --enqueue 的题目直接入队
 
 选项:
   --enqueue <pattern>     需要入队的题目匹配模式（支持通配符 * ?，如 b-* 或 a-01；可重复传参或逗号分隔）
@@ -46,10 +55,14 @@ function printHelp() {
   --suisei-url <url>      显式指定 Suisei API 地址（传入后不走临时 SSH 隧道，直接访问该地址）
   --tsec-url <url>        TSec 平台地址 (默认: $TSEC_URL 或 ${DEFAULT_TSEC_URL})
   --token <jwt>           直接传入 TSec 登录后的 localStorage.token（也可通过 $TSEC_TOKEN 传入）
-  --set-id <id|name>      评测题集 ID 或名称 (默认: 自动匹配 "${DEFAULT_SET_QUERY}" / id=4)
+  --set-id <id|name>      评测靶场/题集 ID 或名称（支持自定义任意 ID；默认: "${DEFAULT_SET_QUERY}" / id=4）
+  --range-id <id|name>    同 --set-id，显式指定靶场 ID 或名称（也可通过 $TSEC_RANGE_ID / $TSEC_SET_ID 传入）
+  --bctf                  快捷选择 id=9 靶场（bctf-2026 / 2026百度“Agent+”攻防能力挑战赛）
+  --v1                    快捷选择 id=4 靶场（Tsecbench v1）
+  --list-sets             列出当前 TSec 账号可见的所有靶场/题集及其 ID 后退出
   --agent <id|tag>        指定 TSec Agent ID 或 agent_tag (默认: 使用账号下第一个 Agent)
   --base-model <model>    可选传给 TSec 的 base_model（可重复传参）
-  --project-title <title> 自定义 Suisei 项目名 (默认: "TSec v1 YYYY-MM-DD-<6位随机后缀>")
+  --project-title <title> 自定义 Suisei 项目名 (默认: "TSec <靶场> YYYY-MM-DD-<6位随机后缀>")
   --out-dir <dir>         本地保存凭据与 .ovpn 的目录 (默认: ${DEFAULT_OUT_DIR})
   --state-file <path>     TSec 登录态缓存文件 (默认: ${DEFAULT_STATE_FILE})
   --reuse-latest          跳过 TSec 建任务步骤，直接复用 ${DEFAULT_OUT_DIR}/latest.env 中的凭据与 .ovpn
@@ -75,7 +88,8 @@ function parseArgs(argv) {
     explicitSuiseiUrl: Boolean(process.env.SUISEI_URL),
     tsecUrl: process.env.TSEC_URL || DEFAULT_TSEC_URL,
     token: process.env.TSEC_TOKEN || "",
-    setQuery: process.env.TSEC_SET_ID || DEFAULT_SET_QUERY,
+    setQuery: process.env.TSEC_RANGE_ID || process.env.TSEC_SET_ID || DEFAULT_SET_QUERY,
+    listSets: false,
     agentQuery: process.env.TSEC_AGENT || "",
     baseModels: [],
     projectTitle: "",
@@ -145,10 +159,20 @@ function parseArgs(argv) {
       opts.token = next().trim();
     } else if (arg.startsWith("--token=")) {
       opts.token = arg.slice("--token=".length).trim();
-    } else if (arg === "--set-id") {
+    } else if (arg === "--set-id" || arg === "--range-id" || arg === "--set") {
       opts.setQuery = next();
     } else if (arg.startsWith("--set-id=")) {
       opts.setQuery = arg.slice("--set-id=".length);
+    } else if (arg.startsWith("--range-id=")) {
+      opts.setQuery = arg.slice("--range-id=".length);
+    } else if (arg.startsWith("--set=")) {
+      opts.setQuery = arg.slice("--set=".length);
+    } else if (arg === "--bctf" || arg === "--bctf-2026") {
+      opts.setQuery = "9";
+    } else if (arg === "--v1") {
+      opts.setQuery = "4";
+    } else if (arg === "--list-sets") {
+      opts.listSets = true;
     } else if (arg === "--agent") {
       opts.agentQuery = next();
     } else if (arg.startsWith("--agent=")) {
@@ -679,25 +703,121 @@ async function stopActiveRunsIfAny(tsecUrl, auth) {
   }
 }
 
-async function resolveSetAndAgent(tsecUrl, auth, opts) {
-  const headers = tsecHeaders(auth);
-  const sets = await requestJson(`${tsecUrl}/api/v1/benchmark-sets?mode=local`, { headers });
-  const q = opts.setQuery.trim().toLowerCase();
-  const matchedSet =
-    sets.find((s) => String(s.id).toLowerCase() === q) ||
-    sets.find((s) => String(s.name || "").toLowerCase() === q) ||
-    sets.find((s) =>
+function normalizeBenchmarkQuery(query) {
+  const raw = String(query || "").trim();
+  const q = raw.toLowerCase();
+  const preset = PRESET_BENCHMARK_SETS.find((p) => p.aliases.includes(q));
+  return { raw, normalized: q, preset };
+}
+
+function matchBenchmarkSet(sets, query) {
+  if (!Array.isArray(sets) || sets.length === 0) return undefined;
+  const { normalized, preset } = normalizeBenchmarkQuery(query);
+  const candidates = preset
+    ? [preset.id.toLowerCase(), preset.name.toLowerCase(), normalized]
+    : [normalized];
+  for (const cand of candidates) {
+    const exactId = sets.find((s) => String(s.id).toLowerCase() === cand);
+    if (exactId) return exactId;
+  }
+  for (const cand of candidates) {
+    const exactName = sets.find((s) => String(s.name || "").toLowerCase() === cand);
+    if (exactName) return exactName;
+  }
+  for (const cand of candidates) {
+    const partialName = sets.find((s) =>
       String(s.name || "")
         .toLowerCase()
-        .includes(q),
-    ) ||
-    (q === "tsecbench v1" ? sets.find((s) => String(s.id) === "4") : undefined);
+        .includes(cand),
+    );
+    if (partialName) return partialName;
+  }
+  return undefined;
+}
+
+async function fetchBenchmarkSets(tsecUrl, auth) {
+  const headers = tsecHeaders(auth);
+  const localSets = await requestJson(`${tsecUrl}/api/v1/benchmark-sets?mode=local`, { headers });
+  let allSets = [];
+  try {
+    const rawAll = await requestJson(`${tsecUrl}/api/v1/benchmark-sets`, { headers });
+    if (Array.isArray(rawAll)) allSets = rawAll;
+  } catch {
+    // Fallback gracefully to localSets only if unfiltered endpoint is unavailable.
+  }
+  const byId = new Map();
+  for (const s of [...(Array.isArray(localSets) ? localSets : []), ...allSets]) {
+    if (s && s.id !== undefined && !byId.has(String(s.id))) {
+      byId.set(String(s.id), s);
+    }
+  }
+  return {
+    localSets: Array.isArray(localSets) ? localSets : [],
+    allSets: [...byId.values()],
+  };
+}
+
+function formatBenchmarkSetSummary(s) {
+  const mode = s.hosted_only ? "hosted-only" : "local";
+  const count = s.challenge_count !== undefined ? `${s.challenge_count}题` : "?题";
+  const subtitle = s.subtitle ? ` — ${s.subtitle}` : "";
+  return `  id=${String(s.id).padEnd(16)} | ${mode.padEnd(11)} | ${count.padEnd(5)} | ${s.name}${subtitle}`;
+}
+
+function formatDefaultProjectTitle(setId, setName) {
+  const datePart = formatLocalDate();
+  const suffix = randomUUID().slice(0, 6);
+  const idLower = String(setId || "").toLowerCase();
+  const nameLower = String(setName || "").toLowerCase();
+  const preset = PRESET_BENCHMARK_SETS.find(
+    (p) => p.id.toLowerCase() === idLower || p.name.toLowerCase() === nameLower,
+  );
+  const prefix = preset
+    ? preset.projectPrefix
+    : setName
+      ? `TSec ${setName}`
+      : setId
+        ? `TSec set-${setId}`
+        : "TSec";
+  return `${prefix} ${datePart}-${suffix}`;
+}
+
+async function resolveSetAndAgent(tsecUrl, auth, opts) {
+  const headers = tsecHeaders(auth);
+  const { localSets, allSets } = await fetchBenchmarkSets(tsecUrl, auth);
+  let matchedSet =
+    matchBenchmarkSet(localSets, opts.setQuery) || matchBenchmarkSet(allSets, opts.setQuery);
+
+  // Support custom/unlisted benchmark set IDs passed directly by ID.
   if (!matchedSet) {
-    const available = sets.map((s) => `${s.id}:${s.name}`).join(", ");
-    throw new Error(`未找到匹配 "${opts.setQuery}" 的题集，可用 local 题集: ${available}`);
+    const { raw, preset } = normalizeBenchmarkQuery(opts.setQuery);
+    const directId = preset ? preset.id : raw;
+    if (directId) {
+      try {
+        const direct = await requestJson(
+          `${tsecUrl}/api/v1/benchmark-sets/${encodeURIComponent(directId)}`,
+          { headers },
+        );
+        if (direct && direct.id !== undefined) {
+          matchedSet = direct;
+        }
+      } catch {
+        // Handled below with available sets list.
+      }
+    }
+  }
+
+  if (!matchedSet) {
+    const available = (localSets.length > 0 ? localSets : allSets)
+      .filter((s) => !s.hosted_only)
+      .map((s) => `${s.id}:${s.name}`)
+      .join(", ");
+    throw new Error(`未找到匹配 "${opts.setQuery}" 的靶场/题集，可用 local 题集: ${available}`);
   }
   if (matchedSet.hosted_only) {
-    throw new Error(`题集 "${matchedSet.name}" (${matchedSet.id}) 仅支持 hosted 模式`);
+    throw new Error(
+      `靶场/题集 "${matchedSet.name}" (${matchedSet.id}) 仅支持 hosted 模式（不支持本地 local VPN 运行）`,
+    );
   }
 
   const agents = await requestJson(`${tsecUrl}/api/v1/my/agents/options`, { headers });
@@ -893,6 +1013,8 @@ function loadLatestLocalRun(outDir) {
   return {
     runId: envMap.TSEC_RUN_ID || "reused",
     runCode: envMap.TSEC_UNIQUE_CODE || "reused",
+    setId: envMap.TSEC_SET_ID || "",
+    setName: envMap.TSEC_SET_NAME || "",
     benchmarkBaseUrl: envMap.BENCHMARK_BASE_URL || DEFAULT_TSEC_URL,
     benchmarkToken: envMap.BENCHMARK_TOKEN,
     ovpnPath: envMap.TSEC_OVPN_PATH,
@@ -902,13 +1024,23 @@ function loadLatestLocalRun(outDir) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  const projectTitle =
-    opts.projectTitle.trim() || `TSec v1 ${formatLocalDate()}-${randomUUID().slice(0, 6)}`;
+  if (opts.listSets) {
+    const auth = await ensureTsecAuth(opts);
+    const { allSets } = await fetchBenchmarkSets(opts.tsecUrl, auth);
+    console.log("[tsec] 可用靶场 / 题集列表:");
+    for (const s of allSets) {
+      console.log(formatBenchmarkSetSummary(s));
+    }
+    return;
+  }
+
   const shouldConnectVpn =
     opts.vpnMode === "on" || (opts.vpnMode === "auto" && Boolean(opts.sshTarget));
 
   let runId;
   let runCode;
+  let setId = "";
+  let setName = "";
   let benchmarkToken;
   let benchmarkBaseUrl;
   let ovpnPath;
@@ -916,15 +1048,18 @@ async function main() {
 
   if (opts.reuseLatest) {
     const reused = loadLatestLocalRun(opts.outDir);
-    ({ runId, runCode, benchmarkToken, benchmarkBaseUrl, ovpnPath, vpnConfig } = reused);
+    ({ runId, runCode, setId, setName, benchmarkToken, benchmarkBaseUrl, ovpnPath, vpnConfig } =
+      reused);
     console.log(`[tsec] 已复用本地评测凭据: ${runCode} (id=${runId})`);
   } else {
     const auth = await ensureTsecAuth(opts);
     await stopActiveRunsIfAny(opts.tsecUrl, auth);
 
     const { set, agent } = await resolveSetAndAgent(opts.tsecUrl, auth, opts);
+    setId = String(set.id);
+    setName = String(set.name || "");
     console.log(
-      `[tsec] 题集: ${set.name} (id=${set.id}) | Agent: ${agent.agent_tag} (${agent.id})`,
+      `[tsec] 靶场/题集: ${set.name} (id=${set.id}) | Agent: ${agent.agent_tag} (${agent.id})`,
     );
 
     const created = await createAndWaitForLocalRun(
@@ -975,6 +1110,8 @@ async function main() {
         `BENCHMARK_TOKEN=${benchmarkToken}`,
         `TSEC_RUN_ID=${runId}`,
         `TSEC_UNIQUE_CODE=${runCode}`,
+        `TSEC_SET_ID=${setId}`,
+        `TSEC_SET_NAME=${setName}`,
         `TSEC_OVPN_PATH=${ovpnPath}`,
         "",
       ].join("\n"),
@@ -985,6 +1122,8 @@ async function main() {
     console.log(`  - 凭据: ${credPath}`);
     console.log(`  - 环境变量: ${latestEnvPath}`);
   }
+
+  const projectTitle = opts.projectTitle.trim() || formatDefaultProjectTitle(setId, setName);
 
   if (shouldConnectVpn) {
     if (opts.sshTarget) {
@@ -1011,6 +1150,9 @@ async function main() {
     });
 
     console.log("\n=== 完成 ===");
+    if (setId || setName) {
+      console.log(`TSec 靶场:       ${setName || "-"} (id=${setId || "-"})`);
+    }
     console.log(`TSec Run:        ${runCode} (id=${runId})`);
     console.log(`BENCHMARK_URL:   ${benchmarkBaseUrl}`);
     console.log(`BENCHMARK_TOKEN: ${benchmarkToken}`);

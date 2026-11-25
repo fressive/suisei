@@ -8,8 +8,10 @@ import {
   filterTaskItems,
   loadUiPreferences,
   mergeProjectTasks,
+  parseTaskDifficultyRank,
   resolveFactJumpTarget,
   sortSidebarTasks,
+  sortTaskItems,
   UNCATEGORIZED_TASK_CATEGORY,
 } from "../state.ts";
 
@@ -520,5 +522,62 @@ describe("project task filtering", () => {
   it("enables 5s home auto-refresh by default and safely falls back on loadUiPreferences", () => {
     expect(DEFAULT_UI_PREFERENCES.autoRefreshSec).toBe(5);
     expect(loadUiPreferences().autoRefreshSec).toBe(5);
+    expect(DEFAULT_UI_PREFERENCES.taskSortField).toBe("default");
+    expect(DEFAULT_UI_PREFERENCES.taskSortDirection).toBe("asc");
+    expect(loadUiPreferences().taskSortField).toBe("default");
+    expect(loadUiPreferences().taskSortDirection).toBe("asc");
+  });
+
+  it("sorts project task items in asc/desc order by default, title, difficulty, and score", () => {
+    const items: Task[] = [
+      { ...makeTask("t10", "p1", "pending", "web-10"), meta: { difficulty: "hard", score: 400 } },
+      { ...makeTask("t2", "p1", "running", "web-2"), meta: { difficulty: "easy", score: 100 } },
+      { ...makeTask("t3", "p1", "finished", "pwn-1"), meta: { difficulty: "中等", score: 250 } },
+      { ...makeTask("t4", "p1", "active", "misc-no-meta") },
+      { ...makeTask("t5", "p1", "pending", "crypto-9"), meta: { difficulty: "insane", score: 500 } },
+    ];
+
+    // Default preserve + desc reverses order without mutating input.
+    expect(
+      sortTaskItems(items, (t) => t, { field: "default", direction: "asc" }, "preserve").map(
+        (t) => t.id,
+      ),
+    ).toEqual(["t10", "t2", "t3", "t4", "t5"]);
+    expect(
+      sortTaskItems(items, (t) => t, { field: "default", direction: "desc" }, "preserve").map(
+        (t) => t.id,
+      ),
+    ).toEqual(["t5", "t4", "t3", "t2", "t10"]);
+
+    // Natural numeric sorting by title asc/desc.
+    expect(
+      sortTaskItems(items, (t) => t, { field: "title", direction: "asc" }).map((t) => t.title),
+    ).toEqual(["crypto-9", "misc-no-meta", "pwn-1", "web-2", "web-10"]);
+    expect(
+      sortTaskItems(items, (t) => t, { field: "title", direction: "desc" }).map((t) => t.title),
+    ).toEqual(["web-10", "web-2", "pwn-1", "misc-no-meta", "crypto-9"]);
+
+    // Difficulty normalization + missing values stay last in both asc and desc.
+    expect(parseTaskDifficultyRank("easy")).toBe(1);
+    expect(parseTaskDifficultyRank("中等")).toBe(2);
+    expect(parseTaskDifficultyRank("hard")).toBe(3);
+    expect(parseTaskDifficultyRank("极难")).toBe(4);
+    expect(parseTaskDifficultyRank("lv 2.5")).toBe(2.5);
+    expect(parseTaskDifficultyRank(undefined)).toBeNull();
+
+    expect(
+      sortTaskItems(items, (t) => t, { field: "difficulty", direction: "asc" }).map((t) => t.id),
+    ).toEqual(["t2", "t3", "t10", "t5", "t4"]);
+    expect(
+      sortTaskItems(items, (t) => t, { field: "difficulty", direction: "desc" }).map((t) => t.id),
+    ).toEqual(["t5", "t10", "t3", "t2", "t4"]);
+
+    // Score sorting asc/desc with missing score pushed last.
+    expect(
+      sortTaskItems(items, (t) => t, { field: "score", direction: "asc" }).map((t) => t.id),
+    ).toEqual(["t2", "t3", "t10", "t5", "t4"]);
+    expect(
+      sortTaskItems(items, (t) => t, { field: "score", direction: "desc" }).map((t) => t.id),
+    ).toEqual(["t5", "t10", "t3", "t2", "t4"]);
   });
 });

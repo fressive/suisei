@@ -45,8 +45,13 @@ import {
 import {
   collectTaskCategories,
   filterTaskItems,
+  loadUiPreferences,
+  sortTaskItems,
   type TaskExecutionFilter,
   type TaskQueueFilter,
+  type TaskSortConfig,
+  type TaskSortDirection,
+  type TaskSortField,
   type TaskStatusFilter,
   UNCATEGORIZED_TASK_CATEGORY,
 } from "../state.ts";
@@ -63,6 +68,8 @@ interface ProjectViewProps {
   onTaskStateChanged: () => Promise<void>;
   onTasksSynced?: (projectId: string, projectTasks: Task[]) => void;
   refreshSignal?: { seq: number; includeContainers: boolean };
+  taskSort?: TaskSortConfig;
+  onChangeTaskSort?: (sort: TaskSortConfig) => void;
   onLog: (level: "info" | "warn" | "error", message: string) => void;
   onError: (message: string | null) => void;
 }
@@ -248,6 +255,8 @@ export function ProjectView({
   onTaskStateChanged,
   onTasksSynced,
   refreshSignal,
+  taskSort,
+  onChangeTaskSort,
   onLog,
   onError,
 }: ProjectViewProps): React.ReactElement {
@@ -268,6 +277,15 @@ export function ProjectView({
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [executionFilter, setExecutionFilter] = useState<TaskExecutionFilter>("all");
   const [queueFilter, setQueueFilter] = useState<TaskQueueFilter>("all");
+  const [localTaskSort, setLocalTaskSort] = useState<TaskSortConfig>(() => {
+    const prefs = loadUiPreferences();
+    return { field: prefs.taskSortField, direction: prefs.taskSortDirection };
+  });
+  const activeTaskSort = taskSort ?? localTaskSort;
+  const updateTaskSort = (next: TaskSortConfig): void => {
+    setLocalTaskSort(next);
+    onChangeTaskSort?.(next);
+  };
   const [activityFilter, setActivityFilter] = useState<ActivityFilter>("all");
   const [busyTaskAction, setBusyTaskAction] = useState<Record<string, string>>({});
   const [busyContainerAction, setBusyContainerAction] = useState<Record<string, string>>({});
@@ -746,27 +764,34 @@ export function ProjectView({
     setQueueFilter("all");
   };
 
-  const filteredTasks = useMemo(
-    () =>
-      filterTaskItems(
-        tasks,
-        (summary) => ({
-          task: summary.task,
-          running: summary.running,
-          requiresRemote: summary.requiresRemote,
-          queueStatus: summary.queueStatus,
-          extraSearchText: summary.latestProgress?.goal,
-        }),
-        {
-          query: taskSearchQuery,
-          status: statusFilter,
-          category: effectiveCategoryFilter,
-          execution: executionFilter,
-          queue: queueFilter,
-        },
-      ),
-    [effectiveCategoryFilter, executionFilter, queueFilter, statusFilter, taskSearchQuery, tasks],
-  );
+  const filteredTasks = useMemo(() => {
+    const filtered = filterTaskItems(
+      tasks,
+      (summary) => ({
+        task: summary.task,
+        running: summary.running,
+        requiresRemote: summary.requiresRemote,
+        queueStatus: summary.queueStatus,
+        extraSearchText: summary.latestProgress?.goal,
+      }),
+      {
+        query: taskSearchQuery,
+        status: statusFilter,
+        category: effectiveCategoryFilter,
+        execution: executionFilter,
+        queue: queueFilter,
+      },
+    );
+    return sortTaskItems(filtered, (summary) => summary.task, activeTaskSort, "preserve");
+  }, [
+    activeTaskSort,
+    effectiveCategoryFilter,
+    executionFilter,
+    queueFilter,
+    statusFilter,
+    taskSearchQuery,
+    tasks,
+  ]);
 
   const syncOverviewQueueFields = useCallback((nextState: SchedulerState) => {
     const byTaskId = new Map(nextState.queue.map((item) => [item.taskId, item]));
@@ -1557,6 +1582,56 @@ export function ProjectView({
                         <option value="queued">队列中</option>
                       </select>
 
+                      <div className="inline-flex items-center overflow-hidden rounded-md border border-[var(--color-border)] bg-[var(--color-bg)]">
+                        <select
+                          aria-label="项目任务排序字段"
+                          value={activeTaskSort.field}
+                          onChange={(e) =>
+                            updateTaskSort({
+                              ...activeTaskSort,
+                              field: e.target.value as TaskSortField,
+                            })
+                          }
+                          className="bg-transparent px-2 py-1 text-[11px] text-[var(--color-text)] focus:outline-none"
+                        >
+                          <option value="default">默认排序</option>
+                          <option value="title">按名称</option>
+                          <option value="difficulty">按难度</option>
+                          <option value="score">按分值</option>
+                        </select>
+                        <button
+                          type="button"
+                          aria-label="切换项目任务排序方向"
+                          title={
+                            activeTaskSort.direction === "asc"
+                              ? "当前正序（点击切换倒序）"
+                              : "当前倒序（点击切换正序）"
+                          }
+                          onClick={() =>
+                            updateTaskSort({
+                              ...activeTaskSort,
+                              direction:
+                                activeTaskSort.direction === "asc"
+                                  ? ("desc" as TaskSortDirection)
+                                  : ("asc" as TaskSortDirection),
+                            })
+                          }
+                          className="inline-flex cursor-pointer items-center gap-1 border-l border-[var(--color-border)] px-2 py-1 font-mono text-[10px] text-[var(--color-text)] transition-colors hover:bg-[var(--color-panel-2)]"
+                        >
+                          {activeTaskSort.direction === "asc" ? (
+                            <>
+                              <IconArrowUp size={10} />
+                              <span>正序</span>
+                            </>
+                          ) : (
+                            <>
+                              <IconArrowDown size={10} />
+                              <span>倒序</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+
                       {hasActiveTaskFilters && (
                         <Button size="xs" variant="ghost" onClick={resetTaskFilters}>
                           重置过滤
@@ -2100,6 +2175,16 @@ export function ProjectView({
                 {task.meta?.category && (
                   <span className="rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-1 py-0.5 font-mono text-[9px] text-[var(--color-muted)]">
                     {task.meta.category}
+                  </span>
+                )}
+                {task.meta?.difficulty && (
+                  <span className="rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-1 py-0.5 font-mono text-[9px] text-[var(--color-muted)]">
+                    {task.meta.difficulty}
+                  </span>
+                )}
+                {typeof task.meta?.score === "number" && Number.isFinite(task.meta.score) && (
+                  <span className="rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-1 py-0.5 font-mono text-[9px] text-[var(--color-accent)] tabular-nums">
+                    {task.meta.score} 分
                   </span>
                 )}
                 {summary.queueStatus && (

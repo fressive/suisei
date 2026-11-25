@@ -60,6 +60,8 @@ import { Button, ConfirmModal, SectionTitle, StatusBadge } from "./components/ui
 import {
   BrandMark,
   IconAgents,
+  IconArrowDown,
+  IconArrowUp,
   IconChevronDown,
   IconChevronRight,
   IconClose,
@@ -84,9 +86,11 @@ import {
   loadUiPreferences,
   mergeProjectTasks,
   saveUiPreferences,
-  sortSidebarTasks,
+  sortTaskItems,
   type AutoRefreshInterval,
   type FocusedToolCall,
+  type TaskSortConfig,
+  type TaskSortField,
   type TaskStatusFilter,
   UNCATEGORIZED_TASK_CATEGORY,
   type SelectedNode,
@@ -666,6 +670,26 @@ export function App(): React.ReactElement {
     setSidebarCategoryFilter("all");
   };
 
+  const taskSort: TaskSortConfig = useMemo(
+    () => ({
+      field: uiPrefs.taskSortField,
+      direction: uiPrefs.taskSortDirection,
+    }),
+    [uiPrefs.taskSortDirection, uiPrefs.taskSortField],
+  );
+
+  const handleUpdateTaskSort = useCallback((next: TaskSortConfig) => {
+    setUiPrefs((prev) => {
+      const updated: UiPreferences = {
+        ...prev,
+        taskSortField: next.field,
+        taskSortDirection: next.direction,
+      };
+      saveUiPreferences(updated);
+      return updated;
+    });
+  }, []);
+
   const visibleTasks = useMemo(() => {
     const filtered = filterTaskItems(
       projectScopedTasks,
@@ -679,13 +703,14 @@ export function App(): React.ReactElement {
         category: effectiveSidebarCategory,
       },
     );
-    return sortSidebarTasks(filtered);
+    return sortTaskItems(filtered, (task) => task, taskSort, "sidebar");
   }, [
     effectiveSidebarCategory,
     projectById,
     projectScopedTasks,
     sidebarStatusFilter,
     sidebarTaskQuery,
+    taskSort,
   ]);
 
   const taskCountsByProject = useMemo(() => {
@@ -1485,6 +1510,52 @@ export function App(): React.ReactElement {
                       </button>
                     )}
                   </div>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      aria-label="侧边栏任务排序字段"
+                      value={taskSort.field}
+                      onChange={(e) =>
+                        handleUpdateTaskSort({
+                          ...taskSort,
+                          field: e.target.value as TaskSortField,
+                        })
+                      }
+                      className="h-6 min-w-0 flex-1 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-1.5 text-[10px] text-[var(--color-text)] focus:border-[var(--color-accent)] focus:outline-none"
+                    >
+                      <option value="default">排序: 默认</option>
+                      <option value="title">排序: 名称</option>
+                      <option value="difficulty">排序: 难度</option>
+                      <option value="score">排序: 分值</option>
+                    </select>
+                    <button
+                      type="button"
+                      aria-label="切换侧边栏任务排序方向"
+                      title={
+                        taskSort.direction === "asc"
+                          ? "当前正序（点击切换倒序）"
+                          : "当前倒序（点击切换正序）"
+                      }
+                      onClick={() =>
+                        handleUpdateTaskSort({
+                          ...taskSort,
+                          direction: taskSort.direction === "asc" ? "desc" : "asc",
+                        })
+                      }
+                      className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-1.5 font-mono text-[10px] text-[var(--color-text)] transition-colors hover:bg-[var(--color-panel-2)]"
+                    >
+                      {taskSort.direction === "asc" ? (
+                        <>
+                          <IconArrowUp size={10} />
+                          <span>正序</span>
+                        </>
+                      ) : (
+                        <>
+                          <IconArrowDown size={10} />
+                          <span>倒序</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -1531,6 +1602,10 @@ export function App(): React.ReactElement {
                     const metaTags = [
                       selectedProjectId === null && proj ? proj.title : null,
                       task.meta?.category?.trim() || null,
+                      task.meta?.difficulty?.trim() || null,
+                      typeof task.meta?.score === "number" && Number.isFinite(task.meta.score)
+                        ? `${task.meta.score}分`
+                        : null,
                     ].filter(Boolean);
                     return (
                       <li key={task.id}>
@@ -1627,6 +1702,8 @@ export function App(): React.ReactElement {
                 onTaskStateChanged={refreshTasksOnly}
                 onTasksSynced={handleProjectTasksSynced}
                 refreshSignal={projectRefreshSignal}
+                taskSort={taskSort}
+                onChangeTaskSort={handleUpdateTaskSort}
                 onLog={appendLog}
                 onError={setError}
               />

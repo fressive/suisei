@@ -60,6 +60,13 @@ export type SelectedNode =
 export type GraphLayoutName = "cose" | "breadthfirst" | "concentric";
 export type PathLayoutDirection = "tb" | "lr";
 export type AutoRefreshInterval = 0 | 5 | 10 | 30;
+export type TaskSortField = "default" | "title" | "difficulty" | "score";
+export type TaskSortDirection = "asc" | "desc";
+
+export interface TaskSortConfig {
+  field: TaskSortField;
+  direction: TaskSortDirection;
+}
 
 export interface UiPreferences {
   layout: GraphLayoutName;
@@ -69,6 +76,8 @@ export interface UiPreferences {
   showAssets: boolean;
   showReserved: boolean;
   showUnclaimed: boolean;
+  taskSortField: TaskSortField;
+  taskSortDirection: TaskSortDirection;
 }
 
 export const DEFAULT_UI_PREFERENCES: UiPreferences = {
@@ -79,6 +88,8 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   showAssets: true,
   showReserved: true,
   showUnclaimed: true,
+  taskSortField: "default",
+  taskSortDirection: "asc",
 };
 
 const PREFS_STORAGE_KEY = "suisei.ui.preferences.v1";
@@ -124,6 +135,17 @@ export function loadUiPreferences(): UiPreferences {
         typeof parsed.showUnclaimed === "boolean"
           ? parsed.showUnclaimed
           : DEFAULT_UI_PREFERENCES.showUnclaimed,
+      taskSortField:
+        parsed.taskSortField === "default" ||
+        parsed.taskSortField === "title" ||
+        parsed.taskSortField === "difficulty" ||
+        parsed.taskSortField === "score"
+          ? parsed.taskSortField
+          : DEFAULT_UI_PREFERENCES.taskSortField,
+      taskSortDirection:
+        parsed.taskSortDirection === "asc" || parsed.taskSortDirection === "desc"
+          ? parsed.taskSortDirection
+          : DEFAULT_UI_PREFERENCES.taskSortDirection,
     };
   } catch {
     return DEFAULT_UI_PREFERENCES;
@@ -368,6 +390,152 @@ export function sortSidebarTasks(tasks: readonly Task[]): Task[] {
     (a, b) =>
       (SIDEBAR_TASK_STATUS_ORDER[a.status] ?? 99) - (SIDEBAR_TASK_STATUS_ORDER[b.status] ?? 99),
   );
+}
+
+const DIFFICULTY_RANK_ALIASES: Record<string, number> = {
+  warmup: 0.5,
+  baby: 0.5,
+  checkin: 0.5,
+  入门: 0.5,
+  签到: 0.5,
+  easy: 1,
+  beginner: 1,
+  simple: 1,
+  trivial: 1,
+  low: 1,
+  简单: 1,
+  初级: 1,
+  medium: 2,
+  normal: 2,
+  moderate: 2,
+  intermediate: 2,
+  mid: 2,
+  中等: 2,
+  常规: 2,
+  中级: 2,
+  hard: 3,
+  challenging: 3,
+  difficult: 3,
+  high: 3,
+  困难: 3,
+  高难: 3,
+  高级: 3,
+  insane: 4,
+  expert: 4,
+  extreme: 4,
+  master: 4,
+  hell: 4,
+  very_hard: 4,
+  "very hard": 4,
+  极难: 4,
+  地狱: 4,
+};
+
+/**
+ * Normalize a task's difficulty string (`easy`/`medium`/`hard`, Chinese tier, or
+ * numeric level) into an ordered numeric rank for ascending/descending sorting.
+ */
+export function parseTaskDifficultyRank(raw?: string | null): number | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (trimmed in DIFFICULTY_RANK_ALIASES) {
+    return DIFFICULTY_RANK_ALIASES[trimmed]!;
+  }
+  const numMatch = trimmed.match(/^(?:level|lv|tier|diff|难度)?\s*[:_-]?\s*(\d+(?:\.\d+)?)$/);
+  if (numMatch) {
+    const val = Number(numMatch[1]);
+    return Number.isFinite(val) ? val : null;
+  }
+  return null;
+}
+
+function compareNullableNumbers(
+  a: number | null,
+  b: number | null,
+  direction: TaskSortDirection,
+): number | null {
+  if (a === null && b === null) return 0;
+  // Keep missing values after populated values in both ascending and descending order.
+  if (a === null) return 1;
+  if (b === null) return -1;
+  if (a === b) return 0;
+  return direction === "asc" ? a - b : b - a;
+}
+
+/**
+ * Sort project task entries by default order, title, difficulty, or score in
+ * ascending (`asc`) or descending (`desc`) order without mutating `items`.
+ */
+export function sortTaskItems<T>(
+  items: readonly T[],
+  toTask: (item: T) => Task,
+  sort: TaskSortConfig,
+  defaultMode: "preserve" | "sidebar" = "preserve",
+): T[] {
+  if (items.length <= 1) return [...items];
+
+  const dirMul = sort.direction === "asc" ? 1 : -1;
+  if (sort.field === "default") {
+    if (defaultMode === "sidebar") {
+      const base = [...items].sort((a, b) => {
+        const ta = toTask(a);
+        const tb = toTask(b);
+        return (
+          (SIDEBAR_TASK_STATUS_ORDER[ta.status] ?? 99) -
+          (SIDEBAR_TASK_STATUS_ORDER[tb.status] ?? 99)
+        );
+      });
+      return sort.direction === "desc" ? base.reverse() : base;
+    }
+    return sort.direction === "desc" ? [...items].reverse() : [...items];
+  }
+
+  return [...items].sort((a, b) => {
+    const ta = toTask(a);
+    const tb = toTask(b);
+
+    if (sort.field === "title") {
+      return (
+        ta.title.localeCompare(tb.title, undefined, { numeric: true, sensitivity: "base" }) * dirMul
+      );
+    }
+
+    if (sort.field === "difficulty") {
+      const cmp = compareNullableNumbers(
+        parseTaskDifficultyRank(ta.meta?.difficulty),
+        parseTaskDifficultyRank(tb.meta?.difficulty),
+        sort.direction,
+      );
+      if (cmp !== null && cmp !== 0) return cmp;
+      const rawA = ta.meta?.difficulty?.trim() ?? "";
+      const rawB = tb.meta?.difficulty?.trim() ?? "";
+      if (rawA && !rawB) return -1;
+      if (!rawA && rawB) return 1;
+      if (rawA !== rawB) {
+        return (
+          rawA.localeCompare(rawB, undefined, { numeric: true, sensitivity: "base" }) * dirMul
+        );
+      }
+      return ta.title.localeCompare(tb.title, undefined, { numeric: true, sensitivity: "base" });
+    }
+
+    if (sort.field === "score") {
+      const scoreA =
+        typeof ta.meta?.score === "number" && Number.isFinite(ta.meta.score)
+          ? ta.meta.score
+          : null;
+      const scoreB =
+        typeof tb.meta?.score === "number" && Number.isFinite(tb.meta.score)
+          ? tb.meta.score
+          : null;
+      const cmp = compareNullableNumbers(scoreA, scoreB, sort.direction);
+      if (cmp !== null && cmp !== 0) return cmp;
+      return ta.title.localeCompare(tb.title, undefined, { numeric: true, sensitivity: "base" });
+    }
+
+    return 0;
+  });
 }
 
 export type TaskStatusFilter = "all" | TaskStatus;

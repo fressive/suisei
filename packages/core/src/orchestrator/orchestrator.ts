@@ -1,4 +1,4 @@
-import type { ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { resolveCliModel, type ModelRuntime, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { PluginRegistry, VulnerabilityIntelPlugin } from "../plugins/types.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import { GraphService } from "../graph/graph-service.ts";
@@ -33,6 +33,10 @@ import {
   createBackgroundProcessTool,
   TaskBackgroundProcessManager,
 } from "../agent/background-process.ts";
+import {
+  createInspectImageTool,
+  type CompleteVisionPromptFn,
+} from "../agent/inspect-image-tool.ts";
 import type { SubagentSandboxOptions } from "../agent/sandbox-tools.ts";
 import { isSameProgressEntry, ProgressLog, type ProgressEntry } from "../agent/progress-log.ts";
 import { createSubmitResultTool } from "../checker/submit-result-tool.ts";
@@ -41,7 +45,7 @@ import { recordContainerAddresses } from "../plugins/sync.ts";
 import type { HintPolicy } from "../plugins/hint-policy.ts";
 import { commitCandidates } from "./commit-candidates.ts";
 import { applyChainRules } from "./chain-rules.ts";
-import { resolvePasswordSpraySkillDir } from "./brute-force.ts";
+import { resolveCaptchaSkillDir, resolvePasswordSpraySkillDir } from "./brute-force.ts";
 import { inferTaskCategory, isBinaryCategory } from "./category.ts";
 import { computeCoverage, renderCoverageDiscipline } from "./coverage.ts";
 import {
@@ -192,6 +196,12 @@ export interface OrchestratorOptions {
   repoRoot?: string;
   /** Shared Pi ModelRuntime resolver for custom providers and credentials. */
   getModelRuntime?: () => Promise<ModelRuntime>;
+  /** Optional dedicated vision model ref (`provider/id`) for `inspect_image`. */
+  visionModel?: string;
+  /** Optional dynamic task-scoped resolver for `visionModel`. */
+  resolveVisionModel?: (taskId: string) => string | undefined;
+  /** Single-turn multimodal completion handler backing the `inspect_image` tool. */
+  completeVisionPrompt?: CompleteVisionPromptFn;
   /**
    * The plugin registry, used to reach platform providers.
    *
@@ -1151,13 +1161,19 @@ export class Orchestrator {
       const passwordSpraySkillDir = canUseWebVulnIntel
         ? resolvePasswordSpraySkillDir(this.options.repoRoot)
         : undefined;
+      const captchaSkillDir = canUseWebVulnIntel
+        ? resolveCaptchaSkillDir(this.options.repoRoot)
+        : undefined;
+      const builtinSkillDirs = [passwordSpraySkillDir, captchaSkillDir].filter((dir): dir is string =>
+        Boolean(dir),
+      );
       const additionalSkillPaths = [
         ...intelPlugins.flatMap((plugin) => plugin.getSkillPaths?.() ?? []),
-        ...(passwordSpraySkillDir ? [passwordSpraySkillDir] : []),
+        ...builtinSkillDirs,
       ];
       const extraReadOnlyPaths = [
         ...intelPlugins.flatMap((plugin) => plugin.getReadOnlyPaths?.() ?? []),
-        ...(passwordSpraySkillDir ? [passwordSpraySkillDir] : []),
+        ...builtinSkillDirs,
       ];
       const intelHints = canUseWebVulnIntel ? this.collectIntelHints(intelPlugins) : [];
       const agentWorkspace = workspace;
@@ -1222,6 +1238,30 @@ export class Orchestrator {
       );
       const defaultMaxTotalToolCalls = expectedFlagCount > 1 || category === "pentest" ? 100 : 64;
       const maxTotalToolCalls = this.options.maxTotalToolCalls ?? defaultMaxTotalToolCalls;
+      const configuredVisionModel =
+        this.options.resolveVisionModel?.(possibility.taskId)?.trim() ||
+        this.options.visionModel?.trim() ||
+        undefined;
+      let agentSupportsImages = false;
+      if (modelRuntime && model) {
+        try {
+          const resolvedAgent = resolveCliModel({ cliModel: model, modelRuntime });
+          agentSupportsImages = Boolean(resolvedAgent.model?.input.includes("image"));
+        } catch {
+          agentSupportsImages = false;
+        }
+      }
+      const inspectImageTools: ToolDefinition[] =
+        this.options.completeVisionPrompt && (configuredVisionModel || agentSupportsImages)
+          ? [
+              createInspectImageTool({
+                cwd: workspace,
+                sandbox: sandboxOptions,
+                resolveVisionModel: () => configuredVisionModel || model,
+                completeVisionPrompt: this.options.completeVisionPrompt,
+              }),
+            ]
+          : [];
       const dispatchStartedAtMs = Date.now();
       handle = await createSubagentSession({
         cwd: workspace,
@@ -1358,6 +1398,7 @@ export class Orchestrator {
           // own source and database to find it.
           ...this.platformTools(possibility.taskId, goals, agentKey),
           ...intelTools,
+          ...inspectImageTools,
         ],
       });
       entry.handle = handle;
@@ -1396,6 +1437,7 @@ export class Orchestrator {
           ? { containerEpoch: taskRecord.meta.containerEpoch }
           : {}),
         ...(handle.supportsImages !== undefined ? { supportsImages: handle.supportsImages } : {}),
+        ...(inspectImageTools.length > 0 ? { hasInspectImageTool: true } : {}),
         ...(validationFacts.length > 0 ? { validationFacts } : {}),
         ...(intelHints.length > 0 ? { intelHints } : {}),
         ...(activeBackgroundProcesses.length > 0 ? { activeBackgroundProcesses } : {}),

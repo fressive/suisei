@@ -27,6 +27,7 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   plannerModel: "",
   judgeModel: "",
   supervisorModel: "",
+  visionModel: "",
   provider: "",
   thinkingLevel: "",
   maxConcurrentSubagents: DEFAULT_CONCURRENCY.maxConcurrentSubagents,
@@ -104,7 +105,13 @@ export function loadRuntimeSettings(
   const base: RuntimeSettings = { ...DEFAULT_RUNTIME_SETTINGS, ...initial };
 
   const stringField = (
-    field: "agentModel" | "plannerModel" | "judgeModel" | "supervisorModel" | "provider",
+    field:
+      | "agentModel"
+      | "plannerModel"
+      | "judgeModel"
+      | "supervisorModel"
+      | "visionModel"
+      | "provider",
   ): string => {
     const k = keyFor(field);
     return k in stored ? (stored[k] ?? "") : base[field];
@@ -139,6 +146,7 @@ export function loadRuntimeSettings(
     plannerModel: stringField("plannerModel"),
     judgeModel: stringField("judgeModel"),
     supervisorModel: stringField("supervisorModel"),
+    visionModel: stringField("visionModel"),
     provider: stringField("provider"),
     thinkingLevel,
     maxConcurrentSubagents: readPositiveInt(
@@ -218,7 +226,13 @@ export function saveRuntimeSettings(
   const writes: Array<[string, string]> = [];
 
   const checkString = (
-    field: "agentModel" | "plannerModel" | "judgeModel" | "supervisorModel" | "provider",
+    field:
+      | "agentModel"
+      | "plannerModel"
+      | "judgeModel"
+      | "supervisorModel"
+      | "visionModel"
+      | "provider",
     value: unknown,
   ): void => {
     if (value === undefined) return;
@@ -260,6 +274,7 @@ export function saveRuntimeSettings(
   checkString("plannerModel", patch.plannerModel);
   checkString("judgeModel", patch.judgeModel);
   checkString("supervisorModel", patch.supervisorModel);
+  checkString("visionModel", patch.visionModel);
   checkString("provider", patch.provider);
 
   if (patch.thinkingLevel !== undefined) {

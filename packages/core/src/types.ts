@@ -287,6 +287,7 @@ export interface ProjectSettings {
   plannerModel?: string;
   judgeModel?: string;
   supervisorModel?: string;
+  visionModel?: string;
   defaultCheckerKind?: CheckerKind;
   defaultCheckerName?: string;
   defaultCriteria?: string;
@@ -322,6 +323,7 @@ export interface RuntimeSettings {
   plannerModel: string;
   judgeModel: string;
   supervisorModel: string;
+  visionModel: string;
   provider: string;
   thinkingLevel: ThinkingLevel | "";
   maxConcurrentSubagents: number;

@@ -81,6 +81,8 @@ export interface SuiseiOptions {
   supervisorModel?: string;
   /** Model used by LLM judges. Should differ from the exploring model. */
   judgeModel?: string;
+  /** Optional dedicated vision model used by the `inspect_image` tool. */
+  visionModel?: string;
   /** Serve the built web app from this directory. */
   webRoot?: string;
   /**
@@ -172,6 +174,7 @@ export class Suisei {
       ...(options.plannerModel ? { plannerModel: options.plannerModel } : {}),
       ...(options.supervisorModel ? { supervisorModel: options.supervisorModel } : {}),
       ...(options.judgeModel ? { judgeModel: options.judgeModel } : {}),
+      ...(options.visionModel ? { visionModel: options.visionModel } : {}),
       ...(options.provider ? { provider: options.provider } : {}),
       ...(options.webAccessEnabled !== undefined
         ? { webAccessEnabled: options.webAccessEnabled }
@@ -340,6 +343,12 @@ export class Suisei {
         : {}),
       webAccessEnabled: this.runtimeSettings.webAccessEnabled ?? true,
       getModelRuntime: () => this.models.getRuntime(),
+      resolveVisionModel: (taskId) => {
+        const task = this.graph.getTask(taskId);
+        const project = task ? this.graph.getProject(task.projectId) : undefined;
+        return project?.settings.visionModel || this.runtimeSettings.visionModel || undefined;
+      },
+      completeVisionPrompt: (input) => this.models.completeVisionPrompt(input),
       onAgentUpdate: emitAgentUpdate,
       onAllGoalsPassed: (taskId) => {
         const runInfo = this.activeRuns.get(taskId);

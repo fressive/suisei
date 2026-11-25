@@ -827,8 +827,15 @@ export class ModelService {
   private async completeWithAdaptiveThinking(
     runtime: ModelRuntime,
     model: PiModel,
-    prompt: string,
-    options: { maxTokens?: number; reasoningMaxTokens?: number; timeoutMs: number },
+    prompt:
+      | string
+      | Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>,
+    options: {
+      maxTokens?: number;
+      reasoningMaxTokens?: number;
+      timeoutMs: number;
+      disableReasoning?: boolean;
+    },
   ) {
     const computeMaxTokens = (
       targetModel: PiModel,
@@ -867,7 +874,9 @@ export class ModelService {
       );
     };
 
-    const initialReasoning = pickMinimalReasoningLevel(model);
+    const initialReasoning = options.disableReasoning
+      ? undefined
+      : pickMinimalReasoningLevel(model);
     let activeModel = model;
     let activeReasoning = initialReasoning;
     let response = await runAttempt(activeModel, activeReasoning);
@@ -968,6 +977,115 @@ export class ModelService {
     return {
       text,
       modelRef: `${targetModel.provider}/${targetModel.id}`,
+    };
+  }
+
+  /**
+   * Run a single-turn multimodal vision prompt (text + images) against a
+   * configured `visionModel` or multimodal fallback model.
+   */
+  async completeVisionPrompt(input: {
+    model?: string;
+    prompt: string;
+    images: Array<{ data: string; mimeType: string }>;
+    maxTokens?: number;
+    reasoningMaxTokens?: number;
+    timeoutMs?: number;
+  }): Promise<{
+    text: string;
+    modelRef: string;
+    usage?: { input: number; output: number; totalTokens: number };
+  }> {
+    if (!Array.isArray(input.images) || input.images.length === 0) {
+      throw new Error("completeVisionPrompt requires at least one image");
+    }
+    const runtime = await this.getRuntime();
+    let targetModel: PiModel | undefined;
+    const requested = input.model?.trim();
+    if (requested) {
+      const resolved = resolveCliModel({ cliModel: requested, modelRuntime: runtime });
+      if (resolved.error || !resolved.model) {
+        throw new Error(resolved.error ?? `无法解析视觉模型 "${requested}"`);
+      }
+      targetModel = resolved.model;
+      if (!targetModel.input.includes("image")) {
+        throw new Error(
+          `模型 "${requested}" 当前未启用 image 输入能力，请在模型管理中勾选「图像」或更换支持视觉的模型`,
+        );
+      }
+    } else {
+      for (const candidate of runtime.getModels()) {
+        if (!candidate.input.includes("image")) continue;
+        const status = runtime.getProviderAuthStatus(candidate.provider);
+        if (runtime.hasConfiguredAuth(candidate.provider) || status.configured) {
+          targetModel = candidate;
+          break;
+        }
+      }
+      if (!targetModel) {
+        throw new Error("未找到已鉴权且支持 image 输入的视觉模型");
+      }
+    }
+
+    const authStatus = runtime.getProviderAuthStatus(targetModel.provider);
+    if (!runtime.hasConfiguredAuth(targetModel.provider) && !authStatus.configured) {
+      throw new Error(`视觉模型 Provider "${targetModel.provider}" 尚未配置凭据`);
+    }
+
+    const timeoutMs =
+      typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs)
+        ? Math.max(1000, Math.min(120_000, input.timeoutMs))
+        : 60_000;
+
+    const content: Array<
+      { type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
+    > = [
+      { type: "text", text: input.prompt },
+      ...input.images.map((img) => ({
+        type: "image" as const,
+        data: img.data,
+        mimeType: img.mimeType,
+      })),
+    ];
+
+    const callOnce = async () => {
+      const response = await this.completeWithAdaptiveThinking(runtime, targetModel!, content, {
+        maxTokens: input.maxTokens ?? 1024,
+        reasoningMaxTokens: Math.max(input.reasoningMaxTokens ?? 0, input.maxTokens ?? 1024, 4096),
+        timeoutMs,
+        disableReasoning: true,
+      });
+      if (response.stopReason === "error" || response.stopReason === "aborted") {
+        throw new Error(response.errorMessage || `视觉模型返回状态: ${response.stopReason}`);
+      }
+      return response;
+    };
+
+    let response;
+    try {
+      response = await callOnce();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const transientStream =
+        /stream ended|terminal response|aborted|ECONNRESET|socket hang up|empty reply/i.test(msg);
+      if (!transientStream) throw err;
+      response = await callOnce();
+    }
+    const text = extractTextContent(
+      response.content as ReadonlyArray<{ type: string; text?: string }>,
+    );
+    return {
+      text,
+      modelRef: `${targetModel.provider}/${targetModel.id}`,
+      ...(response.usage
+        ? {
+            usage: {
+              input: response.usage.input,
+              output: response.usage.output,
+              totalTokens: response.usage.totalTokens,
+            },
+          }
+        : {}),
     };
   }
 

@@ -59,6 +59,21 @@ export function isBruteForceSuccess(content: string): boolean {
 }
 
 let cachedDefaultPasswordSpraySkillDir: string | null | undefined;
+let cachedDefaultCaptchaSkillDir: string | null | undefined;
+
+function resolveBuiltinSkillDir(skillName: string, repoRoot?: string): string | undefined {
+  const candidates: string[] = [`/opt/suisei-skills/${skillName}`];
+  const root = repoRoot ?? detectRepoRoot();
+  if (root) {
+    candidates.push(join(root, "skills", skillName));
+  }
+  for (const dir of candidates) {
+    if (existsSync(join(dir, "SKILL.md"))) {
+      return dir;
+    }
+  }
+  return undefined;
+}
 
 /**
  * Resolve the built-in `password-spray-fuzz` Pi Skill directory (`SKILL.md` +
@@ -69,17 +84,21 @@ export function resolvePasswordSpraySkillDir(repoRoot?: string): string | undefi
   if (!repoRoot && cachedDefaultPasswordSpraySkillDir !== undefined) {
     return cachedDefaultPasswordSpraySkillDir ?? undefined;
   }
-  const candidates: string[] = ["/opt/suisei-skills/password-spray-fuzz"];
-  const root = repoRoot ?? detectRepoRoot();
-  if (root) {
-    candidates.push(join(root, "skills", "password-spray-fuzz"));
+  const found = resolveBuiltinSkillDir("password-spray-fuzz", repoRoot);
+  if (!repoRoot) cachedDefaultPasswordSpraySkillDir = found ?? null;
+  return found;
+}
+
+/**
+ * Resolve the built-in `captcha-solver` Pi Skill directory (`SKILL.md` +
+ * `scripts/preprocess_captcha.py`) from the runtime container (`/opt/suisei-skills`)
+ * or the repository root (`<repoRoot>/skills/captcha-solver`).
+ */
+export function resolveCaptchaSkillDir(repoRoot?: string): string | undefined {
+  if (!repoRoot && cachedDefaultCaptchaSkillDir !== undefined) {
+    return cachedDefaultCaptchaSkillDir ?? undefined;
   }
-  for (const dir of candidates) {
-    if (existsSync(join(dir, "SKILL.md"))) {
-      if (!repoRoot) cachedDefaultPasswordSpraySkillDir = dir;
-      return dir;
-    }
-  }
-  if (!repoRoot) cachedDefaultPasswordSpraySkillDir = null;
-  return undefined;
+  const found = resolveBuiltinSkillDir("captcha-solver", repoRoot);
+  if (!repoRoot) cachedDefaultCaptchaSkillDir = found ?? null;
+  return found;
 }

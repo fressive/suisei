@@ -28,6 +28,10 @@ import { capThinkingLevel } from "./thinking-policy.ts";
 import type { ThinkingLevel } from "../types.ts";
 
 export {
+  resolveCliModel,
+};
+
+export {
   classifyLlmErrorMessage,
   LlmApiError,
   isLlmApiError,

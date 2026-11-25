@@ -286,6 +286,18 @@ export function SettingsModal({
                   />
                 </Field>
 
+                <Field
+                  label="独立视觉 Vision 模型 (visionModel)"
+                  hint="供 inspect_image 工具单轮看图使用（自动转 PNG 放大去噪，不占用主对话历史）；留空则沿用支持图像的 agentModel"
+                >
+                  <ModelInput
+                    value={form.visionModel ?? ""}
+                    onChange={(next) => setForm({ ...form, visionModel: next })}
+                    catalog={modelCatalog}
+                    placeholder="留空则回退至支持图像的 agentModel"
+                  />
+                </Field>
+
                 {(() => {
                   const agentProv = extractProviderFromModelRef(form.agentModel, modelCatalog);
                   const judgeProv = extractProviderFromModelRef(form.judgeModel, modelCatalog);

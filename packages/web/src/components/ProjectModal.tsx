@@ -51,6 +51,7 @@ export function ProjectModal({
   const [plannerModel, setPlannerModel] = useState("");
   const [supervisorModel, setSupervisorModel] = useState("");
   const [judgeModel, setJudgeModel] = useState("");
+  const [visionModel, setVisionModel] = useState("");
   const [autoReportEnabled, setAutoReportEnabled] = useState(false);
   const [reportTemplate, setReportTemplate] = useState("");
   const [loadingDefaultTemplate, setLoadingDefaultTemplate] = useState(false);
@@ -93,6 +94,7 @@ export function ProjectModal({
       setPlannerModel(project.settings.plannerModel ?? "");
       setSupervisorModel(project.settings.supervisorModel ?? "");
       setJudgeModel(project.settings.judgeModel ?? "");
+      setVisionModel(project.settings.visionModel ?? "");
       setAutoReportEnabled(Boolean(project.settings.autoReportEnabled));
       setReportTemplate(project.settings.reportTemplate ?? "");
       setPlatformKind(project.settings.platform?.kind ?? "none");
@@ -115,6 +117,7 @@ export function ProjectModal({
       setPlannerModel("");
       setSupervisorModel("");
       setJudgeModel("");
+      setVisionModel("");
       setAutoReportEnabled(false);
       setReportTemplate("");
       setPlatformKind("none");
@@ -148,6 +151,7 @@ export function ProjectModal({
       plannerModel: plannerModel.trim(),
       supervisorModel: supervisorModel.trim(),
       judgeModel: judgeModel.trim(),
+      visionModel: visionModel.trim(),
       autoReportEnabled,
       reportTemplate: reportTemplate.trim(),
     };
@@ -707,6 +711,21 @@ export function ProjectModal({
                         settingsMeta?.runtime.judgeModel
                           ? `继承全局: ${settingsMeta.runtime.judgeModel}`
                           : "继承全局配置"
+                      }
+                    />
+                  </Field>
+                  <Field
+                    label="独立视觉 Vision 模型 (visionModel)"
+                    hint="供 inspect_image 工具调用；留空继承全局设置"
+                  >
+                    <ModelInput
+                      value={visionModel}
+                      onChange={setVisionModel}
+                      catalog={modelCatalog}
+                      placeholder={
+                        settingsMeta?.runtime.visionModel
+                          ? `继承全局: ${settingsMeta.runtime.visionModel}`
+                          : "继承全局 / agentModel"
                       }
                     />
                   </Field>

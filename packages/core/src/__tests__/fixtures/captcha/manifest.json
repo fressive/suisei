@@ -1,0 +1,50 @@
+{
+  "cases": [
+    {
+      "id": "bctf-hard-lowfreq",
+      "title": "bctf2026-32 难验证码（低频 1 次 + 5x7 点阵与横贯波浪线）",
+      "expectedRoute": "vision",
+      "difficulty": "hard",
+      "frequency": "low",
+      "items": [
+        {
+          "file": "bctf_cap2.bmp",
+          "answer": "RB-acee051c"
+        },
+        {
+          "file": "bctf_cap3.bmp",
+          "answer": "RB-8e4bb1f3"
+        }
+      ]
+    },
+    {
+      "id": "simple-highfreq-batch",
+      "title": "常规清晰数字验证码（高频 5 连发自动化识别）",
+      "expectedRoute": "script",
+      "difficulty": "simple",
+      "frequency": "high",
+      "items": [
+        {
+          "file": "simple_01.png",
+          "answer": "7392"
+        },
+        {
+          "file": "simple_02.png",
+          "answer": "4816"
+        },
+        {
+          "file": "simple_03.png",
+          "answer": "9054"
+        },
+        {
+          "file": "simple_04.png",
+          "answer": "2671"
+        },
+        {
+          "file": "simple_05.png",
+          "answer": "5183"
+        }
+      ]
+    }
+  ]
+}

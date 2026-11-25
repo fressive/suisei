@@ -216,7 +216,7 @@ export function ModelsModal({
   };
 
   const handleAssignRole = async (
-    role: "agentModel" | "plannerModel" | "supervisorModel" | "judgeModel",
+    role: "agentModel" | "plannerModel" | "supervisorModel" | "judgeModel" | "visionModel",
     modelRef: string,
   ): Promise<void> => {
     setAssigningRole(`${role}:${modelRef}`);
@@ -235,7 +235,9 @@ export function ModelsModal({
             ? "Planner"
             : role === "supervisorModel"
               ? "Supervisor"
-              : "Judge";
+              : role === "judgeModel"
+                ? "Judge"
+                : "Vision";
       setNotice(`已将全局默认 ${roleLabel} 模型设为 ${modelRef}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -565,7 +567,7 @@ export function ModelsModal({
           {tab === "catalog" && (
             <div className="space-y-3">
               {/* Role binding summary bar */}
-              <div className="grid grid-cols-2 gap-2 rounded border border-[var(--color-border)] bg-[var(--color-bg)]/50 p-2.5 text-xs sm:grid-cols-4">
+              <div className="grid grid-cols-2 gap-2 rounded border border-[var(--color-border)] bg-[var(--color-bg)]/50 p-2.5 text-xs sm:grid-cols-5">
                 {(
                   [
                     { key: "agentModel", label: "探索 Agent", val: runtime?.agentModel },
@@ -576,6 +578,7 @@ export function ModelsModal({
                       val: runtime?.supervisorModel,
                     },
                     { key: "judgeModel", label: "独立 Judge", val: runtime?.judgeModel },
+                    { key: "visionModel", label: "视觉 Vision", val: runtime?.visionModel },
                   ] as const
                 ).map((role) => (
                   <div
@@ -1064,13 +1067,16 @@ function ModelRow({
   runtime: RuntimeSettings | undefined;
   assigningRole: string | null;
   testingRef: string | null;
-  onAssign: (role: "agentModel" | "plannerModel" | "supervisorModel" | "judgeModel") => void;
+  onAssign: (
+    role: "agentModel" | "plannerModel" | "supervisorModel" | "judgeModel" | "visionModel",
+  ) => void;
   onTest: () => void;
 }): React.ReactElement {
   const isAgent = runtime?.agentModel === model.ref;
   const isPlanner = runtime?.plannerModel === model.ref;
   const isSupervisor = runtime?.supervisorModel === model.ref;
   const isJudge = runtime?.judgeModel === model.ref;
+  const isVision = runtime?.visionModel === model.ref;
 
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs hover:bg-[var(--color-panel)]/60">
@@ -1140,6 +1146,17 @@ function ModelRow({
         >
           {isJudge ? "✓ Judge" : "设为 Judge"}
         </Button>
+        {model.input.includes("image") && (
+          <Button
+            size="xs"
+            variant={isVision ? "primary" : "ghost"}
+            disabled={assigningRole !== null}
+            onClick={() => onAssign("visionModel")}
+            title="设为 inspect_image 工具使用的视觉模型"
+          >
+            {isVision ? "✓ Vision" : "设为 Vision"}
+          </Button>
+        )}
         <Button size="xs" variant="secondary" disabled={testingRef === model.ref} onClick={onTest}>
           {testingRef === model.ref ? "测试中…" : "测试"}
         </Button>

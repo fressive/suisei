@@ -96,6 +96,7 @@ RUN printf 'path-exclude=/usr/share/doc/*\npath-exclude=/usr/share/man/*\npath-e
       ltrace \
       lz4 \
       make \
+      musl-tools \
       nasm \
       netcat-openbsd \
       nmap \
@@ -265,7 +266,10 @@ COPY scripts/eval-skill.mjs ./scripts/eval-skill.mjs
 RUN chmod 0755 /opt/suisei-skills/password-spray-fuzz/scripts/cred_fuzz_gen.py \
     && chmod 0755 /opt/suisei-skills/password-spray-fuzz/scripts/ssh_spray.py \
     && chmod 0755 /opt/suisei-skills/captcha-solver/scripts/preprocess_captcha.py \
-    && chmod 0755 /opt/suisei-skills/captcha-solver/scripts/solve_captcha.py
+    && chmod 0755 /opt/suisei-skills/captcha-solver/scripts/solve_captcha.py \
+    && chmod 0755 /opt/suisei-skills/linux-exploit-suggester/scripts/linux-exploit-suggester.sh \
+    && chmod 0755 /opt/suisei-skills/linux-exploit-suggester/scripts/privesc_enum.sh \
+    && chmod 0755 /opt/suisei-skills/linux-exploit-suggester/scripts/poc_build.sh
 
 # Landlock fallback for the Subagent sandbox. Landlock is an LSM and needs no
 # namespace, so it keeps the filesystem confined even in a container where

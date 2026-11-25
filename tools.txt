@@ -28,6 +28,9 @@ CREDENTIAL TESTING & HASHES
   john --wordlist=/usr/share/wordlists/passwords/common-10k.txt --format=raw-md5 ./hashes.txt   # --show / --list=formats
   - Formats: raw-md5 raw-sha1 md5crypt nt raw-sha256 sha512crypt bcrypt (*2john); record plaintext + wordlist.
 
+LINUX PRIVESC
+  低权限 shell → root: 先读 /opt/suisei-skills/linux-exploit-suggester/SKILL.md (privesc_enum.sh 纯 sh 枚举错配面 → LES 内核评估 → poc_build.sh 本地化 PoC 静态预编译投递, 目标仅需 sh/base64/tar, 不依赖 python/gcc)
+
 NETWORK & CLIENTS
   nmap -sT -Pn --top-ports 1000 --max-retries 2 <internal-ip>   # never scan entry /24
   nc -nv <h> <p> / socat - TCP:<h>:<p> / tcpdump -nn -i any -c 50 port <p> / curl -sS -i --max-time 8 <url> / openssl s_client -connect <h>:<p> -servername <h>

@@ -92,8 +92,6 @@ RUN printf 'path-exclude=/usr/share/doc/*\npath-exclude=/usr/share/man/*\npath-e
       libmpc-dev \
       libmpfr-dev \
       libssl-dev \
-      libfuse-dev \
-      linux-libc-dev \
       libstdc++6 \
       ltrace \
       lz4 \
@@ -245,6 +243,13 @@ RUN chmod 0755 /usr/local/bin/install-wordlists.sh \
     && test -s /usr/share/wordlists/passwords/common-100k.txt \
     && test -s /usr/share/wordlists/usernames/honeypot-ssh-1000.txt \
     && test -s /usr/share/wordlists/default-creds/all.txt
+
+# Additional kernel-PoC headers/libs placed after heavy toolchain/venv/wordlist
+# layers so adding C headers does not bust the 2GB upstream layer cache.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libfuse-dev \
+      linux-libc-dev \
+    && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/*
 
 COPY --from=build /tmp/node /usr/local/bin/node
 COPY --from=build /app/package.json /app/pnpm-workspace.yaml ./

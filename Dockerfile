@@ -17,7 +17,8 @@ COPY --chown=vp:vp packages ./packages
 RUN vp -C packages/web build \
     && test -f /app/packages/web/dist/index.html \
     && node -e 'import("node:fs").then((fs) => fs.copyFileSync(process.execPath, "/tmp/node"))' \
-    && chmod 0755 /tmp/node
+    && chmod 0755 /tmp/node \
+    && strip --strip-unneeded /tmp/node
 
 FROM ghcr.io/voidzero-dev/vite-plus:0.2.9 AS deps
 USER root
@@ -30,7 +31,8 @@ COPY --chown=vp:vp packages/core/package.json packages/core/package.json
 COPY --chown=vp:vp packages/cli/package.json packages/cli/package.json
 COPY --chown=vp:vp packages/web/package.json packages/web/package.json
 RUN vp install --frozen-lockfile --prod --filter @suisei/cli... \
-    && mkdir -p /app/packages/core/node_modules /app/packages/cli/node_modules
+    && mkdir -p /app/packages/core/node_modules /app/packages/cli/node_modules \
+    && find /app/node_modules -type f \( -name '*.map' -o -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' -o -iname 'README' -o -iname 'README.md' -o -iname 'README.txt' -o -iname 'CHANGELOG' -o -iname 'CHANGELOG.md' -o -iname 'CHANGELOG.txt' -o -iname 'HISTORY' -o -iname 'HISTORY.md' -o -iname 'HISTORY.txt' \) -delete
 
 FROM debian:bookworm-slim AS runtime
 WORKDIR /app
@@ -50,7 +52,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PATH="/opt/ctf-venv/bin:${PATH}"
 
 # System, network, database, OCR/stego, archive, and binary-triage toolchains
-RUN apt-get -o Acquire::Retries=5 update \
+RUN printf 'path-exclude=/usr/share/doc/*\npath-exclude=/usr/share/man/*\npath-exclude=/usr/share/groff/*\npath-exclude=/usr/share/info/*\npath-exclude=/usr/share/lintian/*\npath-exclude=/usr/share/locale/*\npath-include=/usr/share/locale/en*\npath-include=/usr/share/locale/zh*\n' > /etc/dpkg/dpkg.cfg.d/01-nodoc \
+    && apt-get -o Acquire::Retries=5 update \
     && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
       bc \
       binutils \
@@ -74,11 +77,11 @@ RUN apt-get -o Acquire::Retries=5 update \
       gdbserver \
       gifsicle \
       git \
-      hashcat \
       hydra \
       imagemagick \
       iproute2 \
       iputils-ping \
+      john \
       jq \
       ldap-utils \
       libarchive-tools \
@@ -135,7 +138,8 @@ RUN apt-get -o Acquire::Retries=5 update \
       zbar-tools \
       zip \
       zstd \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* \
+    && for bin in /usr/sbin/john /usr/sbin/*2john /usr/sbin/unshadow /usr/sbin/unafs; do [ -e "$bin" ] && ln -sf "$bin" /usr/local/bin/; done || true
 
 # Standalone Web fuzzer (ffuf) and UPX unpacker
 ARG FFUF_VERSION=2.1.0
@@ -172,10 +176,10 @@ ARG ONELISTFORALL_COMMIT=32292ee62433c246826946824471d9b878b016c8
 ARG ONELISTFORALL_MICRO_SHA256=a1f0cc2e9ee61dc2d7ae2679cbe1a10915d92d8fd848a1102907506954693b7a
 ARG ONELISTFORALL_SHORT_SHA256=cabd3c58dc3de24ba3d18ac6ea5ff20e0bcdf352a915609f4f55bf46c9b0ebb1
 RUN mkdir -p /usr/share/wordlists \
-    && wget -4 -q --tries=5 \
+    && wget -4 -q --tries=5 --timeout=20 --waitretry=2 \
       "https://raw.githubusercontent.com/six2dez/OneListForAll/${ONELISTFORALL_COMMIT}/onelistforallmicro.txt" \
       -O /usr/share/wordlists/onelistforallmicro.txt \
-    && wget -4 -q --tries=5 \
+    && wget -4 -q --tries=5 --timeout=20 --waitretry=2 \
       "https://raw.githubusercontent.com/six2dez/OneListForAll/${ONELISTFORALL_COMMIT}/onelistforallshort.txt" \
       -O /usr/share/wordlists/onelistforallshort.txt \
     && echo "${ONELISTFORALL_MICRO_SHA256}  /usr/share/wordlists/onelistforallmicro.txt" | sha256sum -c - \
@@ -191,6 +195,7 @@ RUN python3 -m venv /opt/ctf-venv \
       capstone \
       construct \
       cryptography \
+      ddddocr \
       flask-unsign \
       gmpy2 \
       httpx \
@@ -212,7 +217,9 @@ RUN python3 -m venv /opt/ctf-venv \
       ropper \
       scapy \
       sympy \
-      z3-solver
+      z3-solver \
+    && rm -rf /opt/ctf-venv/lib/python*/site-packages/pip* /opt/ctf-venv/bin/pip* /usr/share/python-wheels \
+    && /opt/ctf-venv/bin/python -c "import ddddocr, PIL, pwn; ddddocr.DdddOcr(show_ad=False)"
 
 # Credential wordlists (passwords / usernames / device default creds) from
 # SecLists. Every file is pinned by the SecLists commit AND its own sha256;
@@ -252,10 +259,13 @@ COPY --from=deps /app/packages/cli/node_modules ./packages/cli/node_modules
 COPY tools.txt /tools.txt
 ENV SUISEI_TOOLS_FILE=/tools.txt
 
-# Built-in Subagent Pi Skills (e.g. password-spray-fuzz + cred_fuzz_gen.py + ssh_spray.py).
+# Built-in Subagent Pi Skills (e.g. password-spray-fuzz, captcha-solver) and Skill A/B eval script.
 COPY skills /opt/suisei-skills
+COPY scripts/eval-skill.mjs ./scripts/eval-skill.mjs
 RUN chmod 0755 /opt/suisei-skills/password-spray-fuzz/scripts/cred_fuzz_gen.py \
-    && chmod 0755 /opt/suisei-skills/password-spray-fuzz/scripts/ssh_spray.py
+    && chmod 0755 /opt/suisei-skills/password-spray-fuzz/scripts/ssh_spray.py \
+    && chmod 0755 /opt/suisei-skills/captcha-solver/scripts/preprocess_captcha.py \
+    && chmod 0755 /opt/suisei-skills/captcha-solver/scripts/solve_captcha.py
 
 # Landlock fallback for the Subagent sandbox. Landlock is an LSM and needs no
 # namespace, so it keeps the filesystem confined even in a container where
@@ -269,6 +279,8 @@ RUN gcc -O2 -static -o /usr/local/bin/landlock-exec /tmp/landlock-exec.c \
 RUN install -d -m 700 /data /root/.pi/agent \
     && node --version \
     && node -e 'import("node:sqlite")' \
+    && node -e 'import("./packages/core/src/index.ts").then(() => console.log("core ok"))' \
+    && node scripts/eval-skill.mjs --help > /dev/null \
     && test -f /app/packages/web/dist/index.html
 
 EXPOSE 4317

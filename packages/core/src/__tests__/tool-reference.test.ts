@@ -29,7 +29,7 @@ describe("merged single-file tool reference", () => {
     expect(content).toContain("-L ./users.txt");
     expect(content).toContain("PHP pivot relay");
     expect(content).toContain("hydra");
-    expect(content).toContain("hashcat");
+    expect(content).toContain("john");
     expect(content).toContain("tesseract");
     expect(content).toContain("nmap");
     expect(content).toContain("binwalk");

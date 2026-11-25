@@ -339,7 +339,7 @@ docker exec suisei /usr/local/bin/landlock-exec --selftest
 
 ### 密码字典（credential wordlists）
 
-镜像自带一套分层的口令/用户名/设备默认凭据字典，agent 可直接用于 `hashcat` 离线破解与
+镜像自带一套分层的口令/用户名/设备默认凭据字典，agent 可直接用于 `john` 离线破解与
 `hydra` 在线定向验证：
 
 ```

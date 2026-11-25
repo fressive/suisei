@@ -88,10 +88,19 @@ WORDLIST_MIRROR="${WORDLIST_MIRROR:-}"
 # IPv6 egress otherwise hangs on every download.
 fetch() {
   src="$1"; want="$2"; dst="$3"
-  if [ -n "$WORDLIST_MIRROR" ] && [ -f "$WORDLIST_MIRROR/$src" ]; then
-    cp "$WORDLIST_MIRROR/$src" "$WORK/dl"
+  if [ -n "$WORDLIST_MIRROR" ]; then
+    case "$WORDLIST_MIRROR" in
+      http://*|https://*)
+        wget -4 -q --tries=5 --timeout=20 "$WORDLIST_MIRROR/$src" -O "$WORK/dl" ;;
+      *)
+        if [ -f "$WORDLIST_MIRROR/$src" ]; then
+          cp "$WORDLIST_MIRROR/$src" "$WORK/dl"
+        else
+          wget -4 -q --tries=5 --timeout=20 "$SECLISTS_RAW/$src" -O "$WORK/dl"
+        fi ;;
+    esac
   else
-    wget -4 -q --tries=5 "$SECLISTS_RAW/$src" -O "$WORK/dl"
+    wget -4 -q --tries=5 --timeout=20 "$SECLISTS_RAW/$src" -O "$WORK/dl"
   fi
   got="$(sha256sum "$WORK/dl" | cut -d' ' -f1)"
   if [ "$got" != "$want" ]; then

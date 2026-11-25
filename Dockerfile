@@ -92,6 +92,8 @@ RUN printf 'path-exclude=/usr/share/doc/*\npath-exclude=/usr/share/man/*\npath-e
       libmpc-dev \
       libmpfr-dev \
       libssl-dev \
+      libfuse-dev \
+      linux-libc-dev \
       libstdc++6 \
       ltrace \
       lz4 \

@@ -30,6 +30,7 @@ interface CustomModelDraft {
   contextWindow: string;
   maxTokens: string;
   reasoning: boolean;
+  image: boolean;
 }
 
 const DEFAULT_MODEL_ROW = (): CustomModelDraft => ({
@@ -38,6 +39,7 @@ const DEFAULT_MODEL_ROW = (): CustomModelDraft => ({
   contextWindow: "128000",
   maxTokens: "16384",
   reasoning: false,
+  image: false,
 });
 
 function formatContextWindow(tokens: number): string {
@@ -188,6 +190,7 @@ export function ModelsModal({
           contextWindow: String(m.contextWindow ?? 128000),
           maxTokens: String(m.maxTokens ?? 16384),
           reasoning: Boolean(m.reasoning),
+          image: Array.isArray(m.input) ? m.input.includes("image") : false,
         })),
       );
     } else if (provider.isBuiltIn) {
@@ -325,6 +328,7 @@ export function ModelsModal({
         contextWindow: Math.max(1024, Number(row.contextWindow) || 128_000),
         maxTokens: Math.max(256, Number(row.maxTokens) || 16_384),
         reasoning: row.reasoning,
+        input: row.image ? ["text", "image"] : ["text"],
       }));
 
     setSavingProvider(true);
@@ -367,6 +371,7 @@ export function ModelsModal({
           contextWindow: "65536",
           maxTokens: "8192",
           reasoning: false,
+          image: false,
         },
       ]);
       return;
@@ -385,6 +390,7 @@ export function ModelsModal({
           contextWindow: "131072",
           maxTokens: "16384",
           reasoning: true,
+          image: false,
         },
       ]);
       return;
@@ -403,6 +409,7 @@ export function ModelsModal({
           contextWindow: "128000",
           maxTokens: "16384",
           reasoning: false,
+          image: true,
         },
       ]);
       return;
@@ -420,6 +427,7 @@ export function ModelsModal({
         contextWindow: "200000",
         maxTokens: "16384",
         reasoning: true,
+        image: true,
       },
     ]);
   };
@@ -927,7 +935,7 @@ export function ModelsModal({
                     {customModels.map((row, idx) => (
                       <div
                         key={idx}
-                        className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[1.5fr_1.2fr_90px_90px_auto_auto]"
+                        className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[1.5fr_1.2fr_90px_90px_auto_auto_auto]"
                       >
                         <TextInput
                           value={row.id}
@@ -993,6 +1001,24 @@ export function ModelsModal({
                             className="h-3.5 w-3.5 accent-[var(--color-accent)]"
                           />
                           <span>推理</span>
+                        </label>
+                        <label
+                          className="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--color-muted)]"
+                          title="支持图像/多模态输入（启用后允许 Agent 用 read 查看图片）"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={row.image}
+                            onChange={(e) =>
+                              setCustomModels((prev) =>
+                                prev.map((m, i) =>
+                                  i === idx ? { ...m, image: e.target.checked } : m,
+                                ),
+                              )
+                            }
+                            className="h-3.5 w-3.5 accent-[var(--color-accent)]"
+                          />
+                          <span>图像</span>
                         </label>
                         <Button
                           size="xs"
@@ -1068,6 +1094,11 @@ function ModelRow({
           {model.reasoning && (
             <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[10px] text-cyan-300">
               推理
+            </span>
+          )}
+          {model.input.includes("image") && (
+            <span className="rounded bg-purple-500/15 px-1.5 py-0.5 text-[10px] text-purple-300">
+              图像
             </span>
           )}
           <span className="rounded border border-[var(--color-border)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-muted)]">

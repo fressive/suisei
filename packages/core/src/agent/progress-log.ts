@@ -111,7 +111,8 @@ export class ProgressLog {
     const header = [
       `## ${this.clock()} | container-reset (epoch ${input.epoch ?? 2})`,
       `目标: 容器已重启并重新分配入口 ${newText}（旧入口: ${prevText}，历史过程已归档）`,
-      "注意: 历史内部容器 IP、内存中临时 webshell 与动态生成 flag 均可能已失效，禁止直接复用旧坐标。",
+      "注意: 历史内部容器 IP、内存中临时 webshell 与动态生成 flag 均可能已失效，禁止直接复用旧坐标；静态路由、过滤规则与已排除向量仍然有效。",
+      "热启动指引: 优先用单个回归脚本一键复验已有利用链与刷新内网坐标，勿重跑基础端口与常规字典扫描。",
       "",
     ].join("\n");
     writeFileSync(this.file, `${header}\n`, "utf8");

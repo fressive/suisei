@@ -10,13 +10,17 @@ import {
   resolveCaptchaSkillDir,
   resolveLinuxExploitSuggesterSkillDir,
   resolvePasswordSpraySkillDir,
+  resolveTokenUsageFuzzSkillDir,
+  resolveWebPathDiscoverySkillDir,
 } from "./brute-force.ts";
 import { isBinaryCategory } from "./category.ts";
 
 export type BuiltinSkillName =
   | "password-spray-fuzz"
   | "captcha-solver"
-  | "linux-exploit-suggester";
+  | "linux-exploit-suggester"
+  | "token-usage-fuzz"
+  | "web-path-discovery";
 
 export interface BuiltinSkillDescriptor {
   name: BuiltinSkillName;
@@ -57,6 +61,12 @@ const LINUX_PRIVESC_SIGNAL_RE =
 
 const INTEL_SKILL_SIGNAL_RE =
   /(?:\b(?:cve-\d{4}-\d+|poc|exploit|vollection|search_vulns|framework|middleware|spring|tomcat|nginx|flask|django|bottle|next\.?js|react|dify|ofbiz|sharepoint|jenkins|gitlab|grafana|weblogic|struts|jackson)\b|组件|版本|指纹|漏洞库|历史漏洞)/i;
+
+const TOKEN_USAGE_SIGNAL_RE =
+  /(?:\b(?:jwt|bearer|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|x-[a-z0-9-]+-token|x-api-key|x-auth-token|session[_-]?cookie|token[_-]?(?:fuzz|probe|usage|header)|whoami)\b|(?:token|令牌|密钥|秘钥|jwt|bearer|api[_-]?key)[^。\n]{0,16}(?:如何|怎么|使用|探测|fuzz|验证|鉴权|认证|请求头|header|拿到|获得|获取|泄露|持有|提取)|(?:拿到|获得|得到|获取|发现|泄露|持有)[^。\n]{0,16}(?:token|jwt|bearer|api[_-]?key|secret|令牌))/i;
+
+const WEB_PATH_DISCOVERY_SIGNAL_RE =
+  /(?:\b(?:ffuf|dirsearch|gobuster|feroxbuster|onelistforall|openapi|swagger|api-docs|sourcemap|robots\.txt|sitemap\.xml|soft-?404|405\s+method\s+not\s+allowed)\b|\.js\.map\b|路径(?:探测|枚举|发现|扫描|爆破)|目录(?:探测|枚举|发现|扫描|爆破)|路由(?:探测|枚举|发现|提取)|隐藏(?:路径|路由|接口|端点)|端点(?:探测|枚举|发现)|(?:web|api)\s*(?:路径|路由|端点|接口)(?:探测|枚举|发现|扫描))/i;
 
 function buildSignalCorpus(input: SelectOnDemandSkillsInput): string {
   const chunks: string[] = [input.possibility.description, input.possibility.path];
@@ -125,6 +135,24 @@ export function selectOnDemandSkills(input: SelectOnDemandSkillsInput): OnDemand
       triggerSummary: "Linux 本地提权错配枚举、LES 内核评估与离线静态 PoC 编译投递",
     });
   }
+  const tokenFuzzDir = resolveTokenUsageFuzzSkillDir(input.repoRoot);
+  if (tokenFuzzDir) {
+    resolved.push({
+      name: "token-usage-fuzz",
+      dir: tokenFuzzDir,
+      skillMdPath: join(tokenFuzzDir, "SKILL.md"),
+      triggerSummary: "拿到 Token/JWT/API Key 后基于 ffuf 的双基线载体矩阵探测（Header/Cookie/Query/Body 与定制服务头）",
+    });
+  }
+  const webPathDir = resolveWebPathDiscoverySkillDir(input.repoRoot);
+  if (webPathDir) {
+    resolved.push({
+      name: "web-path-discovery",
+      dir: webPathDir,
+      skillMdPath: join(webPathDir, "SKILL.md"),
+      triggerSummary: "基于 ffuf 的 Web 路径与隐藏路由探测（-ac 自动校准、JS/OpenAPI 提取、clusterbomb 双段路由与 POST/405 复测）",
+    });
+  }
 
   const shouldMount = (name: BuiltinSkillName): boolean => {
     switch (name) {
@@ -150,6 +178,23 @@ export function selectOnDemandSkills(input: SelectOnDemandSkillsInput): OnDemand
           pathLower.startsWith("lateral") ||
           pathLower.startsWith("post-exploit") ||
           LINUX_PRIVESC_SIGNAL_RE.test(corpus)
+        );
+      case "token-usage-fuzz":
+        return (
+          canUseWebVulnIntel &&
+          (pathLower.startsWith("session") ||
+            pathLower.startsWith("token") ||
+            pathLower.startsWith("enum/") ||
+            TOKEN_USAGE_SIGNAL_RE.test(corpus))
+        );
+      case "web-path-discovery":
+        return (
+          canUseWebVulnIntel &&
+          !pathLower.includes("captcha") &&
+          (pathLower.startsWith("recon") ||
+            pathLower.startsWith("enum") ||
+            pathLower.startsWith("source") ||
+            WEB_PATH_DISCOVERY_SIGNAL_RE.test(corpus))
         );
     }
   };

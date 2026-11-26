@@ -8,7 +8,14 @@ import {
   type TaskPlatformStatus,
 } from "../api.ts";
 import { Button, ConfirmModal, ContainerStatusBadge, containerStatusStyle } from "./ui.tsx";
-import { IconCheck, IconCopy, IconPlay, IconRefresh, IconStop } from "./icons.tsx";
+import {
+  IconCheck,
+  IconChevronDown,
+  IconCopy,
+  IconPlay,
+  IconRefresh,
+  IconStop,
+} from "./icons.tsx";
 
 interface TaskPlatformBarProps {
   task: Task;
@@ -37,6 +44,7 @@ export function TaskPlatformBar({
   const [hintDismissed, setHintDismissed] = useState(false);
   const [hintConfirmOpen, setHintConfirmOpen] = useState(false);
   const [copiedAddr, setCopiedAddr] = useState<string | null>(null);
+  const [mobileActionsOpen, setMobileActionsOpen] = useState(false);
 
   useEffect(() => {
     setStatusInfo(null);
@@ -45,6 +53,7 @@ export function TaskPlatformBar({
     setHintConfirmOpen(false);
     setBusyAction(null);
     setCopiedAddr(null);
+    setMobileActionsOpen(false);
   }, [task.id]);
 
   const recordedHintFact = facts.find(
@@ -175,15 +184,19 @@ export function TaskPlatformBar({
 
   return (
     <>
-      <div className="suisei-card flex shrink-0 flex-col gap-1.5 rounded-xl border border-[var(--color-border)] px-3.5 py-2 text-xs">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <span className="rounded-md border border-[var(--color-accent)]/40 bg-[var(--color-accent)]/12 px-2 py-0.5 font-mono text-[10px] font-medium text-[var(--color-accent)]">
+      <div className="suisei-card flex shrink-0 flex-col gap-1.5 rounded-xl border border-[var(--color-border)] px-2.5 py-1.5 text-xs sm:px-3.5 sm:py-2">
+        <div className="flex flex-wrap items-center justify-between gap-1.5 sm:gap-2">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 sm:gap-2">
+            <span className="max-w-32 truncate rounded-md border border-[var(--color-accent)]/40 bg-[var(--color-accent)]/12 px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--color-accent)] sm:max-w-none sm:px-2">
               {platform.label}
             </span>
             {platform.externalId && (
-              <span className="font-mono text-[11px] text-[var(--color-muted)]">
-                外部题目:{" "}
+              <span
+                className={`font-mono text-[11px] text-[var(--color-muted)] ${
+                  platform.externalId === task.title ? "hidden sm:inline" : ""
+                }`}
+              >
+                <span className="hidden sm:inline">外部题目: </span>
                 <strong className="text-[var(--color-text)]">{platform.externalId}</strong>
               </span>
             )}
@@ -196,9 +209,9 @@ export function TaskPlatformBar({
                 type="button"
                 title="点击复制入口地址"
                 onClick={() => void handleCopyAddress(addr)}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--color-ok)]/35 bg-[var(--color-ok)]/10 px-2 py-0.5 font-mono text-[10px] text-[var(--color-ok)] transition-colors hover:bg-[var(--color-ok)]/18"
+                className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border border-[var(--color-ok)]/35 bg-[var(--color-ok)]/10 px-2 py-0.5 font-mono text-[10px] text-[var(--color-ok)] transition-colors hover:bg-[var(--color-ok)]/18"
               >
-                <span>{addr}</span>
+                <span className="truncate">{addr}</span>
                 {copiedAddr === addr ? <IconCheck size={10} /> : <IconCopy size={10} />}
               </button>
             ))}
@@ -210,7 +223,30 @@ export function TaskPlatformBar({
             )}
           </div>
 
-          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          {platform.configured && platform.externalId && (
+            <button
+              type="button"
+              onClick={() => setMobileActionsOpen((open) => !open)}
+              className={`inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border px-2 py-1 font-mono text-[10px] transition-colors sm:hidden ${
+                mobileActionsOpen
+                  ? "border-[var(--color-accent)]/60 bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
+                  : "border-[var(--color-border)] bg-[var(--color-bg)]/70 text-[var(--color-text)]"
+              }`}
+              aria-expanded={mobileActionsOpen}
+            >
+              <span>{recordedHintFact ? "容器/提示" : "操控"}</span>
+              <IconChevronDown
+                size={10}
+                className={`transition-transform ${mobileActionsOpen ? "rotate-180" : ""}`}
+              />
+            </button>
+          )}
+
+          <div
+            className={`${
+              mobileActionsOpen || !platform.configured ? "flex w-full sm:w-auto" : "hidden sm:flex"
+            } shrink-0 flex-wrap items-center gap-1.5 pt-0.5 sm:pt-0`}
+          >
             {!platform.configured ? (
               <>
                 <span className="font-mono text-[10px] text-[var(--color-warn)]">

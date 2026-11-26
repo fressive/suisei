@@ -202,6 +202,7 @@ export function App(): React.ReactElement {
   const [reopenTaskAfterProject, setReopenTaskAfterProject] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [modelsModalOpen, setModelsModalOpen] = useState(false);
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const [deleteTaskConfirmOpen, setDeleteTaskConfirmOpen] = useState(false);
   const [deletingTask, setDeletingTask] = useState(false);
   const [taskActionBusy, setTaskActionBusy] = useState(false);
@@ -1013,7 +1014,7 @@ export function App(): React.ReactElement {
   return (
     <div className="flex h-full flex-col overflow-hidden">
       {/* Header */}
-      <header className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--color-border)] bg-[var(--color-panel)] px-2.5 py-1.5 shadow-[inset_0_-1px_0_rgba(255,255,255,0.03)] sm:px-4 lg:h-12 lg:flex-nowrap lg:gap-3 lg:py-0">
+      <header className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-b border-[var(--color-border)] bg-[var(--color-panel)] px-2.5 py-1.5 shadow-[inset_0_-1px_0_rgba(255,255,255,0.03)] sm:px-4 lg:h-12 lg:flex-nowrap lg:gap-3 lg:py-0">
         <div className="flex min-w-0 items-center gap-2 sm:gap-3">
           <div className="flex items-center gap-1.5 sm:gap-2">
             <BrandMark size={19} className="text-[var(--color-accent)]" />
@@ -1073,151 +1074,243 @@ export function App(): React.ReactElement {
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+        <div className="contents sm:flex sm:flex-wrap sm:items-center sm:gap-2">
           {!isProjectView && activeTask && (
-            <div className="flex items-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/85 px-2 py-1">
-              <StatusBadge status={activeTask.status} />
-              {(taskRunning || activeTask.status === "running") && (
-                <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[var(--color-ok)] tabular-nums">
-                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
-                  {taskRunInfo ? `R${taskRunInfo.round}/${taskRunInfo.maxRounds}` : "运行中"}
-                </span>
-              )}
-              {(activeTask.status === "active" || activeTask.status === "pending") && (
+            <div className="order-last flex w-full items-center justify-between gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/85 px-2 py-1 sm:order-none sm:w-auto sm:justify-start">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <StatusBadge status={activeTask.status} />
+                {(taskRunning || activeTask.status === "running") && (
+                  <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[var(--color-ok)] tabular-nums">
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
+                    {taskRunInfo ? `R${taskRunInfo.round}/${taskRunInfo.maxRounds}` : "运行中"}
+                  </span>
+                )}
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {(activeTask.status === "active" || activeTask.status === "pending") && (
+                  <Button
+                    size="xs"
+                    variant="primary"
+                    disabled={taskActionBusy || taskRunning}
+                    onClick={() => void handleRunTask()}
+                  >
+                    <IconPlay size={10} />
+                    <span>{taskRunning ? "运行中…" : "启动"}</span>
+                  </Button>
+                )}
                 <Button
                   size="xs"
-                  variant="primary"
-                  disabled={taskActionBusy || taskRunning}
-                  onClick={() => void handleRunTask()}
+                  variant="secondary"
+                  disabled={taskActionBusy}
+                  onClick={() => void handleToggleTaskStatus()}
                 >
-                  <IconPlay size={10} />
-                  <span>{taskRunning ? "运行中…" : "启动"}</span>
+                  {taskRunning ||
+                  activeTask.status === "running" ||
+                  activeTask.status === "active" ||
+                  activeTask.status === "pending" ? (
+                    <>
+                      <IconStop size={10} />
+                      <span>停止</span>
+                    </>
+                  ) : (
+                    <>
+                      <IconPlay size={10} />
+                      <span>恢复</span>
+                    </>
+                  )}
                 </Button>
-              )}
-              <Button
-                size="xs"
-                variant="secondary"
-                disabled={taskActionBusy}
-                onClick={() => void handleToggleTaskStatus()}
-              >
-                {taskRunning ||
-                activeTask.status === "running" ||
-                activeTask.status === "active" ||
-                activeTask.status === "pending" ? (
-                  <>
-                    <IconStop size={10} />
-                    <span>停止</span>
-                  </>
-                ) : (
-                  <>
-                    <IconPlay size={10} />
-                    <span>恢复</span>
-                  </>
-                )}
-              </Button>
-              <Button
-                size="xs"
-                variant="danger"
-                disabled={taskActionBusy || taskRunning || activeTask.status === "running"}
-                onClick={() => setDeleteTaskConfirmOpen(true)}
-                title="删除任务"
-              >
-                <IconTrash size={11} />
-              </Button>
+                <Button
+                  size="xs"
+                  variant="danger"
+                  disabled={taskActionBusy || taskRunning || activeTask.status === "running"}
+                  onClick={() => setDeleteTaskConfirmOpen(true)}
+                  title="删除任务"
+                >
+                  <IconTrash size={11} />
+                </Button>
+              </div>
             </div>
           )}
 
-          <div
-            className="flex items-center gap-1.5 rounded-full border border-[var(--color-border)]/70 bg-[var(--color-bg)]/60 px-2 py-1 font-mono text-[10px] text-[var(--color-muted)] sm:px-2.5"
-            title={`SSE 事件流: ${sseLabel}`}
-          >
-            <span
-              className="h-1.5 w-1.5 rounded-full"
-              style={{
-                backgroundColor: sseIndicatorColor,
-                boxShadow: `0 0 6px ${sseIndicatorColor}`,
-              }}
-            />
-            <span className="hidden lg:inline">{sseLabel}</span>
-          </div>
-
-          <div
-            className="flex items-center overflow-hidden rounded-full border border-[var(--color-border)]/70 bg-[var(--color-bg)]/60 font-mono text-[10px] text-[var(--color-muted)]"
-            title="主页自动刷新设置与手动刷新"
-          >
-            <button
-              type="button"
-              onClick={() => void runHomeRefresh({ manual: true })}
-              disabled={refreshingHome}
-              title="立即刷新主页数据"
-              aria-label="立即刷新主页"
-              className="inline-flex h-6 cursor-pointer items-center gap-1 px-2 text-[var(--color-text)] transition-colors hover:bg-[var(--color-panel-2)] disabled:opacity-50"
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+            <div
+              className="flex items-center gap-1.5 rounded-full border border-[var(--color-border)]/70 bg-[var(--color-bg)]/60 px-2 py-1 font-mono text-[10px] text-[var(--color-muted)] sm:px-2.5"
+              title={`SSE 事件流: ${sseLabel}`}
             >
-              <IconRefresh
-                size={11}
-                className={refreshingHome ? "animate-spin text-[var(--color-accent)]" : ""}
+              <span
+                className="h-1.5 w-1.5 rounded-full"
+                style={{
+                  backgroundColor: sseIndicatorColor,
+                  boxShadow: `0 0 6px ${sseIndicatorColor}`,
+                }}
               />
-              <span className="hidden sm:inline">刷新</span>
-            </button>
-            <select
-              aria-label="主页自动刷新间隔"
-              value={uiPrefs.autoRefreshSec}
-              onChange={(event) =>
-                handleUpdateUiPrefs({
-                  ...uiPrefs,
-                  autoRefreshSec: Number(event.target.value) as AutoRefreshInterval,
-                })
-              }
-              className="h-6 cursor-pointer border-l border-[var(--color-border)]/70 bg-transparent px-1.5 font-mono text-[10px] text-[var(--color-accent)] focus:outline-none"
+              <span className="hidden lg:inline">{sseLabel}</span>
+            </div>
+
+            <div
+              className="flex items-center overflow-hidden rounded-full border border-[var(--color-border)]/70 bg-[var(--color-bg)]/60 font-mono text-[10px] text-[var(--color-muted)]"
+              title="主页自动刷新设置与手动刷新"
             >
-              <option value={5} className="bg-[var(--color-panel)] text-[var(--color-text)]">
-                5s
-              </option>
-              <option value={10} className="bg-[var(--color-panel)] text-[var(--color-text)]">
-                10s
-              </option>
-              <option value={30} className="bg-[var(--color-panel)] text-[var(--color-text)]">
-                30s
-              </option>
-              <option value={0} className="bg-[var(--color-panel)] text-[var(--color-text)]">
-                关
-              </option>
-            </select>
+              <button
+                type="button"
+                onClick={() => void runHomeRefresh({ manual: true })}
+                disabled={refreshingHome}
+                title="立即刷新主页数据"
+                aria-label="立即刷新主页"
+                className="inline-flex h-6 cursor-pointer items-center gap-1 px-2 text-[var(--color-text)] transition-colors hover:bg-[var(--color-panel-2)] disabled:opacity-50"
+              >
+                <IconRefresh
+                  size={11}
+                  className={refreshingHome ? "animate-spin text-[var(--color-accent)]" : ""}
+                />
+                <span className="hidden sm:inline">刷新</span>
+              </button>
+              <select
+                aria-label="主页自动刷新间隔"
+                value={uiPrefs.autoRefreshSec}
+                onChange={(event) =>
+                  handleUpdateUiPrefs({
+                    ...uiPrefs,
+                    autoRefreshSec: Number(event.target.value) as AutoRefreshInterval,
+                  })
+                }
+                className="h-6 cursor-pointer border-l border-[var(--color-border)]/70 bg-transparent px-1 font-mono text-[10px] text-[var(--color-accent)] focus:outline-none sm:px-1.5"
+              >
+                <option value={5} className="bg-[var(--color-panel)] text-[var(--color-text)]">
+                  5s
+                </option>
+                <option value={10} className="bg-[var(--color-panel)] text-[var(--color-text)]">
+                  10s
+                </option>
+                <option value={30} className="bg-[var(--color-panel)] text-[var(--color-text)]">
+                  30s
+                </option>
+                <option value={0} className="bg-[var(--color-panel)] text-[var(--color-text)]">
+                  关
+                </option>
+              </select>
+            </div>
+
+            <div className="hidden sm:contents">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => setProjectModal({ open: true, project: null })}
+              >
+                <IconPlus size={12} />
+                <span>项目</span>
+              </Button>
+            </div>
+            <Button size="xs" variant="primary" className="sm:hidden" onClick={() => setTaskModalOpen(true)}>
+              <IconPlus size={11} />
+              <span>任务</span>
+            </Button>
+            <div className="hidden sm:contents">
+              <Button size="sm" variant="primary" onClick={() => setTaskModalOpen(true)}>
+                <IconPlus size={12} />
+                <span>任务</span>
+              </Button>
+
+              <span className="hidden h-4 w-px bg-[var(--color-border)] sm:inline-block" />
+
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => setModelsModalOpen(true)}
+                title="模型、Provider 与 API Key 管理"
+              >
+                <IconCpu size={13} />
+                <span>模型</span>
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => setSettingsModalOpen(true)}
+                title="系统与运行设置"
+              >
+                <IconSettings size={13} />
+                <span>设置</span>
+              </Button>
+            </div>
+
+            {/* Mobile overflow menu */}
+            <div className="relative sm:hidden">
+              <button
+                type="button"
+                aria-label="更多全局操作"
+                aria-expanded={mobileMoreOpen}
+                onClick={() => setMobileMoreOpen((open) => !open)}
+                className={`inline-flex h-6 cursor-pointer items-center gap-0.5 rounded-md border px-2 font-mono text-[10px] transition-colors ${
+                  mobileMoreOpen
+                    ? "border-[var(--color-accent)]/60 bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
+                    : "border-[var(--color-border)] bg-[var(--color-bg)]/70 text-[var(--color-text)]"
+                }`}
+              >
+                <IconSettings size={11} />
+                <IconChevronDown
+                  size={10}
+                  className={`transition-transform ${mobileMoreOpen ? "rotate-180" : ""}`}
+                />
+              </button>
+
+              {mobileMoreOpen && (
+                <>
+                  <div
+                    className="fixed inset-0 z-30"
+                    onClick={() => setMobileMoreOpen(false)}
+                  />
+                  <div className="absolute top-full right-0 z-40 mt-1.5 flex w-40 flex-col gap-0.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-panel)] p-1 text-xs shadow-xl">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileMoreOpen(false);
+                        setProjectModal({ open: true, project: null });
+                      }}
+                      className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[var(--color-text)] hover:bg-[var(--color-panel-2)]"
+                    >
+                      <IconPlus size={12} className="text-[var(--color-accent)]" />
+                      <span>新建项目</span>
+                    </button>
+                    {!isProjectView && focusedProject && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMobileMoreOpen(false);
+                          setProjectModal({ open: true, project: focusedProject });
+                        }}
+                        className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[var(--color-text)] hover:bg-[var(--color-panel-2)]"
+                      >
+                        <IconFolder size={12} className="text-[var(--color-muted)]" />
+                        <span className="truncate">当前项目设置</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileMoreOpen(false);
+                        setModelsModalOpen(true);
+                      }}
+                      className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[var(--color-text)] hover:bg-[var(--color-panel-2)]"
+                    >
+                      <IconCpu size={12} className="text-[var(--color-muted)]" />
+                      <span>模型管理</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileMoreOpen(false);
+                        setSettingsModalOpen(true);
+                      }}
+                      className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[var(--color-text)] hover:bg-[var(--color-panel-2)]"
+                    >
+                      <IconSettings size={12} className="text-[var(--color-muted)]" />
+                      <span>系统设置</span>
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
           </div>
-
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={() => setProjectModal({ open: true, project: null })}
-          >
-            <IconPlus size={12} />
-            <span>项目</span>
-          </Button>
-          <Button size="sm" variant="primary" onClick={() => setTaskModalOpen(true)}>
-            <IconPlus size={12} />
-            <span>任务</span>
-          </Button>
-
-          <span className="hidden h-4 w-px bg-[var(--color-border)] sm:inline-block" />
-
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => setModelsModalOpen(true)}
-            title="模型、Provider 与 API Key 管理"
-          >
-            <IconCpu size={13} />
-            <span>模型</span>
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => setSettingsModalOpen(true)}
-            title="系统与运行设置"
-          >
-            <IconSettings size={13} />
-            <span>设置</span>
-          </Button>
         </div>
       </header>
 
@@ -1711,8 +1804,8 @@ export function App(): React.ReactElement {
           ) : activeTask && graph ? (
             <div className="flex min-h-0 flex-1 flex-col gap-2 p-2 sm:gap-2.5 sm:p-3">
               {/* Task summary strip */}
-              <div className="suisei-card flex shrink-0 flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[var(--color-border)] px-3.5 py-2 text-xs">
-                <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+              <div className="suisei-card flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--color-border)] px-2.5 py-1.5 text-xs sm:gap-2.5 sm:px-3.5 sm:py-2">
+                <div className="flex min-w-0 flex-1 items-center gap-2 sm:flex-initial">
                   <div
                     className="min-w-0 truncate text-[13px] font-semibold text-[var(--color-text)]"
                     title={
@@ -1730,14 +1823,51 @@ export function App(): React.ReactElement {
                   )}
                 </div>
 
-                <div className="flex shrink-0 flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums">
+                {/* Sibling switcher: stays inline with title on mobile, moves right on sm+ */}
+                <div className="flex shrink-0 items-center rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/85 p-0.5 text-[11px] sm:order-3">
+                  <button
+                    type="button"
+                    onClick={() => setTaskCenterTab("graph")}
+                    className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 font-medium transition-all sm:gap-1.5 sm:px-2.5 sm:py-1 ${
+                      taskCenterTab === "graph"
+                        ? "bg-[var(--color-panel-2)] text-[var(--color-text)] shadow-xs"
+                        : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
+                    }`}
+                  >
+                    <IconGraph size={12} />
+                    <span className="sm:hidden">图谱</span>
+                    <span className="hidden sm:inline">探索图谱</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTaskCenterTab("agents")}
+                    className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 font-medium transition-all sm:gap-1.5 sm:px-2.5 sm:py-1 ${
+                      taskCenterTab === "agents"
+                        ? "bg-[var(--color-panel-2)] text-[var(--color-text)] shadow-xs"
+                        : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
+                    }`}
+                  >
+                    {taskAgents.some((a) => a.status === "running") ? (
+                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
+                    ) : (
+                      <IconAgents size={12} />
+                    )}
+                    <span className="sm:hidden">Agent</span>
+                    <span className="hidden sm:inline">Agent 面板</span>
+                    <span className="rounded bg-[var(--color-panel)] px-1 py-0.2 font-mono text-[10px] text-[var(--color-muted)] tabular-nums sm:px-1.5">
+                      {taskAgents.length}
+                    </span>
+                  </button>
+                </div>
+
+                <div className="flex w-full min-w-0 flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums sm:order-2 sm:w-auto sm:gap-2">
                   <span className="inline-flex items-center gap-1.5 rounded-md border border-[var(--color-border)]/70 bg-[var(--color-bg)]/60 px-2 py-0.5">
                     <span className="text-[10px] text-[var(--color-muted)]">Goal</span>
                     <strong className="text-[var(--color-text)]">
                       {satisfiedGoals}/{graph.goals.length}
                     </strong>
                     {graph.goals.length > 0 && (
-                      <span className="h-1.5 w-8 overflow-hidden rounded-full bg-[var(--color-panel-2)]">
+                      <span className="h-1.5 w-7 overflow-hidden rounded-full bg-[var(--color-panel-2)] sm:w-8">
                         <span
                           className="block h-full rounded-full bg-[var(--color-ok)] transition-all"
                           style={{ width: `${goalPct}%` }}
@@ -1773,41 +1903,6 @@ export function App(): React.ReactElement {
                     active={showTaskTokens}
                     onClick={() => setShowTaskTokens((open) => !open)}
                   />
-                </div>
-
-                {/* Sibling switcher: Graph vs Agents panel */}
-                <div className="flex shrink-0 items-center rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/85 p-0.5 text-[11px]">
-                  <button
-                    type="button"
-                    onClick={() => setTaskCenterTab("graph")}
-                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition-all ${
-                      taskCenterTab === "graph"
-                        ? "bg-[var(--color-panel-2)] text-[var(--color-text)] shadow-xs"
-                        : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
-                    }`}
-                  >
-                    <IconGraph size={12} />
-                    <span>探索图谱</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTaskCenterTab("agents")}
-                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition-all ${
-                      taskCenterTab === "agents"
-                        ? "bg-[var(--color-panel-2)] text-[var(--color-text)] shadow-xs"
-                        : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
-                    }`}
-                  >
-                    {taskAgents.some((a) => a.status === "running") ? (
-                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
-                    ) : (
-                      <IconAgents size={12} />
-                    )}
-                    <span>Agent 面板</span>
-                    <span className="rounded bg-[var(--color-panel)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--color-muted)] tabular-nums">
-                      {taskAgents.length}
-                    </span>
-                  </button>
                 </div>
               </div>
 

@@ -53,8 +53,10 @@ describe("on-demand skill loading (skill 按需加载)", () => {
       "captcha-solver",
       "linux-exploit-suggester",
       "password-spray-fuzz",
+      "token-usage-fuzz",
+      "web-path-discovery",
     ]);
-    expect(selection.extraReadOnlyPaths).toHaveLength(3);
+    expect(selection.extraReadOnlyPaths).toHaveLength(5);
   });
 
   it("mounts password-spray-fuzz only when auth/credential/spray signals exist", () => {
@@ -70,6 +72,8 @@ describe("on-demand skill loading (skill 按需加载)", () => {
     expect(selection.deferredSkills.map((s) => s.name).sort()).toEqual([
       "captcha-solver",
       "linux-exploit-suggester",
+      "token-usage-fuzz",
+      "web-path-discovery",
     ]);
   });
 
@@ -157,6 +161,53 @@ describe("on-demand skill loading (skill 按需加载)", () => {
     expect(text).toContain("password-spray-fuzz");
     expect(text).toContain("references/ssh-pacing.md");
     expect(text).toContain("cred_fuzz_gen.py");
+
+    const tokRes = await tool.execute("tc_token", { name: "token-usage-fuzz" } as never, undefined as never, undefined as never);
+    expect(tokRes.isError).not.toBe(true);
+    const tokText = (tokRes.content[0] as { text: string }).text;
+    expect(tokText).toContain("token-usage-fuzz");
+    expect(tokText).toContain("references/token-formats.md");
+    expect(tokText).toContain("ffuf");
+
+    const pathRes = await tool.execute("tc_path", { name: "web-path-discovery" } as never, undefined as never, undefined as never);
+    expect(pathRes.isError).not.toBe(true);
+    const pathText = (pathRes.content[0] as { text: string }).text;
+    expect(pathText).toContain("web-path-discovery");
+    expect(pathText).toContain("references/ffuf-templates.md");
+    expect(pathText).toContain("ffuf");
+  });
+
+  it("mounts token-usage-fuzz when token/jwt/bearer/api-key usage signals exist", () => {
+    const selection = selectOnDemandSkills({
+      category: "web",
+      possibility: { description: "探测已获取的 LEDGER_TOKEN 如何用于内网服务鉴权", path: "session/token-auth" },
+      facts: [makeFact("cred/env", "从环境变量获取到 LEDGER_TOKEN=secret_123")],
+      assets: [makeAsset("172.20.0.5:8080")],
+      repoRoot: REPO_ROOT,
+    });
+
+    expect(selection.mountedBuiltinNames).toContain("token-usage-fuzz");
+  });
+
+  it("mounts web-path-discovery on web recon/route discovery tasks while keeping binary clean", () => {
+    const webRecon = selectOnDemandSkills({
+      category: "web",
+      possibility: { description: "对入口站做路径探测、JS 路由提取与目录枚举", path: "recon/routes" },
+      facts: [makeFact("__origin__", "Find hidden admin endpoint")],
+      assets: [makeAsset("10.0.177.1:80")],
+      repoRoot: REPO_ROOT,
+    });
+    expect(webRecon.mountedBuiltinNames).toContain("web-path-discovery");
+
+    const binaryRecon = selectOnDemandSkills({
+      category: "binary",
+      possibility: { description: "枚举二进制文件节区与路径信息", path: "recon/elf" },
+      facts: [makeFact("__origin__", "Pwn the service")],
+      assets: [],
+      repoRoot: REPO_ROOT,
+    });
+    expect(binaryRecon.mountedBuiltinNames).not.toContain("web-path-discovery");
+    expect(binaryRecon.mountedBuiltinNames).not.toContain("token-usage-fuzz");
   });
 
   it("blocks ambient skill auto-discovery when disableAmbientSkills=true", async () => {

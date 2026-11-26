@@ -61,6 +61,8 @@ export function isBruteForceSuccess(content: string): boolean {
 let cachedDefaultPasswordSpraySkillDir: string | null | undefined;
 let cachedDefaultCaptchaSkillDir: string | null | undefined;
 let cachedDefaultLinuxPrivescSkillDir: string | null | undefined;
+let cachedDefaultTokenUsageFuzzSkillDir: string | null | undefined;
+let cachedDefaultWebPathDiscoverySkillDir: string | null | undefined;
 
 function resolveBuiltinSkillDir(skillName: string, repoRoot?: string): string | undefined {
   const candidates: string[] = [`/opt/suisei-skills/${skillName}`];
@@ -115,5 +117,31 @@ export function resolveLinuxExploitSuggesterSkillDir(repoRoot?: string): string 
   }
   const found = resolveBuiltinSkillDir("linux-exploit-suggester", repoRoot);
   if (!repoRoot) cachedDefaultLinuxPrivescSkillDir = found ?? null;
+  return found;
+}
+
+/**
+ * Resolve the built-in `token-usage-fuzz` Pi Skill directory (`SKILL.md` +
+ * `references/token-formats.md`) from `/opt/suisei-skills` or `<repoRoot>/skills/token-usage-fuzz`.
+ */
+export function resolveTokenUsageFuzzSkillDir(repoRoot?: string): string | undefined {
+  if (!repoRoot && cachedDefaultTokenUsageFuzzSkillDir !== undefined) {
+    return cachedDefaultTokenUsageFuzzSkillDir ?? undefined;
+  }
+  const found = resolveBuiltinSkillDir("token-usage-fuzz", repoRoot);
+  if (!repoRoot) cachedDefaultTokenUsageFuzzSkillDir = found ?? null;
+  return found;
+}
+
+/**
+ * Resolve the built-in `web-path-discovery` Pi Skill directory (`SKILL.md` +
+ * `references/ffuf-templates.md`) from `/opt/suisei-skills` or `<repoRoot>/skills/web-path-discovery`.
+ */
+export function resolveWebPathDiscoverySkillDir(repoRoot?: string): string | undefined {
+  if (!repoRoot && cachedDefaultWebPathDiscoverySkillDir !== undefined) {
+    return cachedDefaultWebPathDiscoverySkillDir ?? undefined;
+  }
+  const found = resolveBuiltinSkillDir("web-path-discovery", repoRoot);
+  if (!repoRoot) cachedDefaultWebPathDiscoverySkillDir = found ?? null;
   return found;
 }

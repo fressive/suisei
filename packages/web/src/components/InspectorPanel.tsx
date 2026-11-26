@@ -81,7 +81,7 @@ function formatAgentSourceLabel(source: FactSourceLink): string {
   return `${kindLabel}${roundSuffix} · ${source.agentId.slice(0, 12)}`;
 }
 
-type InspectorTab = "goals" | "facts" | "assets" | "report" | "trace";
+type InspectorTab = "goals" | "facts" | "possibilities" | "assets" | "report" | "trace";
 
 const ASSET_STATES: AssetState[] = ["unknown", "alive", "suspicious", "compromised"];
 const ASSET_KINDS: AssetKind[] = ["host", "domain", "url", "service", "credential"];
@@ -133,7 +133,7 @@ export function InspectorPanel({
 
   const handleJumpDeclareFromFact = (factId: string): void => {
     setDeclarePresetFactId(factId);
-    setTab("facts");
+    setTab("possibilities");
   };
 
   return (
@@ -153,7 +153,7 @@ export function InspectorPanel({
       )}
 
       {/* Tab bar */}
-      <div className="flex shrink-0 items-stretch border-b border-[var(--color-border)] bg-[var(--color-panel)]">
+      <div className="flex shrink-0 items-stretch overflow-x-auto border-b border-[var(--color-border)] bg-[var(--color-panel)]">
         <TabButton
           active={tab === "goals"}
           onClick={() => setTab("goals")}
@@ -163,8 +163,18 @@ export function InspectorPanel({
         <TabButton
           active={tab === "facts"}
           onClick={() => setTab("facts")}
-          label="Fact/方向"
-          badge={`${graph.facts.length}/${openPosCount}`}
+          label="Fact"
+          badge={String(graph.facts.length)}
+        />
+        <TabButton
+          active={tab === "possibilities"}
+          onClick={() => setTab("possibilities")}
+          label="方向"
+          badge={
+            openPosCount > 0
+              ? `${openPosCount}/${graph.possibilities.length}`
+              : String(graph.possibilities.length)
+          }
         />
         <TabButton
           active={tab === "assets"}
@@ -206,7 +216,7 @@ export function InspectorPanel({
         </div>
       )}
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-3.5">
+      <div className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-3.5">
         {tab === "goals" && (
           <GoalsTab
             task={task}
@@ -225,6 +235,18 @@ export function InspectorPanel({
             agents={agents}
             factSources={factSources}
             onJumpToToolCall={onJumpToToolCall}
+            selectedNode={selectedNode}
+            onSelectNode={onSelectNode}
+            pathFilter={pathFilter}
+            onChangePathFilter={onChangePathFilter}
+            onGraphMutated={onGraphMutated}
+            onError={setActionError}
+          />
+        )}
+        {tab === "possibilities" && (
+          <PossibilitiesTab
+            task={task}
+            graph={graph}
             selectedNode={selectedNode}
             onSelectNode={onSelectNode}
             pathFilter={pathFilter}
@@ -289,7 +311,7 @@ function TabButton({
     <button
       type="button"
       onClick={onClick}
-      className={`flex flex-1 cursor-pointer items-center justify-center gap-1 whitespace-nowrap border-b-2 px-2 py-2.5 text-[11px] font-medium transition-colors ${
+      className={`flex min-w-fit flex-1 cursor-pointer items-center justify-center gap-1 whitespace-nowrap border-b-2 px-1.5 py-2.5 text-[11px] font-medium transition-colors sm:px-2 ${
         active
           ? "border-[var(--color-accent)] bg-[var(--color-panel-2)]/35 text-[var(--color-accent)]"
           : "border-transparent text-[var(--color-muted)] hover:bg-[var(--color-panel-2)]/20 hover:text-[var(--color-text)]"
@@ -298,7 +320,7 @@ function TabButton({
       <span>{label}</span>
       {badge !== undefined && (
         <span
-          className={`rounded-full px-1.5 py-0.2 font-mono text-[9px] tabular-nums ${
+          className={`rounded-full px-1 py-0.2 font-mono text-[9px] tabular-nums sm:px-1.5 ${
             active
               ? "bg-[var(--color-accent)]/18 text-[var(--color-accent)]"
               : "bg-[var(--color-panel-2)] text-[var(--color-muted)]"
@@ -1121,8 +1143,6 @@ function FactsTab({
   onSelectNode,
   pathFilter,
   onChangePathFilter,
-  presetSourceFactId,
-  onConsumedPreset,
   onGraphMutated,
   onError,
 }: {
@@ -1135,37 +1155,16 @@ function FactsTab({
   onSelectNode: (node: SelectedNode) => void;
   pathFilter: string;
   onChangePathFilter: (path: string) => void;
-  presetSourceFactId: string | null;
-  onConsumedPreset: () => void;
   onGraphMutated: (nextGraph: TaskGraph) => void;
   onError: (msg: string | null) => void;
 }): React.ReactElement {
   const [search, setSearch] = useState("");
-  const [formMode, setFormMode] = useState<"none" | "fact" | "possibility">("none");
+  const [formOpen, setFormOpen] = useState(false);
 
-  // Add Fact form
   const [factContent, setFactContent] = useState("");
   const [factPath, setFactPath] = useState("manual/external");
   const [factAssetId, setFactAssetId] = useState("");
-
-  // Declare Possibility form
-  const [posDesc, setPosDesc] = useState("");
-  const [posPath, setPosPath] = useState("");
-  const [posSources, setPosSources] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    if (!presetSourceFactId) return;
-    setFormMode("possibility");
-    setPosSources((prev) =>
-      prev.includes(presetSourceFactId) ? prev : [...prev, presetSourceFactId],
-    );
-    const srcFact = graph.facts.find((f) => f.id === presetSourceFactId);
-    if (srcFact && !posPath) {
-      setPosPath(srcFact.path.startsWith("__") ? "manual/explore" : srcFact.path);
-    }
-    onConsumedPreset();
-  }, [graph.facts, onConsumedPreset, posPath, presetSourceFactId]);
 
   const query = search.trim().toLowerCase();
 
@@ -1179,17 +1178,6 @@ function FactsTab({
       )
       .sort((a, b) => b.seq - a.seq);
   }, [graph.facts, pathFilter, query]);
-
-  const filteredPossibilities = useMemo(() => {
-    return [...graph.possibilities]
-      .filter((p) => (!pathFilter ? true : p.path === pathFilter))
-      .filter((p) =>
-        !query
-          ? true
-          : p.description.toLowerCase().includes(query) || p.path.toLowerCase().includes(query),
-      )
-      .sort((a, b) => b.seq - a.seq);
-  }, [graph.possibilities, pathFilter, query]);
 
   const handleAddFact = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault();
@@ -1207,64 +1195,24 @@ function FactsTab({
       }
       onSelectNode({ kind: "fact", id: fact.id });
       setFactContent("");
-      setFormMode("none");
+      setFormOpen(false);
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
-  };
-
-  const handleDeclarePos = async (event: React.FormEvent): Promise<void> => {
-    event.preventDefault();
-    if (!posDesc.trim() || posSources.length === 0) return;
-    setBusy(true);
-    onError(null);
-    try {
-      const p = await api.declarePossibility(task.id, {
-        description: posDesc.trim(),
-        from: posSources,
-        ...(posPath.trim() ? { path: posPath.trim() } : {}),
-      });
-      if (!graph.possibilities.some((item) => item.id === p.id)) {
-        onGraphMutated({ ...graph, possibilities: [...graph.possibilities, p] });
-      }
-      onSelectNode({ kind: "possibility", id: p.id });
-      setPosDesc("");
-      setPosSources([]);
-      setFormMode("none");
-    } catch (err) {
-      onError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const toggleSourceFact = (id: string): void => {
-    setPosSources((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
-    );
   };
 
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-1.5">
-        <div className="flex gap-1.5">
-          <Button
-            size="xs"
-            variant={formMode === "fact" ? "primary" : "secondary"}
-            onClick={() => setFormMode(formMode === "fact" ? "none" : "fact")}
-          >
-            + 录入 Fact
-          </Button>
-          <Button
-            size="xs"
-            variant={formMode === "possibility" ? "primary" : "secondary"}
-            onClick={() => setFormMode(formMode === "possibility" ? "none" : "possibility")}
-          >
-            + 声明方向
-          </Button>
-        </div>
+        <Button
+          size="xs"
+          variant={formOpen ? "primary" : "secondary"}
+          onClick={() => setFormOpen((open) => !open)}
+        >
+          + 录入 Fact
+        </Button>
         {pathFilter && (
           <button
             type="button"
@@ -1276,7 +1224,7 @@ function FactsTab({
         )}
       </div>
 
-      {formMode === "fact" && (
+      {formOpen && (
         <form
           onSubmit={handleAddFact}
           className="space-y-2 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)]/60 p-2.5"
@@ -1303,7 +1251,7 @@ function FactsTab({
             </Select>
           </div>
           <div className="flex justify-end gap-1.5">
-            <Button size="xs" variant="ghost" onClick={() => setFormMode("none")}>
+            <Button size="xs" variant="ghost" onClick={() => setFormOpen(false)}>
               取消
             </Button>
             <Button
@@ -1318,7 +1266,156 @@ function FactsTab({
         </form>
       )}
 
-      {formMode === "possibility" && (
+      <TextInput
+        value={search}
+        onChange={(e) => setSearch(e.target.value)}
+        placeholder="搜索 Fact…"
+      />
+
+      <div className="space-y-1.5">
+        <SectionTitle>Facts ({filteredFacts.length})</SectionTitle>
+        {filteredFacts.length === 0 ? (
+          <p className="text-[11px] text-[var(--color-muted)]">暂无匹配的 Fact。</p>
+        ) : (
+          <ul className="space-y-1">
+            {filteredFacts.map((fact) => (
+              <FactRow
+                key={fact.id}
+                fact={fact}
+                source={resolveFactJumpTarget(fact, factSources, agents)}
+                selected={selectedNode?.kind === "fact" && selectedNode.id === fact.id}
+                onSelect={() => onSelectNode({ kind: "fact", id: fact.id })}
+                onJumpToToolCall={onJumpToToolCall}
+              />
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+}
+
+type PossibilityFilter = "all" | "open" | "concluded" | "superseded";
+
+function PossibilitiesTab({
+  task,
+  graph,
+  selectedNode,
+  onSelectNode,
+  pathFilter,
+  onChangePathFilter,
+  presetSourceFactId,
+  onConsumedPreset,
+  onGraphMutated,
+  onError,
+}: {
+  task: Task;
+  graph: TaskGraph;
+  selectedNode: SelectedNode;
+  onSelectNode: (node: SelectedNode) => void;
+  pathFilter: string;
+  onChangePathFilter: (path: string) => void;
+  presetSourceFactId: string | null;
+  onConsumedPreset: () => void;
+  onGraphMutated: (nextGraph: TaskGraph) => void;
+  onError: (msg: string | null) => void;
+}): React.ReactElement {
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<PossibilityFilter>("all");
+  const [formOpen, setFormOpen] = useState(false);
+
+  const [posDesc, setPosDesc] = useState("");
+  const [posPath, setPosPath] = useState("");
+  const [posSources, setPosSources] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!presetSourceFactId) return;
+    setFormOpen(true);
+    setPosSources((prev) =>
+      prev.includes(presetSourceFactId) ? prev : [...prev, presetSourceFactId],
+    );
+    const srcFact = graph.facts.find((f) => f.id === presetSourceFactId);
+    if (srcFact && !posPath) {
+      setPosPath(srcFact.path.startsWith("__") ? "manual/explore" : srcFact.path);
+    }
+    onConsumedPreset();
+  }, [graph.facts, onConsumedPreset, posPath, presetSourceFactId]);
+
+  const query = search.trim().toLowerCase();
+
+  const filteredPossibilities = useMemo(() => {
+    return [...graph.possibilities]
+      .filter((p) => (!pathFilter ? true : p.path === pathFilter))
+      .filter((p) => {
+        if (statusFilter === "all") return true;
+        const concluded = Boolean(p.toFactId || p.toGoalId);
+        const superseded = Boolean(p.supersededAt);
+        if (statusFilter === "concluded") return concluded;
+        if (statusFilter === "superseded") return !concluded && superseded;
+        return !concluded && !superseded;
+      })
+      .filter((p) =>
+        !query
+          ? true
+          : p.description.toLowerCase().includes(query) || p.path.toLowerCase().includes(query),
+      )
+      .sort((a, b) => b.seq - a.seq);
+  }, [graph.possibilities, pathFilter, query, statusFilter]);
+
+  const handleDeclarePos = async (event: React.FormEvent): Promise<void> => {
+    event.preventDefault();
+    if (!posDesc.trim() || posSources.length === 0) return;
+    setBusy(true);
+    onError(null);
+    try {
+      const p = await api.declarePossibility(task.id, {
+        description: posDesc.trim(),
+        from: posSources,
+        ...(posPath.trim() ? { path: posPath.trim() } : {}),
+      });
+      if (!graph.possibilities.some((item) => item.id === p.id)) {
+        onGraphMutated({ ...graph, possibilities: [...graph.possibilities, p] });
+      }
+      onSelectNode({ kind: "possibility", id: p.id });
+      setPosDesc("");
+      setPosSources([]);
+      setFormOpen(false);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleSourceFact = (id: string): void => {
+    setPosSources((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  };
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
+        <Button
+          size="xs"
+          variant={formOpen ? "primary" : "secondary"}
+          onClick={() => setFormOpen((open) => !open)}
+        >
+          + 声明方向
+        </Button>
+        {pathFilter && (
+          <button
+            type="button"
+            onClick={() => onChangePathFilter("")}
+            className="cursor-pointer rounded bg-[var(--color-accent)]/15 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-accent)]"
+          >
+            {pathFilter} ×
+          </button>
+        )}
+      </div>
+
+      {formOpen && (
         <form
           onSubmit={handleDeclarePos}
           className="space-y-2 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)]/60 p-2.5"
@@ -1360,7 +1457,7 @@ function FactsTab({
             </div>
           </div>
           <div className="flex justify-end gap-1.5">
-            <Button size="xs" variant="ghost" onClick={() => setFormMode("none")}>
+            <Button size="xs" variant="ghost" onClick={() => setFormOpen(false)}>
               取消
             </Button>
             <Button
@@ -1375,11 +1472,36 @@ function FactsTab({
         </form>
       )}
 
-      <TextInput
-        value={search}
-        onChange={(e) => setSearch(e.target.value)}
-        placeholder="搜索 Fact 或 Possibility…"
-      />
+      <div className="space-y-1.5">
+        <TextInput
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="搜索 Possibility…"
+        />
+        <div className="flex flex-wrap gap-1">
+          {(
+            [
+              { key: "all", label: "全部" },
+              { key: "open", label: "活跃/待探" },
+              { key: "concluded", label: "已结题" },
+              { key: "superseded", label: "已替代" },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              onClick={() => setStatusFilter(item.key)}
+              className={`cursor-pointer rounded border px-2 py-0.5 text-[10px] transition-colors ${
+                statusFilter === item.key
+                  ? "border-[var(--color-accent)]/60 bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
+                  : "border-[var(--color-border)] bg-[var(--color-bg)]/60 text-[var(--color-muted)] hover:text-[var(--color-text)]"
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      </div>
 
       <div className="space-y-1.5">
         <SectionTitle>Possibilities ({filteredPossibilities.length})</SectionTitle>
@@ -1393,26 +1515,6 @@ function FactsTab({
                 possibility={p}
                 selected={selectedNode?.kind === "possibility" && selectedNode.id === p.id}
                 onSelect={() => onSelectNode({ kind: "possibility", id: p.id })}
-              />
-            ))}
-          </ul>
-        )}
-      </div>
-
-      <div className="space-y-1.5 pt-1">
-        <SectionTitle>Facts ({filteredFacts.length})</SectionTitle>
-        {filteredFacts.length === 0 ? (
-          <p className="text-[11px] text-[var(--color-muted)]">暂无匹配的 Fact。</p>
-        ) : (
-          <ul className="space-y-1">
-            {filteredFacts.map((fact) => (
-              <FactRow
-                key={fact.id}
-                fact={fact}
-                source={resolveFactJumpTarget(fact, factSources, agents)}
-                selected={selectedNode?.kind === "fact" && selectedNode.id === fact.id}
-                onSelect={() => onSelectNode({ kind: "fact", id: fact.id })}
-                onJumpToToolCall={onJumpToToolCall}
               />
             ))}
           </ul>

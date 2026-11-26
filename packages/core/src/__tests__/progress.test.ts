@@ -59,6 +59,7 @@ describe("progress log", () => {
 
     const current = readFileSync(log.path, "utf8");
     expect(current).toContain("container-reset (epoch 2)");
+    expect(current).toContain("热启动指引");
     expect(current).toContain("10.0.165.2:80");
     expect(current).toContain("10.0.165.0:80");
     expect(current).not.toContain("stale shell at 172.19.0.3");

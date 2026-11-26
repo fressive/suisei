@@ -150,7 +150,7 @@ export const CHAIN_RULES: readonly ChainRule[] = [
       !EXECUTION_NEGATIVE_HINT.test(fact.content),
     path: () => "harvest/exec",
     describe: () =>
-      "已获得命令/代码执行 —— 立即在目标上定位并读取 flag（根目录、/flag*、网站根目录、环境变量、数据库），若存在本地应用源码或配置（/srv/app、/app、/var/www 等）优先直接审计核心路由、鉴权与配置，并检查网卡与内网段准备横向",
+      "已获得命令/代码执行 —— 立即在目标上定位并读取 flag（根目录、/flag*、网站根目录、全量环境变量、数据库），若存在本地应用源码、构建产物或配置（/srv/app、/app、.next/、dist/、/var/www 等）优先直接审计核心路由、鉴权与配置（含请求头与构建产物），再探测内网服务（携带 *_TOKEN/*_KEY 时单脚本同测 Bearer 与 X-*-Token 等多请求头），勿先盲扫或过早转入内核提权",
   },
   {
     kind: "read",
@@ -161,7 +161,7 @@ export const CHAIN_RULES: readonly ChainRule[] = [
       !READ_NEGATIVE_HINT.test(fact.content),
     path: () => "harvest/read",
     describe: () =>
-      "已获得任意文件读取/数据库读取 —— 用同一手法直接读取 flag 与凭据（先查 /flag*、/challenge/flag*、/root/、应用配置与 /etc/shadow；若常规路径未命中，立即读取 /proc/self/mountinfo、/proc/1/environ、/proc/self/cmdline 定位挂载与启动路径，读 /proc 返回 0 字节时用 raw socket 或忽略 Content-Length），不要另起无关路线",
+      "已获得任意文件读取/数据库读取 —— 用同一手法直接读取 flag 与凭据（先查 /flag*、/challenge/flag*、/root/、应用配置与 /etc/shadow；目录列表不可用且已知存在配置文件时，优先用题面/服务词根如 vault/ledger/sentinel/sync 组合 _credentials.conf/.conf/.json/.env 批测；若常规路径未命中，立即读取 /proc/self/mountinfo、/proc/1/environ、/proc/self/cmdline 定位挂载与启动路径，读 /proc 返回 0 字节时用 raw socket 或忽略 Content-Length），不要另起无关路线",
   },
   {
     kind: "audit",

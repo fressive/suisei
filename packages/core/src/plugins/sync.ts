@@ -384,7 +384,7 @@ export function recordContainerAddresses(
           content:
             `靶场容器已重启进入第 ${nextEpoch} 个实例（新入口: ${cleanAddresses.join(", ")}` +
             `${previousAddresses.length > 0 ? `；原入口 ${previousAddresses.join(", ")} 已失效` : ""}）。` +
-            "此前动态内网 IP、内存中临时 webshell 与动态生成 flag 可能已变更，需在新实例重新验证。",
+            "此前动态内网 IP、内存中临时 webshell 与动态生成 flag 可能已变更，需在新实例通过单脚本快速复验既有利用链与刷新环境坐标；静态代码逻辑与已证伪向量保持有效，勿从零重扫基础端口与目录。",
           path,
           ...(primaryAsset ? { assetId: primaryAsset.id } : {}),
           origin: "external",

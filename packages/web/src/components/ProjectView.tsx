@@ -32,6 +32,7 @@ import {
   IconArrowDown,
   IconArrowUp,
   IconCheck,
+  IconChevronDown,
   IconClose,
   IconCopy,
   IconDownload,
@@ -290,6 +291,7 @@ export function ProjectView({
   const [busyTaskAction, setBusyTaskAction] = useState<Record<string, string>>({});
   const [busyContainerAction, setBusyContainerAction] = useState<Record<string, string>>({});
   const [copiedAddr, setCopiedAddr] = useState<string | null>(null);
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const debounceRef = useRef<number | null>(null);
@@ -1112,11 +1114,11 @@ export function ProjectView({
   const goalPct = goalTotal > 0 ? Math.round((goalDone / goalTotal) * 100) : 0;
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto p-4 lg:p-5">
-      <div className="mx-auto flex max-w-7xl flex-col gap-3.5">
+    <div className="min-h-0 flex-1 overflow-y-auto p-2.5 sm:p-4 lg:p-5">
+      <div className="mx-auto flex max-w-7xl flex-col gap-2.5 sm:gap-3.5">
         {/* Top Project Summary Header */}
-        <section className="suisei-card rounded-xl border border-[var(--color-border)] p-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
+        <section className="suisei-card rounded-xl border border-[var(--color-border)] p-3 sm:p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-3">
             <div className="min-w-0 space-y-1">
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="truncate text-base font-semibold tracking-tight text-[var(--color-text)]">
@@ -1138,7 +1140,7 @@ export function ProjectView({
               )}
             </div>
 
-            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            <div className="flex w-full flex-wrap items-center gap-1.5 sm:w-auto sm:shrink-0">
               <Button size="sm" variant="primary" onClick={onCreateTask}>
                 <IconPlus size={12} />
                 <span>任务</span>
@@ -1153,7 +1155,8 @@ export function ProjectView({
                 title="一键停止当前项目所有运行中任务，并暂停自动调度（保留排队顺序）"
               >
                 <IconStop size={12} />
-                <span>停止任务并暂停调度</span>
+                <span className="sm:hidden">停/暂停</span>
+                <span className="hidden sm:inline">停止任务并暂停调度</span>
               </Button>
               {project.settings.platform?.kind && (
                 <Button
@@ -1177,75 +1180,101 @@ export function ProjectView({
                 onClick={() => void loadOverview({ includeContainers: true })}
               >
                 <IconRefresh size={12} className={refreshingContainers ? "animate-spin" : ""} />
-                <span>{refreshingContainers ? "刷新中…" : "刷新"}</span>
-              </Button>
-              <Button
-                size="sm"
-                variant={autoReportEnabled ? "primary" : "secondary"}
-                disabled={togglingAutoReport}
-                onClick={() => void handleToggleAutoReport()}
-                title="一键切换项目级默认设置：任务 finished 释放资源后是否自动召唤 ReportAgent 生成报告"
-              >
-                <IconCheck size={12} />
-                <span>
-                  {togglingAutoReport
-                    ? "切换中…"
-                    : autoReportEnabled
-                      ? "自动报告: 开"
-                      : "自动报告: 关"}
+                <span className="hidden sm:inline">
+                  {refreshingContainers ? "刷新中…" : "刷新"}
                 </span>
               </Button>
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={readyReportCount === 0 || exportingReportFormat !== null}
-                onClick={() => void handleExportReports("zip")}
-                title={
-                  readyReportCount > 0
-                    ? `将已生成的 ${readyReportCount} 份任务报告打包导出为 .zip`
-                    : "当前项目暂无可导出的已完成报告"
-                }
+
+              <button
+                type="button"
+                onClick={() => setMobileMoreOpen((open) => !open)}
+                className={`ml-auto inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border px-2 font-mono text-[11px] transition-colors sm:hidden ${
+                  mobileMoreOpen
+                    ? "border-[var(--color-accent)]/60 bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
+                    : "border-[var(--color-border)] bg-[var(--color-bg)]/70 text-[var(--color-text)]"
+                }`}
+                aria-expanded={mobileMoreOpen}
               >
-                <IconDownload size={12} />
-                <span>
-                  {exportingReportFormat === "zip"
-                    ? "打包中…"
-                    : `报告 ZIP${readyReportCount > 0 ? ` (${readyReportCount})` : ""}`}
-                </span>
-              </Button>
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={readyReportCount === 0 || exportingReportFormat !== null}
-                onClick={() => void handleExportReports("markdown")}
-                title={
-                  readyReportCount > 0
-                    ? `将已生成的 ${readyReportCount} 份任务报告合并导出为单个 .md`
-                    : "当前项目暂无可导出的已完成报告"
-                }
+                <span>更多</span>
+                <IconChevronDown
+                  size={10}
+                  className={`transition-transform ${mobileMoreOpen ? "rotate-180" : ""}`}
+                />
+              </button>
+
+              <div
+                className={`${
+                  mobileMoreOpen ? "flex w-full pt-1 sm:w-auto sm:pt-0" : "hidden sm:contents"
+                } flex-wrap items-center gap-1.5`}
               >
-                <IconDownload size={12} />
-                <span>{exportingReportFormat === "markdown" ? "合并中…" : "合并报告 MD"}</span>
-              </Button>
-              {onExportProject && (
+                <Button
+                  size="sm"
+                  variant={autoReportEnabled ? "primary" : "secondary"}
+                  disabled={togglingAutoReport}
+                  onClick={() => void handleToggleAutoReport()}
+                  title="一键切换项目级默认设置：任务 finished 释放资源后是否自动召唤 ReportAgent 生成报告"
+                >
+                  <IconCheck size={12} />
+                  <span>
+                    {togglingAutoReport
+                      ? "切换中…"
+                      : autoReportEnabled
+                        ? "自动报告: 开"
+                        : "自动报告: 关"}
+                  </span>
+                </Button>
                 <Button
                   size="sm"
                   variant="secondary"
-                  onClick={() => onExportProject(overview?.project ?? project)}
-                  title="导出该项目数据为 .suisei.json.gz / .suisei.json"
+                  disabled={readyReportCount === 0 || exportingReportFormat !== null}
+                  onClick={() => void handleExportReports("zip")}
+                  title={
+                    readyReportCount > 0
+                      ? `将已生成的 ${readyReportCount} 份任务报告打包导出为 .zip`
+                      : "当前项目暂无可导出的已完成报告"
+                  }
                 >
                   <IconDownload size={12} />
-                  <span>导出项目</span>
+                  <span>
+                    {exportingReportFormat === "zip"
+                      ? "打包中…"
+                      : `报告 ZIP${readyReportCount > 0 ? ` (${readyReportCount})` : ""}`}
+                  </span>
                 </Button>
-              )}
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => onOpenProjectSettings(overview?.project ?? project)}
-              >
-                <IconSettings size={12} />
-                <span>设置</span>
-              </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={readyReportCount === 0 || exportingReportFormat !== null}
+                  onClick={() => void handleExportReports("markdown")}
+                  title={
+                    readyReportCount > 0
+                      ? `将已生成的 ${readyReportCount} 份任务报告合并导出为单个 .md`
+                      : "当前项目暂无可导出的已完成报告"
+                  }
+                >
+                  <IconDownload size={12} />
+                  <span>{exportingReportFormat === "markdown" ? "合并中…" : "合并报告 MD"}</span>
+                </Button>
+                {onExportProject && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => onExportProject(overview?.project ?? project)}
+                    title="导出该项目数据为 .suisei.json.gz / .suisei.json"
+                  >
+                    <IconDownload size={12} />
+                    <span>导出项目</span>
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => onOpenProjectSettings(overview?.project ?? project)}
+                >
+                  <IconSettings size={12} />
+                  <span>设置</span>
+                </Button>
+              </div>
             </div>
           </div>
 

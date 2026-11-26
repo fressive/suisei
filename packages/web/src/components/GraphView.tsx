@@ -8,7 +8,7 @@ import type {
   SelectedNode,
   UiPreferences,
 } from "../state.ts";
-import { IconFit, IconMinus, IconPlus, IconRefresh } from "./icons.tsx";
+import { IconChevronDown, IconFit, IconMinus, IconPlus, IconRefresh } from "./icons.tsx";
 
 /**
  * Graph visualization.
@@ -1325,6 +1325,8 @@ export function GraphView({
 
   const [cyReady, setCyReady] = useState(false);
   const [relayoutTick, setRelayoutTick] = useState(0);
+  const [mobileFilterOpen, setMobileFilterOpen] = useState(false);
+  const [mobileLegendOpen, setMobileLegendOpen] = useState(false);
   const lastLayoutSignatureRef = useRef<string>("");
   const savedPositionsRef = useRef<Map<string, { x: number; y: number }> | null>(null);
 
@@ -1787,6 +1789,14 @@ export function GraphView({
 
   const visibleNodeCount = elements.filter((el) => el.group === "nodes").length;
 
+  const hasActiveMobileFilters =
+    Boolean(pathFilter) ||
+    uiPrefs.pathDirection !== "tb" ||
+    !uiPrefs.showAssets ||
+    !uiPrefs.showReserved ||
+    !uiPrefs.showUnclaimed ||
+    !uiPrefs.autoFit;
+
   return (
     // min-h-0 lets this shrink inside the flex column. Without it the
     // element's automatic minimum size is its content size, so the graph
@@ -1796,86 +1806,178 @@ export function GraphView({
       <div ref={containerRef} className="h-full w-full touch-none" />
 
       {/* Top canvas control bar */}
-      <div className="pointer-events-none absolute inset-x-2 top-2 flex flex-wrap items-center justify-between gap-1.5 sm:inset-x-3 sm:top-3 sm:gap-2">
-        <div className="pointer-events-auto flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-[var(--color-border)]/85 bg-[var(--color-bg)]/88 px-1.5 py-1 text-[11px] shadow-lg backdrop-blur-md sm:gap-1.5 sm:px-2">
-          <select
-            aria-label="图谱布局"
-            value={uiPrefs.layout}
-            onChange={(event) =>
-              onUpdateUiPrefs({
-                ...uiPrefs,
-                layout: event.target.value as GraphLayoutName,
-              })
-            }
-            className="h-6 cursor-pointer rounded border border-[var(--color-border)] bg-[var(--color-panel)] px-2 text-[11px] text-[var(--color-text)] transition-colors hover:border-[var(--color-muted)]/60 focus:border-[var(--color-accent)] focus:outline-none"
-          >
-            <option value="cose">力导向 (cose)</option>
-            <option value="breadthfirst">层次树 (breadthfirst)</option>
-            <option value="concentric">同心圆 (concentric)</option>
-          </select>
+      <div className="pointer-events-none absolute inset-x-2 top-2 flex items-start justify-between gap-1.5 sm:inset-x-3 sm:top-3 sm:gap-2">
+        <div className="relative min-w-0 max-w-full">
+          <div className="pointer-events-auto flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-[var(--color-border)]/85 bg-[var(--color-bg)]/88 px-1.5 py-1 text-[11px] shadow-lg backdrop-blur-md sm:gap-1.5 sm:px-2">
+            <select
+              aria-label="图谱布局"
+              value={uiPrefs.layout}
+              onChange={(event) =>
+                onUpdateUiPrefs({
+                  ...uiPrefs,
+                  layout: event.target.value as GraphLayoutName,
+                })
+              }
+              className="h-6 max-w-32 cursor-pointer rounded border border-[var(--color-border)] bg-[var(--color-panel)] px-1.5 text-[11px] text-[var(--color-text)] transition-colors hover:border-[var(--color-muted)]/60 focus:border-[var(--color-accent)] focus:outline-none sm:max-w-none sm:px-2"
+            >
+              <option value="cose">力导向 (cose)</option>
+              <option value="breadthfirst">层次树 (breadthfirst)</option>
+              <option value="concentric">同心圆 (concentric)</option>
+            </select>
 
-          <select
-            aria-label="路径重排方向"
-            title="点击节点后，按推导顺序重排的方向"
-            value={uiPrefs.pathDirection}
-            onChange={(event) =>
-              onUpdateUiPrefs({
-                ...uiPrefs,
-                pathDirection: event.target.value as PathLayoutDirection,
-              })
-            }
-            className="h-6 cursor-pointer rounded border border-[var(--color-border)] bg-[var(--color-panel)] px-2 text-[11px] text-[var(--color-text)] transition-colors hover:border-[var(--color-muted)]/60 focus:border-[var(--color-accent)] focus:outline-none"
-          >
-            <option value="tb">路径: 从上到下</option>
-            <option value="lr">路径: 从左往右</option>
-          </select>
+            <button
+              type="button"
+              onClick={() => setMobileFilterOpen((open) => !open)}
+              className={`inline-flex h-6 cursor-pointer items-center gap-1 rounded border px-2 font-mono text-[10px] transition-colors sm:hidden ${
+                mobileFilterOpen || pathFilter
+                  ? "border-[var(--color-accent)]/60 bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
+                  : "border-[var(--color-border)] bg-[var(--color-panel)] text-[var(--color-text)]"
+              }`}
+              aria-expanded={mobileFilterOpen}
+            >
+              <span>筛选{pathFilter ? " (1)" : ""}</span>
+              {hasActiveMobileFilters && !pathFilter && (
+                <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-accent)]" />
+              )}
+              <IconChevronDown
+                size={10}
+                className={`transition-transform ${mobileFilterOpen ? "rotate-180" : ""}`}
+              />
+            </button>
 
-          <select
-            aria-label="按 Path 过滤"
-            value={pathFilter}
-            onChange={(event) => onChangePathFilter(event.target.value)}
-            className="h-6 max-w-40 cursor-pointer rounded border border-[var(--color-border)] bg-[var(--color-panel)] px-2 font-mono text-[10px] text-[var(--color-text)] transition-colors hover:border-[var(--color-muted)]/60 focus:border-[var(--color-accent)] focus:outline-none"
-          >
-            <option value="">全部 Path ({availablePaths.length})</option>
-            {availablePaths.map((p) => (
-              <option key={p} value={p}>
-                {p}
-              </option>
-            ))}
-          </select>
+            <div className="hidden sm:contents">
+              <select
+                aria-label="路径重排方向"
+                title="点击节点后，按推导顺序重排的方向"
+                value={uiPrefs.pathDirection}
+                onChange={(event) =>
+                  onUpdateUiPrefs({
+                    ...uiPrefs,
+                    pathDirection: event.target.value as PathLayoutDirection,
+                  })
+                }
+                className="h-6 cursor-pointer rounded border border-[var(--color-border)] bg-[var(--color-panel)] px-2 text-[11px] text-[var(--color-text)] transition-colors hover:border-[var(--color-muted)]/60 focus:border-[var(--color-accent)] focus:outline-none"
+              >
+                <option value="tb">路径: 从上到下</option>
+                <option value="lr">路径: 从左往右</option>
+              </select>
 
-          <span className="h-3.5 w-px bg-[var(--color-border)]/80" />
+              <select
+                aria-label="按 Path 过滤"
+                value={pathFilter}
+                onChange={(event) => onChangePathFilter(event.target.value)}
+                className="h-6 max-w-40 cursor-pointer rounded border border-[var(--color-border)] bg-[var(--color-panel)] px-2 font-mono text-[10px] text-[var(--color-text)] transition-colors hover:border-[var(--color-muted)]/60 focus:border-[var(--color-accent)] focus:outline-none"
+              >
+                <option value="">全部 Path ({availablePaths.length})</option>
+                {availablePaths.map((p) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))}
+              </select>
 
-          <TogglePill
-            active={uiPrefs.showAssets}
-            onClick={() => onUpdateUiPrefs({ ...uiPrefs, showAssets: !uiPrefs.showAssets })}
-            label="资产"
-          />
-          <TogglePill
-            active={uiPrefs.showReserved}
-            onClick={() => onUpdateUiPrefs({ ...uiPrefs, showReserved: !uiPrefs.showReserved })}
-            label="保留节点"
-          />
-          <TogglePill
-            active={uiPrefs.showUnclaimed}
-            onClick={() => onUpdateUiPrefs({ ...uiPrefs, showUnclaimed: !uiPrefs.showUnclaimed })}
-            label="未认领方向"
-          />
-          <TogglePill
-            active={uiPrefs.autoFit}
-            onClick={() => onUpdateUiPrefs({ ...uiPrefs, autoFit: !uiPrefs.autoFit })}
-            label="自动适配"
-          />
+              <span className="h-3.5 w-px bg-[var(--color-border)]/80" />
+
+              <TogglePill
+                active={uiPrefs.showAssets}
+                onClick={() => onUpdateUiPrefs({ ...uiPrefs, showAssets: !uiPrefs.showAssets })}
+                label="资产"
+              />
+              <TogglePill
+                active={uiPrefs.showReserved}
+                onClick={() =>
+                  onUpdateUiPrefs({ ...uiPrefs, showReserved: !uiPrefs.showReserved })
+                }
+                label="保留节点"
+              />
+              <TogglePill
+                active={uiPrefs.showUnclaimed}
+                onClick={() =>
+                  onUpdateUiPrefs({ ...uiPrefs, showUnclaimed: !uiPrefs.showUnclaimed })
+                }
+                label="未认领方向"
+              />
+              <TogglePill
+                active={uiPrefs.autoFit}
+                onClick={() => onUpdateUiPrefs({ ...uiPrefs, autoFit: !uiPrefs.autoFit })}
+                label="自动适配"
+              />
+            </div>
+          </div>
+
+          {mobileFilterOpen && (
+            <div className="pointer-events-auto mt-1.5 w-64 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/95 p-2.5 text-[11px] shadow-xl backdrop-blur-md sm:hidden">
+              <div className="space-y-2">
+                <div className="grid grid-cols-1 gap-1.5">
+                  <select
+                    aria-label="移动端路径重排方向"
+                    value={uiPrefs.pathDirection}
+                    onChange={(event) =>
+                      onUpdateUiPrefs({
+                        ...uiPrefs,
+                        pathDirection: event.target.value as PathLayoutDirection,
+                      })
+                    }
+                    className="h-7 w-full cursor-pointer rounded border border-[var(--color-border)] bg-[var(--color-panel)] px-2 text-[11px] text-[var(--color-text)] focus:border-[var(--color-accent)] focus:outline-none"
+                  >
+                    <option value="tb">路径: 从上到下</option>
+                    <option value="lr">路径: 从左往右</option>
+                  </select>
+                  <select
+                    aria-label="移动端按 Path 过滤"
+                    value={pathFilter}
+                    onChange={(event) => onChangePathFilter(event.target.value)}
+                    className="h-7 w-full cursor-pointer rounded border border-[var(--color-border)] bg-[var(--color-panel)] px-2 font-mono text-[10px] text-[var(--color-text)] focus:border-[var(--color-accent)] focus:outline-none"
+                  >
+                    <option value="">全部 Path ({availablePaths.length})</option>
+                    {availablePaths.map((p) => (
+                      <option key={p} value={p}>
+                        {p}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="flex flex-wrap gap-1.5 border-t border-[var(--color-border)]/60 pt-2">
+                  <TogglePill
+                    active={uiPrefs.showAssets}
+                    onClick={() =>
+                      onUpdateUiPrefs({ ...uiPrefs, showAssets: !uiPrefs.showAssets })
+                    }
+                    label="资产"
+                  />
+                  <TogglePill
+                    active={uiPrefs.showReserved}
+                    onClick={() =>
+                      onUpdateUiPrefs({ ...uiPrefs, showReserved: !uiPrefs.showReserved })
+                    }
+                    label="保留节点"
+                  />
+                  <TogglePill
+                    active={uiPrefs.showUnclaimed}
+                    onClick={() =>
+                      onUpdateUiPrefs({ ...uiPrefs, showUnclaimed: !uiPrefs.showUnclaimed })
+                    }
+                    label="未认领方向"
+                  />
+                  <TogglePill
+                    active={uiPrefs.autoFit}
+                    onClick={() => onUpdateUiPrefs({ ...uiPrefs, autoFit: !uiPrefs.autoFit })}
+                    label="自动适配"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
         </div>
 
-        <div className="pointer-events-auto flex items-center gap-0.5 rounded-lg border border-[var(--color-border)]/85 bg-[var(--color-bg)]/88 p-1 text-[11px] shadow-lg backdrop-blur-md">
+        <div className="pointer-events-auto flex shrink-0 items-center gap-0.5 rounded-lg border border-[var(--color-border)]/85 bg-[var(--color-bg)]/88 p-1 text-[11px] shadow-lg backdrop-blur-md">
           <ToolbarButton onClick={() => setRelayoutTick((v) => v + 1)} title="重新计算布局">
             <IconRefresh size={12} />
-            <span>重排</span>
+            <span className="hidden sm:inline">重排</span>
           </ToolbarButton>
           <ToolbarButton onClick={handleFit} title="缩放适配全部节点">
             <IconFit size={12} />
-            <span>适配</span>
+            <span className="hidden sm:inline">适配</span>
           </ToolbarButton>
           <span className="mx-0.5 h-3.5 w-px bg-[var(--color-border)]/80" />
           <ToolbarButton onClick={() => handleZoom(1.25)} title="放大">
@@ -1924,33 +2026,63 @@ export function GraphView({
       )}
 
       {/* Compact legend at bottom-left */}
-      <div className="pointer-events-none absolute right-2 bottom-2 left-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-lg border border-[var(--color-border)]/85 bg-[var(--color-bg)]/85 px-2.5 py-1.5 text-[10px] text-[var(--color-muted)] shadow-md backdrop-blur-md sm:right-auto sm:bottom-3 sm:left-3 sm:gap-3 sm:px-3">
-        <LegendItem color={COLORS.fact} label="Fact" />
-        {uiPrefs.showReserved && <LegendItem color={COLORS.factReserved} label="系统 Fact" />}
-        <LegendItem color={COLORS.possibility} label="开放方向" dashed shape="diamond" />
-        <LegendItem color={COLORS.possibility} label="已收敛推导" shape="diamond" />
-        <LegendItem color={COLORS.goal} label="Goal" shape="rect" />
-        {uiPrefs.showAssets && <LegendItem color={COLORS.asset} label="资产" shape="diamond" />}
-        {selectedNode && (
-          <div className="pointer-events-auto ml-auto flex items-center gap-2 border-l border-[var(--color-border)] pl-2.5 sm:ml-1">
-            {onOpenInspector && (
-              <button
-                type="button"
-                onClick={onOpenInspector}
-                className="cursor-pointer font-mono text-[10px] font-medium text-[var(--color-text)] hover:text-[var(--color-accent)] lg:hidden"
-              >
-                查看详情
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => onSelectNode(null)}
-              className="cursor-pointer font-mono text-[10px] text-[var(--color-accent)] hover:underline"
-            >
-              清除选中
-            </button>
+      <div className="pointer-events-none absolute right-2 bottom-2 left-2 flex flex-col items-start gap-1.5 sm:right-auto sm:bottom-3 sm:left-3">
+        {mobileLegendOpen && (
+          <div className="pointer-events-auto flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-lg border border-[var(--color-border)]/90 bg-[var(--color-bg)]/95 px-2.5 py-1.5 text-[10px] text-[var(--color-muted)] shadow-lg backdrop-blur-md sm:hidden">
+            <LegendItem color={COLORS.fact} label="Fact" />
+            {uiPrefs.showReserved && <LegendItem color={COLORS.factReserved} label="系统 Fact" />}
+            <LegendItem color={COLORS.possibility} label="开放方向" dashed shape="diamond" />
+            <LegendItem color={COLORS.possibility} label="已收敛推导" shape="diamond" />
+            <LegendItem color={COLORS.goal} label="Goal" shape="rect" />
+            {uiPrefs.showAssets && <LegendItem color={COLORS.asset} label="资产" shape="diamond" />}
           </div>
         )}
+
+        <div className="pointer-events-auto flex max-w-full items-center gap-2 rounded-lg border border-[var(--color-border)]/85 bg-[var(--color-bg)]/85 px-2 py-1 text-[10px] text-[var(--color-muted)] shadow-md backdrop-blur-md sm:pointer-events-none sm:flex-wrap sm:gap-3 sm:px-3 sm:py-1.5">
+          <button
+            type="button"
+            onClick={() => setMobileLegendOpen((open) => !open)}
+            className="inline-flex cursor-pointer items-center gap-1 font-mono text-[10px] text-[var(--color-text)] sm:hidden"
+            aria-expanded={mobileLegendOpen}
+          >
+            <span className="h-2 w-2 rounded-full" style={{ backgroundColor: COLORS.fact }} />
+            <span>图例</span>
+            <IconChevronDown
+              size={10}
+              className={`transition-transform ${mobileLegendOpen ? "rotate-180" : ""}`}
+            />
+          </button>
+
+          <div className="hidden sm:contents">
+            <LegendItem color={COLORS.fact} label="Fact" />
+            {uiPrefs.showReserved && <LegendItem color={COLORS.factReserved} label="系统 Fact" />}
+            <LegendItem color={COLORS.possibility} label="开放方向" dashed shape="diamond" />
+            <LegendItem color={COLORS.possibility} label="已收敛推导" shape="diamond" />
+            <LegendItem color={COLORS.goal} label="Goal" shape="rect" />
+            {uiPrefs.showAssets && <LegendItem color={COLORS.asset} label="资产" shape="diamond" />}
+          </div>
+
+          {selectedNode && (
+            <div className="pointer-events-auto flex items-center gap-2 border-l border-[var(--color-border)] pl-2 sm:ml-1 sm:pl-2.5">
+              {onOpenInspector && (
+                <button
+                  type="button"
+                  onClick={onOpenInspector}
+                  className="cursor-pointer font-mono text-[10px] font-medium text-[var(--color-text)] hover:text-[var(--color-accent)] lg:hidden"
+                >
+                  查看详情
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onSelectNode(null)}
+                className="cursor-pointer font-mono text-[10px] text-[var(--color-accent)] hover:underline"
+              >
+                清除选中
+              </button>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

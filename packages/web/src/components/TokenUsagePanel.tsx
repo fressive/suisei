@@ -139,7 +139,7 @@ export function TokenSummaryInline({
       <span className="text-[var(--color-muted)]">{label}</span>
       <strong className="text-[var(--color-text)]">{formatTokensCompact(total.totalTokens)}</strong>
       {total.totalTokens > 0 && (
-        <span className="text-[10px] text-[var(--color-muted)]">
+        <span className="hidden text-[10px] text-[var(--color-muted)] sm:inline">
           (I <span className="text-[var(--color-accent)]">{formatTokensCompact(total.input)}</span>{" "}
           / O <span className="text-[var(--color-warn)]">{formatTokensCompact(total.output)}</span>{" "}
           / C <span className="text-[var(--color-ok)]">{formatTokensCompact(total.cached)}</span>)

@@ -2,7 +2,7 @@ import { resolveCliModel, type ModelRuntime, type ToolDefinition } from "@earend
 import type { PluginRegistry, VulnerabilityIntelPlugin } from "../plugins/types.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import { GraphService } from "../graph/graph-service.ts";
-import { normalizeAssetBanner } from "../graph/asset-meta.ts";
+import { mergeAssetComponents, sanitizeFactAssetDetails } from "../graph/asset-meta.ts";
 import { assembleContext, type AssembledContext } from "../context/context.ts";
 import { CheckerService } from "../checker/checker-service.ts";
 import { createSubagentSession, runPrompt, type AgentSessionHandle } from "../agent/pi-runtime.ts";
@@ -2529,23 +2529,47 @@ export class Orchestrator {
     const assets = graph.listTaskAssets(task.id);
     const cleanRef = reference.trim();
 
-    const product = details?.product?.trim();
-    const version = details?.version?.trim();
-    const banner = details?.banner ? normalizeAssetBanner(details.banner) : undefined;
-
-    // By id or by name (task-owned assets appear before project-shared ones).
     const existing =
       assets.find((asset) => asset.id === cleanRef) ??
       assets.find((asset) => asset.name === cleanRef);
+    const sanitized = sanitizeFactAssetDetails({
+      assetName: existing?.name ?? cleanRef,
+      assetKind: existing?.kind ?? inferAssetKind(cleanRef),
+      ...(existing ? { existingMeta: existing.meta } : {}),
+      ...(details?.factPath !== undefined ? { factPath: details.factPath } : {}),
+      ...(details?.factContent !== undefined ? { factContent: details.factContent } : {}),
+      ...(details?.product !== undefined ? { product: details.product } : {}),
+      ...(details?.version !== undefined ? { version: details.version } : {}),
+      ...(details?.banner !== undefined ? { banner: details.banner } : {}),
+      ...(details?.components !== undefined ? { components: details.components } : {}),
+    });
+    const product = sanitized.product;
+    const version = sanitized.version;
+    const banner = sanitized.banner;
+    const components = sanitized.components;
+
     if (existing) {
       const productPatch = product && existing.meta["product"] !== product ? product : undefined;
       const versionPatch = version && existing.meta["version"] !== version ? version : undefined;
       const bannerPatch = banner && existing.meta["banner"] !== banner ? banner : undefined;
-      if (productPatch !== undefined || versionPatch !== undefined || bannerPatch !== undefined) {
+      let componentsPatch: ReturnType<typeof mergeAssetComponents> | undefined;
+      if (components && components.length > 0) {
+        const merged = mergeAssetComponents(existing.meta["components"], components);
+        if (JSON.stringify(merged) !== JSON.stringify(existing.meta["components"] ?? [])) {
+          componentsPatch = merged;
+        }
+      }
+      if (
+        productPatch !== undefined ||
+        versionPatch !== undefined ||
+        bannerPatch !== undefined ||
+        componentsPatch !== undefined
+      ) {
         return graph.updateAsset(existing.id, {
           ...(productPatch !== undefined ? { product: productPatch } : {}),
           ...(versionPatch !== undefined ? { version: versionPatch } : {}),
           ...(bannerPatch !== undefined ? { banner: bannerPatch } : {}),
+          ...(componentsPatch !== undefined ? { components: componentsPatch } : {}),
         });
       }
       return existing;
@@ -2563,6 +2587,7 @@ export class Orchestrator {
       ...(product ? { product } : {}),
       ...(version ? { version } : {}),
       ...(banner ? { banner } : {}),
+      ...(components && components.length > 0 ? { components } : {}),
     });
   }
 

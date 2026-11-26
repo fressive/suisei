@@ -1,12 +1,17 @@
 import type { Repositories } from "../repositories/interfaces.ts";
 import { computeFactId, newId, now } from "../ids.ts";
-import { applyMergedAssetMeta, normalizeAssetMetaPatch } from "./asset-meta.ts";
+import {
+  applyMergedAssetMeta,
+  mergeAssetComponents,
+  normalizeAssetMetaPatch,
+} from "./asset-meta.ts";
 import { isReservedFactPath, type FactDeduplicator } from "./fact-dedup.ts";
 import { countOpenPossibilities, listOpenPossibilities } from "./open-possibilities.ts";
 import {
   RESERVED_PATHS,
   validationPath,
   type Asset,
+  type AssetComponent,
   type AssetKind,
   type AssetMeta,
   type AssetState,
@@ -484,6 +489,7 @@ export class GraphService {
     product?: string | null;
     version?: string | null;
     banner?: string | null;
+    components?: readonly AssetComponent[] | null;
     state?: AssetState;
   }): Asset {
     const name = input.name.trim();
@@ -495,10 +501,20 @@ export class GraphService {
       ...(input.product !== undefined ? { product: input.product } : {}),
       ...(input.version !== undefined ? { version: input.version } : {}),
       ...(input.banner !== undefined ? { banner: input.banner } : {}),
+      ...(input.components !== undefined ? { components: input.components } : {}),
     });
     const existing = this.repos.assets.findByName(input.projectId, input.kind, name, taskId);
     if (existing) {
+      const mergedComponents =
+        input.components === null
+          ? undefined
+          : mergeAssetComponents(existing.meta["components"], incomingMeta.values["components"]);
       const nextMeta = applyMergedAssetMeta(existing.meta, incomingMeta);
+      if (mergedComponents && mergedComponents.length > 0) {
+        nextMeta["components"] = mergedComponents;
+      } else if (input.components === null) {
+        delete nextMeta["components"];
+      }
       const hasMetaChange =
         Object.keys(nextMeta).length !== Object.keys(existing.meta).length ||
         Object.entries(nextMeta).some(
@@ -571,6 +587,7 @@ export class GraphService {
       product?: string | null;
       version?: string | null;
       banner?: string | null;
+      components?: readonly AssetComponent[] | null;
     },
   ): Asset {
     const existing = this.repos.assets.get(assetId);
@@ -579,13 +596,17 @@ export class GraphService {
       this.repos.assets.updateState(assetId, patch.state);
     }
     const hasFingerprintPatch =
-      patch.product !== undefined || patch.version !== undefined || patch.banner !== undefined;
+      patch.product !== undefined ||
+      patch.version !== undefined ||
+      patch.banner !== undefined ||
+      patch.components !== undefined;
     if (patch.meta !== undefined || hasFingerprintPatch) {
       const baseMeta = patch.meta !== undefined ? { ...patch.meta } : { ...existing.meta };
       const normalized = normalizeAssetMetaPatch(baseMeta, {
         ...(patch.product !== undefined ? { product: patch.product } : {}),
         ...(patch.version !== undefined ? { version: patch.version } : {}),
         ...(patch.banner !== undefined ? { banner: patch.banner } : {}),
+        ...(patch.components !== undefined ? { components: patch.components } : {}),
       });
       this.repos.assets.updateMeta(assetId, applyMergedAssetMeta({}, normalized));
     }

@@ -334,6 +334,53 @@ const GENERIC_QUERY_STOP_TOKENS = new Set([
   "v",
   "ver",
   "version",
+  // Generic security/architecture terms that cause unrelated CVE noise when
+  // LLMs pass multi-word descriptive phrases to `vollection(action="search")`.
+  "components",
+  "component",
+  "actions",
+  "action",
+  "flight",
+  "rce",
+  "cve",
+  "poc",
+  "exploit",
+  "bypass",
+  "deserialization",
+  "deser",
+  "injection",
+  "ssrf",
+  "lfi",
+  "ssti",
+  "sqli",
+  "xss",
+  "csrf",
+  "prototype",
+  "pollution",
+  "overflow",
+  "arbitrary",
+  "file",
+  "read",
+  "code",
+  "execution",
+  "remote",
+  "local",
+  "auth",
+  "authentication",
+  "authorization",
+  "middleware",
+  "payload",
+  "handler",
+  "endpoint",
+  "service",
+  "client",
+  "core",
+  "runtime",
+  "engine",
+  "unauthenticated",
+  "vulnerability",
+  "advisory",
+  "details",
 ]);
 
 function escapeRegExp(value: string): string {
@@ -352,11 +399,17 @@ function extractQueryTokens(query: string): string[] {
 
 const VERSION_LIKE_TOKEN_RE = /^v?\d+(?:\.\d+)+(?:[-+._][a-z0-9]+)*$/i;
 
+function normalizeProductKey(value: string): string {
+  const tail = value.includes("/") ? value.slice(value.lastIndexOf("/") + 1) : value;
+  return tail.toLowerCase().replace(/[._-]+/g, "");
+}
+
 /**
  * When a multi-word Vollection query (e.g. `"langgenius dify"`, `"Apache OFBiz"`,
  * `"Gradio 4.12.0"`) returns zero contiguous LIKE matches from upstream SQL/script
- * search, pick up to 2 most specific non-version product tokens (preferring trailing
- * non-vendor tokens) to broaden candidate retrieval.
+ * search, pick up to 2 most specific non-version product tokens (preferring
+ * package/product identifiers and avoiding generic vulnerability descriptors)
+ * to broaden candidate retrieval.
  */
 function pickFallbackSearchQueries(query: string): string[] {
   const tokens = extractQueryTokens(query);
@@ -365,19 +418,32 @@ function pickFallbackSearchQueries(query: string): string[] {
   const nonVersion = tokens.filter((t) => !VERSION_LIKE_TOKEN_RE.test(t) && !/^\d+$/.test(t));
   const pool = nonVersion.length > 0 ? nonVersion : tokens;
 
+  const isSpecific = (t: string): boolean => !GENERIC_QUERY_STOP_TOKENS.has(t) && !CVE_ID_RE.test(t);
+  const packageLike = pool.filter((t) => t.length >= 3 && isSpecific(t) && /[-.]/.test(t));
   const specificReversed = [...pool]
     .reverse()
-    .filter((t) => t.length >= 3 && !GENERIC_QUERY_STOP_TOKENS.has(t));
+    .filter((t) => t.length >= 3 && isSpecific(t) && !packageLike.includes(t));
   const mediumReversed = [...pool]
     .reverse()
     .filter(
-      (t) => t.length >= 2 && !specificReversed.includes(t) && !GENERIC_QUERY_STOP_TOKENS.has(t),
+      (t) =>
+        t.length >= 2 &&
+        isSpecific(t) &&
+        !packageLike.includes(t) &&
+        !specificReversed.includes(t),
     );
   const fallbackReversed = [...pool]
     .reverse()
-    .filter((t) => t.length >= 2 && !specificReversed.includes(t) && !mediumReversed.includes(t));
+    .filter(
+      (t) =>
+        t.length >= 2 &&
+        !CVE_ID_RE.test(t) &&
+        !packageLike.includes(t) &&
+        !specificReversed.includes(t) &&
+        !mediumReversed.includes(t),
+    );
 
-  return [...specificReversed, ...mediumReversed, ...fallbackReversed].slice(0, 2);
+  return [...packageLike, ...specificReversed, ...mediumReversed, ...fallbackReversed].slice(0, 2);
 }
 
 function mergeCandidatesByCve(
@@ -407,13 +473,22 @@ export function rankAndFilterByQuery(
 ): VollectionVulnerabilityItem[] {
   if (items.length === 0) return [];
   const fullQueryLower = query.trim().toLowerCase();
+  const fullQueryNorm = normalizeProductKey(fullQueryLower);
   const tokens = extractQueryTokens(query);
   if (tokens.length === 0) return [...items];
+
+  const explicitSpecific = tokens.filter(
+    (tok) => !GENERIC_QUERY_STOP_TOKENS.has(tok) && !VERSION_LIKE_TOKEN_RE.test(tok) && !/^\d+$/.test(tok),
+  );
+  const hasSpecificTokens = explicitSpecific.length > 0;
+  const specificSet = new Set(hasSpecificTokens ? explicitSpecific : tokens);
 
   const matchers = tokens.map((tok) => {
     const escaped = escapeRegExp(tok);
     return {
       tok,
+      norm: normalizeProductKey(tok),
+      isSpecific: specificSet.has(tok),
       wordRe: new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, "i"),
       prefixRe: new RegExp(`(?<![a-z0-9])${escaped}`, "i"),
     };
@@ -422,6 +497,7 @@ export function rankAndFilterByQuery(
   interface ScoredCandidate {
     item: VollectionVulnerabilityItem;
     tier: number;
+    matchedSpecificTokens: number;
     matchedTokens: number;
     exactProdBonus: number;
   }
@@ -431,23 +507,28 @@ export function rankAndFilterByQuery(
     const cveLower = item.cveId.toLowerCase();
     const vendors = item.products.map((p) => p.vendor.toLowerCase());
     const products = item.products.map((p) => p.product.toLowerCase());
+    const normProducts = item.products.map((p) => normalizeProductKey(p.product));
     const titleLower = item.title.toLowerCase();
     const pocLower = `${item.pocRepo ?? ""} ${item.pocUrl ?? ""}`.toLowerCase();
     const descLower = item.description.toLowerCase();
 
     let bestTier = 0;
+    let matchedSpecificTokens = 0;
     let matchedTokens = 0;
     let exactProdBonus = 0;
 
     if (cveLower === fullQueryLower) {
       bestTier = 4;
+      matchedSpecificTokens = specificSet.size;
       matchedTokens = matchers.length;
       exactProdBonus = 2;
     }
 
-    for (const { tok, wordRe, prefixRe } of matchers) {
+    for (const { tok, norm, isSpecific, wordRe, prefixRe } of matchers) {
       const exactCve = cveLower === tok;
-      const exactProd = products.some((p) => p === fullQueryLower || p === tok);
+      const exactProd =
+        products.some((p) => p === fullQueryLower || p === tok) ||
+        (norm.length >= 2 && normProducts.some((np) => np === fullQueryNorm || np === norm));
       const wordProd = exactProd || products.some((p) => wordRe.test(p));
       const wordTitle = wordRe.test(titleLower);
       const wordPoc = wordRe.test(pocLower);
@@ -461,28 +542,45 @@ export function rankAndFilterByQuery(
         prefixRe.test(descLower) ||
         prefixRe.test(cveLower);
 
+      let matched = false;
       if (exactCve) {
         bestTier = Math.max(bestTier, 4);
-        matchedTokens += 1;
-      } else if (wordProd || wordTitle || wordPoc) {
+        matched = true;
+      } else if (exactProd) {
+        bestTier = Math.max(bestTier, 4);
+        exactProdBonus += 1;
+        matched = true;
+      } else if (wordProd || wordTitle) {
         bestTier = Math.max(bestTier, 3);
-        matchedTokens += 1;
-        if (exactProd) exactProdBonus += 1;
-      } else if (wordVendor || wordDesc) {
+        matched = true;
+      } else if (wordVendor || wordDesc || wordPoc) {
+        // Keep `pocRepo` URL hits in tier 2 so unrelated repos whose URL
+        // happens to mention another product name cannot tie with true product CVEs.
         bestTier = Math.max(bestTier, 2);
-        matchedTokens += 1;
+        matched = true;
       } else if (anyPrefix) {
         bestTier = Math.max(bestTier, 1);
+        matched = true;
+      }
+
+      if (matched) {
         matchedTokens += 1;
+        if (isSpecific) matchedSpecificTokens += 1;
       }
     }
 
-    // Drop pure mid-word substring noise (tier === 0, e.g. "dify" only inside "modify").
+    // Drop pure mid-word substring noise (`tier === 0`), and when the query
+    // named concrete products/packages, drop candidates that only matched
+    // generic stopwords (e.g. `"flight"` -> `"in-flight"` KVM).
     if (matchedTokens === 0 || bestTier === 0) continue;
-    scored.push({ item, tier: bestTier, matchedTokens, exactProdBonus });
+    if (hasSpecificTokens && matchedSpecificTokens === 0) continue;
+    scored.push({ item, tier: bestTier, matchedSpecificTokens, matchedTokens, exactProdBonus });
   }
 
   scored.sort((a, b) => {
+    if (a.matchedSpecificTokens !== b.matchedSpecificTokens) {
+      return b.matchedSpecificTokens - a.matchedSpecificTokens;
+    }
     if (a.tier !== b.tier) return b.tier - a.tier;
     if (a.matchedTokens !== b.matchedTokens) return b.matchedTokens - a.matchedTokens;
     if (a.exactProdBonus !== b.exactProdBonus) return b.exactProdBonus - a.exactProdBonus;

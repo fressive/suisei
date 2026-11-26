@@ -1,4 +1,5 @@
-import { normalizeAssetBanner } from "../graph/asset-meta.ts";
+import { normalizeAssetBanner, normalizeAssetComponents } from "../graph/asset-meta.ts";
+import type { AssetComponent } from "../types.ts";
 
 /**
  * Structured output parsing (spec §4.3).
@@ -23,6 +24,7 @@ export interface CandidateFact {
   product?: string | null;
   version?: string | null;
   banner?: string | null;
+  components?: AssetComponent[] | null;
 }
 
 export interface CandidatePossibility {
@@ -216,6 +218,7 @@ function parseCandidateFact(entry: unknown): CandidateFact | null {
     "http_title",
   ]);
   const bannerRaw = bannerCandidate ? normalizeAssetBanner(bannerCandidate) : null;
+  const componentsRaw = normalizeAssetComponents(obj["components"] ?? obj["assetComponents"]);
   return {
     content,
     path,
@@ -223,6 +226,7 @@ function parseCandidateFact(entry: unknown): CandidateFact | null {
     ...(productRaw ? { product: productRaw } : {}),
     ...(versionRaw ? { version: versionRaw } : {}),
     ...(bannerRaw ? { banner: bannerRaw } : {}),
+    ...(componentsRaw.length > 0 ? { components: componentsRaw } : {}),
   };
 }
 

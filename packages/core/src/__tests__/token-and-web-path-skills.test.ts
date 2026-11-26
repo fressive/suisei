@@ -115,5 +115,39 @@ describe("ffuf-based token-usage-fuzz & web-path-discovery skills", () => {
     } finally {
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     }
+
+    // Reverse-proxy-only target (e.g. bare `Server: nginx` without identified backend) must keep product=null.
+    const proxyOnlyServer = createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Server: "nginx" });
+      res.end("<html><head><title>App Console</title></head><body>ok</body></html>");
+    });
+    await new Promise<void>((resolveListen) => proxyOnlyServer.listen(0, "127.0.0.1", () => resolveListen()));
+    try {
+      const addr = proxyOnlyServer.address();
+      if (!addr || typeof addr === "string") throw new Error("unexpected server address");
+      const { stdout: out, stderr: _err } = await execFileAsync(
+        "python3",
+        [scriptPath, `http://127.0.0.1:${addr.port}/`, "--json"],
+        { encoding: "utf8", timeout: 15_000 },
+      );
+      const parsed = JSON.parse(out) as {
+        http: Array<{
+          proxy_layer: string;
+          recommended_record_fact: {
+            product: string | null;
+            banner: string;
+            components: Array<{ name: string; role?: string }>;
+          };
+        }>;
+      };
+      expect(parsed.http[0]?.proxy_layer).toBe("nginx");
+      expect(parsed.http[0]?.recommended_record_fact.product).toBeNull();
+      expect(parsed.http[0]?.recommended_record_fact.banner).toBe("App Console");
+      expect(parsed.http[0]?.recommended_record_fact.components).toEqual([
+        { name: "nginx", role: "reverse-proxy" },
+      ]);
+    } finally {
+      await new Promise<void>((resolveClose) => proxyOnlyServer.close(() => resolveClose()));
+    }
   });
 });

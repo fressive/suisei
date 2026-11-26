@@ -78,7 +78,16 @@ export function buildAssetElements(assets: readonly Asset[]): GraphNode[] {
   return assets.map((asset) => {
     const fp = getAssetDetails(asset);
     const bannerSummary = fp.banner ? truncateLabel(fp.banner, 36) : "";
-    const detail = [asset.kind, asset.state, fp.label, bannerSummary].filter(Boolean).join(" / ");
+    const compSummary =
+      fp.components.length > 0
+        ? truncateLabel(
+            fp.components.map((c) => (c.version ? `${c.name} ${c.version}` : c.name)).join("+"),
+            32,
+          )
+        : "";
+    const detail = [asset.kind, asset.state, fp.label || compSummary, bannerSummary]
+      .filter(Boolean)
+      .join(" / ");
     return {
       group: "nodes",
       data: {

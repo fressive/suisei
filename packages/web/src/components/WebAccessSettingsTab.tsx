@@ -43,6 +43,7 @@ export function WebAccessSettingsTab({
   const [firecrawlBaseUrl, setFirecrawlBaseUrl] = useState("");
   const [allowHttpBaseUrls, setAllowHttpBaseUrls] = useState(false);
   const [trustEnvProxy, setTrustEnvProxy] = useState(false);
+  const [allowRemoteHostedProviders, setAllowRemoteHostedProviders] = useState(true);
 
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
   const [clearedKeys, setClearedKeys] = useState<Set<string>>(() => new Set());
@@ -59,6 +60,7 @@ export function WebAccessSettingsTab({
     setFirecrawlBaseUrl(view.firecrawlBaseUrl);
     setAllowHttpBaseUrls(view.allowHttpBaseUrls);
     setTrustEnvProxy(view.trustEnvProxy);
+    setAllowRemoteHostedProviders(view.exists ? view.allowRemoteHostedProviders : true);
     setKeyDrafts({});
     setClearedKeys(new Set());
     setExtraJson(
@@ -115,6 +117,7 @@ export function WebAccessSettingsTab({
         firecrawlBaseUrl,
         allowHttpBaseUrls,
         trustEnvProxy,
+        allowRemoteHostedProviders,
         apiKeys: keyDrafts,
         clearApiKeys: Array.from(clearedKeys),
         extraConfig: parsedExtra,
@@ -266,6 +269,22 @@ export function WebAccessSettingsTab({
                 type="checkbox"
                 checked={trustEnvProxy}
                 onChange={(e) => setTrustEnvProxy(e.target.checked)}
+                className="h-3.5 w-3.5 accent-[var(--color-accent)]"
+              />
+            </label>
+            <label className="flex cursor-pointer items-center justify-between gap-3 border-t border-[var(--color-border)]/50 pt-1.5">
+              <div>
+                <div className="text-xs text-[var(--color-text)]">
+                  允许远程抓取器 Fallback (fetchRouting.allowRemoteHostedProviders)
+                </div>
+                <div className="text-[10px] text-[var(--color-muted)]">
+                  直连抓取 GitHub/公告失败或超时时自动降级到 Jina Reader / Exa 提取正文
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={allowRemoteHostedProviders}
+                onChange={(e) => setAllowRemoteHostedProviders(e.target.checked)}
                 className="h-3.5 w-3.5 accent-[var(--color-accent)]"
               />
             </label>

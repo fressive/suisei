@@ -4,6 +4,7 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema } from "typebox";
 import type { PromptAsset } from "../agent/prompts.ts";
 import { assertSandboxPathAllowed, type SubagentSandboxOptions } from "../agent/sandbox-tools.ts";
+import { hasIdentifiedBackendAssetMeta, normalizeAssetComponents } from "../graph/asset-meta.ts";
 import type { VulnerabilityIntelPlugin } from "../plugins/types.ts";
 import type { Fact, Possibility } from "../types.ts";
 import {
@@ -92,17 +93,17 @@ function buildSignalCorpus(input: SelectOnDemandSkillsInput): string {
     if (typeof product === "string" && product) chunks.push(product);
     if (typeof version === "string" && version) chunks.push(version);
     if (typeof banner === "string" && banner) chunks.push(banner);
+    for (const comp of normalizeAssetComponents(asset.meta?.["components"])) {
+      chunks.push(comp.name);
+      if (comp.version) chunks.push(comp.version);
+      if (comp.role) chunks.push(comp.role);
+    }
   }
   return chunks.join("\n");
 }
 
 function hasIdentifiedProductAsset(assets: readonly PromptAsset[]): boolean {
-  return assets.some(
-    (asset) =>
-      asset.meta?.["container_status"] !== "stopped" &&
-      typeof asset.meta?.["product"] === "string" &&
-      asset.meta["product"].trim().length > 0,
-  );
+  return assets.some((asset) => hasIdentifiedBackendAssetMeta(asset.meta));
 }
 
 /**
@@ -184,15 +185,30 @@ export function selectOnDemandSkills(input: SelectOnDemandSkillsInput): OnDemand
 
   const shouldMount = (name: BuiltinSkillName): boolean => {
     switch (name) {
-      case "password-spray-fuzz":
+      case "password-spray-fuzz": {
+        const explicitAuthTrack =
+          pathLower.startsWith("cred") ||
+          pathLower.startsWith("auth") ||
+          pathLower.startsWith("lateral") ||
+          pathLower.includes("spray") ||
+          pathLower.includes("brute") ||
+          pathLower.includes("login");
+        const focusedOtherTrack =
+          pathLower.startsWith("inj") ||
+          pathLower.startsWith("vuln") ||
+          pathLower.startsWith("exploit") ||
+          pathLower.startsWith("post-ex") ||
+          pathLower.startsWith("bypass") ||
+          pathLower.startsWith("reverse") ||
+          pathLower.startsWith("crypto");
         return (
           canUseWebVulnIntel &&
-          (input.category === "pentest" ||
-            pathLower.startsWith("cred") ||
-            pathLower.startsWith("auth") ||
-            pathLower.startsWith("lateral") ||
-            AUTH_SPRAY_SIGNAL_RE.test(corpus))
+          (explicitAuthTrack ||
+            (!focusedOtherTrack &&
+              (input.category === "pentest" ||
+                AUTH_SPRAY_SIGNAL_RE.test(input.possibility.description))))
         );
+      }
       case "captcha-solver":
         return (
           canUseWebVulnIntel &&

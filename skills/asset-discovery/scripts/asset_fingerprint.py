@@ -349,11 +349,20 @@ def probe_http_target(target_url: str, timeout: float, deep: bool) -> dict[str, 
     decoy = _is_gateway_decoy(host, status, body, deep_results)
     body_sha = hashlib.sha256(body.encode("utf-8", errors="ignore")).hexdigest()[:12]
 
-    # Pick primary non-proxy product if detected, else server product
+    # Pick primary non-proxy product if detected; never treat an outer reverse proxy as the backend product
+    non_proxy = [c for c in comps if c.get("category") != "reverse-proxy"]
     primary_app = next(
-        (c for c in comps if c["category"] in ("application", "cms", "web-framework")),
-        comps[0] if comps else None,
+        (c for c in non_proxy if c["category"] in ("application", "cms", "web-framework")),
+        non_proxy[0] if non_proxy else None,
     )
+    rec_components = [
+        {
+            "name": c["name"],
+            **({"version": c["version"]} if c.get("version") else {}),
+            "role": c["category"],
+        }
+        for c in comps
+    ]
 
     return {
         "target": target_url,
@@ -373,6 +382,7 @@ def probe_http_target(target_url: str, timeout: float, deep: bool) -> dict[str, 
             "product": primary_app["name"] if primary_app else None,
             "version": primary_app.get("version") if primary_app else None,
             "banner": title or headers.get("server") or f"HTTP {status}",
+            "components": rec_components,
         },
     }
 
@@ -559,7 +569,15 @@ def main() -> int:
         if item.get("js_bundles"):
             print(f"  js_bundles: {', '.join(item['js_bundles'][:8])}")
         rec = item.get("recommended_record_fact", {})
-        print(f"  -> record_fact hint: asset={rec.get('asset')} product={rec.get('product')} version={rec.get('version')} banner={rec.get('banner')!r}")
+        hint_parts = [f"asset={rec.get('asset')}"]
+        if rec.get("product"):
+            hint_parts.append(f"product={rec.get('product')}")
+        if rec.get("version"):
+            hint_parts.append(f"version={rec.get('version')}")
+        hint_parts.append(f"banner={rec.get('banner')!r}")
+        if rec.get("components"):
+            hint_parts.append(f"components={json.dumps(rec['components'], ensure_ascii=False)}")
+        print(f"  -> record_fact hint: {' '.join(hint_parts)}")
 
     for item in payload["tcp_open"]:
         ver = f" {item['version']}" if item.get("version") else ""

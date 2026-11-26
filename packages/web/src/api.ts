@@ -416,10 +416,17 @@ export interface Goal {
 export type AssetKind = "host" | "domain" | "url" | "service" | "credential";
 export type AssetState = "unknown" | "alive" | "suspicious" | "compromised";
 
+export interface AssetComponent {
+  name: string;
+  version?: string;
+  role?: string;
+}
+
 export interface AssetMeta extends Record<string, unknown> {
   product?: string;
   version?: string;
   banner?: string;
+  components?: AssetComponent[];
   unique_code?: string;
   container_status?: string;
 }
@@ -438,19 +445,48 @@ export interface AssetDetails {
   product: string;
   version: string;
   banner: string;
+  components: AssetComponent[];
   label: string;
+  componentsLabel: string;
 }
 
-/** Extract normalized `product`, `version`, and `banner` strings from an Asset. */
+export function formatAssetComponent(comp: AssetComponent): string {
+  const head = comp.version ? `${comp.name} ${comp.version}` : comp.name;
+  return comp.role ? `${head} (${comp.role})` : head;
+}
+
+/** Extract normalized `product`, `version`, `banner`, and `components` from an Asset. */
 export function getAssetDetails(asset: Pick<Asset, "meta">): AssetDetails {
   const product = typeof asset.meta["product"] === "string" ? asset.meta["product"].trim() : "";
   const version = typeof asset.meta["version"] === "string" ? asset.meta["version"].trim() : "";
   const banner = typeof asset.meta["banner"] === "string" ? asset.meta["banner"].trim() : "";
+  const rawComps = asset.meta["components"];
+  const components: AssetComponent[] = Array.isArray(rawComps)
+    ? rawComps.flatMap((c): AssetComponent[] => {
+        if (!c || typeof c !== "object") return [];
+        const rec = c as unknown as Record<string, unknown>;
+        const name = typeof rec["name"] === "string" ? rec["name"].trim() : "";
+        if (!name) return [];
+        const ver = typeof rec["version"] === "string" ? rec["version"].trim() : "";
+        const role = typeof rec["role"] === "string" ? rec["role"].trim() : "";
+        return [
+          {
+            name,
+            ...(ver ? { version: ver } : {}),
+            ...(role ? { role } : {}),
+          },
+        ];
+      })
+    : [];
+  const label = [product, version].filter(Boolean).join(" ");
+  const componentsLabel = components.map(formatAssetComponent).join(", ");
   return {
     product,
     version,
     banner,
-    label: [product, version].filter(Boolean).join(" "),
+    components,
+    label,
+    componentsLabel,
   };
 }
 
@@ -908,6 +944,7 @@ export interface WebAccessConfigView {
   proxy: string;
   allowHttpBaseUrls: boolean;
   trustEnvProxy: boolean;
+  allowRemoteHostedProviders: boolean;
   apiKeys: WebAccessSecretKeyStatus[];
   extraConfig: Record<string, unknown>;
 }
@@ -922,6 +959,7 @@ export interface WebAccessConfigUpdateInput {
   proxy?: string;
   allowHttpBaseUrls?: boolean;
   trustEnvProxy?: boolean;
+  allowRemoteHostedProviders?: boolean;
   apiKeys?: Record<string, string>;
   clearApiKeys?: string[];
   extraConfig?: Record<string, unknown>;
@@ -1473,6 +1511,7 @@ export const api = {
       product?: string | null;
       version?: string | null;
       banner?: string | null;
+      components?: AssetComponent[] | null;
       meta?: AssetMeta;
     },
   ) =>
@@ -1488,6 +1527,7 @@ export const api = {
       product?: string | null;
       version?: string | null;
       banner?: string | null;
+      components?: AssetComponent[] | null;
       meta?: AssetMeta;
     },
   ) =>

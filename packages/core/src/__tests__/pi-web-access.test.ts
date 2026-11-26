@@ -89,12 +89,14 @@ describe("pi-web-access extension integration", () => {
           proxy: "http://127.0.0.1:7890",
           allowHttpBaseUrls: true,
           trustEnvProxy: true,
+          allowRemoteHostedProviders: true,
           apiKeys: {
             tavilyApiKey: "tvly-secret-123456",
             exaApiKey: "exa-secret-987654",
           },
           extraConfig: {
             searchRouting: { providers: ["searxng", "tavily"] },
+            fetchRouting: { providers: ["http", "exa", "jina"] },
             ssrf: { allowRanges: ["10.0.0.0/8"] },
           },
         }),
@@ -107,6 +109,7 @@ describe("pi-web-access extension integration", () => {
         searxngBaseUrl: string;
         allowHttpBaseUrls: boolean;
         trustEnvProxy: boolean;
+        allowRemoteHostedProviders: boolean;
         apiKeys: Array<{ key: string; hasSavedKey: boolean; maskedKey?: string }>;
         extraConfig: Record<string, unknown>;
       };
@@ -117,6 +120,12 @@ describe("pi-web-access extension integration", () => {
       expect(view1.searxngBaseUrl).toBe("http://127.0.0.1:8888");
       expect(view1.allowHttpBaseUrls).toBe(true);
       expect(view1.trustEnvProxy).toBe(true);
+      expect(view1.allowRemoteHostedProviders).toBe(true);
+      expect((view1.extraConfig["fetchRouting"] as Record<string, unknown>)?.["providers"]).toEqual([
+        "http",
+        "exa",
+        "jina",
+      ]);
       const tavilyStatus = view1.apiKeys.find((k) => k.key === "tavilyApiKey");
       expect(tavilyStatus?.hasSavedKey).toBe(true);
       expect(tavilyStatus?.maskedKey).toBe("tvly••••3456");
@@ -136,6 +145,14 @@ describe("pi-web-access extension integration", () => {
       expect(rawDisk["exaApiKey"]).toBe("exa-secret-987654");
       expect((rawDisk["ssrf"] as Record<string, unknown>)?.["trustEnvProxy"]).toBe(true);
       expect((rawDisk["ssrf"] as Record<string, unknown>)?.["allowRanges"]).toEqual(["10.0.0.0/8"]);
+      expect((rawDisk["fetchRouting"] as Record<string, unknown>)?.["allowRemoteHostedProviders"]).toBe(
+        true,
+      );
+      expect((rawDisk["fetchRouting"] as Record<string, unknown>)?.["providers"]).toEqual([
+        "http",
+        "exa",
+        "jina",
+      ]);
     } finally {
       await app.close();
       rmSync(tempDir, { recursive: true, force: true });

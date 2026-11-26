@@ -1,9 +1,11 @@
 import { Suspense, lazy, useEffect, useMemo, useState } from "react";
 import {
   api,
+  formatAssetComponent,
   getAssetDetails,
   type AgentRunSummary,
   type Asset,
+  type AssetComponent,
   type AssetKind,
   type AssetState,
   type CheckOutcome,
@@ -85,6 +87,33 @@ type InspectorTab = "goals" | "facts" | "possibilities" | "assets" | "report" | 
 
 const ASSET_STATES: AssetState[] = ["unknown", "alive", "suspicious", "compromised"];
 const ASSET_KINDS: AssetKind[] = ["host", "domain", "url", "service", "credential"];
+
+function parseComponentsInput(raw: string): AssetComponent[] {
+  const items: AssetComponent[] = [];
+  for (const part of raw.split(/[,;\n]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    let role: string | undefined;
+    let body = trimmed;
+    const roleMatch = /\(([^)]+)\)\s*$/.exec(body);
+    if (roleMatch && roleMatch[1]) {
+      role = roleMatch[1].trim() || undefined;
+      body = body.slice(0, roleMatch.index).trim();
+    }
+    const tokens = body.split(/\s+/);
+    const last = tokens[tokens.length - 1] ?? "";
+    const hasVersion = tokens.length > 1 && /^[vV]?\d[\d.a-zA-Z_-]*$/.test(last);
+    const name = hasVersion ? tokens.slice(0, -1).join(" ") : body;
+    const version = hasVersion ? last : undefined;
+    if (!name) continue;
+    items.push({
+      name,
+      ...(version ? { version } : {}),
+      ...(role ? { role } : {}),
+    });
+  }
+  return items;
+}
 
 export function InspectorPanel({
   projectId,
@@ -359,6 +388,7 @@ function SelectedNodeCard({
   const [productInput, setProductInput] = useState("");
   const [versionInput, setVersionInput] = useState("");
   const [bannerInput, setBannerInput] = useState("");
+  const [componentsInput, setComponentsInput] = useState("");
   const [savingAsset, setSavingAsset] = useState(false);
 
   const selectedAsset =
@@ -373,10 +403,12 @@ function SelectedNodeCard({
       setProductInput(fp.product);
       setVersionInput(fp.version);
       setBannerInput(fp.banner);
+      setComponentsInput(fp.components.map(formatAssetComponent).join(", "));
     } else {
       setProductInput("");
       setVersionInput("");
       setBannerInput("");
+      setComponentsInput("");
     }
   }, [selectedAsset?.id]);
 
@@ -550,10 +582,12 @@ function SelectedNodeCard({
       setSavingAsset(true);
       onError(null);
       try {
+        const parsedComponents = parseComponentsInput(componentsInput);
         const updated = await api.updateAsset(asset.id, {
           product: productInput.trim() || null,
           version: versionInput.trim() || null,
           banner: bannerInput.trim() || null,
+          components: parsedComponents.length > 0 ? parsedComponents : null,
         });
         onGraphMutated({
           ...graph,
@@ -584,6 +618,7 @@ function SelectedNodeCard({
               setProductInput(fp.product);
               setVersionInput(fp.version);
               setBannerInput(fp.banner);
+              setComponentsInput(fp.components.map(formatAssetComponent).join(", "));
               setEditingAsset(!editingAsset);
             }}
           >
@@ -592,6 +627,21 @@ function SelectedNodeCard({
         </div>
         <div className="mt-1 break-words font-mono text-[10px] text-[var(--color-muted)]">
           Banner: {fp.banner || "-"}
+        </div>
+        <div className="mt-1 flex flex-wrap items-center gap-1 font-mono text-[10px] text-[var(--color-muted)]">
+          <span>组件:</span>
+          {fp.components.length === 0 ? (
+            <span>-</span>
+          ) : (
+            fp.components.map((comp, idx) => (
+              <span
+                key={`${comp.name}-${comp.role ?? idx}`}
+                className="rounded border border-[var(--color-accent)]/35 bg-[var(--color-accent)]/12 px-1.5 py-0.2 text-[var(--color-accent)]"
+              >
+                {formatAssetComponent(comp)}
+              </span>
+            ))
+          )}
         </div>
         {editingAsset && (
           <form
@@ -602,7 +652,7 @@ function SelectedNodeCard({
               <TextInput
                 value={productInput}
                 onChange={(e) => setProductInput(e.target.value)}
-                placeholder="产品 / 组件（如 nginx）"
+                placeholder="主产品 / 应用（如 Next.js）"
               />
               <TextInput
                 value={versionInput}
@@ -614,6 +664,11 @@ function SelectedNodeCard({
               value={bannerInput}
               onChange={(e) => setBannerInput(e.target.value)}
               placeholder="Banner / HTTP Title（HTTP 服务填页面 title）"
+            />
+            <TextInput
+              value={componentsInput}
+              onChange={(e) => setComponentsInput(e.target.value)}
+              placeholder="分层组件（如 nginx (reverse-proxy), PostgreSQL (database)）"
             />
             <div className="flex justify-end">
               <Button type="submit" size="xs" variant="primary" disabled={savingAsset}>
@@ -1881,7 +1936,7 @@ function AssetsTab({
                   onClick={() => onSelectNode({ kind: "asset", id: asset.id })}
                   className="min-w-0 flex-1 cursor-pointer text-left"
                 >
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <span className="truncate font-mono text-[11px] text-[var(--color-text)]">
                       {asset.name}
                     </span>
@@ -1890,6 +1945,16 @@ function AssetsTab({
                         {fp.label}
                       </span>
                     )}
+                    {fp.components
+                      .filter((c) => !fp.product || c.name.toLowerCase() !== fp.product.toLowerCase())
+                      .map((comp, idx) => (
+                        <span
+                          key={`${comp.name}-${comp.role ?? idx}`}
+                          className="shrink-0 rounded border border-[var(--color-border)] bg-[var(--color-bg)]/80 px-1.5 py-0.2 font-mono text-[10px] text-[var(--color-muted)]"
+                        >
+                          {formatAssetComponent(comp)}
+                        </span>
+                      ))}
                   </div>
                   {fp.banner && (
                     <div

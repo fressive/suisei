@@ -84,6 +84,7 @@ export interface WebAccessConfigView {
   proxy: string;
   allowHttpBaseUrls: boolean;
   trustEnvProxy: boolean;
+  allowRemoteHostedProviders: boolean;
   apiKeys: WebAccessSecretKeyStatus[];
   extraConfig: Record<string, unknown>;
 }
@@ -98,6 +99,7 @@ export interface WebAccessConfigUpdateInput {
   proxy?: string;
   allowHttpBaseUrls?: boolean;
   trustEnvProxy?: boolean;
+  allowRemoteHostedProviders?: boolean;
   apiKeys?: Record<string, string>;
   clearApiKeys?: string[];
   extraConfig?: Record<string, unknown>;
@@ -198,6 +200,16 @@ export function loadWebAccessConfigView(options?: {
       : undefined;
   const trustEnvProxy = Boolean(ssrfObj && ssrfObj["trustEnvProxy"] === true);
 
+  const fetchRoutingObj =
+    raw["fetchRouting"] &&
+    typeof raw["fetchRouting"] === "object" &&
+    !Array.isArray(raw["fetchRouting"])
+      ? { ...(raw["fetchRouting"] as Record<string, unknown>) }
+      : undefined;
+  const allowRemoteHostedProviders = Boolean(
+    fetchRoutingObj && fetchRoutingObj["allowRemoteHostedProviders"] === true,
+  );
+
   const extraConfig: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(raw)) {
     if (STRUCTURED_NON_SECRET_KEYS.has(key) || isSecretKeyName(key)) {
@@ -208,6 +220,14 @@ export function loadWebAccessConfigView(options?: {
       delete restSsrf["trustEnvProxy"];
       if (Object.keys(restSsrf).length > 0) {
         extraConfig["ssrf"] = restSsrf;
+      }
+      continue;
+    }
+    if (key === "fetchRouting" && fetchRoutingObj) {
+      const restFetchRouting = { ...fetchRoutingObj };
+      delete restFetchRouting["allowRemoteHostedProviders"];
+      if (Object.keys(restFetchRouting).length > 0) {
+        extraConfig["fetchRouting"] = restFetchRouting;
       }
       continue;
     }
@@ -226,6 +246,7 @@ export function loadWebAccessConfigView(options?: {
     proxy: strOrEmpty(raw["proxy"]),
     allowHttpBaseUrls: raw["allowHttpBaseUrls"] === true,
     trustEnvProxy,
+    allowRemoteHostedProviders,
     apiKeys,
     extraConfig,
   };
@@ -357,6 +378,32 @@ export function saveWebAccessConfig(
     next["ssrf"] = baseSsrf;
   } else {
     delete next["ssrf"];
+  }
+
+  // Handle fetchRouting.allowRemoteHostedProviders while preserving other fetchRouting fields (e.g. providers).
+  const baseFetchRouting =
+    next["fetchRouting"] &&
+    typeof next["fetchRouting"] === "object" &&
+    !Array.isArray(next["fetchRouting"])
+      ? { ...(next["fetchRouting"] as Record<string, unknown>) }
+      : existing["fetchRouting"] &&
+          typeof existing["fetchRouting"] === "object" &&
+          !Array.isArray(existing["fetchRouting"])
+        ? { ...(existing["fetchRouting"] as Record<string, unknown>) }
+        : {};
+  const allowRemoteHostedProviders =
+    input.allowRemoteHostedProviders !== undefined
+      ? input.allowRemoteHostedProviders
+      : baseFetchRouting["allowRemoteHostedProviders"] === true;
+  if (allowRemoteHostedProviders) {
+    baseFetchRouting["allowRemoteHostedProviders"] = true;
+  } else {
+    delete baseFetchRouting["allowRemoteHostedProviders"];
+  }
+  if (Object.keys(baseFetchRouting).length > 0) {
+    next["fetchRouting"] = baseFetchRouting;
+  } else {
+    delete next["fetchRouting"];
   }
 
   // Clear explicitly requested secret keys.

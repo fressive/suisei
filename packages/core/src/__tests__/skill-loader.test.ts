@@ -79,6 +79,19 @@ describe("on-demand skill loading (skill 按需加载)", () => {
       "token-usage-fuzz",
       "web-path-discovery",
     ]);
+
+    // Non-auth injection track must NOT pre-mount password-spray-fuzz even when login/admin appear in recon facts.
+    const injSelection = selectOnDemandSkills({
+      category: "web",
+      possibility: { description: "排查签名渲染的模板与占位符注入", path: "inj/ssti-signature" },
+      facts: [
+        makeFact("recon/routes", "存在 /login 表单，/admin 需要 operator，可见用户 admin, guest"),
+      ],
+      assets: [makeAsset("10.0.177.1:80")],
+      repoRoot: REPO_ROOT,
+    });
+    expect(injSelection.mountedBuiltinNames).not.toContain("password-spray-fuzz");
+    expect(injSelection.deferredSkills.some((s) => s.name === "password-spray-fuzz")).toBe(true);
   });
 
   it("mounts captcha-solver only when CAPTCHA/OCR signals exist", () => {

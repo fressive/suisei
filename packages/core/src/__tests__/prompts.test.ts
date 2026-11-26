@@ -676,6 +676,24 @@ describe("interrupted summary prompt", () => {
       "- [asset_http] url http://10.0.0.5:8080 (alive) [nginx 1.24.0] [banner: Admin & Portal]",
     );
 
+    expect(
+      renderAsset({
+        id: "asset_stack",
+        name: "10.0.185.144:80",
+        kind: "host",
+        state: "alive",
+        meta: {
+          banner: "Portal",
+          components: [
+            { name: "nginx", role: "reverse-proxy" },
+            { name: "PostgreSQL", role: "database" },
+          ],
+        },
+      }),
+    ).toBe(
+      "- [asset_stack] host 10.0.185.144:80 (alive) [components: nginx (reverse-proxy), PostgreSQL (database)] [banner: Portal]",
+    );
+
     const longBanner = "A".repeat(160);
     const renderedLong = renderAsset({
       id: "asset_long",

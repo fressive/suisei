@@ -1,8 +1,8 @@
 import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { normalizeAssetBanner } from "../graph/asset-meta.ts";
+import { sanitizeFactAssetDetails } from "../graph/asset-meta.ts";
 import type { GraphService } from "../graph/graph-service.ts";
-import type { Asset, Fact } from "../types.ts";
+import type { Asset, AssetComponent, Fact } from "../types.ts";
 
 /**
  * The `record_fact` tool and shared Fact-recording helper.
@@ -41,7 +41,7 @@ const factSchema = Type.Object({
   product: Type.Optional(
     Type.String({
       description:
-        "关联资产识别出的产品/组件/框架名称（可选，需配合 asset 使用，如 nginx、Apache httpd、OpenSSH、ComfyUI）。",
+        "关联资产本身监听服务识别出的软件/Web 框架/应用产品名（可选，需配合 asset 使用，如 Next.js、FastAPI、OpenSSH、ComfyUI）。勿填写无版本号的外层反代（如 bare `nginx`）、页面虚构标题（如 `XYZ portal`）或经 SQLi 间接探测到的后端数据库（如将 `PostgreSQL` 写到 `:80` Web 资产上）。",
     }),
   ),
   version: Type.Optional(
@@ -52,8 +52,28 @@ const factSchema = Type.Object({
   banner: Type.Optional(
     Type.String({
       description:
-        "关联资产识别出的服务 banner（可选，需配合 asset 使用；HTTP/HTTPS 服务取页面 <title> 文本，如 Welcome to nginx!、Admin Login；非 HTTP 服务取原始响应 banner，如 SSH-2.0-OpenSSH_8.9p1）。",
+        "关联资产正常服务的 banner（可选，需配合 asset 使用；HTTP/HTTPS 服务取首页 `<title>` 文本，如 Welcome to nginx!、Admin Login；非 HTTP 服务取原始响应 banner，如 SSH-2.0-OpenSSH_8.9p1；勿传 403/404/429 拦截错误页）。",
     }),
+  ),
+  components: Type.Optional(
+    Type.Array(
+      Type.Object({
+        name: Type.String({
+          description: "组件名（如 nginx、Next.js、FastAPI、PostgreSQL、Redis）。",
+        }),
+        version: Type.Optional(Type.String({ description: "版本号（可选）。" })),
+        role: Type.Optional(
+          Type.String({
+            description:
+              "组件角色（可选，如 reverse-proxy、web-framework、application、database、cache、runtime）。",
+          }),
+        ),
+      }),
+      {
+        description:
+          "关联资产探测到的多技术栈组件列表（可选，需配合 asset 使用），用于并存记录外层反代、后端框架、数据库等组件，避免互相覆盖主 product。",
+      },
+    ),
   ),
 });
 
@@ -61,6 +81,9 @@ export interface AssetResolveDetails {
   product?: string;
   version?: string;
   banner?: string;
+  components?: AssetComponent[];
+  factPath?: string;
+  factContent?: string;
 }
 
 export interface RecordFactInput {
@@ -74,6 +97,7 @@ export interface RecordFactInput {
   product?: string | null;
   version?: string | null;
   banner?: string | null;
+  components?: readonly AssetComponent[] | null;
   resolveAsset: (reference: string, details?: AssetResolveDetails) => Asset;
   /** Optional guardrail returning an error message when the target/fact is out of scope. */
   validateFact?: (input: { content: string; path: string; asset?: string | null }) => string | null;
@@ -155,15 +179,24 @@ export async function recordAgentFact(input: RecordFactInput): Promise<RecordFac
 
   let assetId: string | null = null;
   if (assetRef) {
-    const product = input.product?.trim();
-    const version = input.version?.trim();
-    const banner = input.banner ? normalizeAssetBanner(input.banner) : "";
+    const sanitized = sanitizeFactAssetDetails({
+      assetName: assetRef,
+      factPath: path,
+      factContent: content,
+      product: input.product ?? null,
+      version: input.version ?? null,
+      banner: input.banner ?? null,
+      components: input.components ?? null,
+    });
     const details: AssetResolveDetails | undefined =
-      product || version || banner
+      sanitized.product ||
+      sanitized.version ||
+      sanitized.banner ||
+      (sanitized.components && sanitized.components.length > 0)
         ? {
-            ...(product ? { product } : {}),
-            ...(version ? { version } : {}),
-            ...(banner ? { banner } : {}),
+            ...sanitized,
+            factPath: path,
+            factContent: content,
           }
         : undefined;
     // An agent discovering a new target should not fail for naming a host
@@ -230,7 +263,8 @@ export function createFactTool(options: FactToolOptions): ToolDefinition<typeof 
     label: "Record Fact",
     description:
       "每确认一条可独立复核的客观新发现时立即调用，将单个 Fact 实时写入事实图谱并返回短 id（可用于后续 basedOn 或 possibilities 引用）。不要把所有发现攒到最后才写；已在上下文已知的凭据、漏洞、指纹或同一接口的等价复测不要重复记录，只写增量差异。",
-    promptSnippet: "record_fact(content, path, asset?, basedOn?, product?, version?, banner?)",
+    promptSnippet:
+      "record_fact(content, path, asset?, basedOn?, product?, version?, banner?, components?)",
     parameters: factSchema,
     async execute(_toolCallId, params, signal) {
       if (options.signal?.aborted || signal?.aborted) {
@@ -260,6 +294,7 @@ export function createFactTool(options: FactToolOptions): ToolDefinition<typeof 
         ...(params.product !== undefined ? { product: params.product } : {}),
         ...(params.version !== undefined ? { version: params.version } : {}),
         ...(params.banner !== undefined ? { banner: params.banner } : {}),
+        ...(params.components !== undefined ? { components: params.components } : {}),
         resolveAsset: options.resolveAsset,
         ...(options.validateFact ? { validateFact: options.validateFact } : {}),
       });

@@ -342,6 +342,7 @@ describe("Vollection plugin (online API + offline bundle + Pi Skill + sandbox)",
     const app = new Suisei({
       databasePath: join(tmp, "suisei.db"),
       dataRoot: join(tmp, "data"),
+      osvApiUrl: null,
       log: () => undefined,
     });
 
@@ -730,6 +731,74 @@ describe("Vollection plugin (online API + offline bundle + Pi Skill + sandbox)",
       "dify",
     );
     expect(rankedDify.map((i) => i.cveId)).toEqual(["CVE-2025-55555", "CVE-2025-55556"]);
+
+    // 1b) Reject stopword-only matches (`flight` -> `in-flight`) when a specific product token is present,
+    // and rank normalized exact product hits above unrelated `pocRepo` URL hits.
+    const rankedMulti = rankAndFilterByQuery(
+      [
+        {
+          cveId: "CVE-2025-38455",
+          year: 2025,
+          title: "KVM: Reject intra host migration if vCPU creation is in-flight",
+          description: "Linux kernel KVM flight race.",
+          cvssScore: 9.8,
+          severity: "CRITICAL",
+          products: [{ vendor: "linux", product: "linux", versions: [] }],
+          pocRepo: null,
+          pocUrl: null,
+          packagePath: null,
+          source: "online",
+        },
+        {
+          cveId: "CVE-2025-55182",
+          year: 2025,
+          title: "React Server Components RCE",
+          description: "Deserialization in react-server-dom-webpack.",
+          cvssScore: 10,
+          severity: "CRITICAL",
+          products: [{ vendor: "meta", product: "react-server-dom-webpack", versions: [] }],
+          pocRepo: "x/rsc-poc",
+          pocUrl: null,
+          packagePath: "2025/CVE-2025-55182.zip",
+          source: "online",
+        },
+      ],
+      "react-server-dom-webpack / React Server Components Flight",
+    );
+    expect(rankedMulti.map((i) => i.cveId)).toEqual(["CVE-2025-55182"]);
+
+    const rankedNormProd = rankAndFilterByQuery(
+      [
+        {
+          cveId: "CVE-2026-32740",
+          year: 2026,
+          title: "libheif: Heap-Buffer-Overflow",
+          description: "Heap overflow in libheif.",
+          cvssScore: 9.8,
+          severity: "CRITICAL",
+          products: [{ vendor: "strukturag", product: "libheif", versions: [] }],
+          pocRepo: "FORTBRIDGE-UK/libheif-grid-nextjs-rce",
+          pocUrl: "https://github.com/FORTBRIDGE-UK/libheif-grid-nextjs-rce",
+          packagePath: "2026/CVE-2026-32740.zip",
+          source: "online",
+        },
+        {
+          cveId: "CVE-2024-34351",
+          year: 2024,
+          title: "Next.js SSRF in Server Actions",
+          description: "Next.js SSRF.",
+          cvssScore: 7.5,
+          severity: "HIGH",
+          products: [{ vendor: "vercel", product: "next.js", versions: [] }],
+          pocRepo: "x/nextjs-ssrf",
+          pocUrl: null,
+          packagePath: "2024/CVE-2024-34351.zip",
+          source: "online",
+        },
+      ],
+      "nextjs",
+    );
+    expect(rankedNormProd.map((i) => i.cveId)).toEqual(["CVE-2024-34351", "CVE-2026-32740"]);
 
     // 2) Online API: filters `"modify"` noise (`SiYuan`) under version filtering & recovers multi-word / versioned queries.
     const seenQueries: string[] = [];

@@ -14,7 +14,8 @@ const vollectionSchema = Type.Object({
   ),
   query: Type.Optional(
     Type.String({
-      description: "产品名、厂商、CVE 或关键词，例如 ofbiz、gitlab、N200RE（action=search 时必填）",
+      description:
+        "单个核心产品/包名、厂商或 CVE 编号，例如 ofbiz、gitlab、react（action=search 时必填；勿传带斜杠或长句描述，嵌套技术栈请对上层框架与底层核心包分别搜索）",
     }),
   ),
   version: Type.Optional(
@@ -221,7 +222,7 @@ export function createVollectionTool(
           if (result.items.some((item) => Boolean(item.packagePath))) {
             lines.push(
               "",
-              '下一步：先核对目标版本/路由/认证/运行环境等前置条件，仅对真正匹配的高危 CVE 调用 `vollection(action="extract_poc", cve_id="<CVE-ID>")`；每个 CVE 最多实测 2–3 次适配，若特征不存在或已修复立即调用 `record_fact` 记为 `negative/vuln/<cve-id>` 并切换下一个方向，切勿死磕单个打不通的 PoC。',
+              '下一步：先核对与目标明确冲突的硬性前置条件；若目标无明显冲突或采用定制无头部署（缺少静态构建资源/标准响应头），**切勿仅凭缺少版本指纹或响应头直接否定**，应先 `vollection(action="extract_poc", cve_id="<CVE-ID>")`（或用 `web_search` 补全官方细节）并用最小协议/解析原语探针实测后再定论。每个 CVE 最多做 2–3 次实质性适配，确认无效再记为 `negative/vuln/<cve-id>`。',
             );
           }
 

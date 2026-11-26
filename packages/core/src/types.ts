@@ -439,6 +439,16 @@ export interface Goal {
   createdAt: string;
 }
 
+/** Structured component detected inside an Asset's stack (proxy, framework, DB, runtime, etc.). */
+export interface AssetComponent {
+  /** Component software/framework/service name (e.g. "nginx", "PostgreSQL", "Next.js"). */
+  name: string;
+  /** Optional version string when observed (e.g. "1.24.0", "16.2"). */
+  version?: string;
+  /** Role in the asset stack (e.g. "reverse-proxy", "web-framework", "database", "runtime"). */
+  role?: string;
+}
+
 /** Structured fingerprint and lifecycle metadata stored on an Asset. */
 export interface AssetMeta extends Record<string, unknown> {
   /** Identified product/software/service name (e.g. "nginx", "Apache httpd", "OpenSSH"). */
@@ -447,6 +457,8 @@ export interface AssetMeta extends Record<string, unknown> {
   version?: string;
   /** Identified service banner, or page `<title>` for HTTP/HTTPS services. */
   banner?: string;
+  /** Multi-layer stack components associated with this asset (proxy, framework, backend DB, etc.). */
+  components?: AssetComponent[];
   /** Platform external task identifier associated with container hosts. */
   unique_code?: string;
   /** Latest platform container lifecycle status. */

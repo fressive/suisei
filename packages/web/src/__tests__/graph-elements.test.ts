@@ -238,6 +238,8 @@ describe("buildPossibilityElements", () => {
       product: "nginx",
       version: "1.24.0",
       banner: "Welcome to nginx!",
+      components: [],
+      componentsLabel: "",
       label: "nginx 1.24.0",
     });
 
@@ -510,5 +512,29 @@ describe("layoutDerivationPathNodes", () => {
         }
       }
     }
+  });
+
+  it("extracts and renders structured Asset components alongside banner when primary product is absent", () => {
+    const asset = {
+      id: "asset_1",
+      projectId: "p1",
+      taskId: "t1",
+      kind: "host" as const,
+      name: "10.0.185.144:80",
+      state: "alive" as const,
+      meta: {
+        banner: "SENTINEL // Threat Intelligence Reports",
+        components: [
+          { name: "nginx", role: "reverse-proxy" },
+          { name: "PostgreSQL", role: "database" },
+        ],
+      },
+    };
+    const details = getAssetDetails(asset);
+    expect(details.components).toHaveLength(2);
+    expect(details.componentsLabel).toBe("nginx (reverse-proxy), PostgreSQL (database)");
+    const nodes = buildAssetElements([asset]);
+    expect(nodes[0]?.data.detail).toContain("nginx+PostgreSQL");
+    expect(nodes[0]?.data.detail).toContain("SENTINEL");
   });
 });

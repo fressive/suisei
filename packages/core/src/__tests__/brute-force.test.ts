@@ -295,8 +295,8 @@ describe("ssh_spray executor", () => {
       "utf-8",
     );
     expect(toolsRef).toContain("ssh_spray.py");
-    expect(toolsRef).toContain("never counted as wrong password");
-    expect(toolsRef).toContain("probe the target's limits first");
+    expect(toolsRef).toContain("CIRCUIT_OPEN");
+    expect(toolsRef).toContain("BEFORE spray: probe limits");
   });
 
   it("--help answers loss-free / connection-reuse / admin-first guarantees without paramiko installed", () => {

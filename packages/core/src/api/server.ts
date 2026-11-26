@@ -72,6 +72,7 @@ import {
   type WebAccessConfigUpdateInput,
 } from "../agent/web-access-config.ts";
 import type {
+  AssetComponent,
   AssetKind,
   AssetState,
   CheckerKind,
@@ -211,6 +212,27 @@ function assertOptionalAssetFingerprintStrings(body: Record<string, unknown> | u
     const val = body[field];
     if (val !== undefined && val !== null && typeof val !== "string") {
       throw new HttpError(400, `invalid asset ${field}`);
+    }
+  }
+  const components = body["components"];
+  if (components !== undefined && components !== null) {
+    if (!Array.isArray(components)) {
+      throw new HttpError(400, "invalid asset components");
+    }
+    for (const item of components) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        throw new HttpError(400, "invalid asset component item");
+      }
+      const rec = item as Record<string, unknown>;
+      if (typeof rec["name"] !== "string" || !rec["name"].trim()) {
+        throw new HttpError(400, "asset component name must be a non-empty string");
+      }
+      if (rec["version"] !== undefined && rec["version"] !== null && typeof rec["version"] !== "string") {
+        throw new HttpError(400, "invalid asset component version");
+      }
+      if (rec["role"] !== undefined && rec["role"] !== null && typeof rec["role"] !== "string") {
+        throw new HttpError(400, "invalid asset component role");
+      }
     }
   }
 }
@@ -1055,6 +1077,7 @@ export class ApiServer {
         product?: string | null;
         version?: string | null;
         banner?: string | null;
+        components?: AssetComponent[] | null;
       };
       const name = typeof body?.name === "string" ? body.name.trim() : "";
       if (!name) throw new HttpError(400, "name is required");
@@ -1082,7 +1105,10 @@ export class ApiServer {
       if (existing) {
         const hasMeta = body?.meta !== undefined;
         const hasFingerprint =
-          body?.product !== undefined || body?.version !== undefined || body?.banner !== undefined;
+          body?.product !== undefined ||
+          body?.version !== undefined ||
+          body?.banner !== undefined ||
+          body?.components !== undefined;
         return this.options.graph.updateAsset(existing.id, {
           state,
           ...(hasMeta || hasFingerprint
@@ -1091,6 +1117,9 @@ export class ApiServer {
           ...(body?.product !== undefined ? { product: body.product } : {}),
           ...(body?.version !== undefined ? { version: body.version } : {}),
           ...(body?.banner !== undefined ? { banner: body.banner } : {}),
+          ...(body?.components !== undefined
+            ? { components: body.components as AssetComponent[] | null }
+            : {}),
         });
       }
       return this.options.graph.createAsset({
@@ -1103,6 +1132,9 @@ export class ApiServer {
         ...(body?.product !== undefined ? { product: body.product } : {}),
         ...(body?.version !== undefined ? { version: body.version } : {}),
         ...(body?.banner !== undefined ? { banner: body.banner } : {}),
+        ...(body?.components !== undefined
+          ? { components: body.components as AssetComponent[] | null }
+          : {}),
       });
     });
 
@@ -1118,6 +1150,7 @@ export class ApiServer {
         product?: string | null;
         version?: string | null;
         banner?: string | null;
+        components?: AssetComponent[] | null;
       };
       if (body?.state !== undefined && !VALID_ASSET_STATES.has(body.state)) {
         throw new HttpError(400, "invalid asset state");
@@ -1129,6 +1162,7 @@ export class ApiServer {
         ...(body?.product !== undefined ? { product: body.product } : {}),
         ...(body?.version !== undefined ? { version: body.version } : {}),
         ...(body?.banner !== undefined ? { banner: body.banner } : {}),
+        ...(body?.components !== undefined ? { components: body.components } : {}),
       });
     });
 
@@ -1481,6 +1515,9 @@ export class ApiServer {
           ...(asset.product !== undefined ? { product: asset.product } : {}),
           ...(asset.version !== undefined ? { version: asset.version } : {}),
           ...(asset.banner !== undefined ? { banner: asset.banner } : {}),
+          ...((asset as { components?: AssetComponent[] | null }).components !== undefined
+            ? { components: (asset as { components?: AssetComponent[] | null }).components }
+            : {}),
         });
       }
 

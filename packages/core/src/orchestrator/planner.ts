@@ -309,7 +309,7 @@ export function buildPlanPrompt(
     ...(isBinary
       ? []
       : [
-          "4. **高开销分支止损与主线收敛**：已有 RCE/DB 注入且存在明确内网服务坐标（如 `*_URL`/`*_HOST` 等服务地址环境变量）时，优先排查完所有内网服务认证头（同脚本测 `Bearer`/`X-*-Token`/`X-Api-Key`）与业务路径，严禁提前派发内核 LPE；无用户名/弱口令线索的慢速 Web 登录（`>=50ms`/次）在 `common-1k` 与上下文派生后即止损，勿继续派发上万次爆破。",
+          "4. **高开销分支止损与主线收敛**：已有 RCE/DB 注入且存在明确内网服务坐标（如 `*_URL`/`*_HOST` 等服务地址环境变量）时，优先排查完所有内网服务认证头（同脚本测 `Bearer`/`X-*-Token`/`X-Api-Key`）与业务路径，严禁提前派发内核 LPE；无 RCE/文件读前置时不派发 `post-ex/*`；无用户名/弱口令线索的慢速 Web 登录（`>=50ms`/次）在 `cred/*` 跑完一轮 `common-1k` 与上下文派生后即止损，勿拆出“剩余 N 组未测组合”连续接力爆破；局部预览/单种语法的负结论（如仅测试了预览页）不代表整类渲染/注入已高置信排除，若题干暗示的核心机制仍未解释，应优先继续排查未覆盖的渲染语法、占位字段或触发链路。",
         ]),
   ];
   const exampleJson = `{ "declare": [{ "description": "...", "from": ["fact_id"], "path": "${isBinary ? "binary/analysis" : "cred/ssh"}" }], "dispatch": ["@new:0"], "reasoning": "..." }`;

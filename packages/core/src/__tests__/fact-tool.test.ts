@@ -3,6 +3,7 @@ import { Database } from "../db/database.ts";
 import { createSqliteRepositories } from "../repositories/sqlite/index.ts";
 import { GraphService } from "../graph/graph-service.ts";
 import { createFactTool } from "../agent/fact-tool.ts";
+import { sanitizeFactAssetDetails } from "../graph/asset-meta.ts";
 import type { GraphEvent } from "../types.ts";
 
 describe("record_fact tool", () => {
@@ -22,16 +23,22 @@ describe("record_fact tool", () => {
     });
     const resolveAsset = (
       reference: string,
-      details?: { product?: string; version?: string; banner?: string },
+      details?: {
+        product?: string;
+        version?: string;
+        banner?: string;
+        components?: Array<{ name: string; version?: string; role?: string }>;
+      },
     ) => {
-      const assets = graph.listAssets(project.id);
+      const assets = graph.listTaskAssets(task.id);
       const existing = assets.find((a) => a.id === reference || a.name === reference);
       if (existing) {
-        if (details?.product || details?.version || details?.banner) {
+        if (details?.product || details?.version || details?.banner || details?.components) {
           return graph.updateAsset(existing.id, {
             ...(details.product ? { product: details.product } : {}),
             ...(details.version ? { version: details.version } : {}),
             ...(details.banner ? { banner: details.banner } : {}),
+            ...(details.components ? { components: details.components } : {}),
           });
         }
         return existing;
@@ -44,6 +51,7 @@ describe("record_fact tool", () => {
         ...(details?.product ? { product: details.product } : {}),
         ...(details?.version ? { version: details.version } : {}),
         ...(details?.banner ? { banner: details.banner } : {}),
+        ...(details?.components ? { components: details.components } : {}),
       });
     };
     // Clear initial task-setup __origin__ / __goal__ events before testing tool emissions.
@@ -157,5 +165,149 @@ describe("record_fact tool", () => {
     );
     expect((aborted as { isError?: boolean }).isError).toBe(true);
     expect(graph.listFacts(task.id).some((f) => f.content === "late finding")).toBe(false);
+  });
+
+  it("blocks reverse-proxy, backend-DB, site-title, and error-banner pollution on HTTP assets", async () => {
+    const { graph, project, task, resolveAsset } = setup();
+    const httpAsset = graph.createAsset({
+      projectId: project.id,
+      taskId: task.id,
+      kind: "host",
+      name: "10.0.185.144:80",
+      state: "alive",
+      banner: "SENTINEL // Threat Intelligence Reports",
+    });
+
+    const tool = createFactTool({
+      graph,
+      taskId: task.id,
+      agentKey: "agent-asset-guard",
+      resolveAsset: (ref, details) => {
+        const current = graph.getAsset(httpAsset.id);
+        const sanitized = sanitizeFactAssetDetails({
+          assetName: current && (current.id === ref || current.name === ref) ? current.name : ref,
+          assetKind: current?.kind ?? "host",
+          ...(current ? { existingMeta: current.meta } : {}),
+          ...(details ?? {}),
+        });
+        const mergedComps =
+          sanitized.components && current?.meta.components
+            ? [
+                ...current.meta.components,
+                ...sanitized.components.filter(
+                  (c) => !current.meta.components?.some((e) => e.name === c.name && e.role === c.role),
+                ),
+              ]
+            : sanitized.components;
+        return resolveAsset(ref, {
+          ...sanitized,
+          ...(mergedComps ? { components: mergedComps } : {}),
+        });
+      },
+    });
+
+    // 1. Bare outer nginx without version must not overwrite HTTP asset product,
+    //    yet IS preserved under components with role="reverse-proxy".
+    await tool.execute(
+      "g-1",
+      {
+        content: "Server identifies outer reverse proxy as nginx. The probe did not identify a backend framework.",
+        path: "recon/fingerprint",
+        asset: httpAsset.id,
+        product: "nginx",
+        banner: "SENTINEL // Threat Intelligence Reports",
+      },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect(graph.getAsset(httpAsset.id)?.meta.product).toBeUndefined();
+    expect(graph.getAsset(httpAsset.id)?.meta.components).toEqual([
+      { name: "nginx", role: "reverse-proxy" },
+    ]);
+
+    // 2. Site title noise ("SENTINEL portal") must not become asset.meta.product.
+    await tool.execute(
+      "g-2",
+      {
+        content: "入口返回 200 页面",
+        path: "recon/portal",
+        asset: httpAsset.id,
+        product: "SENTINEL portal",
+      },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect(graph.getAsset(httpAsset.id)?.meta.product).toBeUndefined();
+
+    // 3. Backend DB discovered via SQLi (recon/db) must not pollute :80 HTTP asset's product,
+    //    and IS preserved in components alongside nginx with role="database".
+    await tool.execute(
+      "g-3",
+      {
+        content: "通过 UNION 错误确认后端数据库为 PostgreSQL",
+        path: "recon/db",
+        asset: httpAsset.id,
+        product: "PostgreSQL",
+      },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect(graph.getAsset(httpAsset.id)?.meta.product).toBeUndefined();
+    expect(graph.getAsset(httpAsset.id)?.meta.components).toEqual([
+      { name: "nginx", role: "reverse-proxy" },
+      { name: "PostgreSQL", role: "database" },
+    ]);
+
+    // 4. Blocked/rate-limit/error banners must not overwrite valid page title banner.
+    await tool.execute(
+      "g-4",
+      {
+        content: "触发限流返回 429",
+        path: "infra/rate-limit",
+        asset: httpAsset.id,
+        banner: "429 Too Many Requests",
+      },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    await tool.execute(
+      "g-5",
+      {
+        content: "随机路径返回 404",
+        path: "negative/recon/routes",
+        asset: httpAsset.id,
+        banner: "JSON route-not-found response",
+      },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect(graph.getAsset(httpAsset.id)?.meta.banner).toBe("SENTINEL // Threat Intelligence Reports");
+
+    // 5. Direct DB service endpoint (:5432) still records product=PostgreSQL cleanly.
+    const dbRes = await tool.execute(
+      "g-6",
+      {
+        content: "内网 PostgreSQL 数据库开放 5432 端口",
+        path: "recon/internal",
+        asset: "172.20.0.5:5432",
+        product: "PostgreSQL",
+        version: "16.2",
+        banner: "PostgreSQL 16.2",
+      },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    const dbFact = graph.listFacts(task.id).find((f) => f.id === (dbRes.details as { factId: string }).factId);
+    expect(graph.getAsset(dbFact!.assetId!)?.meta).toMatchObject({
+      product: "PostgreSQL",
+      version: "16.2",
+      banner: "PostgreSQL 16.2",
+    });
   });
 });

@@ -49,7 +49,6 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PASSWORD_WORDLISTS=/usr/share/wordlists/passwords \
     USERNAME_WORDLISTS=/usr/share/wordlists/usernames \
     DEFAULT_CREDS_LIST=/usr/share/wordlists/default-creds/all.txt \
-    CTF_MICRO_WORDLISTS=/usr/share/wordlists/ctf-micro \
     PATH="/opt/ctf-venv/bin:${PATH}"
 
 # System, network, database, OCR/stego, archive, and binary-triage toolchains
@@ -223,6 +222,8 @@ RUN python3 -m venv /opt/ctf-venv \
       z3-solver \
     && rm -rf /opt/ctf-venv/lib/python*/site-packages/pip* /opt/ctf-venv/bin/pip* /usr/share/python-wheels \
     && /opt/ctf-venv/bin/python -c "import ddddocr, PIL, pwn; ddddocr.DdddOcr(show_ad=False)"
+
+ENV CTF_MICRO_WORDLISTS=/usr/share/wordlists/ctf-micro
 
 # Credential wordlists (passwords / usernames / device default creds) from
 # SecLists and compact CTF micro-wordlists from muteki. Every file is pinned by

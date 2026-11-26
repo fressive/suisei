@@ -11,6 +11,7 @@ import {
   resolveCaptchaSkillDir,
   resolveLinuxExploitSuggesterSkillDir,
   resolvePasswordSpraySkillDir,
+  resolvePivotHttpProxySkillDir,
   resolveTokenUsageFuzzSkillDir,
   resolveWebPathDiscoverySkillDir,
 } from "./brute-force.ts";
@@ -21,6 +22,7 @@ export type BuiltinSkillName =
   | "password-spray-fuzz"
   | "captcha-solver"
   | "linux-exploit-suggester"
+  | "pivot-http-proxy"
   | "token-usage-fuzz"
   | "web-path-discovery";
 
@@ -72,6 +74,9 @@ const WEB_PATH_DISCOVERY_SIGNAL_RE =
 
 const ASSET_DISCOVERY_SIGNAL_RE =
   /(?:\b(?:fingerprint|banner|tech.?stack|framework|wappalyzer|nmap|port.?scan|service.?discovery|asset.?discovery|subnet|\/24|server.?header)\b|资产(?:探测|发现|识别|清点|盘点|测绘)|组件识别|框架识别|指纹(?:识别|探测|提取|采集)|端口(?:扫描|探测|发现)|内网(?:扫描|探测|网段|服务发现)|服务(?:指纹|发现|识别))/i;
+
+const PIVOT_PROXY_SIGNAL_RE =
+  /(?:\b(?:\/?dev\/tcp|socks5?|http[_-]?proxy|https[_-]?proxy|pivot|tunnel|jump[_-]?host|regeorg|chisel|socat|ssrf)\b|跳板(?:机|容器)?|内网代理|端口转发|隧道|缺(?:少|乏)?\s*(?:curl|python|ffuf|sqlmap|工具)|没有\s*(?:curl|python|wget|nc|ffuf|sqlmap))/i;
 
 function buildSignalCorpus(input: SelectOnDemandSkillsInput): string {
   const chunks: string[] = [input.possibility.description, input.possibility.path];
@@ -167,6 +172,15 @@ export function selectOnDemandSkills(input: SelectOnDemandSkillsInput): OnDemand
       triggerSummary: "全流程资产探测与组件/Web 框架识别（asset_fingerprint.py 多跳反代拆解、.1 网关诱饵过滤、服务 Banner 与结构化沉淀）",
     });
   }
+  const pivotProxyDir = resolvePivotHttpProxySkillDir(input.repoRoot);
+  if (pivotProxyDir) {
+    resolved.push({
+      name: "pivot-http-proxy",
+      dir: pivotProxyDir,
+      skillMdPath: join(pivotProxyDir, "SKILL.md"),
+      triggerSummary: "跳板机缺少 Web 工具时的 HTTP(S) 代理封装（RCE /dev/tcp/nc/php/python、SSRF、SOCKS5 或自定义桥接转 127.0.0.1 代理供 ffuf/sqlmap/curl 调用）",
+    });
+  }
 
   const shouldMount = (name: BuiltinSkillName): boolean => {
     switch (name) {
@@ -219,6 +233,15 @@ export function selectOnDemandSkills(input: SelectOnDemandSkillsInput): OnDemand
             pathLower.startsWith("lateral") ||
             ASSET_DISCOVERY_SIGNAL_RE.test(corpus))
         );
+      case "pivot-http-proxy":
+        return (
+          canUseWebVulnIntel &&
+          !pathLower.includes("captcha") &&
+          (pathLower.startsWith("pivot") ||
+            pathLower.startsWith("lateral") ||
+            pathLower.startsWith("tunnel") ||
+            PIVOT_PROXY_SIGNAL_RE.test(corpus))
+        );
     }
   };
 
@@ -226,18 +249,25 @@ export function selectOnDemandSkills(input: SelectOnDemandSkillsInput): OnDemand
   const deferredSkills: BuiltinSkillDescriptor[] = [];
   const mountedBuiltinNames: BuiltinSkillName[] = [];
 
-  const intelPlugins = canUseWebVulnIntel ? (input.intelPlugins ?? []) : [];
-  const mountIntelSkill =
+  const intelPlugins = (input.intelPlugins ?? []).filter(
+    (plugin) => plugin.supportsCategory?.(input.category) ?? canUseWebVulnIntel,
+  );
+  const mountVollectionSkill =
     canUseWebVulnIntel &&
     (hasIdentifiedProductAsset(input.assets) ||
       input.facts.length > 3 ||
       INTEL_SKILL_SIGNAL_RE.test(corpus));
-  if (mountIntelSkill) {
-    for (const plugin of intelPlugins) {
-      for (const skillPath of plugin.getSkillPaths?.() ?? []) {
-        if (skillPath && !additionalSkillPaths.includes(skillPath)) {
-          additionalSkillPaths.push(skillPath);
-        }
+  const mountGeneralTrickSkill =
+    input.facts.length > 2 ||
+    INTEL_SKILL_SIGNAL_RE.test(corpus) ||
+    /\b(?:trick|tricks|bypass|ssti|sqli|rop|heap|vm|cipher|padding|oracle)\b|绕过|技巧/i.test(corpus);
+  for (const plugin of intelPlugins) {
+    const shouldMountPluginSkill =
+      plugin.name === "vollection" ? mountVollectionSkill : mountGeneralTrickSkill;
+    if (!shouldMountPluginSkill) continue;
+    for (const skillPath of plugin.getSkillPaths?.() ?? []) {
+      if (skillPath && !additionalSkillPaths.includes(skillPath)) {
+        additionalSkillPaths.push(skillPath);
       }
     }
   }

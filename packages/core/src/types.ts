@@ -323,6 +323,9 @@ export interface TaskReport {
 /** Runtime mode for the Vollection vulnerability/PoC knowledge plugin. */
 export type VollectionLookupMode = "auto" | "online" | "offline";
 
+/** Runtime mode for the Nekozuki CTF tricks knowledge plugin. */
+export type NekozukiLookupMode = "auto" | "online" | "offline";
+
 /** Global runtime and execution settings, editable via API/WebUI. */
 export interface RuntimeSettings {
   agentModel: string;
@@ -352,6 +355,10 @@ export interface RuntimeSettings {
   vollectionBaseUrl?: string;
   /** Lookup mode for the Vollection plugin (`auto` | `online` | `offline`). */
   vollectionMode?: VollectionLookupMode;
+  /** Base URL for the Nekozuki CTF tricks service (e.g. `http://100.73.174.74:8000`). */
+  nekozukiBaseUrl?: string;
+  /** Lookup mode for the Nekozuki plugin (`auto` | `online` | `offline`). */
+  nekozukiMode?: NekozukiLookupMode;
   /** Task selection policy for queued Tasks ("fifo" initially; extensible for solves/difficulty). */
   schedulePolicy: SchedulePolicy;
   /** Maximum simultaneous containers permitted by the platform environment. */

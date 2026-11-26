@@ -15,6 +15,7 @@ import {
   syncPlatformTasks,
   type ImportConflictStrategy,
   type InputPlugin,
+  type NekozukiLookupMode,
   type OutputPlugin,
   type VollectionLookupMode,
 } from "@suisei/core";
@@ -109,6 +110,9 @@ function usage(): void {
   suisei vollection status [--check]
   suisei vollection download [--url <VollectionURL>] [--year YYYY]
   suisei vollection search <keyword> [--version V] [--mode auto|online|offline] [--year YYYY] [--min-cvss N] [--collected] [--limit K] [--json]
+  suisei nekozuki status [--check]
+  suisei nekozuki download [--url <NekozukiURL>]
+  suisei nekozuki search <keyword> [--mode auto|online|offline] [--rag] [--limit K] [--json]
   suisei serve [--port N] [--host H]
 
 环境变量:
@@ -117,6 +121,7 @@ function usage(): void {
   SUISEI_AGENT_MODEL / SUISEI_PLANNER_MODEL / SUISEI_SUPERVISOR_MODEL / SUISEI_JUDGE_MODEL
   SUISEI_PORT / SUISEI_HOST
   SUISEI_VOLLECTION_BASE_URL / SUISEI_VOLLECTION_MODE  Vollection 漏洞与 PoC 库插件
+  SUISEI_NEKOZUKI_BASE_URL / SUISEI_NEKOZUKI_MODE      Nekozuki CTF Tricks 知识库插件
   CTF_API_URL / CTF_API_TOKEN / CTF_TEAM_ID   平台插件
   BENCHMARK_BASE_URL / BENCHMARK_TOKEN           TSec Benchmark 插件
   BENCH_NO_HINTS=1                              全程封禁取提示（无提示能力测量用）`);
@@ -147,6 +152,10 @@ async function main(): Promise<number> {
       ? { vollectionBaseUrl: config.vollectionBaseUrl }
       : {}),
     ...(config.vollectionMode !== undefined ? { vollectionMode: config.vollectionMode } : {}),
+    ...(config.nekozukiBaseUrl !== undefined
+      ? { nekozukiBaseUrl: config.nekozukiBaseUrl }
+      : {}),
+    ...(config.nekozukiMode !== undefined ? { nekozukiMode: config.nekozukiMode } : {}),
   });
 
   // Provider API keys now live in a `0600` credential file instead of the
@@ -809,6 +818,99 @@ async function main(): Promise<number> {
               const cvss = item.cvssScore !== null ? `CVSS ${item.cvssScore}` : "CVSS -";
               const pocTag = item.packagePath ? " [PoC]" : "";
               console.log(`  ${item.cveId}  [${cvss}]${pocTag}  ${item.title}`);
+            }
+            return 0;
+          } catch (error) {
+            console.error(`检索失败: ${error instanceof Error ? error.message : String(error)}`);
+            return 1;
+          }
+        }
+
+        usage();
+        return 1;
+      }
+
+      case "nekozuki": {
+        const sub = args[1] ?? "status";
+        if (sub === "status") {
+          const status = app.nekozuki.getStatus();
+          console.log(
+            `Nekozuki 插件状态: ${status.effectiveActive ? "已启用" : "未配置"} (mode=${status.mode})`,
+          );
+          console.log(`  Base URL: ${status.baseUrl || "(未设置)"}`);
+          console.log(
+            `  离线语料库: ${
+              status.bundle.installed
+                ? `已安装 (${status.bundle.totalTechniques ?? "?"} 篇技巧文档 / ${status.bundle.totalTricks ?? "?"} 条 tricks, dir=${status.bundle.dir})`
+                : `未安装 (dir=${status.bundle.dir})`
+            }`,
+          );
+          console.log(
+            `  Skill: ${status.skill.name} (${status.skill.active ? status.skill.path : "未激活"})`,
+          );
+          if (switchFlag("check") && status.baseUrl) {
+            const online = await app.nekozuki.testConnection();
+            console.log(
+              online.ok
+                ? `  在线联通: 正常 (techniques=${online.totalTechniques ?? "?"}, tricks=${online.totalTricks ?? "?"})`
+                : `  在线联通: 失败 (${online.error ?? "unknown error"})`,
+            );
+            return online.ok ? 0 : 1;
+          }
+          return 0;
+        }
+
+        if (sub === "download") {
+          const url = flag("url");
+          try {
+            const bundle = await app.nekozuki.downloadOfflineBundle({
+              ...(url ? { baseUrl: url } : {}),
+            });
+            console.log(
+              `离线语料库同步完成: ${bundle.dir} (共 ${bundle.totalTechniques ?? "?"} 篇文档 / ${bundle.totalTricks ?? "?"} 条 tricks, ${bundle.bundleBytes ?? 0} bytes)`,
+            );
+            return 0;
+          } catch (error) {
+            console.error(
+              `同步离线语料库失败: ${error instanceof Error ? error.message : String(error)}`,
+            );
+            return 1;
+          }
+        }
+
+        if (sub === "search") {
+          const query = args[2];
+          if (!query || query.startsWith("--")) {
+            usage();
+            return 1;
+          }
+          const modeRaw = flag("mode");
+          const mode =
+            modeRaw === "auto" || modeRaw === "online" || modeRaw === "offline"
+              ? (modeRaw as NekozukiLookupMode)
+              : undefined;
+          const limitRaw = flag("limit");
+          const limit = limitRaw ? Number(limitRaw) : undefined;
+          try {
+            const result = await app.nekozuki.search({
+              query,
+              ...(mode ? { mode } : {}),
+              ...(limit !== undefined && Number.isInteger(limit) ? { limit } : {}),
+              ...(switchFlag("rag") ? { useRag: true } : {}),
+            });
+            if (switchFlag("json")) {
+              console.log(JSON.stringify(result, null, 2));
+              return 0;
+            }
+            console.log(
+              `[${result.modeUsed}/${result.searchKind}] "${result.query}" — 命中 ${result.items.length} 条${
+                result.totalHint !== undefined ? ` (总计约 ${result.totalHint})` : ""
+              }:`,
+            );
+            for (const item of result.items) {
+              const scoreTag =
+                item.score !== undefined ? ` (score ${item.score.toFixed(2)})` : "";
+              console.log(`  [${item.id}] ${item.techniqueName} :: ${item.title}${scoreTag}`);
             }
             return 0;
           } catch (error) {

@@ -54,10 +54,11 @@ describe("on-demand skill loading (skill 按需加载)", () => {
       "captcha-solver",
       "linux-exploit-suggester",
       "password-spray-fuzz",
+      "pivot-http-proxy",
       "token-usage-fuzz",
       "web-path-discovery",
     ]);
-    expect(selection.extraReadOnlyPaths).toHaveLength(6);
+    expect(selection.extraReadOnlyPaths).toHaveLength(7);
   });
 
   it("mounts password-spray-fuzz only when auth/credential/spray signals exist", () => {
@@ -74,6 +75,7 @@ describe("on-demand skill loading (skill 按需加载)", () => {
       "asset-discovery",
       "captcha-solver",
       "linux-exploit-suggester",
+      "pivot-http-proxy",
       "token-usage-fuzz",
       "web-path-discovery",
     ]);
@@ -184,6 +186,33 @@ describe("on-demand skill loading (skill 按需加载)", () => {
     expect(assetText).toContain("asset-discovery");
     expect(assetText).toContain("references/fingerprints.md");
     expect(assetText).toContain("asset_fingerprint.py");
+
+    const pivotRes = await tool.execute("tc_pivot", { name: "pivot-http-proxy" } as never, undefined as never, undefined as never);
+    expect(pivotRes.isError).not.toBe(true);
+    const pivotText = (pivotRes.content[0] as { text: string }).text;
+    expect(pivotText).toContain("pivot-http-proxy");
+    expect(pivotText).toContain("references/relay-backends.md");
+    expect(pivotText).toContain("pivot_proxy.py");
+  });
+
+  it("mounts pivot-http-proxy when jump-host/RCE-lacking-tools/SSRF/tunnel signals exist while keeping binary clean", () => {
+    const pivotSelection = selectOnDemandSkills({
+      category: "web",
+      possibility: { description: "跳板容器缺少 curl 和 python3，利用 /dev/tcp 封装代理访问内网", path: "pivot/internal" },
+      facts: [makeFact("exploit/rce", "RCE ok, target lacks curl and python")],
+      assets: [makeAsset("10.0.177.1:80")],
+      repoRoot: REPO_ROOT,
+    });
+    expect(pivotSelection.mountedBuiltinNames).toContain("pivot-http-proxy");
+
+    const binaryPivot = selectOnDemandSkills({
+      category: "binary",
+      possibility: { description: "分析 SSRF 或 proxy 模块中的堆溢出", path: "vuln/heap" },
+      facts: [makeFact("__origin__", "Binary pwn")],
+      assets: [],
+      repoRoot: REPO_ROOT,
+    });
+    expect(binaryPivot.mountedBuiltinNames).not.toContain("pivot-http-proxy");
   });
 
   it("mounts token-usage-fuzz when token/jwt/bearer/api-key usage signals exist", () => {

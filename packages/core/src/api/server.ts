@@ -21,6 +21,7 @@ import type {
   PluginRegistry,
 } from "../plugins/types.ts";
 import { VollectionService } from "../plugins/vollection.ts";
+import { NekozukiService } from "../plugins/nekozuki.ts";
 import type { WorkspaceManager } from "../orchestrator/workspace.ts";
 import {
   TaskScheduler,
@@ -79,6 +80,7 @@ import type {
   GraphEvent,
   ImportConflictStrategy,
   ImportProjectOptions,
+  NekozukiLookupMode,
   Possibility,
   Project,
   ProjectSettings,
@@ -144,6 +146,7 @@ export interface ApiOptions {
   checkerRegistry?: CheckerRegistry;
   plugins?: PluginRegistry;
   vollection?: VollectionService;
+  nekozuki?: NekozukiService;
   workspaces?: WorkspaceManager;
   models?: ModelService;
   runtime?: ApiRuntimeHooks;
@@ -227,6 +230,7 @@ export class ApiServer {
   private readonly fallbackScheduler: TaskScheduler | undefined;
   private readonly fallbackReportAgent: ReportAgent | undefined;
   private fallbackVollection: VollectionService | undefined;
+  private fallbackNekozuki: NekozukiService | undefined;
   private readonly staticCache = new Map<
     string,
     {
@@ -379,6 +383,7 @@ export class ApiServer {
   async close(): Promise<void> {
     this.fallbackScheduler?.dispose();
     this.fallbackVollection?.cancelActiveDownload();
+    this.fallbackNekozuki?.cancelActiveDownload();
     for (const closeStream of Array.from(this.activeStreams)) {
       closeStream();
     }
@@ -2111,7 +2116,7 @@ export class ApiServer {
       }
       const version = ctx.query.get("version")?.trim() || undefined;
       const modeParam = ctx.query.get("mode")?.trim();
-      const mode = parseVollectionModeParam(modeParam);
+      const mode = parseLookupModeParam(modeParam, "vollection");
       const year = parseOptionalIntParam(ctx.query.get("year"), "year");
       const limit = parseOptionalIntParam(ctx.query.get("limit"), "limit");
       const minCvssRaw = ctx.query.get("minCvss")?.trim();
@@ -2144,11 +2149,160 @@ export class ApiServer {
 
     this.route("GET", "/api/plugins/vollection/cve/:id", async (ctx) => {
       const cveId = ctx.params["id"] as string;
-      const mode = parseVollectionModeParam(ctx.query.get("mode")?.trim());
+      const mode = parseLookupModeParam(ctx.query.get("mode")?.trim(), "vollection");
       const svc = this.requireVollection();
       try {
         return await svc.getDetail({
           cveId,
+          ...(mode ? { mode } : {}),
+        });
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    // -----------------------------------------------------------------------
+    // Nekozuki plugin (CTF tricks knowledge base)
+    // -----------------------------------------------------------------------
+
+    this.route("GET", "/api/plugins/nekozuki", async (ctx) => {
+      const svc = this.requireNekozuki();
+      const status = svc.getStatus();
+      if (ctx.query.get("checkOnline") === "1") {
+        const onlineStats = await svc.testConnection();
+        return { ...status, onlineStats };
+      }
+      return status;
+    });
+
+    this.route("PUT", "/api/plugins/nekozuki", (ctx) => {
+      const body = ctx.body as { baseUrl?: unknown; mode?: unknown } | undefined;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        throw new HttpError(400, "nekozuki config payload is required");
+      }
+      const patch: Partial<RuntimeSettings> = {};
+      if (body.baseUrl !== undefined) {
+        if (typeof body.baseUrl !== "string") {
+          throw new HttpError(400, "baseUrl must be a string");
+        }
+        patch.nekozukiBaseUrl = body.baseUrl;
+      }
+      if (body.mode !== undefined) {
+        if (typeof body.mode !== "string") {
+          throw new HttpError(400, "mode must be a string");
+        }
+        patch.nekozukiMode = body.mode as NekozukiLookupMode;
+      }
+      try {
+        if (Object.keys(patch).length > 0) {
+          if (this.options.runtime) {
+            this.options.runtime.updateSettings(patch);
+          } else {
+            saveRuntimeSettings(this.options.repos.settings, patch);
+          }
+        }
+        const svc = this.requireNekozuki();
+        if (svc.isEffectiveActive()) {
+          svc.ensureSkillFile();
+        }
+        return svc.getStatus();
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    this.route("POST", "/api/plugins/nekozuki/test", async (ctx) => {
+      const body = ctx.body as { baseUrl?: unknown } | undefined;
+      if (body?.baseUrl !== undefined && typeof body.baseUrl !== "string") {
+        throw new HttpError(400, "baseUrl must be a string");
+      }
+      const svc = this.requireNekozuki();
+      try {
+        return await svc.testConnection(
+          typeof body?.baseUrl === "string" ? body.baseUrl : undefined,
+        );
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    this.route("POST", "/api/plugins/nekozuki/download", async (ctx) => {
+      const body = ctx.body as { baseUrl?: unknown; wait?: unknown } | undefined;
+      if (body && (typeof body !== "object" || Array.isArray(body))) {
+        throw new HttpError(400, "download payload must be an object");
+      }
+      if (body?.baseUrl !== undefined && typeof body.baseUrl !== "string") {
+        throw new HttpError(400, "baseUrl must be a string");
+      }
+      const svc = this.requireNekozuki();
+      const opts = {
+        ...(typeof body?.baseUrl === "string" ? { baseUrl: body.baseUrl } : {}),
+      };
+      try {
+        if (body?.wait === true) {
+          await svc.downloadOfflineBundle(opts);
+          return { started: true, status: svc.getStatus() };
+        }
+        const result = svc.startDownloadOfflineBundle(opts);
+        return { started: result.started, status: svc.getStatus() };
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    this.route("DELETE", "/api/plugins/nekozuki/bundle", () => {
+      const svc = this.requireNekozuki();
+      svc.clearOfflineBundle();
+      return svc.getStatus();
+    });
+
+    this.route("GET", "/api/plugins/nekozuki/search", async (ctx) => {
+      const query = ctx.query.get("q")?.trim() ?? "";
+      if (!query) {
+        throw new HttpError(400, "query parameter q is required");
+      }
+      const mode = parseLookupModeParam(ctx.query.get("mode")?.trim(), "nekozuki");
+      const limit = parseOptionalIntParam(ctx.query.get("limit"), "limit");
+      const ragRaw = ctx.query.get("rag")?.trim();
+      const useRag = ragRaw === "1" || ragRaw === "true";
+
+      const svc = this.requireNekozuki();
+      try {
+        return await svc.search({
+          query,
+          ...(limit !== undefined ? { limit } : {}),
+          ...(mode ? { mode } : {}),
+          ...(ragRaw ? { useRag } : {}),
+        });
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    this.route("GET", "/api/plugins/nekozuki/tricks/:id", async (ctx) => {
+      const trickId = decodeURIComponent(ctx.params["id"] as string);
+      const mode = parseLookupModeParam(ctx.query.get("mode")?.trim(), "nekozuki");
+      const svc = this.requireNekozuki();
+      try {
+        return await svc.getTrickDetail({
+          trickId,
+          ...(mode ? { mode } : {}),
+        });
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    this.route("GET", "/api/plugins/nekozuki/techniques/:name", async (ctx) => {
+      const name = decodeURIComponent(ctx.params["name"] as string);
+      const mode = parseLookupModeParam(ctx.query.get("mode")?.trim(), "nekozuki");
+      const svc = this.requireNekozuki();
+      try {
+        return await svc.getTechnique({
+          name,
           ...(mode ? { mode } : {}),
         });
       } catch (error) {
@@ -2794,12 +2948,37 @@ export class ApiServer {
     }
     throw new HttpError(503, "Vollection service is not available");
   }
+
+  private requireNekozuki(): NekozukiService {
+    if (this.options.nekozuki) return this.options.nekozuki;
+    if (this.fallbackNekozuki) return this.fallbackNekozuki;
+    if (this.options.workspaces) {
+      this.fallbackNekozuki = new NekozukiService({
+        dataRoot: this.options.workspaces.getDataRoot(),
+        getConfig: () => {
+          const runtime = this.options.runtime
+            ? this.options.runtime.getSettings()
+            : loadRuntimeSettings(this.options.repos.settings);
+          return {
+            baseUrl: runtime.nekozukiBaseUrl ?? "",
+            mode: runtime.nekozukiMode ?? "auto",
+          };
+        },
+        log: this.log,
+      });
+      return this.fallbackNekozuki;
+    }
+    throw new HttpError(503, "Nekozuki service is not available");
+  }
 }
 
-function parseVollectionModeParam(raw: string | undefined): VollectionLookupMode | undefined {
+function parseLookupModeParam(
+  raw: string | undefined,
+  pluginName: string,
+): "auto" | "online" | "offline" | undefined {
   if (!raw) return undefined;
   if (raw === "auto" || raw === "online" || raw === "offline") return raw;
-  throw new HttpError(400, `Invalid vollection mode: ${raw}`);
+  throw new HttpError(400, `Invalid ${pluginName} mode: ${raw}`);
 }
 
 function parseOptionalIntParam(raw: string | null, name: string): number | undefined {

@@ -330,6 +330,21 @@ export {
 } from "./plugins/vollection.ts";
 export { createVollectionTool, type VollectionToolOptions } from "./plugins/vollection-tool.ts";
 export {
+  NekozukiService,
+  createNekozukiPlugin,
+  parseNekozukiTrickSection,
+  parseNekozukiMarkdownFile,
+  type NekozukiDownloadStatus,
+  type NekozukiOfflineBundleStatus,
+  type NekozukiOnlineStats,
+  type NekozukiSearchResult,
+  type NekozukiServiceOptions,
+  type NekozukiStatus,
+  type NekozukiTechniqueSummary,
+  type NekozukiTrickItem,
+} from "./plugins/nekozuki.ts";
+export { createNekozukiTool, type NekozukiToolOptions } from "./plugins/nekozuki-tool.ts";
+export {
   createContainerTool,
   createSubmitFlagTool,
   type ContainerToolOptions,

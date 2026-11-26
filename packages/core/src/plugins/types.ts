@@ -160,6 +160,8 @@ export interface VulnerabilityIntelPlugin {
   description?: string;
   /** Whether the plugin is currently configured or holds an offline corpus. */
   isActive(): boolean;
+  /** Whether this plugin applies to the given Task category (defaults to non-binary when omitted). */
+  supportsCategory?(category?: string): boolean;
   /** Pi Skill directory / `SKILL.md` paths exposed to DiscoverAgents when active. */
   getSkillPaths?(): string[];
   /** Extra host directories mounted read-only inside Subagent sandboxes. */

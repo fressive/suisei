@@ -15,6 +15,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { DatabaseSync } from "node:sqlite";
 import { newId, now } from "../ids.ts";
+import { isBinaryCategory } from "../orchestrator/category.ts";
 import type { VollectionLookupMode } from "../types.ts";
 import { createVollectionTool } from "./vollection-tool.ts";
 import type { VulnerabilityIntelPlugin } from "./types.ts";
@@ -1773,6 +1774,7 @@ export function createVollectionPlugin(service: VollectionService): Vulnerabilit
     label: "Vollection 漏洞与 PoC 库",
     description: "按组件名、版本与 CVE 编号检索已知漏洞并提取可复现 PoC（支持在线 API 与离线包）。",
     isActive: () => service.isEffectiveActive(),
+    supportsCategory: (category) => !isBinaryCategory(category),
     getSkillPaths: () => {
       if (!service.isEffectiveActive()) return [];
       return [service.ensureSkillFile()];

@@ -34,6 +34,7 @@ import {
   type PluginRegistry,
 } from "./plugins/types.ts";
 import { createVollectionPlugin, VollectionService } from "./plugins/vollection.ts";
+import { createNekozukiPlugin, NekozukiService } from "./plugins/nekozuki.ts";
 import { exportProjectBundle, importProjectBundle } from "./export/project-archive.ts";
 import {
   ReportAgent,
@@ -47,6 +48,7 @@ import type {
   ExportProjectOptions,
   ImportProjectOptions,
   ImportProjectResult,
+  NekozukiLookupMode,
   ProjectExportBundle,
   RuntimeSettings,
   SchedulerState,
@@ -126,6 +128,10 @@ export interface SuiseiOptions {
   vollectionBaseUrl?: string;
   /** Default Vollection lookup mode (`"auto" | "online" | "offline"`). */
   vollectionMode?: VollectionLookupMode;
+  /** Default Nekozuki HTTP API base URL (e.g. `http://100.73.174.74:8000`). */
+  nekozukiBaseUrl?: string;
+  /** Default Nekozuki lookup mode (`"auto" | "online" | "offline"`). */
+  nekozukiMode?: NekozukiLookupMode;
   /** Optional OSV advisory API endpoint for package fallback lookups (set `null` to disable). */
   osvApiUrl?: string | null;
   /** Optional custom runner for ReportAgent (primarily for tests). */
@@ -147,6 +153,7 @@ export class Suisei {
   readonly workspaces: WorkspaceManager;
   readonly plugins: PluginRegistry = createPluginRegistry();
   readonly vollection: VollectionService;
+  readonly nekozuki: NekozukiService;
   readonly models: ModelService;
   readonly scheduler: TaskScheduler;
   readonly reportAgent: ReportAgent;
@@ -195,6 +202,10 @@ export class Suisei {
         ? { vollectionBaseUrl: options.vollectionBaseUrl }
         : {}),
       ...(options.vollectionMode !== undefined ? { vollectionMode: options.vollectionMode } : {}),
+      ...(options.nekozukiBaseUrl !== undefined
+        ? { nekozukiBaseUrl: options.nekozukiBaseUrl }
+        : {}),
+      ...(options.nekozukiMode !== undefined ? { nekozukiMode: options.nekozukiMode } : {}),
     };
     this.runtimeSettings = loadRuntimeSettings(this.repos.settings, this.initialSettings);
     // The credential file lives under the data root, so `SUISEI_HOME`
@@ -230,6 +241,18 @@ export class Suisei {
     registerIntelPlugin(this.plugins, createVollectionPlugin(this.vollection));
     if (this.vollection.isEffectiveActive()) {
       this.vollection.ensureSkillFile();
+    }
+    this.nekozuki = new NekozukiService({
+      dataRoot: options.dataRoot,
+      getConfig: () => ({
+        baseUrl: this.runtimeSettings.nekozukiBaseUrl ?? "",
+        mode: this.runtimeSettings.nekozukiMode ?? "auto",
+      }),
+      log: emitLog,
+    });
+    registerIntelPlugin(this.plugins, createNekozukiPlugin(this.nekozuki));
+    if (this.nekozuki.isEffectiveActive()) {
+      this.nekozuki.ensureSkillFile();
     }
 
     // The API server subscribes to the graph's events itself, so the SSE
@@ -561,6 +584,7 @@ export class Suisei {
       checkerRegistry: this.checkerRegistry,
       plugins: this.plugins,
       vollection: this.vollection,
+      nekozuki: this.nekozuki,
       workspaces: this.workspaces,
       models: this.models,
       runtime: {
@@ -648,6 +672,9 @@ export class Suisei {
     this.scheduler.notifyConfigChanged();
     if (this.vollection.isEffectiveActive()) {
       this.vollection.ensureSkillFile();
+    }
+    if (this.nekozuki.isEffectiveActive()) {
+      this.nekozuki.ensureSkillFile();
     }
 
     return { ...updated };
@@ -1259,8 +1286,12 @@ export class Suisei {
     this.closePromise = (async () => {
       try {
         this.vollection.cancelActiveDownload();
+        this.nekozuki.cancelActiveDownload();
         await this.pauseAllTasks();
-        await this.vollection.waitForActiveDownload().catch(() => {});
+        await Promise.all([
+          this.vollection.waitForActiveDownload().catch(() => {}),
+          this.nekozuki.waitForActiveDownload().catch(() => {}),
+        ]);
         try {
           await this.api?.close();
         } catch {

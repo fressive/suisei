@@ -2,6 +2,7 @@ import { now } from "./ids.ts";
 import { DEFAULT_CONCURRENCY } from "./orchestrator/concurrency.ts";
 import type { SettingsRepository } from "./repositories/interfaces.ts";
 import type {
+  NekozukiLookupMode,
   RuntimeSettings,
   SchedulePolicy,
   ThinkingLevel,
@@ -10,7 +11,7 @@ import type {
 
 const SETTINGS_PREFIX = "runtime.";
 const VALID_THINKING_LEVELS = new Set<string>(["", "off", "low", "medium", "high", "xhigh", "max"]);
-const VALID_VOLLECTION_MODES = new Set<string>(["auto", "online", "offline"]);
+const VALID_LOOKUP_MODES = new Set<string>(["auto", "online", "offline"]);
 const VALID_SCHEDULE_POLICIES = new Set<string>([
   "fifo",
   "solves_desc",
@@ -43,6 +44,8 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   dynamicSubagentBudget: true,
   vollectionBaseUrl: "",
   vollectionMode: "auto",
+  nekozukiBaseUrl: "",
+  nekozukiMode: "auto",
   schedulePolicy: "fifo",
   platformMaxContainers: 5,
   maxConcurrentTasks: 4,
@@ -148,8 +151,20 @@ export function loadRuntimeSettings(
     keyFor("vollectionMode") in stored
       ? stored[keyFor("vollectionMode")]
       : (base.vollectionMode ?? "auto");
-  const vollectionMode = VALID_VOLLECTION_MODES.has(vollectionModeRaw ?? "")
+  const vollectionMode = VALID_LOOKUP_MODES.has(vollectionModeRaw ?? "")
     ? ((vollectionModeRaw ?? "auto") as VollectionLookupMode)
+    : "auto";
+
+  const nekozukiUrlRaw =
+    keyFor("nekozukiBaseUrl") in stored
+      ? (stored[keyFor("nekozukiBaseUrl")] ?? "")
+      : (base.nekozukiBaseUrl ?? "");
+  const nekozukiModeRaw =
+    keyFor("nekozukiMode") in stored
+      ? stored[keyFor("nekozukiMode")]
+      : (base.nekozukiMode ?? "auto");
+  const nekozukiMode = VALID_LOOKUP_MODES.has(nekozukiModeRaw ?? "")
+    ? ((nekozukiModeRaw ?? "auto") as NekozukiLookupMode)
     : "auto";
 
   return {
@@ -204,6 +219,8 @@ export function loadRuntimeSettings(
     ),
     vollectionBaseUrl: vollectionUrlRaw.trim().replace(/\/+$/, ""),
     vollectionMode,
+    nekozukiBaseUrl: nekozukiUrlRaw.trim().replace(/\/+$/, ""),
+    nekozukiMode,
     schedulePolicy,
     platformMaxContainers: readPositiveInt(
       stored[keyFor("platformMaxContainers")],
@@ -354,35 +371,54 @@ export function saveRuntimeSettings(
   checkBoolean("webAccessEnabled", patch.webAccessEnabled);
   checkBoolean("dynamicSubagentBudget", patch.dynamicSubagentBudget);
 
-  if (patch.vollectionBaseUrl !== undefined) {
-    if (typeof patch.vollectionBaseUrl !== "string") {
-      throw new Error("vollectionBaseUrl must be a string");
+  const normalizeHttpUrl = (field: string, value: unknown): string => {
+    if (typeof value !== "string") {
+      throw new Error(`${field} must be a string`);
     }
-    const trimmed = patch.vollectionBaseUrl.trim().replace(/\/+$/, "");
+    const trimmed = value.trim().replace(/\/+$/, "");
     if (trimmed) {
       let parsed: URL;
       try {
         parsed = new URL(trimmed);
       } catch {
-        throw new Error("vollectionBaseUrl 必须是合法的 HTTP/HTTPS URL");
+        throw new Error(`${field} 必须是合法的 HTTP/HTTPS URL`);
       }
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-        throw new Error("vollectionBaseUrl 仅支持 http:// 或 https:// 协议");
+        throw new Error(`${field} 仅支持 http:// 或 https:// 协议`);
       }
     }
+    return trimmed;
+  };
+
+  const normalizeLookupMode = (field: string, value: unknown): VollectionLookupMode => {
+    if (typeof value !== "string" || !VALID_LOOKUP_MODES.has(value)) {
+      throw new Error(`${field} must be one of 'auto', 'online', 'offline'`);
+    }
+    return value as VollectionLookupMode;
+  };
+
+  if (patch.vollectionBaseUrl !== undefined) {
+    const trimmed = normalizeHttpUrl("vollectionBaseUrl", patch.vollectionBaseUrl);
     candidate.vollectionBaseUrl = trimmed;
     writes.push([keyFor("vollectionBaseUrl"), trimmed]);
   }
 
   if (patch.vollectionMode !== undefined) {
-    if (
-      typeof patch.vollectionMode !== "string" ||
-      !VALID_VOLLECTION_MODES.has(patch.vollectionMode)
-    ) {
-      throw new Error("vollectionMode must be one of 'auto', 'online', 'offline'");
-    }
-    candidate.vollectionMode = patch.vollectionMode;
-    writes.push([keyFor("vollectionMode"), patch.vollectionMode]);
+    const mode = normalizeLookupMode("vollectionMode", patch.vollectionMode);
+    candidate.vollectionMode = mode;
+    writes.push([keyFor("vollectionMode"), mode]);
+  }
+
+  if (patch.nekozukiBaseUrl !== undefined) {
+    const trimmed = normalizeHttpUrl("nekozukiBaseUrl", patch.nekozukiBaseUrl);
+    candidate.nekozukiBaseUrl = trimmed;
+    writes.push([keyFor("nekozukiBaseUrl"), trimmed]);
+  }
+
+  if (patch.nekozukiMode !== undefined) {
+    const mode = normalizeLookupMode("nekozukiMode", patch.nekozukiMode);
+    candidate.nekozukiMode = mode;
+    writes.push([keyFor("nekozukiMode"), mode]);
   }
 
   if (patch.schedulePolicy !== undefined) {

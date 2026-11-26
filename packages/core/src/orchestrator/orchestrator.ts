@@ -900,18 +900,21 @@ export class Orchestrator {
     return tools;
   }
 
-  private activeIntelPlugins(): VulnerabilityIntelPlugin[] {
+  private activeIntelPlugins(category?: string): VulnerabilityIntelPlugin[] {
     const intel = this.options.plugins?.intel;
     if (!intel) return [];
-    return [...intel.values()].filter((plugin) => plugin.isActive());
+    const nonBinaryDefault = !isBinaryCategory(category);
+    return [...intel.values()].filter(
+      (plugin) => plugin.isActive() && (plugin.supportsCategory?.(category) ?? nonBinaryDefault),
+    );
   }
 
   /**
-   * Prompt summaries for all currently active vulnerability-intel plugins
-   * (such as Vollection), shared across Planner and DiscoverAgent prompts.
+   * Prompt summaries for currently active intelligence plugins applicable to `category`,
+   * shared across Planner and DiscoverAgent prompts.
    */
-  activeIntelHints(): string[] {
-    return this.collectIntelHints(this.activeIntelPlugins());
+  activeIntelHints(category?: string): string[] {
+    return this.collectIntelHints(this.activeIntelPlugins(category));
   }
 
   private collectIntelHints(plugins: readonly VulnerabilityIntelPlugin[]): string[] {
@@ -1200,8 +1203,7 @@ export class Orchestrator {
         ...(this.options.toolsFile ? { toolsFile: this.options.toolsFile } : {}),
         onWarn: (message) => this.log("warn", `[tools] ${message}`),
       });
-      const canUseWebVulnIntel = !isBinaryCategory(category);
-      const intelPlugins = canUseWebVulnIntel ? this.activeIntelPlugins() : [];
+      const intelPlugins = this.activeIntelPlugins(category);
       const taskOriginFact = taskFactsForScope.find((fact) => fact.path === "__origin__");
       const skillSelection = selectOnDemandSkills({
         ...(category ? { category } : {}),
@@ -1214,7 +1216,7 @@ export class Orchestrator {
       });
       const additionalSkillPaths = skillSelection.additionalSkillPaths;
       const extraReadOnlyPaths = skillSelection.extraReadOnlyPaths;
-      const intelHints = canUseWebVulnIntel ? this.collectIntelHints(intelPlugins) : [];
+      const intelHints = this.collectIntelHints(intelPlugins);
       const agentWorkspace = workspace;
       const intelTools = intelPlugins
         .map((plugin) =>

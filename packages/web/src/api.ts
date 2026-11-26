@@ -542,6 +542,8 @@ export interface RuntimeSettings {
   dynamicSubagentBudget?: boolean;
   vollectionBaseUrl?: string;
   vollectionMode?: VollectionLookupMode;
+  nekozukiBaseUrl?: string;
+  nekozukiMode?: NekozukiLookupMode;
   schedulePolicy: SchedulePolicy;
   platformMaxContainers: number;
   maxConcurrentTasks: number;
@@ -811,6 +813,77 @@ export interface VollectionStatus {
     active: boolean;
   };
   onlineStats?: VollectionOnlineStats;
+}
+
+export type NekozukiLookupMode = "auto" | "online" | "offline";
+
+export interface NekozukiTrickItem {
+  id: string;
+  techniqueName: string;
+  title: string;
+  description: string;
+  conditions: string[];
+  implementationSteps: string[];
+  keyCode: string | null;
+  example: string | null;
+  detectionSigns: string[];
+  content?: string;
+  score?: number;
+  source: "offline" | "online";
+  sourceWriteups?: string[];
+}
+
+export interface NekozukiSearchResult {
+  query: string;
+  modeUsed: "offline" | "online";
+  searchKind: "tricks" | "rag";
+  fallbackAttempted?: boolean;
+  items: NekozukiTrickItem[];
+  totalHint?: number;
+}
+
+export interface NekozukiOfflineBundleStatus {
+  installed: boolean;
+  dir: string;
+  hasDb: boolean;
+  hasMarkdownDir: boolean;
+  totalTechniques: number | null;
+  totalTricks: number | null;
+  bundleBytes: number | null;
+  downloadedAt: string | null;
+  sourceBaseUrl: string | null;
+}
+
+export interface NekozukiDownloadStatus {
+  state: "idle" | "downloading" | "indexing" | "ready" | "error";
+  phaseLabel: string;
+  downloadedItems: number;
+  totalItems: number | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  error: string | null;
+}
+
+export interface NekozukiOnlineStats {
+  ok: boolean;
+  baseUrl: string;
+  totalTechniques?: number;
+  totalTricks?: number;
+  error?: string;
+}
+
+export interface NekozukiStatus {
+  baseUrl: string;
+  mode: NekozukiLookupMode;
+  effectiveActive: boolean;
+  bundle: NekozukiOfflineBundleStatus;
+  download: NekozukiDownloadStatus;
+  skill: {
+    name: string;
+    path: string;
+    active: boolean;
+  };
+  onlineStats?: NekozukiOnlineStats;
 }
 
 export interface WebAccessSecretKeyStatus {
@@ -1758,6 +1831,63 @@ export const api = {
     const query = mode ? `?mode=${encodeURIComponent(mode)}` : "";
     return request<VollectionVulnerabilityItem>(
       `/api/plugins/vollection/cve/${encodeURIComponent(cveId)}${query}`,
+    );
+  },
+
+  // Nekozuki plugin (CTF tricks knowledge base)
+  getNekozukiStatus: (options?: { checkOnline?: boolean }) =>
+    request<NekozukiStatus>(
+      `/api/plugins/nekozuki${options?.checkOnline ? "?checkOnline=1" : ""}`,
+    ),
+
+  saveNekozukiConfig: (input: { baseUrl?: string; mode?: NekozukiLookupMode }) =>
+    request<NekozukiStatus>("/api/plugins/nekozuki", {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+
+  testNekozukiConnection: (baseUrl?: string) =>
+    request<NekozukiOnlineStats>("/api/plugins/nekozuki/test", {
+      method: "POST",
+      body: JSON.stringify(baseUrl !== undefined ? { baseUrl } : {}),
+    }),
+
+  startNekozukiDownload: (options?: { baseUrl?: string }) =>
+    request<{ started: boolean; status: NekozukiStatus }>("/api/plugins/nekozuki/download", {
+      method: "POST",
+      body: JSON.stringify(options ?? {}),
+    }),
+
+  clearNekozukiBundle: () =>
+    request<NekozukiStatus>("/api/plugins/nekozuki/bundle", {
+      method: "DELETE",
+    }),
+
+  searchNekozuki: (options: {
+    q: string;
+    mode?: NekozukiLookupMode;
+    limit?: number;
+    rag?: boolean;
+  }) => {
+    const query = new URLSearchParams();
+    query.set("q", options.q);
+    if (options.mode) query.set("mode", options.mode);
+    if (options.limit !== undefined) query.set("limit", String(options.limit));
+    if (options.rag) query.set("rag", "1");
+    return request<NekozukiSearchResult>(`/api/plugins/nekozuki/search?${query.toString()}`);
+  },
+
+  getNekozukiTrick: (trickId: string, mode?: NekozukiLookupMode) => {
+    const query = mode ? `?mode=${encodeURIComponent(mode)}` : "";
+    return request<NekozukiTrickItem>(
+      `/api/plugins/nekozuki/tricks/${encodeURIComponent(trickId)}${query}`,
+    );
+  },
+
+  getNekozukiTechnique: (name: string, mode?: NekozukiLookupMode) => {
+    const query = mode ? `?mode=${encodeURIComponent(mode)}` : "";
+    return request<{ name: string; content: string; source: "offline" | "online" }>(
+      `/api/plugins/nekozuki/techniques/${encodeURIComponent(name)}${query}`,
     );
   },
 

@@ -10,6 +10,7 @@ import {
 import type { GraphLayoutName, UiPreferences } from "../state.ts";
 import { extractProviderFromModelRef, ModelInput } from "./ModelPicker.tsx";
 import { VollectionSettingsTab } from "./VollectionSettingsTab.tsx";
+import { NekozukiSettingsTab } from "./NekozukiSettingsTab.tsx";
 import { WebAccessSettingsTab } from "./WebAccessSettingsTab.tsx";
 import { Button, Field, Modal, Select, TextInput } from "./ui.tsx";
 
@@ -25,7 +26,7 @@ interface SettingsModalProps {
   onClose: () => void;
 }
 
-type SettingsTab = "runtime" | "web-access" | "vollection" | "ui" | "checkers" | "env";
+type SettingsTab = "runtime" | "web-access" | "vollection" | "nekozuki" | "ui" | "checkers" | "env";
 
 export function SettingsModal({
   open,
@@ -175,6 +176,7 @@ export function SettingsModal({
     { id: "runtime", label: "模型与调度" },
     { id: "web-access", label: "联网搜索" },
     { id: "vollection", label: "漏洞库" },
+    { id: "nekozuki", label: "技巧库" },
     { id: "ui", label: "图谱与界面" },
     { id: "checkers", label: "Checker" },
     { id: "env", label: "运行环境" },
@@ -699,6 +701,51 @@ export function SettingsModal({
                           intel: settingsMeta.plugins.intel.map((p) =>
                             p.name === "vollection"
                               ? { ...p, active: volStatus.effectiveActive }
+                              : p,
+                          ),
+                        }
+                      : {}),
+                  },
+                });
+              }
+            }}
+          />
+        )}
+
+        {tab === "nekozuki" && (
+          <NekozukiSettingsTab
+            onStatusSynced={(nekoStatus) => {
+              const currentIntelActive =
+                settingsMeta?.plugins.intel?.find((p) => p.name === "nekozuki")?.active ?? false;
+              const changed =
+                (settingsMeta?.runtime.nekozukiBaseUrl ?? "") !== nekoStatus.baseUrl ||
+                (settingsMeta?.runtime.nekozukiMode ?? "auto") !== nekoStatus.mode ||
+                currentIntelActive !== nekoStatus.effectiveActive;
+              if (!changed) return;
+              setForm((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      nekozukiBaseUrl: nekoStatus.baseUrl,
+                      nekozukiMode: nekoStatus.mode,
+                    }
+                  : prev,
+              );
+              if (settingsMeta) {
+                onSettingsSaved({
+                  ...settingsMeta,
+                  runtime: {
+                    ...settingsMeta.runtime,
+                    nekozukiBaseUrl: nekoStatus.baseUrl,
+                    nekozukiMode: nekoStatus.mode,
+                  },
+                  plugins: {
+                    ...settingsMeta.plugins,
+                    ...(settingsMeta.plugins.intel
+                      ? {
+                          intel: settingsMeta.plugins.intel.map((p) =>
+                            p.name === "nekozuki"
+                              ? { ...p, active: nekoStatus.effectiveActive }
                               : p,
                           ),
                         }

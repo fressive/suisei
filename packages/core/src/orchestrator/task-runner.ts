@@ -352,12 +352,10 @@ export class TaskRunner {
           .resolveTaskCategory === "function"
           ? orchestrator.resolveTaskCategory(taskId)
           : undefined;
-      const allowWebVulnIntel = !isBinaryCategory(taskCategory);
       const intelHints =
-        allowWebVulnIntel &&
-        typeof (orchestrator as { activeIntelHints?: () => string[] }).activeIntelHints ===
-          "function"
-          ? orchestrator.activeIntelHints()
+        typeof (orchestrator as { activeIntelHints?: (category?: string) => string[] })
+          .activeIntelHints === "function"
+          ? orchestrator.activeIntelHints(taskCategory)
           : [];
       const coverageSection = renderCoverageSection(
         computeCoverage({

@@ -271,10 +271,10 @@ export function buildPlanPrompt(
   const facts = selectSteppedTail(input.facts, maxFacts, 20);
   const lines: string[] = [];
   const isBinary = isBinaryCategory(input.category);
-  const canUseWebVulnIntel = !isBinary;
-  const activeIntelHints = canUseWebVulnIntel
-    ? (input.intelHints ?? []).map((h) => h.trim()).filter(Boolean)
-    : [];
+  const activeIntelHints = (input.intelHints ?? [])
+    .map((h) => h.trim())
+    .filter((h) => Boolean(h) && (!isBinary || !/\bvollection\b/i.test(h)));
+  const hasVollectionHint = !isBinary && activeIntelHints.some((h) => /\bvollection\b/i.test(h));
   const rawMaxDispatch = input.maxDispatch ?? defaultMaxDispatch;
   const maxDispatch =
     typeof rawMaxDispatch === "number" && Number.isFinite(rawMaxDispatch) && rawMaxDispatch >= 1
@@ -331,9 +331,13 @@ export function buildPlanPrompt(
   if (activeIntelHints.length > 0) {
     lines.push(
       [
-        "## 可用漏洞知识库插件（Subagent 工具）",
+        "## 可用知识库插件（Subagent 工具）",
         ...activeIntelHints,
-        "**规划优先与防打崩/前置校验**：已有组件/版本指纹且未系统排查时，优先声明并派发 `vuln/known-cve` 要求 Subagent 先用 `vollection` 查 PoC（嵌套栈须同时查上层产品与底层框架）；**执行前须核实协议/libc/认证等前置条件**，对 Redis/DB 等有状态内网服务须先排完凭据与读取路径，勿过早派发可能打崩进程的溢出/UAF PoC；**禁重复已知失败 CVE**：凡已在 `negative/*` 记为已修复/特征不符/利用失败的 CVE-ID，严禁换措辞或引用无关新扫描 Fact 重新派发（除非新拿到源码/凭据/容器重启等可解锁前置条件），已知 CVE 排查无果应转向源码/配置/凭据或其它攻击面。",
+        ...(hasVollectionHint
+          ? [
+              "**规划优先与防打崩/前置校验**：已有组件/版本指纹且未系统排查时，优先声明并派发 `vuln/known-cve` 要求 Subagent 先用 `vollection` 查 PoC（嵌套栈须同时查上层产品与底层框架）；**执行前须核实协议/libc/认证等前置条件**，对 Redis/DB 等有状态内网服务须先排完凭据与读取路径，勿过早派发可能打崩进程的溢出/UAF PoC；**禁重复已知失败 CVE**：凡已在 `negative/*` 记为已修复/特征不符/利用失败的 CVE-ID，严禁换措辞或引用无关新扫描 Fact 重新派发（除非新拿到源码/凭据/容器重启等可解锁前置条件），已知 CVE 排查无果应转向源码/配置/凭据或其它攻击面。",
+            ]
+          : []),
       ].join("\n"),
     );
   }

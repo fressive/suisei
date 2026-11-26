@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { existsSync } from "node:fs";
-import type { VollectionLookupMode } from "@suisei/core";
+import type { NekozukiLookupMode, VollectionLookupMode } from "@suisei/core";
 
 /**
  * Configuration.
@@ -58,6 +58,10 @@ export interface Config {
   vollectionBaseUrl?: string;
   /** Default Vollection lookup mode (`SUISEI_VOLLECTION_MODE` / `--vollection-mode`). */
   vollectionMode?: VollectionLookupMode;
+  /** Default Nekozuki HTTP API base URL (`SUISEI_NEKOZUKI_BASE_URL` / `--nekozuki-url`). */
+  nekozukiBaseUrl?: string;
+  /** Default Nekozuki lookup mode (`SUISEI_NEKOZUKI_MODE` / `--nekozuki-mode`). */
+  nekozukiMode?: NekozukiLookupMode;
 }
 
 export const DEFAULT_CONFIG: Config = {
@@ -120,6 +124,21 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
           ),
         }
       : {}),
+    ...((resolveCliFlag("nekozuki-url") ?? process.env["SUISEI_NEKOZUKI_BASE_URL"])
+      ? {
+          nekozukiBaseUrl:
+            resolveCliFlag("nekozuki-url") ?? process.env["SUISEI_NEKOZUKI_BASE_URL"],
+        }
+      : {}),
+    ...(parseLookupMode(
+      resolveCliFlag("nekozuki-mode") ?? process.env["SUISEI_NEKOZUKI_MODE"],
+    )
+      ? {
+          nekozukiMode: parseLookupMode(
+            resolveCliFlag("nekozuki-mode") ?? process.env["SUISEI_NEKOZUKI_MODE"],
+          ),
+        }
+      : {}),
   };
 
   // Only set when the operator explicitly widened it; leaving it undefined
@@ -150,6 +169,10 @@ function resolveCliFlag(name: string): string | undefined {
 }
 
 function parseVollectionMode(raw: string | undefined): VollectionLookupMode | undefined {
+  return parseLookupMode(raw);
+}
+
+function parseLookupMode(raw: string | undefined): "auto" | "online" | "offline" | undefined {
   const trimmed = raw?.trim();
   if (!trimmed) return undefined;
   if (trimmed === "auto" || trimmed === "online" || trimmed === "offline") return trimmed;

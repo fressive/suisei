@@ -771,7 +771,13 @@ export function App(): React.ReactElement {
       activeTask.status === "running" ||
       activeTask.status === "active" ||
       activeTask.status === "pending";
-    const nextStatus: TaskStatus = shouldStop ? "stopped" : "active";
+    const taskGoals = graph ? graph.goals.filter((g) => g.taskId === activeTask.id) : [];
+    const allGoalsSatisfied = taskGoals.length > 0 && taskGoals.every((g) => g.satisfied);
+    const nextStatus: TaskStatus = shouldStop
+      ? "stopped"
+      : allGoalsSatisfied
+        ? "finished"
+        : "active";
     setTaskActionBusy(true);
     setError(null);
     try {
@@ -799,7 +805,9 @@ export function App(): React.ReactElement {
       setLogs((prev) => [
         {
           level: "info",
-          message: isManualTakeover ? "已以人工接管模式启动任务" : "已触发后台编排运行",
+          message: isManualTakeover
+            ? "已以人工接管模式启动（不运行 Planner 循环）"
+            : "已触发后台编排运行",
           at: new Date().toLocaleTimeString(),
         },
         ...prev,
@@ -1086,17 +1094,26 @@ export function App(): React.ReactElement {
               <div className="flex min-w-0 items-center gap-1.5">
                 <StatusBadge status={activeTask.status} />
                 {(taskRunning || activeTask.status === "running") && (
-                  <>
-                    <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[var(--color-ok)] tabular-nums">
-                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
-                      {taskRunInfo ? `R${taskRunInfo.round}/${taskRunInfo.maxRounds}` : "运行中"}
-                    </span>
-                    {taskRunInfo?.manualControl && (
-                      <span className="rounded border border-[var(--color-accent)]/40 bg-[var(--color-accent)]/10 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-accent)]">
-                        人工接管
-                      </span>
-                    )}
-                  </>
+                  <span
+                    className={`inline-flex items-center gap-1 font-mono text-[10px] tabular-nums ${
+                      taskRunInfo?.manualControl
+                        ? "rounded border border-[var(--color-accent)]/40 bg-[var(--color-accent)]/10 px-1.5 py-0.5 text-[var(--color-accent)]"
+                        : "text-[var(--color-ok)]"
+                    }`}
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 animate-pulse rounded-full ${
+                        taskRunInfo?.manualControl
+                          ? "bg-[var(--color-accent)]"
+                          : "bg-[var(--color-ok)]"
+                      }`}
+                    />
+                    {taskRunInfo?.manualControl
+                      ? "人工接管"
+                      : taskRunInfo
+                        ? `R${taskRunInfo.round}/${taskRunInfo.maxRounds}`
+                        : "运行中"}
+                  </span>
                 )}
               </div>
               <div className="flex shrink-0 items-center gap-1.5">

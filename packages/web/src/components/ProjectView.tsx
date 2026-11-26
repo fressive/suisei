@@ -2319,7 +2319,14 @@ export function ProjectView({
                 size="xs"
                 variant="secondary"
                 disabled={Boolean(busy)}
-                onClick={() => void handleSetTaskStatus(task.id, "active")}
+                onClick={() =>
+                  void handleSetTaskStatus(
+                    task.id,
+                    summary.goalTotal > 0 && summary.goalSatisfied === summary.goalTotal
+                      ? "finished"
+                      : "active",
+                  )
+                }
               >
                 恢复
               </Button>

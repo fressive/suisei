@@ -782,7 +782,7 @@ export class Suisei {
     let maxRoundsExhausted = false;
     let hadProgress = false;
 
-    const runPromise = (async () => {
+    const runPromise = (async (): Promise<RunSummary> => {
       if (
         manualControl &&
         classifyRemoteTask(task, this.graph, (kind) => this.plugins.providers.get(kind))
@@ -807,6 +807,27 @@ export class Suisei {
                 : "人工启动已请求恢复靶场容器",
           });
         }
+      }
+      if (restoreTerminalStatus) {
+        updateRunInfo({
+          phase: "initializing",
+          lastMessage: "人工接管中（不启动 Planner 循环），等待手动操作或停止",
+        });
+        await new Promise<void>((resolve) => {
+          if (runController.signal.aborted) {
+            resolve();
+            return;
+          }
+          runController.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return {
+          taskId,
+          rounds: 0,
+          completed: false,
+          factsAdded: 0,
+          possibilitiesDeclared: 0,
+          goalsSatisfied: [],
+        };
       }
       return await this.taskRunner.run(taskId, {
         ...(runOptions?.maxRounds !== undefined ? { maxRounds: runOptions.maxRounds } : {}),
@@ -836,7 +857,9 @@ export class Suisei {
           level: "info",
           taskId,
           projectId: task.projectId,
-          message: `任务运行结束: ${summary.rounds} 轮, 新增 ${summary.factsAdded} 条事实, ${summary.possibilitiesDeclared} 条方向`,
+          message: restoreTerminalStatus
+            ? `任务人工接管会话已结束`
+            : `任务运行结束: ${summary.rounds} 轮, 新增 ${summary.factsAdded} 条事实, ${summary.possibilitiesDeclared} 条方向`,
         });
         const latest = this.graph.getTask(taskId);
         if (latest && (latest.status === "completed" || latest.status === "finished")) {

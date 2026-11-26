@@ -109,7 +109,7 @@ describe("manual control & manual agent", () => {
     }
   });
 
-  it("allows manual takeover on finished tasks via HTTP /run while preserving strict direct check", async () => {
+  it("allows manual takeover on finished tasks via HTTP /run without launching planner loop", async () => {
     const { app, dir } = createTempApp();
     cleanups.push(async () => {
       await app.close();
@@ -128,18 +128,8 @@ describe("manual control & manual agent", () => {
     // Invariant: direct non-manual startTaskRun must still reject finished tasks.
     expect(() => app.startTaskRun(task.id)).toThrow(/checker/);
 
-    const spyRun = vi.spyOn(app.taskRunner, "run").mockImplementation(async (tid, opts) => {
-      expect(opts?.manualControl).toBe(true);
-      expect(app.graph.getTask(tid)?.status).toBe("running");
-      return {
-        taskId: tid,
-        rounds: 1,
-        completed: false,
-        factsAdded: 0,
-        possibilitiesDeclared: 0,
-        goalsSatisfied: [],
-      };
-    });
+    const spyRun = vi.spyOn(app.taskRunner, "run");
+    const spyPlan = vi.spyOn(app.planner, "plan");
 
     const { port } = await app.serve(0, "127.0.0.1");
     const baseUrl = `http://127.0.0.1:${port}`;
@@ -157,14 +147,22 @@ describe("manual control & manual agent", () => {
     expect(body.started).toBe(true);
     expect(body.manualControl).toBe(true);
 
-    await pollUntil(() => !app.isTaskRunning(task.id));
-    expect(spyRun).toHaveBeenCalledTimes(1);
-    // Normal completion of manual run restores finished status and never queues into scheduler.
+    // Remains running under manual takeover and NEVER triggers TaskRunner or Planner.
+    await new Promise((r) => setTimeout(r, 80));
+    expect(app.isTaskRunning(task.id)).toBe(true);
+    expect(app.graph.getTask(task.id)?.status).toBe("running");
+    expect(app.getTaskRunInfo(task.id)?.manualControl).toBe(true);
+    expect(spyRun).not.toHaveBeenCalled();
+    expect(spyPlan).not.toHaveBeenCalled();
+
+    // Pausing aborts cleanly and restores finished without queueing into scheduler.
+    await app.pauseAllTasks();
+    expect(app.isTaskRunning(task.id)).toBe(false);
     expect(app.graph.getTask(task.id)?.status).toBe("finished");
     expect(app.repos.schedulerQueue.get(task.id)).toBeUndefined();
   });
 
-  it("lets user manually stop a finished task started under manualControl without restoring finished", async () => {
+  it("lets user manually stop a finished task started under manualControl", async () => {
     const { app, dir } = createTempApp();
     cleanups.push(async () => {
       await app.close();
@@ -180,27 +178,7 @@ describe("manual control & manual agent", () => {
     });
     app.graph.setTaskStatus(task.id, "finished");
 
-    let runResolved = false;
-    vi.spyOn(app.taskRunner, "run").mockImplementation(
-      (tid, opts) =>
-        new Promise((resolve) => {
-          opts?.signal?.addEventListener(
-            "abort",
-            () => {
-              runResolved = true;
-              resolve({
-                taskId: tid,
-                rounds: 1,
-                completed: false,
-                factsAdded: 0,
-                possibilitiesDeclared: 0,
-                goalsSatisfied: [],
-              });
-            },
-            { once: true },
-          );
-        }),
-    );
+    const spyRun = vi.spyOn(app.taskRunner, "run");
 
     const { port } = await app.serve(0, "127.0.0.1");
     const baseUrl = `http://127.0.0.1:${port}`;
@@ -211,6 +189,8 @@ describe("manual control & manual agent", () => {
     });
     expect(startRes.ok).toBe(true);
     expect(app.getTaskRunInfo(task.id)?.manualControl).toBe(true);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(spyRun).not.toHaveBeenCalled();
 
     const stopRes = await fetch(`${baseUrl}/api/tasks/${task.id}/status`, {
       method: "PATCH",
@@ -220,7 +200,7 @@ describe("manual control & manual agent", () => {
     expect(stopRes.ok).toBe(true);
 
     await pollUntil(() => !app.isTaskRunning(task.id));
-    expect(runResolved).toBe(true);
+    expect(spyRun).not.toHaveBeenCalled();
     expect(app.graph.getTask(task.id)?.status).toBe("stopped");
   });
 

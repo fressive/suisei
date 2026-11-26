@@ -64,6 +64,7 @@ let cachedDefaultLinuxPrivescSkillDir: string | null | undefined;
 let cachedDefaultTokenUsageFuzzSkillDir: string | null | undefined;
 let cachedDefaultWebPathDiscoverySkillDir: string | null | undefined;
 let cachedDefaultAssetDiscoverySkillDir: string | null | undefined;
+let cachedDefaultPivotHttpProxySkillDir: string | null | undefined;
 
 function resolveBuiltinSkillDir(skillName: string, repoRoot?: string): string | undefined {
   const candidates: string[] = [`/opt/suisei-skills/${skillName}`];
@@ -158,5 +159,19 @@ export function resolveAssetDiscoverySkillDir(repoRoot?: string): string | undef
   }
   const found = resolveBuiltinSkillDir("asset-discovery", repoRoot);
   if (!repoRoot) cachedDefaultAssetDiscoverySkillDir = found ?? null;
+  return found;
+}
+
+/**
+ * Resolve the built-in `pivot-http-proxy` Pi Skill directory (`SKILL.md` +
+ * `scripts/pivot_proxy.py` + `references/relay-backends.md`) from
+ * `/opt/suisei-skills` or `<repoRoot>/skills/pivot-http-proxy`.
+ */
+export function resolvePivotHttpProxySkillDir(repoRoot?: string): string | undefined {
+  if (!repoRoot && cachedDefaultPivotHttpProxySkillDir !== undefined) {
+    return cachedDefaultPivotHttpProxySkillDir ?? undefined;
+  }
+  const found = resolveBuiltinSkillDir("pivot-http-proxy", repoRoot);
+  if (!repoRoot) cachedDefaultPivotHttpProxySkillDir = found ?? null;
   return found;
 }

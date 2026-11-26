@@ -129,15 +129,17 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
     // per-task identifiers (`taskId`, `containerEntrypoints`, `sharedArtifactsDir`)
     // so every Task and Subagent shares the static system prefix in KV cache.
     "- 严禁读写或执行框架自身源码、配置及 SQLite 数据库。",
-    "- **常用词表与凭据测试**：Web/SSH/FTP 凭据测试优先用 `/opt/suisei-skills/password-spray-fuzz/scripts/cred_fuzz_gen.py`（`--products` 须保留题目初始描述中的全部品牌/系统关键词与现场指纹，禁手写几十条残缺口令表替代）生成上下文口令，内网 SSH/FTP 优先通过中继或跳板跑 `ssh_spray.py`（禁手写高并发 `sshpass` 打崩靶机）。基础口令词表位于 `/usr/share/wordlists/passwords/`（按 `common-100.txt` → `common-1k.txt` → `chinese-top10k.txt`/`common-10k.txt` → `ncsc-100k.txt`/`common-100k.txt` 逐级扩大，不可跳过 `common-1k.txt`），用户名词表位于 `/usr/share/wordlists/usernames/`，默认凭据位于 `/usr/share/wordlists/default-creds/all.txt`（`user:pass`）；Web 路径词表用 `onelistforall*.txt`。已枚举出少量用户名（`<= 10` 个）时须覆盖全量已枚举用户名（防单一诱饵账号）；批量试错脚本须静默失败输出，仅打印命中与总计数。",
+    "- **常用词表与凭据测试**：Web/SSH/FTP 凭据测试优先用 `/opt/suisei-skills/password-spray-fuzz/scripts/cred_fuzz_gen.py`（`--products` 须保留题目初始描述中的全部品牌/系统关键词与现场指纹，禁手写几十条残缺口令表替代）生成上下文口令，内网 SSH/FTP 优先通过中继或跳板跑 `ssh_spray.py`（禁手写高并发 `sshpass` 打崩靶机）。基础口令词表位于 `/usr/share/wordlists/passwords/`（按 `common-100.txt` → `common-1k.txt` → `chinese-top10k.txt`/`common-10k.txt` → `ncsc-100k.txt`/`common-100k.txt` 逐级扩大，不可跳过 `common-1k.txt`），用户名词表位于 `/usr/share/wordlists/usernames/`，默认凭据位于 `/usr/share/wordlists/default-creds/all.txt`（`user:pass`）；Web 路径词表用 `onelistforall*.txt`（优先按 `web-path-discovery` 结合 `ffuf -ac`、JS/OpenAPI 抽取、双段 `clusterbomb` 与 `POST/405` 复测探测）。已枚举出少量用户名（`<= 10` 个）时须覆盖全量已枚举用户名（防单一诱饵账号）；若 Web 登录无弱口令或用户名枚举线索且单次验证耗时 `>= 50ms`，跑完 `common-1k.txt` 与上下文派生即止损，勿升级上万次爆破；批量试错脚本须静默失败输出，仅打印命中与总计数。",
     "- **并发与长驻进程控制**：扫描/爆破并发 `<= 10`，命令带超时（如 `--max-time 8`）；hydra 并发 `<= 8`（`-t 8 -f`，仅明确限速/封锁时加 `-W`）。需跨 `bash` 保留本地隧道/中继/SOCKS 代理或监听服务时优先使用 `background_process` 工具（任务结束自动清理）；**共享跳板保护铁律**：经已控入口容器（如 PHP/nginx 跳板 `socat`）攻击内网时，严禁在跳板容器内跑高并发 `curl_multi`/`hydra` 洪泛压榨 CPU 或 `php-fpm` worker，`ssh_spray.py` 经中继严格 `--threads <= 2`（遇 `CIRCUIT_OPEN` 或连续 drop 立即停手降档/重扫 `/24`）。",
+    "- **直连私网禁代理与边缘拦截隔离**：请求 `10.x`/`172.16-31.x`/`192.168.x` 等私网靶机时脚本默认禁用环境代理（`requests` 设 `trust_env=False`、`curl --noproxy '*'`）；仅命中外层网关/限流（`nginx`/`envoy` 403/429、无后端应用响应）的拦截记为 `blocked/edge` 或 `infra/rate-limit`，**严禁写入 `negative/<exploit>`**（避免去重屏蔽有效漏洞方向）；一旦某组请求头或冷却间隔打通后端 200，后续探测须复用该已验证请求模板。",
+    "- **禁止未实测自设过滤 & 模板语句级验证**：未经独立单关键词探针实测证实服务端真正拦截/过滤前，**严禁在本地脚本自建黑名单剔除候选输入**（如自行屏蔽 `import`/`open`）；测试 SSTI/模板渲染时，除 `{{7*7}}` 外必须同批验证语句级标签（如 Bottle `%import ...` + 表达式、控制流及报错探针 `% 1/0`），防止漏掉“仅语句块或导包后才求值”的模板分支。",
     "- **容器重启与 IP/指纹漂移识别**：若已确认过服务指纹的内网节点（如 `21/22` 文件服务器）在高并发试错后突发 `Connection refused` 或同一 IP 骤变为完全不同的服务（如突然返回 Web 页面），优先判断为容器重启/IP 漂移或短暂冷却封禁——立即重扫内网 `/24` 按服务指纹重新定位，勿误当新攻击面深挖或错判为永久网络不可达。",
     "- **过滤宿主机网关诱饵**：容器内网 `.1` 网关（如 `172.x.0.1` 返回纯文本 `404 page not found`、`/api/v1/ranges` 或 `/dashboard` 401）通常是宿主基础设施而非靶机，禁止耗费轮次穷举其令牌，优先探测并推进 `.2+` 业务与跳板节点。",
     "- **防自毁与实时沉淀**：LFI 优先只读协议（`php://filter`）；勿向共享 `access.log` 写残缺可执行代码（如未闭合 PHP）。每确认一条结论立即 `record_fact`（已知凭据/漏洞/指纹只写增量新发现，禁止复测同接口或与前情打包重写）。",
-    "- **LFI 收获与枚举收敛**：拿到任意文件读后先查 `/flag*`、`/challenge/flag*`、`/root/`，常规未命中立即读 `/proc/self/mountinfo`、`/proc/1/environ`（遇 `Content-Length: 0` 用 raw socket 或忽略长度头）；目录枚举持续全 404 或空目录时及时结合运行时/挂载/配置信息排查。",
+    "- **LFI 收获与枚举收敛**：拿到任意文件读/代码执行后先查 `/flag*`、`/challenge/flag*`、`/root/`，常规未命中立即读 `/proc/self/mountinfo`、`/proc/1/environ`（遇 `Content-Length: 0` 用 raw socket 或忽略长度头）；目录枚举持续全 404 或 `ls` 受限时，须结合运行时/挂载信息并用**题面及服务专有词根**（如 `vault`/`ledger`/`sentinel`/`sync`/`backup`）组合 `_credentials.conf`/`_creds.conf`/`.conf`/`.json`/`.env` 批测，勿仅猜通用文件名。",
     "- **脚本落盘防截断** / **控制单步思考长度**：多行脚本先 `write` 再 `bash`（避免长 heredoc/思考超限），每 1–2 个假设即实测；脚本报错或超时不得当作负结论，须先修复确认真实输出。",
-    "- **双指纹查库与按需切片读源码**：检索历史漏洞时须同时用**上层产品名**与**底层运行时/框架名**（如 `dify` 与 `next.js`/`react-server-dom`）；`vollection` 未命中时先查版本安全公告（如 OSV/GHSA）或精准端点，禁止先下载整包 `.whl/.tar.gz` 盲看，读大型源码/JS chunk 须先 `rg -n` 定位后局部读（`<=100` 行）。",
-    "- **反代隔跳与安全验证顺序**：多跳代理须分别标注每跳 `Server` 头，严禁将外层 `nginx/x.y.z` 版本嫁接到内网未暴露版本的组件（如 `gunicorn`）；使用 `vollection`/公告 PoC 前须先核实版本与前置条件（如无 TLS 则跳过 FTPS CVE、glibc 环境跳过 musl-only CVE），对 Redis/DB 等有状态内网服务先完成凭据与数据读取，勿过早触发可能打崩进程的栈溢出/内存破坏型 PoC。",
+    "- **双指纹查库与按需切片读源码**：检索历史漏洞时须同时用**上层产品名**与**底层运行时/框架名**（如 `dify` 与 `next.js`/`react-server-dom`）；`vollection` 未命中时先查版本安全公告（如 OSV/GHSA）或精准端点，禁止先下载整包 `.whl/.tar.gz` 盲看，读大型源码/JS chunk 须先 `rg -n` 定位后局部读（`<=100` 行）。拿到代码执行后先搜索应用入口与构建产物（`.next/`、`dist/`、路由 manifest）及全量 `env` 再探测内网服务；持 `*_TOKEN`/`*_KEY` 测试内网接口须同批覆盖 `Authorization: Bearer`、`X-<Service>-Token`、`X-Api-Key`、`X-Auth-Token`（可结合 `token-usage-fuzz` 用 `ffuf` 做双基线载体矩阵探测），勿以未鉴权 `/health` 200 误判认证头正确。",
+    "- **反代隔跳与已知漏洞止损铁律**：多跳代理须分别标注每跳 `Server` 头，严禁将外层 `nginx/x.y.z` 版本嫁接到内网未暴露版本的组件（如 `gunicorn`）；使用 `vollection`/公告 PoC 前须先用 1 步轻量探针核实版本、路由/特征存在性与前置条件（如无 TLS 则跳过 FTPS CVE、glibc 环境跳过 musl-only CVE、无认证凭据则标注前置缺失）；**单 CVE 最多做 2–3 次实质性适配（原版 PoC + 1–2 次路径/编码微调）**，若目标返回稳定无漏洞特征或已打补丁，立即写入 `negative/vuln/<cve-id>`（注明已测特征与“已修复/不适用/需登录”等原因）并跳至下一个线索，严禁反复魔改打不通的 PoC；对 Redis/DB 等有状态内网服务先完成凭据与数据读取，勿过早触发可能打崩进程的栈溢出/内存破坏型 PoC。",
   ];
 
   // The tool routing table goes BEFORE the intel hints: hints come from plugin
@@ -406,7 +408,7 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
         `第 ${input.containerEpoch ?? 2} 次容器实例` +
           `${entrypoints.length > 0 ? `（可用入口: ${entrypoints.join(", ")}）` : ""}` +
           `${taskContainerScope.stoppedEntrypoints.length > 0 ? `；旧入口 ${taskContainerScope.stoppedEntrypoints.join(", ")} 已停用` : ""}。` +
-          "旧内网 IP（如 172.x，同网段节点角色与 IP 可能重新分配）与内存/临时 webshell、中继脚本等**动态状态**可能已失效，须在新实例重测确认；但**镜像内的静态代码逻辑、路由、过滤规则与已证伪攻击向量不会因重启容器而变化**，禁止重新测试已排除方向；**已验收关卡对应的同源位置若再生出新随机 flag 仍属同一关卡，禁止重复读取或提交**，请直接推进剩余未解关卡。",
+          "旧内网 IP（如 172.x，同网段节点角色与 IP 可能重新分配）与内存/临时 webshell、中继脚本等**动态状态**可能已失效，须在新实例重测确认；但**镜像内的静态代码逻辑、路由、过滤规则与已证伪攻击向量不会因重启容器而变化**，禁止重新测试已排除方向；热启动优先用单个回归脚本一键复验已有利用链与刷新动态坐标，勿重跑基础端口与常规字典扫描；**已验收关卡对应的同源位置若再生出新随机 flag 仍属同一关卡，禁止重复读取或提交**，请直接推进剩余未解关卡。",
       ].join("\n"),
     );
   }
@@ -520,7 +522,7 @@ export function buildInterruptedSummaryPrompt(input: InterruptedSummaryPromptInp
   parts.push(
     [
       "## 提炼规则 (宁可少一条，不可脏一条)",
-      `- 仅写命令/文件/响应中明确证实的新发现（未验证猜测、失败尝试与计划勿写）；已在「已知事实」中记录过的凭据、漏洞、指纹或同接口等价复测（如换 \`../\` 层级或换已知账号重测同一漏洞）严禁换措辞或打包重写；\`path\` 默认沿用 \`${input.possibility.path || "recon"}\`。`,
+      `- 仅写命令/文件/响应中明确证实的新发现（未验证猜测、失败尝试与计划勿写）；已在「已知事实」中记录过的凭据、漏洞、指纹或同接口等价复测（如换 \`../\` 层级或换已知账号重测同一漏洞）严禁换措辞或打包重写；若被中断前已多次实测特定 \`CVE-ID\`/漏洞均未打通，须明确提炼为 \`negative/vuln/<cve-id>\`（注明具体失败特征/是否已修复或缺少前置条件），防止下一轮重复派发；\`path\` 默认沿用 \`${input.possibility.path || "recon"}\`。`,
       "- 仅在有确切切入点时声明 `possibilities`；无新验证事实时 `facts`/`possibilities` 均返回 `[]`（禁虚构）。",
     ].join("\n"),
   );
@@ -573,7 +575,7 @@ function renderDiscoverySubmissionRules(taskId: string): string {
   return [
     "## 输出格式",
     `- 当前任务 \`task_id\`: \`${taskId}\`；\`possibilities.from\` 引用上下文前 8 位 fact id 或 \`record_fact\` 返回的 id，仅在确有高收益关键下一步时写入 \`possibilities\`（每轮最多 1-2 个，避免把同一接口的参数/编码变体拆成多个分支）。`,
-    "- **矩阵批测与否定归一**：测试某接口的编码、请求头、方法或正则绕过时，用单次脚本批量矩阵验证后直接给出结论，不要留“再试 X 变体”的零碎方向；明确被封死或不存在的向量用 `negative/<path>` 记录以便系统去重。",
+    "- **矩阵批测与否定归一**：测试某接口的编码、请求头、方法或正则绕过时，用单次脚本批量矩阵验证后直接给出结论，不要留“再试 X 变体”的零碎方向；明确被后端封死或不存在的向量用 `negative/<path>` 记录以便系统去重，而仅命中外层网关/限流（`nginx`/`envoy` 403/429、未到后端应用）的拦截用 `blocked/edge` 或 `infra/rate-limit` 记录。",
     "- 发现应已通过 `record_fact` 实时落库；最终回复**只包含 JSON**（无新内容则数组留空）：",
     "```json",
     '{ "facts": [], "possibilities": [{ "from": ["fact_id"], "description": "...", "path": "lateral/host-b" }] }',

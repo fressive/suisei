@@ -509,17 +509,93 @@ export function shouldSkipDuplicateAtDispatch(
 const EMPTY_OR_NEGATIVE_OUTCOME_RE =
   /^(?:已完成方向\s*\[pos_|经核查未发现新增有效线索|负结论|已排除|全面负结论)/i;
 
+const VULN_ID_RE = /\b(?:CVE-\d{4}-\d{4,}|GHSA-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4})\b/gi;
+const IPV4_OR_HOSTPORT_RE = /\b(\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?)\b/;
+const HARD_PATCHED_OR_INAPPLICABLE_RE =
+  /(?:已修复|已打补丁|补丁已应用|未受影响|特征不存在|路由不存在|全部?\s*404|均返回\s*404|版本不符|架构不符|libc|无\s*TLS)/i;
+const PRECONDITION_MISSING_RE =
+  /(?:需(?:要)?登录|需(?:要)?认证|未授权不可|缺少.*(?:凭据|cookie|token|权限)|前置条件不(?:足|满足))/i;
+
+function extractVulnIds(text: string): string[] {
+  const matches = text.match(VULN_ID_RE) ?? [];
+  return Array.from(new Set(matches.map((m) => m.toUpperCase())));
+}
+
+function extractTargetScopes(text: string, assetId?: string | null): Set<string> {
+  const scopes = new Set<string>();
+  if (assetId) scopes.add(`asset:${assetId}`);
+  const hint = extractAssetHint(text);
+  if (hint) scopes.add(`hint:${hint}`);
+  const ipMatch = IPV4_OR_HOSTPORT_RE.exec(text);
+  if (ipMatch?.[1]) scopes.add(`ip:${ipMatch[1].split(":")[0]}`);
+  return scopes;
+}
+
+function targetScopesConflict(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size === 0 || b.size === 0) return false;
+  for (const item of a) {
+    if (b.has(item)) return false;
+  }
+  // Only treat as conflicting when both sides name the same kind of host/ip locator
+  // (e.g., two different IPs or two different `host-*` labels).
+  const aKinds = new Set([...a].map((s) => s.split(":")[0]));
+  const bKinds = new Set([...b].map((s) => s.split(":")[0]));
+  for (const kind of aKinds) {
+    if (bKinds.has(kind)) return true;
+  }
+  return false;
+}
+
+function isUnlockingFactForFalsifiedVuln(
+  srcFact: Pick<Fact, "path" | "content">,
+  options: { preconditionOnly: boolean; vulnIds: readonly string[] },
+): boolean {
+  const p = srcFact.path.trim().toLowerCase();
+  if (p.startsWith("negative/") || p.startsWith("blocked/") || p.startsWith("infra/")) {
+    return false;
+  }
+  // Source code audit / container reset / credential & session breakthroughs can legitimately
+  // unlock a previously failed exploit or precondition-blocked vulnerability.
+  if (p.startsWith("source/") || p.startsWith("container/")) {
+    return true;
+  }
+  if (
+    options.preconditionOnly &&
+    (p.startsWith("cred/") ||
+      p.startsWith("session/") ||
+      p.startsWith("auth/") ||
+      p.startsWith("harvest/") ||
+      p.startsWith("lateral/"))
+  ) {
+    return true;
+  }
+  const upperContent = srcFact.content.toUpperCase();
+  if (options.vulnIds.some((id) => upperContent.includes(id))) {
+    return true;
+  }
+  return false;
+}
+
 function normalizePathWithoutNegative(path: string): string {
   const trimmed = path.trim().toLowerCase();
   return trimmed.startsWith("negative/") ? trimmed.slice("negative/".length) : trimmed;
 }
 
+type HistoricalFactRef = Pick<Fact, "id" | "path" | "content" | "seq"> & {
+  assetId?: string | null;
+};
+
 function isFalsifiedOrTerminatedHistory(
   possibility: PossibilityWithSources,
-  factsById: ReadonlyMap<string, Pick<Fact, "id" | "path" | "content" | "seq">>,
-): { eligible: boolean; cutoffSeq: number; reason: string } {
+  factsById: ReadonlyMap<string, HistoricalFactRef>,
+): {
+  eligible: boolean;
+  cutoffSeq: number;
+  reason: string;
+  targetFacts: HistoricalFactRef[];
+} {
   if (possibility.toGoalId) {
-    return { eligible: false, cutoffSeq: 0, reason: "" };
+    return { eligible: false, cutoffSeq: 0, reason: "", targetFacts: [] };
   }
 
   // A claimed line that Supervisor terminated & retired (`supersededAt` set, no target Fact).
@@ -528,6 +604,7 @@ function isFalsifiedOrTerminatedHistory(
       eligible: true,
       cutoffSeq: possibility.seq,
       reason: "历史重复线曾被 Supervisor 终止",
+      targetFacts: [],
     };
   }
 
@@ -539,28 +616,31 @@ function isFalsifiedOrTerminatedHistory(
         ? [possibility.toFactId]
         : [];
   if (!possibility.concludedAt && targetIds.length === 0) {
-    return { eligible: false, cutoffSeq: 0, reason: "" };
+    return { eligible: false, cutoffSeq: 0, reason: "", targetFacts: [] };
   }
   if (targetIds.length === 0) {
-    return { eligible: false, cutoffSeq: 0, reason: "" };
+    return { eligible: false, cutoffSeq: 0, reason: "", targetFacts: [] };
   }
 
   let cutoffSeq = possibility.seq;
+  const targetFacts: HistoricalFactRef[] = [];
   for (const tid of targetIds) {
     const fact = factsById.get(tid);
-    if (!fact) return { eligible: false, cutoffSeq: 0, reason: "" };
+    if (!fact) return { eligible: false, cutoffSeq: 0, reason: "", targetFacts: [] };
     if (fact.seq > cutoffSeq) cutoffSeq = fact.seq;
     const isNegativeTarget =
       fact.path.startsWith("negative/") || EMPTY_OR_NEGATIVE_OUTCOME_RE.test(fact.content.trim());
     if (!isNegativeTarget) {
-      return { eligible: false, cutoffSeq: 0, reason: "" };
+      return { eligible: false, cutoffSeq: 0, reason: "", targetFacts: [] };
     }
+    targetFacts.push(fact);
   }
 
   return {
     eligible: true,
     cutoffSeq,
     reason: "历史相同方向已结题为负结论/无新增线索",
+    targetFacts,
   };
 }
 
@@ -577,26 +657,109 @@ export interface HistoricalDuplicateMatch {
 export function findHistoricalDuplicate(input: {
   candidate: Pick<PossibilityWithSources, "path" | "description" | "sources">;
   historicalPossibilities: readonly PossibilityWithSources[];
-  factsById: ReadonlyMap<string, Pick<Fact, "id" | "path" | "content" | "seq">>;
+  factsById: ReadonlyMap<string, HistoricalFactRef>;
   ignoredSourceIds?: ReadonlySet<string>;
 }): HistoricalDuplicateMatch | null {
   const candPath = normalizePathWithoutNegative(input.candidate.path ?? "");
   const candDesc = input.candidate.description.trim();
   if (!candDesc) return null;
 
-  for (const hist of input.historicalPossibilities) {
-    const check = isFalsifiedOrTerminatedHistory(hist, input.factsById);
-    if (!check.eligible) continue;
+  const candVulnIds = extractVulnIds(`${candPath} ${candDesc}`);
+  const candScopes = extractTargetScopes(candDesc);
 
-    // Exempt if the candidate cites any positive Fact discovered strictly AFTER `hist` concluded.
-    const hasPostBreakthroughSource = (input.candidate.sources ?? []).some((srcId) => {
+  const hasPostBreakthrough = (
+    cutoffSeq: number,
+    options?: { strictVulnGate?: boolean; preconditionOnly?: boolean; vulnIds?: readonly string[] },
+  ): boolean =>
+    (input.candidate.sources ?? []).some((srcId) => {
       if (input.ignoredSourceIds?.has(srcId)) return false;
       const srcFact = input.factsById.get(srcId);
       if (!srcFact) return false;
       if (srcFact.path.startsWith("negative/")) return false;
-      return srcFact.seq > check.cutoffSeq;
+      if (srcFact.seq <= cutoffSeq) return false;
+      if (options?.strictVulnGate) {
+        return isUnlockingFactForFalsifiedVuln(srcFact, {
+          preconditionOnly: Boolean(options.preconditionOnly),
+          vulnIds: options.vulnIds ?? [],
+        });
+      }
+      return true;
     });
-    if (hasPostBreakthroughSource) continue;
+
+  // 1. Check candidate CVE/GHSA identifiers directly against recorded negative facts,
+  // even when the enclosing Possibility also produced unrelated positive facts.
+  if (candVulnIds.length > 0) {
+    for (const fact of input.factsById.values()) {
+      if (!fact.path.startsWith("negative/")) continue;
+      const factVulnIds = extractVulnIds(`${fact.path} ${fact.content}`);
+      const matchedVulns = candVulnIds.filter((id) => factVulnIds.includes(id));
+      if (matchedVulns.length === 0) continue;
+
+      const factScopes = extractTargetScopes(fact.content, fact.assetId);
+      if (targetScopesConflict(candScopes, factScopes)) continue;
+
+      const preconditionOnly =
+        PRECONDITION_MISSING_RE.test(fact.content) &&
+        !HARD_PATCHED_OR_INAPPLICABLE_RE.test(fact.content);
+      if (
+        hasPostBreakthrough(fact.seq, {
+          strictVulnGate: true,
+          preconditionOnly,
+          vulnIds: matchedVulns,
+        })
+      ) {
+        continue;
+      }
+      return {
+        matchedPossibilityId: fact.id,
+        reason: `历史已证伪漏洞 ${matchedVulns.join(", ")} (${fact.id.slice(0, 8)})`,
+      };
+    }
+  }
+
+  for (const hist of input.historicalPossibilities) {
+    const check = isFalsifiedOrTerminatedHistory(hist, input.factsById);
+    if (!check.eligible) continue;
+
+    const histCombinedText = [
+      hist.path ?? "",
+      hist.description,
+      ...check.targetFacts.map((f) => `${f.path} ${f.content}`),
+    ].join(" ");
+    const histVulnIds = extractVulnIds(histCombinedText);
+    const sharedVulns = candVulnIds.filter((id) => histVulnIds.includes(id));
+    const isHardPatched = check.targetFacts.some((f) =>
+      HARD_PATCHED_OR_INAPPLICABLE_RE.test(f.content),
+    );
+    const preconditionOnly =
+      !isHardPatched && check.targetFacts.some((f) => PRECONDITION_MISSING_RE.test(f.content));
+
+    // Exempt if the candidate cites a genuine post-cutoff breakthrough Fact.
+    // For falsified CVEs / hard-patched vulnerabilities, require an actual unlocking
+    // breakthrough (source/container/precondition or explicit CVE update) rather than
+    // any unrelated recon Fact.
+    if (
+      hasPostBreakthrough(check.cutoffSeq, {
+        strictVulnGate: sharedVulns.length > 0 || isHardPatched,
+        preconditionOnly,
+        vulnIds: sharedVulns,
+      })
+    ) {
+      continue;
+    }
+
+    if (sharedVulns.length > 0) {
+      const histScopes = extractTargetScopes(
+        `${hist.description} ${check.targetFacts.map((f) => f.content).join(" ")}`,
+        check.targetFacts.find((f) => f.assetId)?.assetId,
+      );
+      if (!targetScopesConflict(candScopes, histScopes)) {
+        return {
+          matchedPossibilityId: hist.id,
+          reason: `${check.reason} (${hist.id.slice(0, 8)}, 同漏洞 ${sharedVulns.join(", ")})`,
+        };
+      }
+    }
 
     if (candDesc.toLowerCase() === hist.description.trim().toLowerCase()) {
       return {

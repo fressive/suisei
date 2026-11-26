@@ -1522,4 +1522,55 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("supersedes a possibility when supervisor_stalled fires after a prior failed/timeout run", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-sup-repeat-stall-"));
+    try {
+      const { repos, graph, workspaces, task, orchestrator } = setupEnv(tempDir);
+      const originFact = graph.listFacts(task.id)[0]!;
+      const pRepeat = graph.declarePossibility({
+        taskId: task.id,
+        description: "反复停滞的已知漏洞验证",
+        from: [originFact.id],
+        path: "vuln/known-cve",
+      });
+
+      // Record a prior failed run for this possibility.
+      repos.agentRuns.create({
+        id: "agent-prior-fail",
+        taskId: task.id,
+        kind: "subagent",
+        possibilityId: pRepeat.id,
+        status: "failed",
+        startedAt: "2026-01-01T00:00:00.000Z",
+        finishedAt: "2026-01-01T00:01:00.000Z",
+        error: "被 Supervisor 回收：探索长时间停滞",
+      });
+
+      expect(graph.claimPossibility(pRepeat.id, "agent-second-try")).toBe(true);
+      const supervisor = new SupervisorRuntime({
+        graph,
+        orchestrator,
+        repos,
+        workspaces,
+        stallThresholdMs: 45,
+        log: () => undefined,
+      });
+
+      const claimedAt = Date.parse(graph.getPossibility(pRepeat.id)!.claimedAt!);
+      const inspection = await supervisor.inspect(task.id, {
+        trigger: "watchdog",
+        round: 2,
+        nowMs: claimedAt + 1_000,
+      });
+
+      expect(inspection.decision.stalled).toEqual([pRepeat.id]);
+      const updated = graph.getPossibility(pRepeat.id)!;
+      expect(updated.owner).toBeNull();
+      expect(updated.supersededAt).toBeTruthy();
+      expect(graph.listOpenPossibilities(task.id).some((p) => p.id === pRepeat.id)).toBe(false);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

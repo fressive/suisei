@@ -427,6 +427,15 @@ describe("Vollection plugin (online API + offline bundle + Pi Skill + sandbox)",
       const workspace = join(tmp, "ws");
       mkdirSync(workspace, { recursive: true });
       const tool = createVollectionTool({ service: app.vollection, workspace });
+      const searchResult = await tool.execute(
+        "tc_search_guidance",
+        { action: "search", query: "nginx", version: "1.24.1" },
+        undefined,
+        undefined,
+        {} as never,
+      );
+      expect((searchResult.content[0] as { text: string }).text).toContain("negative/vuln/<cve-id>");
+
       const extractResult = await tool.execute(
         "tc_1",
         { action: "extract_poc", cve_id: "CVE-2024-99999" },
@@ -435,6 +444,9 @@ describe("Vollection plugin (online API + offline bundle + Pi Skill + sandbox)",
         {} as never,
       );
       expect((extractResult.details as { ok: boolean }).ok).toBe(true);
+      expect((extractResult.content[0] as { text: string }).text).toContain(
+        "negative/vuln/cve-2024-99999",
+      );
       expect(existsSync(join(workspace, "vollection", "CVE-2024-99999", "exploit.py"))).toBe(true);
 
       const escaped = await tool.execute(

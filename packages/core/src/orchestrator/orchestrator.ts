@@ -979,11 +979,22 @@ export class Orchestrator {
     const sourceFactIds = new Set(repos.possibilities.listSources(possibility.id));
     let toolExecutionCount = 0;
     let toolCallsSinceLastFact = 0;
+    let toolCallsSinceLastPositiveFact = 0;
+    let consecutiveNegativeFacts = 0;
     let consecutiveToolErrors = 0;
     let repeatedBashStreak = 0;
+    let repeatedScriptStreak = 0;
     let lastBashSignature = "";
+    let lastBashScriptTarget = "";
     let recordedBashInSandbox = false;
     let networkOutageHits = 0;
+    const extractBashScriptTarget = (command: string): string => {
+      const match =
+        /(?:^|[;&|]\s*)(?:python3?|bash|sh|node|ruby|perl)\s+(?:-[^\s]+\s+)*([^\s;&|]+\.(?:py|sh|js|rb|pl))\b/i.exec(
+          command.trim(),
+        );
+      return match?.[1]?.toLowerCase() ?? "";
+    };
     const updateBashRepeatStreak = (command: string): void => {
       const sig = command.trim().replace(/\s+/g, " ").slice(0, 160);
       if (!sig) return;
@@ -992,6 +1003,13 @@ export class Orchestrator {
       } else {
         lastBashSignature = sig;
         repeatedBashStreak = 1;
+      }
+      const scriptTarget = extractBashScriptTarget(command);
+      if (scriptTarget && scriptTarget === lastBashScriptTarget) {
+        repeatedScriptStreak += 1;
+      } else {
+        lastBashScriptTarget = scriptTarget;
+        repeatedScriptStreak = scriptTarget ? 1 : 0;
       }
     };
     const appendCommittedFact = (fact: Fact, syncRun = true): boolean => {
@@ -1002,6 +1020,13 @@ export class Orchestrator {
       toolCallsSinceLastFact = 0;
       consecutiveToolErrors = 0;
       repeatedBashStreak = 0;
+      if (fact.path.startsWith("negative/")) {
+        consecutiveNegativeFacts += 1;
+      } else if (!fact.path.startsWith("blocked/") && !fact.path.startsWith("infra/") && !fact.path.startsWith("__")) {
+        toolCallsSinceLastPositiveFact = 0;
+        consecutiveNegativeFacts = 0;
+        repeatedScriptStreak = 0;
+      }
       if (syncRun && runPersisted) {
         repos.agentRuns.update(agentKey, {
           factIds: result.committed.map((f) => f.id),
@@ -1250,7 +1275,12 @@ export class Orchestrator {
         taskFactsForScope,
         taskRecord?.meta?.flagCount,
       );
-      const defaultMaxTotalToolCalls = expectedFlagCount > 1 || category === "pentest" ? 100 : 64;
+      const isKnownCveLine = /^vuln\/(?:known-cve|cve-)/i.test(possibility.path.trim());
+      const defaultMaxTotalToolCalls = isKnownCveLine
+        ? 32
+        : (expectedFlagCount ?? 1) > 1 || category === "pentest"
+          ? 100
+          : 64;
       const maxTotalToolCalls = this.options.maxTotalToolCalls ?? defaultMaxTotalToolCalls;
       const configuredVisionModel =
         this.options.resolveVisionModel?.(possibility.taskId)?.trim() ||
@@ -1651,6 +1681,19 @@ export class Orchestrator {
           this.abortSubagent(entry, "turn_budget_exhausted");
           return;
         }
+        if (
+          maxToolCallsWithoutFact > 0 &&
+          consecutiveNegativeFacts >= 4 &&
+          toolCallsSinceLastPositiveFact >= Math.max(12, maxToolCallsWithoutFact)
+        ) {
+          this.log(
+            "warn",
+            `agent ${agentKey}: 连续 ${consecutiveNegativeFacts} 条负结论且 ${toolCallsSinceLastPositiveFact} 次调用无正向突破，触发收敛回收`,
+          );
+          entry.stopDetail = "被收敛回收：连续多次负结论且无正向突破";
+          this.abortSubagent(entry, "turn_budget_exhausted");
+          return;
+        }
         if (maxTotalToolCalls > 0 && toolExecutionCount >= maxTotalToolCalls) {
           this.log(
             "warn",
@@ -1676,6 +1719,7 @@ export class Orchestrator {
               if (eventType === "tool_execution_end") {
                 toolExecutionCount += 1;
                 toolCallsSinceLastFact += 1;
+                toolCallsSinceLastPositiveFact += 1;
                 const ev = event as {
                   toolName?: unknown;
                   isError?: unknown;
@@ -1710,13 +1754,17 @@ export class Orchestrator {
                 } else if (ev.toolName === "bash" && typeof ev.args?.command === "string") {
                   updateBashRepeatStreak(ev.args.command);
                 }
-                if (consecutiveToolErrors >= 3 || repeatedBashStreak >= 3) {
+                if (consecutiveToolErrors >= 3 || repeatedBashStreak >= 3 || repeatedScriptStreak >= 4) {
                   maybeSteerRepeatedFailure();
                 }
                 if (toolExecutionCount >= 15) {
                   maybeSteerFactReminder();
                 }
-                if (toolCallsSinceLastFact >= 20) {
+                if (
+                  toolCallsSinceLastFact >= 20 ||
+                  (isKnownCveLine && consecutiveNegativeFacts >= 2 && toolCallsSinceLastPositiveFact >= 12) ||
+                  consecutiveNegativeFacts >= 3
+                ) {
                   maybeSteerLoopReminder();
                 }
                 checkSubagentBudget();
@@ -2720,10 +2768,36 @@ export class Orchestrator {
       );
     }
 
+    const priorInterruptedRuns = repos.agentRuns
+      .listByTask(options.possibility.taskId)
+      .filter(
+        (run) =>
+          run.id !== options.agentKey &&
+          run.possibilityId === options.possibility.id &&
+          (run.status === "failed" || run.status === "timeout"),
+      ).length;
+    const hadActionableHistory = hasInterruptedHistory({
+      messages: rawMessages ?? [],
+      progressEntries: options.progressEntries,
+      lastText: options.lastText,
+    });
+    const shouldConcludeInsteadOfRelease =
+      (options.reason === "turn_budget_exhausted" && hadActionableHistory) ||
+      (priorInterruptedRuns >= 1 &&
+        (options.reason === "supervisor_stalled" || options.reason === "timeout"));
+
     this.concludeOrReleasePossibility(
       options.possibility.id,
       options.result,
       options.fallbackConfirmedFactIds ?? [],
+      shouldConcludeInsteadOfRelease
+        ? {
+            concludeOnEmpty: {
+              agentKey: options.agentKey,
+              lastText: options.lastText,
+            },
+          }
+        : {},
     );
 
     const factIds = options.result.committed.map((f) => f.id);

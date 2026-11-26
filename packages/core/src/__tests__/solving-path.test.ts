@@ -304,6 +304,8 @@ describe("solving-path optimizations", () => {
     expect(planPrompt).toContain("仅动态状态失效");
     expect(planPrompt).toContain("已证伪向量");
     expect(planPrompt).toContain("合并批量探测与源码优先");
+    expect(planPrompt).toContain("高开销分支止损与主线收敛");
+    expect(planPrompt).toContain("一次性复验既有利用链并刷新内网坐标");
 
     const poss: PossibilityWithSources = {
       id: "p_1",
@@ -329,6 +331,167 @@ describe("solving-path optimizations", () => {
       containerEpoch: 2,
     });
     expect(subPrompt).toContain("镜像内的静态代码逻辑、路由、过滤规则与已证伪攻击向量");
+    expect(subPrompt).toContain("热启动优先用单个回归脚本一键复验已有利用链");
     expect(subPrompt).toContain("矩阵批测与否定归一");
+    expect(subPrompt).toContain("blocked/edge");
+  });
+
+  it("7. keeps blocked/edge and infra/rate-limit out of negative/* normalization", async () => {
+    const edgeOutcome = await recordAgentFact({
+      graph,
+      taskId,
+      content: "请求被外层 nginx 403 拦截，全部失败，未到达后端应用",
+      path: "blocked/edge",
+      resolveAsset,
+    });
+    expect(edgeOutcome.ok).toBe(true);
+    if (edgeOutcome.ok) {
+      expect(edgeOutcome.fact.path).toBe("blocked/edge");
+    }
+
+    const rateOutcome = await recordAgentFact({
+      graph,
+      taskId,
+      content: "高频访问触发 429 rate-limit，测试无果",
+      path: "infra/rate-limit",
+      resolveAsset,
+    });
+    expect(rateOutcome.ok).toBe(true);
+    if (rateOutcome.ok) {
+      expect(rateOutcome.fact.path).toBe("infra/rate-limit");
+    }
+  });
+
+  it("8. normalizes qualified negative known-vuln facts and blocks CVE re-dispatch across reworded descriptions and unrelated recon facts", async () => {
+    const failedCveOutcome = await recordAgentFact({
+      graph,
+      taskId,
+      content: "目标 10.0.0.2 Apache OFBiz 存在 CVE-2024-38856 已知漏洞指纹，但实测补丁已应用，无法利用",
+      path: "vuln/known-cve",
+      resolveAsset,
+    });
+    expect(failedCveOutcome.ok).toBe(true);
+    if (!failedCveOutcome.ok) return;
+    expect(failedCveOutcome.fact.path).toBe("negative/vuln/known-cve");
+
+    // A mixed-outcome `vuln/known-cve` line also produced one unrelated positive recon fact.
+    const mixedLine = graph.declarePossibility({
+      taskId,
+      description: "使用 vollection 排查 Apache OFBiz 历史已知漏洞",
+      from: [rootFact.id],
+      path: "vuln/known-cve",
+      creator: "planner",
+    });
+    const extraReconFact = graph.addFact({
+      taskId,
+      content: "目标 10.0.0.2 同时开放 /webtools/control/main 页面",
+      path: "recon/web",
+      origin: "agent",
+    })!;
+    graph.concludePossibility({
+      possibilityId: mixedLine.id,
+      factIds: [extraReconFact.id, failedCveOutcome.fact.id],
+    });
+
+    // Later unrelated recon fact discovered AFTER the negative CVE conclusion.
+    const laterUnrelatedRecon = graph.addFact({
+      taskId,
+      content: "扫描发现 10.0.0.2 开放额外端口 8081",
+      path: "recon/port",
+      origin: "agent",
+    })!;
+
+    const allPoss = repos.possibilities.listByTaskWithSources(taskId);
+    const factsById = new Map(graph.listFacts(taskId).map((f) => [f.id, f]));
+
+    // 1. Reworded description targeting same CVE on same host (even citing unrelated later recon fact) is blocked.
+    const blockedReworded = findHistoricalDuplicate({
+      candidate: {
+        description: "构造绕过 payload 重新复现 10.0.0.2 的 CVE-2024-38856 命令执行",
+        path: "exploit/rce",
+        sources: [laterUnrelatedRecon.id],
+      },
+      historicalPossibilities: allPoss,
+      factsById,
+    });
+    expect(blockedReworded).not.toBeNull();
+    expect(blockedReworded!.reason).toContain("CVE-2024-38856");
+
+    // 2. Different host IP is NOT blocked for the same CVE.
+    const allowedOtherHost = findHistoricalDuplicate({
+      candidate: {
+        description: "在 10.0.0.3 上验证 CVE-2024-38856 命令执行",
+        path: "exploit/rce",
+        sources: [laterUnrelatedRecon.id],
+      },
+      historicalPossibilities: allPoss,
+      factsById,
+    });
+    expect(allowedOtherHost).toBeNull();
+
+    // 3. Genuine source audit breakthrough unlocks the CVE on the same host.
+    const sourceBreakthrough = graph.addFact({
+      taskId,
+      content: "源码审计发现 10.0.0.2 仅拦截 /ProgramExport，另一路由仍可触发 CVE-2024-38856",
+      path: "source/audit",
+      origin: "agent",
+    })!;
+    factsById.set(sourceBreakthrough.id, sourceBreakthrough);
+    const unlockedBySource = findHistoricalDuplicate({
+      candidate: {
+        description: "基于源码审计线索重新验证 10.0.0.2 CVE-2024-38856",
+        path: "exploit/rce",
+        sources: [sourceBreakthrough.id],
+      },
+      historicalPossibilities: allPoss,
+      factsById,
+    });
+    expect(unlockedBySource).toBeNull();
+
+    // 4. Precondition-missing negative CVE unlocks on `cred/*`, not on `recon/*`.
+    const precondNeg = graph.addFact({
+      taskId,
+      content: "CVE-2025-99999 需要登录后台权限，当前未授权无法利用",
+      path: "negative/vuln/cve-2025-99999",
+      origin: "agent",
+    })!;
+    factsById.set(precondNeg.id, precondNeg);
+    const laterRecon2 = graph.addFact({
+      taskId,
+      content: "发现 /robots.txt 返回 Disallow: /tmp",
+      path: "recon/robots",
+      origin: "agent",
+    })!;
+    factsById.set(laterRecon2.id, laterRecon2);
+    expect(
+      findHistoricalDuplicate({
+        candidate: {
+          description: "重试 CVE-2025-99999 漏洞",
+          path: "vuln/known-cve",
+          sources: [laterRecon2.id],
+        },
+        historicalPossibilities: allPoss,
+        factsById,
+      }),
+    ).not.toBeNull();
+
+    const credBreakthrough = graph.addFact({
+      taskId,
+      content: "拿到后台管理员账号 admin:secret",
+      path: "cred/admin",
+      origin: "agent",
+    })!;
+    factsById.set(credBreakthrough.id, credBreakthrough);
+    expect(
+      findHistoricalDuplicate({
+        candidate: {
+          description: "使用管理员凭据复测 CVE-2025-99999",
+          path: "vuln/known-cve",
+          sources: [credBreakthrough.id],
+        },
+        historicalPossibilities: allPoss,
+        factsById,
+      }),
+    ).toBeNull();
   });
 });

@@ -221,7 +221,7 @@ export function createVollectionTool(
           if (result.items.some((item) => Boolean(item.packagePath))) {
             lines.push(
               "",
-              '下一步：对高度匹配的 CVE 可直接调用 `vollection(action="extract_poc", cve_id="<CVE-ID>")` 解压现成 PoC 至工作区并结合目标实测复现。',
+              '下一步：先核对目标版本/路由/认证/运行环境等前置条件，仅对真正匹配的高危 CVE 调用 `vollection(action="extract_poc", cve_id="<CVE-ID>")`；每个 CVE 最多实测 2–3 次适配，若特征不存在或已修复立即调用 `record_fact` 记为 `negative/vuln/<cve-id>` 并切换下一个方向，切勿死磕单个打不通的 PoC。',
             );
           }
 
@@ -277,6 +277,7 @@ export function createVollectionTool(
         const lines: string[] = [
           `已从 ${extracted.source} 提取 ${extracted.cveId} PoC 包到工作区目录: ${extracted.destDir}`,
           `文件清单 (${extracted.files.length}): ${extracted.files.join(", ")}`,
+          `实测纪律: 执行前先用 1 步轻量请求核验关键端点/版本特征/前置条件是否成立；若 ${extracted.cveId} 经 2–3 次有依据的适配仍无法触发漏洞或返回已修复特征，立即用 \`record_fact\` 记为 \`negative/vuln/${extracted.cveId.toLowerCase()}\`（写明失败特征/原因）并放弃继续魔改该 PoC。`,
         ];
         if (extracted.readmePreview) {
           lines.push("", "README 预览:", extracted.readmePreview);

@@ -305,7 +305,12 @@ export function buildPlanPrompt(
   const taskSteps = [
     "1. `declare`：声明新方向（`from` 引用已存在的 fact id）。**你的声明代表当前意图**，本轮未保留在 `declare`/`dispatch` 中的未认领旧方向会被系统替换出队列（想继续保留请原样重声明）。",
     `2. \`dispatch\`：按优先级选 <=${maxDispatch} 个立即派发（写已有 id 前 8 位或 ${newRefHint}；不补满即尊重暂缓）；全部 Goal 满足时返回 \`[]\`。`,
-    "3. **合并批量探测与源码优先**：同一接口的参数/编码/请求头/WAF绕过变体必须在同一个 Possibility 中通过脚本做矩阵批测，禁止按单个 payload 拆轮次；若存在前端 JS bundle（`/assets/*.js` 等）或已拿 shell/文件读权限，优先安排源码/配置审计以提取硬编码凭据、隐藏路由与过滤逻辑，避免盲扫。",
+    "3. **合并批量探测与源码优先**：同一接口的参数/编码/请求头/WAF绕过变体必须在同一个 Possibility 中通过脚本做矩阵批测，禁止按单个 payload 拆轮次；若存在前端 JS bundle（`/assets/*.js` 等）或已拿 shell/文件读权限，优先安排源码/构建产物（含 `.next/`、`dist/`、路由 manifest）与全量 `env` 审计以提取硬编码凭据、隐藏路由、认证头与过滤逻辑，避免盲扫；仅外层网关 403/429 拦截且已知有效头组合时须延续复用该请求模板。",
+    ...(isBinary
+      ? []
+      : [
+          "4. **高开销分支止损与主线收敛**：已有 RCE/DB 注入且存在明确内网服务坐标（如 `*_URL`、`vault-db`）时，优先排查完所有内网服务认证头（同脚本测 `Bearer`/`X-*-Token`/`X-Api-Key`）与业务路径，严禁提前派发内核 LPE；无用户名/弱口令线索的慢速 Web 登录（`>=50ms`/次）在 `common-1k` 与上下文派生后即止损，勿继续派发上万次爆破。",
+        ]),
   ];
   const exampleJson = `{ "declare": [{ "description": "...", "from": ["fact_id"], "path": "${isBinary ? "binary/analysis" : "cred/ssh"}" }], "dispatch": ["@new:0"], "reasoning": "..." }`;
 
@@ -328,7 +333,7 @@ export function buildPlanPrompt(
       [
         "## 可用漏洞知识库插件（Subagent 工具）",
         ...activeIntelHints,
-        "**规划优先与防打崩/前置校验**：已有组件/版本指纹且未系统排查时，优先声明并派发 `vuln/known-cve` 要求 Subagent 先用 `vollection` 查 PoC（嵌套栈须同时查上层产品与底层框架）；**执行前须核实协议/libc/认证等前置条件**，对 Redis/DB 等有状态内网服务须先排完凭据与读取路径，勿过早派发可能打崩进程的溢出/UAF PoC。",
+        "**规划优先与防打崩/前置校验**：已有组件/版本指纹且未系统排查时，优先声明并派发 `vuln/known-cve` 要求 Subagent 先用 `vollection` 查 PoC（嵌套栈须同时查上层产品与底层框架）；**执行前须核实协议/libc/认证等前置条件**，对 Redis/DB 等有状态内网服务须先排完凭据与读取路径，勿过早派发可能打崩进程的溢出/UAF PoC；**禁重复已知失败 CVE**：凡已在 `negative/*` 记为已修复/特征不符/利用失败的 CVE-ID，严禁换措辞或引用无关新扫描 Fact 重新派发（除非新拿到源码/凭据/容器重启等可解锁前置条件），已知 CVE 排查无果应转向源码/配置/凭据或其它攻击面。",
       ].join("\n"),
     );
   }
@@ -363,7 +368,7 @@ export function buildPlanPrompt(
 
   const epochWarning =
     input.containerEpoch && input.containerEpoch > 1
-      ? `> 容器实例变更: 当前第 ${input.containerEpoch} 个容器实例，优先 \`alive\` 入口；**仅动态状态失效**（内存/临时 webshell、中继脚本、同网段 \`172.x\` IP 角色需重测），**静态镜像内的代码逻辑、路由表、WAF 规则与已验证无效向量依然无效**，严禁因重启容器而重新派发已证伪向量。`
+      ? `> 容器实例变更: 当前第 ${input.containerEpoch} 个容器实例，优先 \`alive\` 入口；**仅动态状态失效**（内存/临时 webshell、中继脚本、同网段 \`172.x\` IP 角色与动态 Token 需重测），**静态镜像内的代码逻辑、路由表、WAF 规则与已验证无效向量依然有效**，严禁因重启容器而重新派发已证伪向量或重跑基础端口/字典扫描；首轮优先只派发 1 个单脚本快速回归方向，一次性复验既有利用链并刷新内网坐标。`
       : null;
 
   if (input.assets && input.assets.length > 0) {

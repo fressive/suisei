@@ -25,7 +25,7 @@ const factSchema = Type.Object({
   }),
   path: Type.String({
     description:
-      "事实分类标签，例如 recon/host-a、cred/db、vuln/sqli、exploit/rce；若为已排除/均失败/无果的负结论，请使用 negative/<原路径>（如 negative/vuln/sqli）。必须显式指定。",
+      "事实分类标签，例如 recon/host-a、cred/db、vuln/sqli、exploit/rce；若为已排除/均失败/已打补丁/无果的负结论，请使用 negative/<原路径>（如 negative/vuln/sqli 或 negative/vuln/cve-2024-38856）；仅命中外层网关/限流（nginx/envoy 403/429、未到后端应用）请用 blocked/edge 或 infra/rate-limit，勿写入 negative/*。必须显式指定。",
   }),
   asset: Type.Optional(
     Type.String({
@@ -84,10 +84,15 @@ export type RecordFactOutcome =
   | { ok: false; reason: string };
 
 const NEGATIVE_FACT_CONTENT_RE =
-  /^(?:负结论|已排除|全面负结论)|(?:负结论|已排除(?:该面|方向|边界)|全部?\s*404|均返回\s*404|均未命中|全部失败|全负(?:[，。:：\s）)]|$)|爆破失败|定向测试为负|测试全负|无法利用|不可利用|无果)/i;
+  /^(?:负结论|已排除|全面负结论)|(?:负结论|已排除(?:该面|方向|边界)|全部?\s*404|均返回\s*404|均未命中|全部失败|全负(?:[，。:：\s）)]|$)|爆破失败|定向测试为负|测试全负|无法利用|不可利用|无果|已修复|已打补丁|补丁已应用|未受影响|不适用|不满足前置|前置条件不(?:足|满足)|特征不存在|PoC\s*无效|利用失败|打不通|未触发漏洞|未复现)/i;
+
+const EXPLICIT_VULN_NEGATIVE_RE =
+  /(?:无法利用|不可利用|利用失败|打不通|已修复|已打补丁|补丁已应用|未受影响|不适用|不满足前置|前置条件不(?:足|满足)|特征不存在|PoC\s*无效|未触发漏洞|未复现|均失败|全负(?:[，。:：\s）)]|$)|定向测试为负|测试全负)/i;
 
 const POSITIVE_FACT_OVERRIDE_RE =
-  /(?:flag\{|平台接受|成功取得|取得\s*(?:RCE|shell|flag|凭据)|拿到\s*(?:RCE|shell|flag|凭据)|登录成功|爆破成功|命中.*凭据|可利用|存在.*漏洞)/i;
+  /(?:flag\{|平台接受|成功取得|取得\s*(?:RCE|shell|flag|凭据)|拿到\s*(?:RCE|shell|flag|凭据)|登录成功|爆破成功|命中.*凭据|已复现|验证成功|利用成功|(?<![不无])可利用)/i;
+
+const POSITIVE_VULN_PRESENCE_RE = /存在.*漏洞/i;
 
 /**
  * Normalize clear negative/excluded findings onto `negative/<path>` so
@@ -99,6 +104,8 @@ export function normalizeNegativeFactPath(rawPath: string, content: string): str
   if (
     !path ||
     path.startsWith("negative/") ||
+    path.startsWith("blocked/") ||
+    path.startsWith("infra/") ||
     path.startsWith("__") ||
     path.startsWith("validation/") ||
     path.startsWith("container/") ||
@@ -106,8 +113,13 @@ export function normalizeNegativeFactPath(rawPath: string, content: string): str
   ) {
     return path;
   }
-  if (NEGATIVE_FACT_CONTENT_RE.test(content) && !POSITIVE_FACT_OVERRIDE_RE.test(content)) {
-    return `negative/${path}`;
+  if (NEGATIVE_FACT_CONTENT_RE.test(content)) {
+    const hasHardPositive = POSITIVE_FACT_OVERRIDE_RE.test(content);
+    const hasUnqualifiedVulnPresence =
+      POSITIVE_VULN_PRESENCE_RE.test(content) && !EXPLICIT_VULN_NEGATIVE_RE.test(content);
+    if (!hasHardPositive && !hasUnqualifiedVulnPresence) {
+      return `negative/${path}`;
+    }
   }
   return path;
 }

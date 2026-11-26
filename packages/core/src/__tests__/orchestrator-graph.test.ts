@@ -3003,4 +3003,171 @@ describe("causal graph connectivity & multi-target integration", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("caps vuln/known-cve tool budget at 32, steers repeated PoC script runs, and concludes negative-churning turn_budget_exhausted lines", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-orch-cve-stoploss-"));
+    try {
+      const db = new Database(":memory:");
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const checker = new CheckerService(graph, repos, new CheckerRegistry());
+      const workspaces = new WorkspaceManager(tempDir);
+
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        maxToolCallsWithoutFact: 12,
+        timeoutMs: 10_000,
+        summaryTimeoutMs: 1_000,
+        log: () => undefined,
+      });
+
+      const project = graph.createProject("CveStoploss");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "OFBiz Known CVE",
+        origin: "web",
+        goals: [{ description: "get flag", checkerKind: "manual" }],
+      });
+      const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+
+      // 1. `vuln/known-cve` uses tighter default cap (32 instead of 64) even with intermittent negative facts.
+      const pKnownCve = graph.declarePossibility({
+        taskId: task.id,
+        description: "排查 Apache OFBiz 已知 CVE",
+        from: [origin.id],
+        path: "vuln/known-cve",
+      });
+      let repeatedScriptSteerCount = 0;
+      runPromptHook = async (tools, prompt, ctx) => {
+        if (ctx.sessionTools !== undefined) {
+          return JSON.stringify({ facts: [], possibilities: [] });
+        }
+        if (prompt.includes("排查 Apache OFBiz 已知 CVE")) {
+          const recordFact = tools.find((t) => t.name === "record_fact")!;
+          // 4 executions of the same PoC script with different arguments trigger repeated-failure steer.
+          for (let i = 1; i <= 4; i += 1) {
+            ctx.emitEvent?.({
+              type: "tool_execution_end",
+              toolName: "bash",
+              isError: false,
+              args: { command: `python3 vollection/CVE-2024-38856/poc.py --try ${i}` },
+            });
+          }
+          repeatedScriptSteerCount = ctx.steeredMessages?.length ?? 0;
+
+          // Record 2 intermittent negative facts (< 4) so toolCallsSinceLastFact resets (< 12)
+          // while hitting the 32 total tool calls cap for `vuln/known-cve`.
+          for (let i = 4; i < 32; i += 1) {
+            if (i === 11 || i === 22) {
+              await recordFact.execute(
+                `call_neg_${i}`,
+                {
+                  content: `CVE-2024-${10000 + i} 实测补丁已应用，无法利用`,
+                  path: "vuln/known-cve",
+                },
+                new AbortController().signal,
+              );
+            }
+            ctx.emitEvent?.({ type: "tool_execution_end", toolName: "bash", isError: false });
+          }
+          await ctx.aborted;
+          return "";
+        }
+        return JSON.stringify({ facts: [], possibilities: [] });
+      };
+
+      const resKnownCve = await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: pKnownCve,
+        round: 1,
+        agentKey: "agent-known-cve-cap",
+      });
+      expect(repeatedScriptSteerCount).toBeGreaterThanOrEqual(1);
+      expect(resKnownCve.stopReason).toBe("turn_budget_exhausted");
+      expect(resKnownCve.error).toContain("(32/32)");
+      expect(graph.getPossibility(pKnownCve.id)?.toFactId).toBeTruthy();
+
+      // 1b. Churning >= 4 consecutive negative facts without any positive breakthrough triggers early convergence.
+      const pNegChurn = graph.declarePossibility({
+        taskId: task.id,
+        description: "连续无效测试多个已知 CVE",
+        from: [origin.id],
+        path: "vuln/known-cve",
+      });
+      runPromptHook = async (tools, prompt, ctx) => {
+        if (ctx.sessionTools !== undefined) {
+          return JSON.stringify({ facts: [], possibilities: [] });
+        }
+        if (prompt.includes("连续无效测试多个已知 CVE")) {
+          const recordFact = tools.find((t) => t.name === "record_fact")!;
+          for (let i = 0; i < 16; i += 1) {
+            if (i > 0 && i % 3 === 0) {
+              await recordFact.execute(
+                `call_churn_${i}`,
+                {
+                  content: `CVE-2024-${20000 + i} 特征不存在，无法利用`,
+                  path: "vuln/known-cve",
+                },
+                new AbortController().signal,
+              );
+            }
+            ctx.emitEvent?.({ type: "tool_execution_end", toolName: "bash", isError: false });
+          }
+          await ctx.aborted;
+          return "";
+        }
+        return JSON.stringify({ facts: [], possibilities: [] });
+      };
+      const resNegChurn = await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: pNegChurn,
+        round: 1,
+        agentKey: "agent-neg-churn",
+      });
+      expect(resNegChurn.stopReason).toBe("turn_budget_exhausted");
+      expect(resNegChurn.error).toContain("连续多次负结论且无正向突破");
+
+      // 2. Empty `turn_budget_exhausted` with actionable history concludes as negative instead of bouncing back to `open`.
+      const pNoRelease = graph.declarePossibility({
+        taskId: task.id,
+        description: "死磕无法利用的 CVE-2024-00001",
+        from: [origin.id],
+        path: "vuln/cve-2024-00001",
+      });
+      runPromptHook = async (_tools, _prompt, ctx) => {
+        if (ctx.sessionTools !== undefined) {
+          return JSON.stringify({ facts: [], possibilities: [] });
+        }
+        ctx.messages.push({
+          role: "toolResult",
+          timestamp: 10,
+          toolName: "bash",
+          content: [{ type: "text", text: "HTTP 404 Not Found" }],
+        });
+        for (let i = 0; i < 12; i += 1) {
+          ctx.emitEvent?.({ type: "tool_execution_end", toolName: "bash", isError: false });
+        }
+        await ctx.aborted;
+        return "";
+      };
+
+      const resNoRelease = await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: pNoRelease,
+        round: 1,
+        agentKey: "agent-no-release",
+      });
+      expect(resNoRelease.stopReason).toBe("turn_budget_exhausted");
+      const concluded = graph.getPossibility(pNoRelease.id)!;
+      expect(concluded.concludedAt).toBeTruthy();
+      expect(concluded.toFactId).toBeTruthy();
+      expect(graph.getFact(concluded.toFactId!)?.path).toBe("negative/vuln/cve-2024-00001");
+      expect(graph.listOpenPossibilities(task.id).some((p) => p.id === pNoRelease.id)).toBe(false);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -627,6 +627,7 @@ export class SupervisorRuntime {
     possibilityIds: string[],
     reason: TaskStopReason,
   ): void {
+    const taskRuns = this.repos ? this.repos.agentRuns.listByTask(taskId) : [];
     for (const id of possibilityIds) {
       const possibility = activeById.get(id);
       if (possibility?.owner) {
@@ -637,9 +638,20 @@ export class SupervisorRuntime {
         // released back as unclaimed `open` possibilities on the next round.
         this.graph.supersedePossibility(id);
       } else {
-        // Release stalled claims so the line can be retried/re-evaluated and
-        // does not stay orphaned if the agent wasn't tracked in-memory.
-        this.graph.releasePossibility(id);
+        const priorFailedCount = taskRuns.filter(
+          (run) =>
+            run.possibilityId === id &&
+            run.id !== possibility?.owner &&
+            (run.status === "failed" || run.status === "timeout"),
+        ).length;
+        if (reason === "supervisor_stalled" && priorFailedCount >= 1) {
+          // A line that stalls repeatedly is retired instead of bouncing back into `open`.
+          this.graph.supersedePossibility(id);
+        } else {
+          // Release stalled claims so the line can be retried/re-evaluated and
+          // does not stay orphaned if the agent wasn't tracked in-memory.
+          this.graph.releasePossibility(id);
+        }
       }
     }
   }

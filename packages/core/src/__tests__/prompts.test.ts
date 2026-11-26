@@ -234,6 +234,12 @@ describe("discovery prompt", () => {
     expect(sysPrompt).toContain("禁止复测同接口或与前情打包重写");
     expect(sysPrompt).toContain("LFI 收获与枚举收敛");
     expect(sysPrompt).toContain("/proc/self/mountinfo");
+    expect(sysPrompt).toContain("严禁在本地脚本自建黑名单剔除候选输入");
+    expect(sysPrompt).toContain("trust_env=False");
+    expect(sysPrompt).toContain("blocked/edge");
+    expect(sysPrompt).toContain("X-<Service>-Token");
+    expect(sysPrompt).toContain("题面及服务专有词根");
+    expect(sysPrompt).toContain("跑完 `common-1k.txt` 与上下文派生即止损");
     expect(sysPrompt).toContain("可用环境与工具参考");
     expect(sysPrompt).toContain("SUISEI AGENT TOOL REFERENCE");
 
@@ -812,5 +818,21 @@ describe("interrupted summary prompt", () => {
     expect(prompt).toContain("## 当前任务已存活后台进程");
     expect(prompt).toContain("[bg_tunnel_1] (socks5-relay) pid=4321");
     expect(prompt).toContain("chisel client 10.0.0.1:9000 R:1080:socks");
+
+    const sysPrompt = buildDiscoverySystemPrompt({ taskId: "task_1" });
+    expect(sysPrompt).toContain("单 CVE 最多做 2–3 次实质性适配");
+    expect(sysPrompt).toContain("negative/vuln/<cve-id>");
+
+    const interruptedPrompt = buildInterruptedSummaryPrompt({
+      possibility,
+      taskId: "task_1",
+      stopReason: "turn_budget_exhausted",
+      knownFacts: [],
+      assets: [],
+      goals: [goal],
+      messages: [],
+      progressEntries: [],
+    });
+    expect(interruptedPrompt).toContain("negative/vuln/<cve-id>");
   });
 });

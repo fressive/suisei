@@ -217,6 +217,24 @@ describe("subagent sandbox tools (P0-2 & P0-3)", () => {
     expect(detectUnsafeBashCommand("cat ~/.pi/agent/auth.json", t.cwd, t.sandbox)).toContain(
       "凭据",
     );
+    expect(
+      detectUnsafeBashCommand(`python3 -c "open('credentials.json').read()"`, t.cwd, t.sandbox),
+    ).toContain("凭据");
+    // Remote target path probes & wordlist literals outside Suisei/Pi directories must be allowed.
+    expect(
+      detectUnsafeBashCommand(
+        `python3 -c "paths = ['/var/lib/postgresql/credentials.json', '/app/auth.json']"`,
+        t.cwd,
+        t.sandbox,
+      ),
+    ).toBeNull();
+    expect(
+      detectUnsafeBashCommand(
+        `python3 -c "names = ['credentials.json', 'auth.json']; print(len(names))"`,
+        t.cwd,
+        t.sandbox,
+      ),
+    ).toBeNull();
 
     // Enforce short default & max timeout even if agent omits timeout or asks for 3000s.
     let stopFlag = false;

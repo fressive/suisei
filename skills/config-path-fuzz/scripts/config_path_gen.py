@@ -23,22 +23,29 @@ DEFAULT_DIRS = ["/app", "/etc", "/run/secrets", "/var/lib/postgresql", "."]
 
 DEFAULT_ROLES = [
     "credentials",
+    "credential",
     "secret",
     "config",
     "auth",
+    "password",
+    "creds",
+    "cred",
     "token",
     "db",
     "sync",
     "backup",
-    "creds",
-    "cred",
     "secrets",
     "conf",
     "cfg",
     "key",
+    "pass",
+    "passwd",
+    "pgpass",
     "replication",
     "env",
     "settings",
+    "dsn",
+    "database",
 ]
 
 DEFAULT_EXTS = [
@@ -51,10 +58,15 @@ DEFAULT_EXTS = [
     ".toml",
     ".txt",
     ".key",
+    ".pgpass",
+    ".creds",
+    ".pwd",
+    ".pass",
+    ".sh",
 ]
 
-PRIMARY_EXT_COUNT = 4
-PRIMARY_ROLE_COUNT = 8
+PRIMARY_EXT_COUNT = 5
+PRIMARY_ROLE_COUNT = 10
 
 GENERIC_HIGH_VALUE_FILES = [
     ".env",
@@ -143,15 +155,63 @@ def generate_paths(
         ordered.append(path)
         return len(ordered) < max_paths
 
-    # Tier 0: Cross-product <stem>_<role><ext> and <stem>-<role><ext>,
-    # prioritizing primary roles × primary extensions across all dirs & stems first,
-    # then secondary roles/extensions so --max never starves key combinations.
-    role_waves = [
-        (role_list[:PRIMARY_ROLE_COUNT], ext_list[:PRIMARY_EXT_COUNT]),
+    # Wave A (Tier 0 primary): <stem>_<role><ext> & <stem>-<role><ext> for high-signal roles × exts
+    for role in role_list[:PRIMARY_ROLE_COUNT]:
+        for ext in ext_list[:PRIMARY_EXT_COUNT]:
+            for d in dir_list:
+                for stem in stem_variants:
+                    if role == stem:
+                        continue
+                    if not push(_join_dir(d, f"{stem}_{role}{ext}")):
+                        return ordered
+                    if not push(_join_dir(d, f"{stem}-{role}{ext}")):
+                        return ordered
+
+    # Wave B: High-value single-stem files, hidden dotfiles, and extensionless service/cron names
+    for ext in ext_list[:PRIMARY_EXT_COUNT]:
+        for d in dir_list:
+            for stem in stem_variants:
+                if not push(_join_dir(d, f"{stem}{ext}")):
+                    return ordered
+                if not push(_join_dir(d, f".{stem}{ext}")):
+                    return ordered
+    for role in role_list[:PRIMARY_ROLE_COUNT]:
+        for d in dir_list:
+            for stem in stem_variants:
+                if role == stem:
+                    continue
+                if not push(_join_dir(d, f"{stem}-{role}")):
+                    return ordered
+                if not push(_join_dir(d, f"{stem}_{role}")):
+                    return ordered
+    for role in role_list[:6]:
+        for ext in ext_list[:3]:
+            for d in dir_list:
+                for stem in stem_variants:
+                    if role == stem:
+                        continue
+                    if not push(_join_dir(d, f".{stem}_{role}{ext}")):
+                        return ordered
+                    if not push(_join_dir(d, f".{stem}-{role}{ext}")):
+                        return ordered
+    for d in dir_list:
+        for stem in stem_variants:
+            if not push(_join_dir(d, stem)):
+                return ordered
+            if not push(_join_dir(d, f".{stem}")):
+                return ordered
+
+    # Wave C: Generic high-value dotfiles and standard config filenames (before long-tail sweep)
+    for d in dir_list:
+        for name in GENERIC_HIGH_VALUE_FILES:
+            if not push(_join_dir(d, name)):
+                return ordered
+
+    # Wave D (Tier 0 secondary): remaining extensions & secondary roles
+    for roles_wave, exts_wave in (
         (role_list[:PRIMARY_ROLE_COUNT], ext_list[PRIMARY_EXT_COUNT:]),
         (role_list[PRIMARY_ROLE_COUNT:], ext_list),
-    ]
-    for roles_wave, exts_wave in role_waves:
+    ):
         for role in roles_wave:
             for ext in exts_wave:
                 for d in dir_list:
@@ -163,20 +223,16 @@ def generate_paths(
                         if not push(_join_dir(d, f"{stem}-{role}{ext}")):
                             return ordered
 
-    # Tier 1: Single-stem direct files (<stem><ext>, .<stem><ext>, <stem>).
-    for ext in ext_list:
+    # Wave E: Remaining single-stem secondary extensions
+    for ext in ext_list[PRIMARY_EXT_COUNT:]:
         for d in dir_list:
             for stem in stem_variants:
                 if not push(_join_dir(d, f"{stem}{ext}")):
                     return ordered
                 if not push(_join_dir(d, f".{stem}{ext}")):
                     return ordered
-    for d in dir_list:
-        for stem in stem_variants:
-            if not push(_join_dir(d, stem)):
-                return ordered
 
-    # Tier 2: Pairwise stem combinations when multiple distinct stems exist.
+    # Wave F (Tier 2): Pairwise stem combinations when multiple distinct stems exist.
     for d in dir_list:
         for i, s1 in enumerate(stem_variants):
             for s2 in stem_variants[i + 1 :]:
@@ -187,12 +243,10 @@ def generate_paths(
                         return ordered
                     if not push(_join_dir(d, f"{s1}-{s2}{ext}")):
                         return ordered
-
-    # Tier 3: Generic high-value dotfiles and config filenames.
-    for d in dir_list:
-        for name in GENERIC_HIGH_VALUE_FILES:
-            if not push(_join_dir(d, name)):
-                return ordered
+                if not push(_join_dir(d, f"{s1}-{s2}")):
+                    return ordered
+                if not push(_join_dir(d, f"{s1}_{s2}")):
+                    return ordered
 
     return ordered
 

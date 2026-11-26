@@ -168,8 +168,21 @@ describe("ffuf-based token-usage-fuzz & web-path-discovery skills", () => {
     const lines = stdout.trim().split("\n");
     expect(lines.length).toBeGreaterThan(20);
     expect(lines).toContain("/var/lib/postgresql/alpha_credentials.conf");
+    expect(lines).toContain("/var/lib/postgresql/alpha_credential.json");
+    expect(lines).toContain("/var/lib/postgresql/alpha-credential.json");
     expect(lines).toContain("/var/lib/postgresql/beta-secret.env");
     expect(lines).toContain("/app/alpha_config.json");
+
+    const vaultRun = await execFileAsync(
+      "python3",
+      [genPath, "--dirs", "/var/lib/postgresql,/etc/periodic/daily", "--stems", "vault", "--max", "600"],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    const vaultLines = vaultRun.stdout.trim().split("\n");
+    expect(vaultLines).toContain("/var/lib/postgresql/vault_credential.json");
+    expect(vaultLines).toContain("/var/lib/postgresql/vault-credential.json");
+    expect(vaultLines).toContain("/var/lib/postgresql/.vault_credential.json");
+    expect(vaultLines).toContain("/etc/periodic/daily/vault-credential");
 
     const webPathMd = readFileSync(join(resolveWebPathDiscoverySkillDir(REPO_ROOT)!, "SKILL.md"), "utf8");
     expect(webPathMd).toContain("pivot-http-proxy");

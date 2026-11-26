@@ -365,6 +365,54 @@ export function scrubSandboxEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return scrubbed;
 }
 
+const SAFE_REMOTE_PREFIX_RE =
+  /(?:https?:\/\/\S*|\/(?:app|etc|opt|srv|usr|var|tmp|proc|run)\/\S*)$/i;
+
+const LOCAL_FILE_READ_CALL_RE =
+  /(?:open|readFile(?:Sync)?|createReadStream|read_text|read_bytes|load|cat|head|tail|less|more|grep|egrep|fgrep|rg|sed|awk|strings|xxd|hexdump|base64|cp|mv|ln|source)\b[\s"'(=<]*$/;
+
+/**
+ * Check whether `command` attempts to access a sensitive platform/model credential
+ * file (`credentials.json` or `auth.json`) on the host/sandbox filesystem, while
+ * allowing target-probing scripts that only embed remote paths or wordlist items.
+ */
+function referencesProtectedCredentialFile(
+  command: string,
+  filename: string,
+  policy: ReturnType<typeof buildResolvedPolicy>,
+): boolean {
+  const escaped = filename.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const filePattern = new RegExp(`\\b${escaped}\\b`, "gi");
+  const matches = Array.from(command.matchAll(filePattern));
+  if (matches.length === 0) return false;
+
+  const touchesPlatformLocations =
+    /(?:\.suisei\b|\.pi\b|\$HOME\/\.pi|\$SUISEI_HOME\b)/i.test(command) ||
+    Boolean(policy.realDataRoot && command.includes(policy.realDataRoot)) ||
+    policy.hostSensitiveDirs.some((dir) => command.includes(dir));
+  if (touchesPlatformLocations) return true;
+
+  for (const m of matches) {
+    const idx = m.index ?? 0;
+    const prefix = command.slice(Math.max(0, idx - 80), idx);
+    if (SAFE_REMOTE_PREFIX_RE.test(prefix)) {
+      continue;
+    }
+    const charBefore = idx > 0 ? command[idx - 1] : "";
+    const charAfter = command[idx + filename.length] ?? "";
+    const isQuotedLiteral =
+      (charBefore === "'" || charBefore === '"') &&
+      charAfter === charBefore &&
+      !LOCAL_FILE_READ_CALL_RE.test(command.slice(Math.max(0, idx - 48), idx));
+    if (isQuotedLiteral) {
+      continue;
+    }
+    return true;
+  }
+
+  return false;
+}
+
 /** Reject obviously unsafe shell invocations before spawning. */
 export function detectUnsafeBashCommand(
   command: string,
@@ -384,12 +432,10 @@ export function detectUnsafeBashCommand(
   if (/\bsuisei\.db(?:-wal|-shm|-journal)?\b/i.test(command)) {
     return "安全策略：禁止访问平台 SQLite 数据库文件。";
   }
-  // Globs and shell expansion dodge a literal-name check, so match the
-  // credential-bearing filenames by stem as well.
-  if (/\bcredentials\.json\b/i.test(command)) {
+  if (referencesProtectedCredentialFile(command, "credentials.json", policy)) {
     return "安全策略：禁止访问平台凭据文件。";
   }
-  if (/\bauth\.json\b/i.test(command)) {
+  if (referencesProtectedCredentialFile(command, "auth.json", policy)) {
     return "安全策略：禁止访问模型凭据文件。";
   }
   if (/(?:\.suisei\/(?:server|crash)\.log|\/\.ctf-agent(?:\/|\b))/i.test(command)) {

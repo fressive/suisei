@@ -16,7 +16,7 @@ description: Context-driven local configuration and credential file path fuzzing
 
 在盲猜文件路径之前，先用已获得的读文件原语读取低噪声运行时文件（如返回 `Content-Length: 0` 可改用 raw socket 或忽略长度头读取）：
 1. `/proc/self/mountinfo`、`/proc/1/environ`、`/proc/1/cmdline`、`/proc/self/cwd`（定位真实工作目录、`$HOME`、挂载卷以及 `*_URL`/`*_TOKEN`/`*_DB` 等环境变量前缀）；
-2. `/etc/hosts`、`/etc/passwd`、应用主配置（如已知服务配置文件及其 `include` 指令）。
+2. `/etc/hosts`、`/etc/passwd`、应用主配置（如已知服务配置文件及其 `include` 指令）以及 `/etc/periodic/daily`、`/etc/cron.d` 等定时任务目录（注：`run-parts` 执行的 `/etc/periodic/*` 脚本通常无后缀名）。
 3. 收集 Prompt 中 **`Context Seeds`** 列出的产品名、环境变量前缀、服务别名与已知用户名，全部汇总作为下一步 `--stems`。
 
 ---

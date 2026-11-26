@@ -42,7 +42,7 @@ import {
   type ReportPromptRunner,
 } from "./reporting/index.ts";
 import { loadRuntimeSettings, saveRuntimeSettings } from "./settings.ts";
-import { now } from "./ids.ts";
+import { newId, now } from "./ids.ts";
 import type {
   AgentRunRecord,
   ExportProjectOptions,
@@ -164,6 +164,8 @@ export class Suisei {
   private readonly runningTasks = new Map<string, Promise<RunSummary>>();
   private readonly runControllers = new Map<string, AbortController>();
   private readonly activeRuns = new Map<string, TaskRunInfo>();
+  private readonly manualControlTasks = new Set<string>();
+  private readonly activeManualRuns = new Map<string, Promise<void>>();
   private readonly terminalCloseStates = new Map<
     string,
     { promise: Promise<boolean>; force: boolean }
@@ -566,10 +568,12 @@ export class Suisei {
           // so a leaked one blocks every other task.
           void this.closeTaskContainer(event.taskId, { force: false });
         } else if (event.status === "completed" || event.status === "finished") {
-          this.orchestrator.stopTaskAgents(event.taskId, "goal_satisfied");
-          void this.closeTaskContainer(event.taskId, {
-            force: event.status === "finished",
-          });
+          if (!this.manualControlTasks.has(event.taskId)) {
+            this.orchestrator.stopTaskAgents(event.taskId, "goal_satisfied");
+            void this.closeTaskContainer(event.taskId, {
+              force: event.status === "finished",
+            });
+          }
         } else {
           this.terminalCloseStates.delete(event.taskId);
         }
@@ -597,6 +601,8 @@ export class Suisei {
         }),
         getConcurrencyStats: () => this.orchestrator.concurrency.stats(),
         startTaskRun: (taskId, runOptions) => this.startTaskRun(taskId, runOptions),
+        startManualAgent: (taskId, input) => this.startManualAgent(taskId, input),
+        stopManualAgent: (taskId, agentId) => this.stopManualAgent(taskId, agentId),
         isTaskRunning: (taskId) => this.isTaskRunning(taskId),
         getTaskRunInfo: (taskId) => this.getTaskRunInfo(taskId),
         listActiveRuns: () => this.listActiveRuns(),
@@ -697,7 +703,10 @@ export class Suisei {
   }
 
   /** Trigger a background run of `taskRunner.run(taskId)`. */
-  startTaskRun(taskId: string, runOptions?: { maxRounds?: number }): void {
+  startTaskRun(
+    taskId: string,
+    runOptions?: { maxRounds?: number; manualControl?: boolean },
+  ): void {
     if (this.shuttingDown) {
       throw new Error("程序正在停止，无法启动新任务");
     }
@@ -709,10 +718,21 @@ export class Suisei {
     if (task.status === "stopped") {
       throw new Error("任务已停止，请先恢复为可运行状态");
     }
-    if (task.status === "completed" || task.status === "finished") {
+    const manualControl = Boolean(runOptions?.manualControl);
+    if ((task.status === "completed" || task.status === "finished") && !manualControl) {
       throw new Error(
         task.status === "finished" ? "任务已通过 checker 校验完成" : "任务全部 Goal 已完成",
       );
+    }
+
+    const restoreTerminalStatus: "completed" | "finished" | undefined =
+      manualControl && (task.status === "completed" || task.status === "finished")
+        ? task.status
+        : undefined;
+
+    if (manualControl) {
+      this.manualControlTasks.add(taskId);
+      this.orchestrator.setTaskManualControl(taskId, true);
     }
 
     const maxRounds = runOptions?.maxRounds ?? this.runtimeSettings.maxRounds;
@@ -722,7 +742,8 @@ export class Suisei {
       round: 0,
       maxRounds,
       phase: "initializing",
-      lastMessage: "正在初始化运行环境",
+      lastMessage: restoreTerminalStatus ? "人工接管模式初始化运行环境" : "正在初始化运行环境",
+      ...(manualControl ? { manualControl: true } : {}),
     };
     this.terminalCloseStates.delete(taskId);
     this.autoHintEmptyTasks.delete(taskId);
@@ -741,7 +762,9 @@ export class Suisei {
       level: "info",
       taskId,
       projectId: task.projectId,
-      message: `开始运行任务 ${task.title} (${taskId})`,
+      message: manualControl
+        ? `以人工接管模式启动任务 ${task.title} (${taskId})`
+        : `开始运行任务 ${task.title} (${taskId})`,
     });
 
     const updateRunInfo = (patch: Partial<TaskRunInfo>): void => {
@@ -759,9 +782,35 @@ export class Suisei {
     let maxRoundsExhausted = false;
     let hadProgress = false;
 
-    const runPromise = this.taskRunner
-      .run(taskId, {
+    const runPromise = (async () => {
+      if (
+        manualControl &&
+        classifyRemoteTask(task, this.graph, (kind) => this.plugins.providers.get(kind))
+      ) {
+        updateRunInfo({ lastMessage: "正在检查/恢复远程靶场容器" });
+        const prep = await prepareTaskContainer(
+          this.graph,
+          this.repos,
+          task,
+          this.plugins,
+          this.workspaces,
+        );
+        if (prep.started) {
+          this.api?.emit({
+            type: "log",
+            level: "info",
+            taskId,
+            projectId: task.projectId,
+            message:
+              prep.addresses.length > 0
+                ? `人工启动已恢复靶场容器，入口地址: ${prep.addresses.join(", ")}`
+                : "人工启动已请求恢复靶场容器",
+          });
+        }
+      }
+      return await this.taskRunner.run(taskId, {
         ...(runOptions?.maxRounds !== undefined ? { maxRounds: runOptions.maxRounds } : {}),
+        ...(manualControl ? { manualControl: true } : {}),
         signal: runController.signal,
         onRound: (round) => {
           updateRunInfo({ round });
@@ -769,7 +818,8 @@ export class Suisei {
         onPhase: (phase: TaskRunPhase, round: number, detail?: string) => {
           updateRunInfo({ phase, round, ...(detail ? { lastMessage: detail } : {}) });
         },
-      })
+      });
+    })()
       .then(async (summary) => {
         if (summary.rounds > 1 || summary.factsAdded > 0 || summary.possibilitiesDeclared > 0) {
           hadProgress = true;
@@ -815,18 +865,28 @@ export class Suisei {
         };
       })
       .finally(() => {
+        if (manualControl) {
+          this.manualControlTasks.delete(taskId);
+          this.orchestrator.setTaskManualControl(taskId, false);
+        }
         this.runControllers.delete(taskId);
         this.runningTasks.delete(taskId);
         this.activeRuns.delete(taskId);
+        let restoredTerminal = false;
         const current = this.graph.getTask(taskId);
         if (current && current.status === "running") {
-          this.graph.setTaskStatus(taskId, "active");
+          if (restoreTerminalStatus) {
+            this.graph.setTaskStatus(taskId, restoreTerminalStatus);
+            restoredTerminal = true;
+          } else {
+            this.graph.setTaskStatus(taskId, "active");
+          }
         }
         const finalStatus = this.graph.getTask(taskId)?.status;
         if (finalStatus !== "completed" && finalStatus !== "finished") {
           this.terminalCloseStates.delete(taskId);
         }
-        const shouldDefer = Boolean(deferredReason) && !this.shuttingDown;
+        const shouldDefer = Boolean(deferredReason) && !this.shuttingDown && !manualControl;
         const keepContainerAlive =
           shouldDefer &&
           finalStatus !== "completed" &&
@@ -848,26 +908,30 @@ export class Suisei {
           } else {
             void this.closeTaskContainer(taskId, { force: false });
           }
+        } else if (restoredTerminal) {
+          void this.closeTaskContainer(taskId, { force: finalStatus === "finished" });
         }
         this.api?.emit({ type: "task_run", taskId, running: false });
         this.scheduler.onTaskRunFinished(
           taskId,
-          shouldDefer
-            ? {
-                deferToBack: true,
-                llmQuotaExhausted: deferredErrorKind === "quota_exhausted",
-                hadProgress,
-                reason: deferredReason,
-              }
-            : this.shuttingDown
-              ? { preserveOnShutdown: true }
-              : maxRoundsExhausted
-                ? { requeueOnMaxRounds: true }
-                : {},
+          this.shuttingDown
+            ? { preserveOnShutdown: true }
+            : manualControl
+              ? {}
+              : shouldDefer
+                ? {
+                    deferToBack: true,
+                    llmQuotaExhausted: deferredErrorKind === "quota_exhausted",
+                    hadProgress,
+                    reason: deferredReason,
+                  }
+                : maxRoundsExhausted
+                  ? { requeueOnMaxRounds: true }
+                  : {},
         );
         // Trigger ReportAgent asynchronously AFTER container release, running slot
         // cleanup, and scheduler pump so the next queued task is never blocked.
-        if (!this.shuttingDown && finalStatus === "finished" && current) {
+        if (!this.shuttingDown && !restoreTerminalStatus && finalStatus === "finished" && current) {
           const project = this.graph.getProject(current.projectId);
           if (shouldAutoGenerateReport(current, project)) {
             void this.triggerTaskReport(taskId, { reason: "auto_on_finished" }).catch(() => {
@@ -879,6 +943,82 @@ export class Suisei {
 
     this.runningTasks.set(taskId, runPromise);
     this.api?.emit({ type: "scheduler_updated", state: this.scheduler.getState() });
+  }
+
+  /**
+   * Launch an ad-hoc user-prompted manual Agent (`kind: "manual"`) inside a Task.
+   * Works independently of the main Planner loop even when the Task is `finished`.
+   */
+  startManualAgent(
+    taskId: string,
+    input: {
+      prompt: string;
+      model?: string;
+      thinkingLevel?: ThinkingLevel;
+      includeContext?: boolean;
+    },
+  ): { agentId: string; taskId: string } {
+    if (this.shuttingDown) {
+      throw new Error("程序正在停止，无法启动人工 Agent");
+    }
+    const task = this.graph.getTask(taskId);
+    if (!task) throw new Error(`task ${taskId} does not exist`);
+    const prompt = input.prompt.trim();
+    if (!prompt) {
+      throw new Error("prompt 不能为空");
+    }
+
+    const agentId = newId("manual");
+    this.api?.emit({
+      type: "log",
+      level: "info",
+      taskId,
+      projectId: task.projectId,
+      message: `启动人工 Agent (${agentId}): ${prompt.length > 80 ? `${prompt.slice(0, 77)}...` : prompt}`,
+    });
+
+    const runPromise = this.orchestrator
+      .runManualAgent({
+        taskId,
+        agentKey: agentId,
+        prompt,
+        ...(input.model?.trim() ? { model: input.model.trim() } : {}),
+        ...(input.thinkingLevel ? { thinkingLevel: input.thinkingLevel } : {}),
+        ...(input.includeContext !== undefined ? { includeContext: input.includeContext } : {}),
+      })
+      .then((res) => {
+        this.api?.emit({
+          type: "log",
+          level: res.status === "completed" ? "info" : "warn",
+          taskId,
+          projectId: task.projectId,
+          message: `人工 Agent (${agentId}) 运行结束 (${res.status})，写入 ${res.committed.length} 条事实`,
+        });
+      })
+      .catch((error) => {
+        this.api?.emit({
+          type: "log",
+          level: "error",
+          taskId,
+          projectId: task.projectId,
+          message: `人工 Agent (${agentId}) 运行失败: ${error instanceof Error ? error.message : String(error)}`,
+        });
+      })
+      .finally(() => {
+        this.activeManualRuns.delete(agentId);
+      });
+
+    this.activeManualRuns.set(agentId, runPromise);
+    return { agentId, taskId };
+  }
+
+  /** Abort an active manual Agent launched under `taskId`. */
+  stopManualAgent(taskId: string, agentId: string): boolean {
+    const run = this.repos.agentRuns.get(agentId);
+    if (!run || run.taskId !== taskId || run.kind !== "manual") {
+      return false;
+    }
+    return this.orchestrator.stopManualAgent(agentId, "task_stopped");
   }
 
   /** Trigger ReportAgent for a `finished`/`completed` Task (either awaited or background). */
@@ -1246,6 +1386,9 @@ export class Suisei {
       await this.scheduler.waitForIdle();
       if (this.runningTasks.size > 0) {
         await Promise.allSettled(Array.from(this.runningTasks.values()));
+      }
+      if (this.activeManualRuns.size > 0) {
+        await Promise.allSettled(Array.from(this.activeManualRuns.values()));
       }
       await this.taskRunner.waitForAll();
       if (this.terminalCloseStates.size > 0) {

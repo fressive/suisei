@@ -2156,11 +2156,13 @@ export function ProjectView({
     const task = summary.task;
     const busy = busyTaskAction[task.id];
     const isRunning = summary.running || task.status === "running";
-    const canRun = !isRunning && (task.status === "pending" || task.status === "active");
+    const isTerminal = task.status === "completed" || task.status === "finished";
+    const canRun = !isRunning && (task.status === "pending" || task.status === "active" || isTerminal);
     const canSelectForQueue =
       !isRunning &&
+      !isTerminal &&
       summary.queueStatus !== "dispatched" &&
-      (canRun || summary.queueStatus === "queued");
+      (task.status === "pending" || task.status === "active" || summary.queueStatus === "queued");
     const isChecked = selectedTaskIds.has(task.id);
     const hasMetaLine =
       summary.goalTotal > 0 ||
@@ -2270,7 +2272,7 @@ export function ProjectView({
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
-            {canRun && !summary.queueStatus && (
+            {canSelectForQueue && !summary.queueStatus && (
               <Button
                 size="xs"
                 variant="secondary"

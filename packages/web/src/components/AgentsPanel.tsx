@@ -7,6 +7,7 @@ import {
   type AgentRunStatus,
   type AgentRunSummary,
   type AgentTranscriptMessage,
+  type ModelCatalogEntry,
 } from "../api.ts";
 import type { FocusedToolCall, SelectedNode } from "../state.ts";
 import {
@@ -16,7 +17,16 @@ import {
   TokenSummaryInline,
 } from "./TokenUsagePanel.tsx";
 import { Button } from "./ui.tsx";
-import { IconAgents, IconBolt, IconBrain, IconMessage, IconRefresh, IconWrench } from "./icons.tsx";
+import {
+  IconAgents,
+  IconBolt,
+  IconBrain,
+  IconMessage,
+  IconPlus,
+  IconRefresh,
+  IconStop,
+  IconWrench,
+} from "./icons.tsx";
 
 interface AgentsPanelProps {
   taskId: string;
@@ -28,6 +38,10 @@ interface AgentsPanelProps {
   onLocateGraphNode?: (node: NonNullable<SelectedNode>) => void;
   focusedToolCall?: FocusedToolCall | null;
   liveRevision?: number;
+  models?: ModelCatalogEntry[] | undefined;
+  defaultAgentModel?: string | undefined;
+  onManualAgentStarted?: (agentId: string) => void;
+  onError?: (message: string | null) => void;
 }
 
 type TranscriptFilter = "all" | "messages" | "thinking" | "tools";
@@ -54,6 +68,7 @@ const AGENT_KIND_META: Record<AgentKind, { label: string; color: string }> = {
   subagent: { label: "Subagent", color: "var(--color-accent)" },
   judge: { label: "Judge", color: "#34d399" },
   reporter: { label: "Report", color: "#f472b6" },
+  manual: { label: "人工", color: "#fb923c" },
 };
 
 function formatDuration(ms: number | null | undefined): string {
@@ -132,6 +147,10 @@ export function AgentsPanel({
   onLocateGraphNode,
   focusedToolCall = null,
   liveRevision = 0,
+  models,
+  defaultAgentModel,
+  onManualAgentStarted,
+  onError,
 }: AgentsPanelProps): React.ReactElement {
   const [statusFilter, setStatusFilter] = useState<AgentStatusFilter>("all");
   const [transcriptFilter, setTranscriptFilter] = useState<TranscriptFilter>("all");
@@ -141,9 +160,28 @@ export function AgentsPanel({
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [missingTargetNotice, setMissingTargetNotice] = useState<string | null>(null);
+  const [composerOpen, setComposerOpen] = useState(false);
+  const [manualPrompt, setManualPrompt] = useState("");
+  const [manualModel, setManualModel] = useState("");
+  const [includeContext, setIncludeContext] = useState(true);
+  const [manualLaunching, setManualLaunching] = useState(false);
+  const [manualError, setManualError] = useState<string | null>(null);
+  const [stoppingAgentId, setStoppingAgentId] = useState<string | null>(null);
   const transcriptContainerRef = useRef<HTMLDivElement>(null);
   const lastFilterSyncKeyRef = useRef(0);
   const lastHandledJumpKeyRef = useRef(0);
+
+  useEffect(() => {
+    setComposerOpen(false);
+    setManualPrompt("");
+    setManualError(null);
+  }, [taskId]);
+
+  const selectableModels = useMemo(() => {
+    const list = models ?? [];
+    const authed = list.filter((m) => m.hasAuth);
+    return authed.length > 0 ? authed : list;
+  }, [models]);
 
   const treeNodes = useMemo(() => buildAgentTree(agents), [agents]);
 
@@ -286,6 +324,7 @@ export function AgentsPanel({
     let subagents = 0;
     let judges = 0;
     let reporters = 0;
+    let manuals = 0;
     let running = 0;
     for (const a of agents) {
       if (a.kind === "planner") planners += 1;
@@ -294,10 +333,52 @@ export function AgentsPanel({
       else if (a.kind === "subagent") subagents += 1;
       else if (a.kind === "judge") judges += 1;
       else if (a.kind === "reporter") reporters += 1;
+      else if (a.kind === "manual") manuals += 1;
       if (a.status === "running") running += 1;
     }
-    return { planners, summarizers, supervisors, subagents, judges, reporters, running };
+    return { planners, summarizers, supervisors, subagents, judges, reporters, manuals, running };
   }, [agents]);
+
+  const handleLaunchManualAgent = async (): Promise<void> => {
+    const prompt = manualPrompt.trim();
+    if (!prompt || manualLaunching) return;
+    setManualLaunching(true);
+    setManualError(null);
+    onError?.(null);
+    try {
+      const created = await api.runManualAgent(taskId, {
+        prompt,
+        ...(manualModel ? { model: manualModel } : {}),
+        includeContext,
+      });
+      setManualPrompt("");
+      setComposerOpen(false);
+      onSelectAgent(created.agentId);
+      onManualAgentStarted?.(created.agentId);
+      onRefresh();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setManualError(msg);
+      onError?.(msg);
+    } finally {
+      setManualLaunching(false);
+    }
+  };
+
+  const handleStopManualAgent = async (agentId: string): Promise<void> => {
+    if (stoppingAgentId) return;
+    setStoppingAgentId(agentId);
+    onError?.(null);
+    try {
+      await api.stopManualAgent(taskId, agentId);
+      onRefresh();
+      await fetchDetail(agentId, true);
+    } catch (err) {
+      onError?.(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStoppingAgentId(null);
+    }
+  };
 
   const totalAgentTokens = useMemo(
     () => mergeTokenUsageSummaries(agents.map((a) => a.tokenUsage)),
@@ -349,6 +430,7 @@ export function AgentsPanel({
                 {counts.subagents}
                 {counts.judges > 0 ? ` · Judge ${counts.judges}` : ""}
                 {counts.reporters > 0 ? ` · Report ${counts.reporters}` : ""}
+                {counts.manuals > 0 ? ` · 人工 ${counts.manuals}` : ""}
                 {counts.running > 0 ? ` · 运行中 ${counts.running}` : ""}
               </div>
               {totalAgentTokens.total.totalTokens > 0 && (
@@ -357,10 +439,24 @@ export function AgentsPanel({
                 </div>
               )}
             </div>
-            <Button size="xs" variant="secondary" disabled={loading} onClick={onRefresh}>
-              <IconRefresh size={11} className={loading ? "animate-spin" : ""} />
-              <span>{loading ? "加载…" : "刷新"}</span>
-            </Button>
+            <div className="flex shrink-0 items-center gap-1">
+              <Button
+                size="xs"
+                variant={composerOpen ? "primary" : "secondary"}
+                onClick={() => {
+                  setManualError(null);
+                  setComposerOpen((open) => !open);
+                }}
+                title="启动自定义 Prompt 人工 Agent"
+              >
+                <IconPlus size={11} />
+                <span>人工</span>
+              </Button>
+              <Button size="xs" variant="secondary" disabled={loading} onClick={onRefresh}>
+                <IconRefresh size={11} className={loading ? "animate-spin" : ""} />
+                <span>{loading ? "加载…" : "刷新"}</span>
+              </Button>
+            </div>
           </div>
 
           <div className="flex flex-wrap gap-1">
@@ -387,13 +483,86 @@ export function AgentsPanel({
               </button>
             ))}
           </div>
+
+          {composerOpen && (
+            <div className="space-y-2 rounded-lg border border-[var(--color-accent)]/35 bg-[var(--color-bg)]/80 p-2.5">
+              <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[var(--color-text)]">
+                <span>手工 Prompt 任务（人工 Agent）</span>
+                <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                  Ctrl/Cmd+Enter
+                </span>
+              </div>
+              <textarea
+                value={manualPrompt}
+                onChange={(e) => setManualPrompt(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                    e.preventDefault();
+                    void handleLaunchManualAgent();
+                  }
+                }}
+                rows={3}
+                placeholder="输入任意指令（如重新验证某漏洞、整理特定产物、执行补充脚本或测试）…"
+                className="w-full resize-y rounded-md border border-[var(--color-border)] bg-[var(--color-panel)] px-2 py-1.5 text-xs text-[var(--color-text)] placeholder:text-[var(--color-muted)]/70 focus:border-[var(--color-accent)] focus:outline-none"
+              />
+              {selectableModels.length > 0 && (
+                <select
+                  value={manualModel}
+                  onChange={(e) => setManualModel(e.target.value)}
+                  className="w-full rounded-md border border-[var(--color-border)] bg-[var(--color-panel)] px-2 py-1 font-mono text-[10px] text-[var(--color-text)] focus:border-[var(--color-accent)] focus:outline-none"
+                  title="选择模型（默认跟随系统配置）"
+                >
+                  <option value="">
+                    默认模型 ({defaultAgentModel || "全局 agentModel"})
+                  </option>
+                  {selectableModels.map((m) => (
+                    <option key={m.ref} value={m.ref}>
+                      {m.ref}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--color-muted)]">
+                <input
+                  type="checkbox"
+                  checked={includeContext}
+                  onChange={(e) => setIncludeContext(e.target.checked)}
+                  className="accent-[var(--color-accent)]"
+                />
+                <span>附带任务上下文（Goal / 入口 / 近期 Facts）</span>
+              </label>
+              {manualError && (
+                <div className="rounded border border-[var(--color-danger)]/45 bg-[var(--color-danger)]/10 px-2 py-1 font-mono text-[10px] text-[var(--color-danger)]">
+                  {manualError}
+                </div>
+              )}
+              <div className="flex items-center justify-end gap-1.5">
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={manualLaunching}
+                  onClick={() => setComposerOpen(false)}
+                >
+                  取消
+                </Button>
+                <Button
+                  size="xs"
+                  variant="primary"
+                  disabled={manualLaunching || !manualPrompt.trim()}
+                  onClick={() => void handleLaunchManualAgent()}
+                >
+                  {manualLaunching ? "启动中…" : "启动人工 Agent"}
+                </Button>
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto p-2">
           {filteredTree.length === 0 ? (
             <div className="rounded-lg border border-dashed border-[var(--color-border)] bg-[var(--color-bg)]/35 p-4 text-center text-xs text-[var(--color-muted)]">
               {agents.length === 0
-                ? "当前任务尚未记录 Planner / Subagent 运行记录。点击「启动」后，这里会实时显示 Agent 派生树与完整思考/工具日志。"
+                ? "当前任务尚未记录 Agent 运行记录。点击「启动」开始自动探索，或点击「+ 人工」输入自定义 Prompt 执行补充任务。"
                 : "没有符合当前状态筛选条件的 Agent。"}
             </div>
           ) : (
@@ -581,6 +750,18 @@ export function AgentsPanel({
                     <span className="rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-muted)]">
                       {activeAgent.model}
                     </span>
+                  )}
+                  {activeAgent.kind === "manual" && activeAgent.status === "running" && (
+                    <Button
+                      size="xs"
+                      variant="danger"
+                      disabled={stoppingAgentId === activeAgent.id}
+                      onClick={() => void handleStopManualAgent(activeAgent.id)}
+                      title="停止该人工 Agent"
+                    >
+                      <IconStop size={10} />
+                      <span>{stoppingAgentId === activeAgent.id ? "停止中…" : "停止"}</span>
+                    </Button>
                   )}
                 </div>
 

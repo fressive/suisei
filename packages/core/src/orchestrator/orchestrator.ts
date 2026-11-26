@@ -287,10 +287,40 @@ export interface DispatchResult {
   hadNetworkOutage?: boolean;
 }
 
+export interface ManualAgentOptions {
+  taskId: string;
+  prompt: string;
+  agentKey?: string;
+  model?: string;
+  thinkingLevel?: ThinkingLevel;
+  /** Inject a compact summary of the task's origin, Goals, entrypoints & recent Facts (default: true). */
+  includeContext?: boolean;
+}
+
+export interface ManualAgentResult {
+  agentKey: string;
+  taskId: string;
+  status: "completed" | "failed" | "timeout";
+  text: string;
+  committed: Fact[];
+  timedOut: boolean;
+  error?: string;
+}
+
+interface ActiveManualAgent {
+  taskId: string;
+  agentKey: string;
+  controller: AbortController;
+  handle?: AgentSessionHandle;
+  stopReason?: TaskStopReason | "timeout";
+}
+
 export class Orchestrator {
   private readonly limiter: ConcurrencyLimiter;
   private readonly log: (level: "info" | "warn" | "error", message: string) => void;
   private readonly activeByTask = new Map<string, Map<string, ActiveSubagent>>();
+  private readonly activeManualById = new Map<string, ActiveManualAgent>();
+  private readonly manualControlTasks = new Set<string>();
   private readonly passedGoalsByTask = new Map<string, Set<string>>();
   private readonly notifiedAllGoalsPassed = new Set<string>();
   private readonly broadcastedFactIdsByTask = new Map<string, Set<string>>();
@@ -350,6 +380,15 @@ export class Orchestrator {
     return this.backgroundProcesses.stopAllForTask(taskId);
   }
 
+  /** Mark whether `taskId` is running under manual post-`finished` user control. */
+  setTaskManualControl(taskId: string, enabled: boolean): void {
+    if (enabled) {
+      this.manualControlTasks.add(taskId);
+    } else {
+      this.manualControlTasks.delete(taskId);
+    }
+  }
+
   stopTaskAgents(
     taskId: string,
     reason: TaskStopReason = "task_stopped",
@@ -358,10 +397,20 @@ export class Orchestrator {
     if (reason === "task_stopped" || reason === "goal_satisfied" || reason === "task_paused") {
       this.backgroundProcesses.stopAllForTask(taskId);
     }
+    let stopped = 0;
     const active = this.activeByTask.get(taskId);
-    if (!active || active.size === 0) return 0;
-
-    const stopped = this.abortTaskMap(active, reason, options);
+    if (active && active.size > 0) {
+      stopped += this.abortTaskMap(active, reason, options);
+    }
+    if (reason === "task_stopped" || reason === "task_paused") {
+      for (const entry of this.activeManualById.values()) {
+        if (entry.taskId !== taskId) continue;
+        if (options?.excludeAgentKey && entry.agentKey === options.excludeAgentKey) continue;
+        if (entry.stopReason || entry.controller.signal.aborted) continue;
+        this.abortManualEntry(entry, reason);
+        stopped += 1;
+      }
+    }
     if (stopped > 0) {
       const why =
         reason === "goal_satisfied"
@@ -375,7 +424,7 @@ export class Orchestrator {
                 : reason === "llm_retry_exhausted"
                   ? "同任务 Agent LLM API 重试均失败"
                   : "任务已停止";
-      this.log("info", `${why}，正在终止 task ${taskId} 的 ${stopped} 个运行/等待中 Subagent`);
+      this.log("info", `${why}，正在终止 task ${taskId} 的 ${stopped} 个运行/等待中 Agent`);
     }
     return stopped;
   }
@@ -396,7 +445,29 @@ export class Orchestrator {
         this.log("info", `程序正在暂停任务，终止 task ${taskId} 的 ${stopped} 个 Subagent`);
       }
     }
+    for (const entry of this.activeManualById.values()) {
+      if (entry.stopReason || entry.controller.signal.aborted) continue;
+      this.abortManualEntry(entry, reason);
+      total += 1;
+    }
     return total;
+  }
+
+  /** Abort a single running manual Agent by its `agentKey`. */
+  stopManualAgent(agentKey: string, reason: TaskStopReason = "task_stopped"): boolean {
+    const entry = this.activeManualById.get(agentKey);
+    if (!entry || entry.stopReason || entry.controller.signal.aborted) return false;
+    this.abortManualEntry(entry, reason);
+    this.log("info", `已手动停止人工 Agent ${agentKey}`);
+    return true;
+  }
+
+  private abortManualEntry(entry: ActiveManualAgent, reason: TaskStopReason): void {
+    entry.stopReason = reason;
+    entry.controller.abort(reason);
+    if (entry.handle) {
+      void entry.handle.abort().catch(() => undefined);
+    }
   }
 
   private abortTaskMap(
@@ -697,6 +768,9 @@ export class Orchestrator {
 
   private isTaskHalted(taskId: string): boolean {
     const status = this.options.graph.getTask(taskId)?.status;
+    if (this.manualControlTasks.has(taskId)) {
+      return status === "stopped";
+    }
     return status === "stopped" || status === "completed" || status === "finished";
   }
 
@@ -711,6 +785,9 @@ export class Orchestrator {
   }
 
   private areAllTaskGoalsCovered(taskId: string): boolean {
+    if (this.manualControlTasks.has(taskId)) {
+      return false;
+    }
     const goals = this.options.graph.listGoals(taskId);
     if (goals.length === 0) return false;
     const passed = this.passedGoalsByTask.get(taskId);
@@ -2082,6 +2159,307 @@ export class Orchestrator {
   }
 
   /**
+   * Run a user-initiated manual Agent with a custom prompt to handle ad-hoc
+   * follow-up tasks (even after the main Task is `finished`).
+   */
+  async runManualAgent(options: ManualAgentOptions): Promise<ManualAgentResult> {
+    const { graph, repos, workspaces } = this.options;
+    const taskId = options.taskId;
+    const userPrompt = options.prompt.trim();
+    const agentKey = options.agentKey ?? newId("manual");
+
+    const taskRecord = graph.getTask(taskId);
+    if (!taskRecord) {
+      throw new Error(`task ${taskId} does not exist`);
+    }
+    if (!userPrompt) {
+      throw new Error("prompt 不能为空");
+    }
+
+    const result: ManualAgentResult = {
+      agentKey,
+      taskId,
+      status: "completed",
+      text: "",
+      committed: [],
+      timedOut: false,
+    };
+
+    const entry: ActiveManualAgent = {
+      taskId,
+      agentKey,
+      controller: new AbortController(),
+    };
+    this.activeManualById.set(agentKey, entry);
+
+    let handle: Awaited<ReturnType<typeof createSubagentSession>> | undefined;
+    let untrack: (() => void) | undefined;
+    let runPersisted = false;
+
+    const emitAgentUpdate = (): void => {
+      if (!runPersisted) return;
+      const latest = repos.agentRuns.get(agentKey);
+      if (latest) this.options.onAgentUpdate?.(latest);
+    };
+
+    const model = options.model?.trim() || this.options.agentModel;
+    const thinkingLevel = resolveRoleThinkingLevel(
+      options.thinkingLevel || this.options.thinkingLevel,
+      "subagent",
+    );
+
+    try {
+      repos.agentRuns.create({
+        id: agentKey,
+        taskId,
+        kind: "manual",
+        parentAgentId: null,
+        possibilityId: null,
+        possibilityDescription: userPrompt.length > 240 ? `${userPrompt.slice(0, 237)}...` : userPrompt,
+        possibilityPath: "manual/custom",
+        derivedFromCreator: "operator",
+        round: null,
+        model: model ?? null,
+        status: "running",
+        startedAt: now(),
+        finishedAt: null,
+        error: null,
+        factIds: [],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [],
+        messages: [],
+      });
+      runPersisted = true;
+      emitAgentUpdate();
+
+      const workspace = workspaces.ensureAgentWorkspace(taskId, agentKey);
+      const progressDir = workspaces.taskRoot(taskId);
+      const sharedArtifactsDir = workspaces.artifacts(taskId);
+      const assets = this.taskAssets(taskId);
+      const goals = graph.listGoals(taskId);
+      const taskFacts = graph.listFacts(taskId);
+      const category = this.taskCategory(taskId);
+      const containerScope = extractTaskContainerScope(taskRecord, assets);
+      const webAccessEnabled = this.options.webAccessEnabled !== false;
+      const intelPlugins = this.activeIntelPlugins(category);
+      const intelHints = this.collectIntelHints(intelPlugins);
+      const toolReferenceBlock = resolveToolReferenceBlock({
+        ...(this.options.toolsDir ? { toolsDir: this.options.toolsDir } : {}),
+        ...(this.options.toolsFile ? { toolsFile: this.options.toolsFile } : {}),
+        onWarn: (message) => this.log("warn", `[tools] ${message}`),
+      });
+      const skillSelection = selectOnDemandSkills({
+        ...(category ? { category } : {}),
+        possibility: {
+          description: userPrompt,
+          path: "manual/custom",
+        },
+        facts: taskFacts,
+        assets,
+        ...(taskFacts[0] ? { taskOrigin: taskFacts[0].content } : {}),
+        intelPlugins,
+        ...(this.options.repoRoot ? { repoRoot: this.options.repoRoot } : {}),
+      });
+      const agentTimeoutMs = Math.max(this.effectiveAgentTimeoutMs(), 10 * 60_000);
+      const deadlineMs = Date.now() + agentTimeoutMs;
+      const sandboxOptions: SubagentSandboxOptions = {
+        dataRoot: workspaces.getDataRoot(),
+        taskRoot: progressDir,
+        sharedArtifactsDir,
+        ...(skillSelection.extraReadOnlyPaths.length > 0
+          ? { extraReadOnlyPaths: skillSelection.extraReadOnlyPaths }
+          : {}),
+        ...(this.options.databasePath ? { databasePath: this.options.databasePath } : {}),
+        ...(this.options.repoRoot ? { repoRoot: this.options.repoRoot } : {}),
+        deadlineMs,
+        shouldStopExploring: () =>
+          Boolean(entry.stopReason) || entry.controller.signal.aborted,
+      };
+
+      const modelRuntime = this.options.getModelRuntime
+        ? await this.options.getModelRuntime()
+        : undefined;
+      const configuredVisionModel =
+        this.options.resolveVisionModel?.(taskId)?.trim() ||
+        this.options.visionModel?.trim() ||
+        undefined;
+      let agentSupportsImages = false;
+      if (modelRuntime && model) {
+        try {
+          const resolved = resolveCliModel({ cliModel: model, modelRuntime });
+          agentSupportsImages = Boolean(resolved.model?.input.includes("image"));
+        } catch {
+          agentSupportsImages = false;
+        }
+      }
+
+      const systemPromptParts = [
+        "你是人工指派的执行 Agent（Manual Agent）。用户的明确指令是最高优先级，请准确、直接、彻底地完成用户交给你的任务，并用中文简明汇报执行结果与关键输出。",
+        `## 当前环境`,
+        `- 任务: ${taskRecord.title} (${taskId}) · 状态: ${taskRecord.status}`,
+        `- 工作目录: \`${workspace}\``,
+        `- 共享产物目录: \`${sharedArtifactsDir}\``,
+        ...(containerScope.entrypoints.length > 0
+          ? [`- 当前存活靶机入口: ${containerScope.entrypoints.join(", ")}`]
+          : []),
+        ...(toolReferenceBlock ? [toolReferenceBlock.text] : []),
+        ...(intelHints.length > 0 ? ["## 可用情报插件", ...intelHints] : []),
+        "- 如在执行中获得了可持久化的客观新发现，可调用 `record_fact` 写入图谱；若无需新增 Fact 则直接完成用户指令并输出结果即可。",
+      ];
+
+      const promptSections = ["## 用户指令", userPrompt];
+      if (options.includeContext !== false) {
+        const recentFacts = taskFacts.slice(-30);
+        const goalLines = goals.map(
+          (g) => `- [${g.satisfied ? "已达成" : "未达成"}] ${g.description}`,
+        );
+        const factLines = recentFacts.map(
+          (f) => `- \`${f.id.slice(0, 8)}\` (${f.path}): ${f.content.slice(0, 320)}`,
+        );
+        promptSections.push(
+          "## 当前任务上下文参考",
+          ...(goalLines.length > 0 ? ["### Goals", ...goalLines] : []),
+          ...(factLines.length > 0 ? [`### 已知 Facts（最近 ${factLines.length} 条）`, ...factLines] : []),
+        );
+      }
+      const prompt = promptSections.join("\n\n");
+
+      const intelTools = intelPlugins
+        .map((plugin) => plugin.createAgentTool?.({ taskId, workspace }))
+        .filter((tool): tool is ToolDefinition => Boolean(tool));
+      const inspectImageTools: ToolDefinition[] =
+        this.options.completeVisionPrompt && (configuredVisionModel || agentSupportsImages)
+          ? [
+              createInspectImageTool({
+                cwd: workspace,
+                sandbox: sandboxOptions,
+                resolveVisionModel: () => configuredVisionModel || model,
+                completeVisionPrompt: this.options.completeVisionPrompt,
+              }),
+            ]
+          : [];
+      const loadSkillTools: ToolDefinition[] =
+        skillSelection.deferredSkills.length > 0
+          ? [
+              createLoadSkillTool({
+                skills: skillSelection.deferredSkills,
+                cwd: workspace,
+                sandbox: sandboxOptions,
+              }),
+            ]
+          : [];
+
+      handle = await createSubagentSession({
+        cwd: workspace,
+        systemPrompt: systemPromptParts.join("\n\n"),
+        enableWebAccess: webAccessEnabled,
+        disableAmbientSkills: true,
+        ...(skillSelection.additionalSkillPaths.length > 0
+          ? { additionalSkillPaths: skillSelection.additionalSkillPaths }
+          : {}),
+        sandbox: sandboxOptions,
+        ...(model ? { model } : {}),
+        ...(modelRuntime ? { modelRuntime } : {}),
+        ...(thinkingLevel ? { thinkingLevel } : {}),
+        customTools: [
+          createBackgroundProcessTool({
+            manager: this.backgroundProcesses,
+            taskId,
+            cwd: workspace,
+            sandbox: sandboxOptions,
+          }),
+          createFactTool({
+            graph,
+            taskId,
+            agentKey,
+            signal: entry.controller.signal,
+            resolveAsset: (reference, details) => {
+              const currentTask = graph.getTask(taskId);
+              if (!currentTask) throw new Error(`task ${taskId} does not exist`);
+              return this.resolveAsset(currentTask, reference, details);
+            },
+            onRecord: (fact, meta) => {
+              if (meta.created && !result.committed.some((f) => f.id === fact.id)) {
+                result.committed.push(fact);
+                repos.agentRuns.update(agentKey, {
+                  factIds: result.committed.map((f) => f.id),
+                });
+                emitAgentUpdate();
+              }
+              return undefined;
+            },
+          }),
+          ...this.platformTools(taskId, goals, agentKey),
+          ...intelTools,
+          ...inspectImageTools,
+          ...loadSkillTools,
+        ],
+      });
+      entry.handle = handle;
+
+      if (entry.stopReason || entry.controller.signal.aborted) {
+        throw new Error("已手动停止");
+      }
+
+      untrack = trackSessionTranscript(
+        handle,
+        (messages, tokenUsage) => {
+          repos.agentRuns.update(agentKey, { messages, tokenUsage });
+          emitAgentUpdate();
+        },
+        model,
+      );
+
+      const text = await this.awaitPrompt(
+        runPrompt(handle, prompt),
+        agentTimeoutMs,
+        handle,
+        entry,
+        result,
+      );
+      result.text = text;
+      if (entry.stopReason || entry.controller.signal.aborted) {
+        throw new Error("已手动停止");
+      }
+      const snapshot = serializeAgentTranscript(handle.session.messages, model);
+      repos.agentRuns.update(agentKey, {
+        status: "completed",
+        finishedAt: now(),
+        error: null,
+        factIds: result.committed.map((f) => f.id),
+        messages: snapshot.messages,
+        tokenUsage: snapshot.tokenUsage,
+      });
+      emitAgentUpdate();
+      return result;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      result.error = result.timedOut
+        ? "人工 Agent 执行超时"
+        : entry.stopReason || entry.controller.signal.aborted
+          ? "已手动停止"
+          : msg;
+      result.status = result.timedOut ? "timeout" : "failed";
+      const snapshot = handle ? serializeAgentTranscript(handle.session.messages, model) : undefined;
+      if (runPersisted) {
+        repos.agentRuns.update(agentKey, {
+          status: result.status,
+          finishedAt: now(),
+          error: result.error,
+          factIds: result.committed.map((f) => f.id),
+          ...(snapshot ? { messages: snapshot.messages, tokenUsage: snapshot.tokenUsage } : {}),
+        });
+        emitAgentUpdate();
+      }
+      return result;
+    } finally {
+      untrack?.();
+      this.activeManualById.delete(agentKey);
+      handle?.dispose();
+    }
+  }
+
+  /**
    * Validate and commit the Subagent's candidates.
    *
    * The whole batch is discarded if any entry is invalid — "宁可少一条，
@@ -3009,8 +3387,8 @@ export class Orchestrator {
     promise: Promise<string>,
     timeoutMs: number,
     handle: { abort(): Promise<void>; lastText(): string | undefined },
-    entry: ActiveSubagent,
-    result: DispatchResult,
+    entry: { controller: AbortController; stopReason?: TaskStopReason | "timeout" },
+    result: { timedOut: boolean },
   ): Promise<string> {
     // Prevent unhandled rejections if the underlying prompt rejects after timeout/abort wins.
     promise.catch(() => undefined);

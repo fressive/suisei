@@ -88,6 +88,8 @@ export interface TaskRunnerOptions {
 
 export interface TaskRunCallbacks {
   maxRounds?: number;
+  /** Allow running even when the Task is already `finished` / `completed` (manual user control). */
+  manualControl?: boolean;
   signal?: AbortSignal;
   onRound?: (round: number) => void;
   onPhase?: (phase: TaskRunPhase, round: number, detail?: string) => void;
@@ -213,6 +215,7 @@ export class TaskRunner {
       : 1;
     // Multi-flag penetration tasks need room beyond the default 10 rounds unless
     // the caller pinned a smaller explicit test ceiling.
+    const manualControl = Boolean(runOptions?.manualControl);
     const maxRounds =
       runOptions?.maxRounds === undefined && expectedFlags > 1 && baseMaxRounds >= 10
         ? Math.max(baseMaxRounds, Math.min(20, expectedFlags * 4))
@@ -268,14 +271,14 @@ export class TaskRunner {
         this.log("info", `task ${taskId} 已停止`);
         break;
       }
-      if (task.status === "completed" || task.status === "finished") {
+      if (!manualControl && (task.status === "completed" || task.status === "finished")) {
         this.log("info", `task ${taskId} 已完成`);
         break;
       }
 
       // --- 1. Read the graph ------------------------------------------------
       const openGoals = orchestrator.openGoals(taskId);
-      if (openGoals.length === 0) {
+      if (openGoals.length === 0 && !manualControl) {
         graph.syncTaskCompletion(taskId);
         break;
       }
@@ -417,6 +420,7 @@ export class TaskRunner {
           maxDispatch,
           agentId: plannerAgentId,
           signal,
+          ...(manualControl ? { manualControl: true } : {}),
           ...(lastSupervisorDecision ? { supervisorFeedback: lastSupervisorDecision } : {}),
           ...(project?.settings.plannerModel ? { model: project.settings.plannerModel } : {}),
         });
@@ -449,8 +453,11 @@ export class TaskRunner {
         this.log("error", `planner failed: ${String(error)}`);
       }
 
-      if (this.isHalted(taskId, signal) || orchestrator.openGoals(taskId).length === 0) {
-        if (orchestrator.openGoals(taskId).length === 0) {
+      if (
+        this.isHalted(taskId, signal, manualControl) ||
+        (!manualControl && orchestrator.openGoals(taskId).length === 0)
+      ) {
+        if (!manualControl && orchestrator.openGoals(taskId).length === 0) {
           graph.syncTaskCompletion(taskId);
         } else if (signal.aborted) {
           this.log("info", `task ${taskId} 已暂停`);
@@ -700,7 +707,7 @@ export class TaskRunner {
       });
       lastSupervisorDecision = inspection.decision;
 
-      if (this.isHalted(taskId, signal)) {
+      if (this.isHalted(taskId, signal, manualControl)) {
         if (signal.aborted) {
           this.log("info", `task ${taskId} 已暂停`);
         }
@@ -894,10 +901,10 @@ export class TaskRunner {
         }
       };
 
-      if (this.isHalted(taskId, signal)) {
+      if (this.isHalted(taskId, signal, manualControl)) {
         collectSatisfiedGoals();
         const current = graph.getTask(taskId);
-        if (current?.status === "completed" || current?.status === "finished") {
+        if (!manualControl && (current?.status === "completed" || current?.status === "finished")) {
           this.log("info", `task ${taskId} 全部 Goal 已满足`);
         } else if (signal.aborted) {
           this.log("info", `task ${taskId} 已暂停`);
@@ -910,15 +917,17 @@ export class TaskRunner {
       // --- 5. Check completion ------------------------------------------------
       emitPhase("checking", rounds, "检验 Goal 完成条件");
       collectSatisfiedGoals();
-      graph.syncTaskCompletion(taskId);
+      if (!manualControl) {
+        graph.syncTaskCompletion(taskId);
 
-      const updated = graph.getTask(taskId);
-      if (updated?.status === "completed" || updated?.status === "finished") {
-        deferredReason = undefined;
-        deferredErrorKind = undefined;
-        fatalLlmError = false;
-        this.log("info", `task ${taskId} 全部 Goal 已满足`);
-        break;
+        const updated = graph.getTask(taskId);
+        if (updated?.status === "completed" || updated?.status === "finished") {
+          deferredReason = undefined;
+          deferredErrorKind = undefined;
+          fatalLlmError = false;
+          this.log("info", `task ${taskId} 全部 Goal 已满足`);
+          break;
+        }
       }
 
       if (deferredReason || fatalLlmError) {
@@ -930,11 +939,12 @@ export class TaskRunner {
     const completed = finalTask?.status === "completed" || finalTask?.status === "finished";
     const maxRoundsExhausted =
       !completed &&
+      !manualControl &&
       !signal.aborted &&
       !fatalLlmError &&
       !deferredReason &&
       !stoppedOnNoCandidates &&
-      !this.isHalted(taskId, signal) &&
+      !this.isHalted(taskId, signal, manualControl) &&
       rounds >= maxRounds;
     (
       orchestrator as { stopTaskBackgroundProcesses?: (id: string) => number }
@@ -953,9 +963,12 @@ export class TaskRunner {
     };
   }
 
-  private isHalted(taskId: string, signal?: AbortSignal): boolean {
+  private isHalted(taskId: string, signal?: AbortSignal, manualControl = false): boolean {
     if (signal?.aborted) return true;
     const status = this.options.graph.getTask(taskId)?.status;
+    if (manualControl) {
+      return status === "stopped";
+    }
     return status === "stopped" || status === "completed" || status === "finished";
   }
 }

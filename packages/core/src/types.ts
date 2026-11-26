@@ -22,7 +22,14 @@
  */
 export type TaskStatus = "pending" | "active" | "running" | "stopped" | "completed" | "finished";
 
-export type AgentKind = "planner" | "subagent" | "judge" | "supervisor" | "summarizer" | "reporter";
+export type AgentKind =
+  | "planner"
+  | "subagent"
+  | "judge"
+  | "supervisor"
+  | "summarizer"
+  | "reporter"
+  | "manual";
 export type AgentRunStatus = "running" | "completed" | "failed" | "timeout";
 
 export type AgentMessageBlock =
@@ -166,6 +173,8 @@ export interface TaskRunInfo {
   maxRounds: number;
   phase: TaskRunPhase;
   lastMessage?: string;
+  /** True when the run was manually started by the operator (e.g. after `finished`). */
+  manualControl?: boolean;
 }
 
 /** How a Goal's completion is judged. */

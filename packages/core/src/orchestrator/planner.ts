@@ -58,6 +58,8 @@ export interface PlanInput {
   model?: string;
   /** Optional thinking level override. */
   thinkingLevel?: ThinkingLevel;
+  /** True when operator manually started/resumed an already-finished Task. */
+  manualControl?: boolean;
   /** TaskRunner round index associated with this planning step. */
   round?: number;
   /** Caller-assigned agent run id (used to link spawned subagents). */
@@ -302,9 +304,12 @@ export function buildPlanPrompt(
   // append-only stepped Facts, and push mutable fields (Assets, Progress,
   // Goals, Coverage, Possibilities, Supervisor feedback) to the tail to maximize KV cache hits.
   const open = listOpenPossibilities(input.possibilities);
+  const dispatchGoalRule = input.manualControl
+    ? `2. \`dispatch\`：按优先级选 <=${maxDispatch} 个立即派发（写已有 id 前 8 位或 ${newRefHint}；不补满即尊重暂缓）；当前处于用户人工接管续跑模式（即使原 Goal 已标记达成，也不要仅因 Goal 满足就返回空 \`[]\`，继续围绕未尽线索或验证假设派发）。`
+    : `2. \`dispatch\`：按优先级选 <=${maxDispatch} 个立即派发（写已有 id 前 8 位或 ${newRefHint}；不补满即尊重暂缓）；全部 Goal 满足时返回 \`[]\`。`;
   const taskSteps = [
     "1. `declare`：声明新方向（`from` 引用已存在的 fact id）。**你的声明代表当前意图**，本轮未保留在 `declare`/`dispatch` 中的未认领旧方向会被系统替换出队列（想继续保留请原样重声明）。",
-    `2. \`dispatch\`：按优先级选 <=${maxDispatch} 个立即派发（写已有 id 前 8 位或 ${newRefHint}；不补满即尊重暂缓）；全部 Goal 满足时返回 \`[]\`。`,
+    dispatchGoalRule,
     "3. **合并批量探测与源码优先**：同一接口的参数/编码/请求头/WAF绕过变体必须在同一个 Possibility 中通过脚本做矩阵批测，禁止按单个 payload 拆轮次；若存在前端 JS bundle（`/assets/*.js` 等）或已拿 shell/文件读权限，优先安排源码/构建产物（含 `.next/`、`dist/`、路由 manifest）与全量 `env` 审计以提取硬编码凭据、隐藏路由、认证头与过滤逻辑，避免盲扫；仅外层网关 403/429 拦截且已知有效头组合时须延续复用该请求模板。",
     ...(isBinary
       ? []

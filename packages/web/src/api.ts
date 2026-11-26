@@ -156,7 +156,14 @@ export interface ImportProjectResult {
 
 export type TaskStatus = "pending" | "active" | "running" | "stopped" | "completed" | "finished";
 
-export type AgentKind = "planner" | "subagent" | "judge" | "supervisor" | "summarizer" | "reporter";
+export type AgentKind =
+  | "planner"
+  | "subagent"
+  | "judge"
+  | "supervisor"
+  | "summarizer"
+  | "reporter"
+  | "manual";
 export type AgentRunStatus = "running" | "completed" | "failed" | "timeout";
 
 export type AgentMessageBlock =
@@ -296,6 +303,7 @@ export interface TaskRunInfo {
   maxRounds: number;
   phase: TaskRunPhase;
   lastMessage?: string;
+  manualControl?: boolean;
 }
 
 export interface Task {
@@ -1706,11 +1714,55 @@ export const api = {
       method: "DELETE",
     }),
 
-  runTask: (taskId: string, maxRounds?: number) =>
-    request<{ started: boolean; taskId: string }>(`/api/tasks/${taskId}/run`, {
-      method: "POST",
-      body: JSON.stringify(maxRounds !== undefined ? { maxRounds } : {}),
-    }),
+  runTask: (
+    taskId: string,
+    options?: number | { maxRounds?: number; manualControl?: boolean },
+  ) => {
+    const payload =
+      typeof options === "number"
+        ? { maxRounds: options }
+        : options
+          ? {
+              ...(options.maxRounds !== undefined ? { maxRounds: options.maxRounds } : {}),
+              ...(options.manualControl !== undefined
+                ? { manualControl: options.manualControl }
+                : {}),
+            }
+          : {};
+    return request<{ started: boolean; taskId: string; manualControl?: boolean }>(
+      `/api/tasks/${taskId}/run`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  runManualAgent: (
+    taskId: string,
+    input: {
+      prompt: string;
+      model?: string;
+      thinkingLevel?: ThinkingLevel;
+      includeContext?: boolean;
+    },
+  ) =>
+    request<{ started: boolean; agentId: string; taskId: string }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/agents/manual`,
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      },
+    ),
+
+  stopManualAgent: (taskId: string, agentId: string) =>
+    request<{ stopped: boolean; taskId: string; agentId: string }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/agents/${encodeURIComponent(agentId)}/stop`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      },
+    ),
 
   // Goals & Checker
   addGoal: (

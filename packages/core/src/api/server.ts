@@ -92,6 +92,7 @@ import type {
   TaskReport,
   TaskRunInfo,
   TaskStatus,
+  ThinkingLevel,
   VollectionLookupMode,
 } from "../types.ts";
 
@@ -114,7 +115,20 @@ export interface ApiRuntimeHooks {
     perTask: Record<string, number>;
     perProvider: Record<string, number>;
   };
-  startTaskRun: (taskId: string, options?: { maxRounds?: number }) => void;
+  startTaskRun: (
+    taskId: string,
+    options?: { maxRounds?: number; manualControl?: boolean },
+  ) => void;
+  startManualAgent?: (
+    taskId: string,
+    input: {
+      prompt: string;
+      model?: string;
+      thinkingLevel?: ThinkingLevel;
+      includeContext?: boolean;
+    },
+  ) => { agentId: string; taskId: string };
+  stopManualAgent?: (taskId: string, agentId: string) => boolean;
   isTaskRunning: (taskId: string) => boolean;
   getTaskRunInfo?: (taskId: string) => TaskRunInfo | undefined;
   listActiveRuns?: () => TaskRunInfo[];
@@ -1591,20 +1605,28 @@ export class ApiServer {
       if (this.options.runtime.isTaskRunning(taskId)) {
         throw new HttpError(409, "task is already running");
       }
-      const body = ctx.body as { maxRounds?: number } | undefined;
+      const body = ctx.body as { maxRounds?: number; manualControl?: boolean } | undefined;
       const maxRounds =
         typeof body?.maxRounds === "number" && body.maxRounds >= 1
           ? Math.floor(body.maxRounds)
           : undefined;
+      const manualControl =
+        typeof body?.manualControl === "boolean"
+          ? body.manualControl
+          : task.status === "finished" || task.status === "completed";
+      const runOptions = {
+        ...(maxRounds !== undefined ? { maxRounds } : {}),
+        ...(manualControl ? { manualControl: true } : {}),
+      };
       try {
         this.options.runtime.startTaskRun(
           taskId,
-          maxRounds !== undefined ? { maxRounds } : undefined,
+          Object.keys(runOptions).length > 0 ? runOptions : undefined,
         );
       } catch (error) {
         throw new HttpError(400, error instanceof Error ? error.message : String(error));
       }
-      return { started: true, taskId };
+      return { started: true, taskId, ...(manualControl ? { manualControl: true } : {}) };
     });
 
     // -----------------------------------------------------------------------
@@ -1897,6 +1919,64 @@ export class ApiServer {
         producedFacts,
         spawnedPossibilities,
       };
+    });
+
+    this.route("POST", "/api/tasks/:tid/agents/manual", (ctx) => {
+      const taskId = ctx.params["tid"] as string;
+      const task = this.options.graph.getTask(taskId);
+      if (!task) throw new HttpError(404, "task not found");
+      if (!this.options.runtime?.startManualAgent) {
+        throw new HttpError(501, "manual agent is not configured");
+      }
+      const body = ctx.body as
+        | {
+            prompt?: unknown;
+            model?: unknown;
+            thinkingLevel?: unknown;
+            includeContext?: unknown;
+          }
+        | undefined;
+      const prompt = typeof body?.prompt === "string" ? body.prompt.trim() : "";
+      if (!prompt) {
+        throw new HttpError(400, "prompt is required");
+      }
+      const model =
+        typeof body?.model === "string" && body.model.trim() ? body.model.trim() : undefined;
+      const validThinking = new Set(["off", "minimal", "low", "medium", "high", "xhigh"]);
+      const thinkingLevel =
+        typeof body?.thinkingLevel === "string" && validThinking.has(body.thinkingLevel)
+          ? (body.thinkingLevel as ThinkingLevel)
+          : undefined;
+      const includeContext =
+        typeof body?.includeContext === "boolean" ? body.includeContext : undefined;
+      try {
+        const created = this.options.runtime.startManualAgent(taskId, {
+          prompt,
+          ...(model ? { model } : {}),
+          ...(thinkingLevel ? { thinkingLevel } : {}),
+          ...(includeContext !== undefined ? { includeContext } : {}),
+        });
+        return { started: true, ...created };
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    this.route("POST", "/api/tasks/:tid/agents/:aid/stop", (ctx) => {
+      const taskId = ctx.params["tid"] as string;
+      const agentId = ctx.params["aid"] as string;
+      if (!this.options.graph.getTask(taskId)) {
+        throw new HttpError(404, "task not found");
+      }
+      const agent = this.options.repos.agentRuns.get(agentId);
+      if (!agent || agent.taskId !== taskId) {
+        throw new HttpError(404, "agent run not found");
+      }
+      if (!this.options.runtime?.stopManualAgent) {
+        throw new HttpError(501, "manual agent stop is not configured");
+      }
+      const stopped = this.options.runtime.stopManualAgent(taskId, agentId);
+      return { stopped, taskId, agentId };
     });
 
     this.route("GET", "/api/tasks/:tid/fact-sources", (ctx) => {

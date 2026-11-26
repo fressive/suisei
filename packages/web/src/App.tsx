@@ -265,10 +265,10 @@ export function App(): React.ReactElement {
   }, [refreshModelCatalog]);
 
   useEffect(() => {
-    if (settingsModalOpen || modelsModalOpen || projectModal.open) {
+    if (settingsModalOpen || modelsModalOpen || projectModal.open || taskCenterTab === "agents") {
       void ensureModelCatalog();
     }
-  }, [ensureModelCatalog, modelsModalOpen, projectModal.open, settingsModalOpen]);
+  }, [ensureModelCatalog, modelsModalOpen, projectModal.open, settingsModalOpen, taskCenterTab]);
 
   const loadOverview = useCallback(async () => {
     try {
@@ -786,16 +786,22 @@ export function App(): React.ReactElement {
 
   const handleRunTask = async (): Promise<void> => {
     if (!activeTask) return;
+    const isManualTakeover =
+      activeTask.status === "finished" || activeTask.status === "completed";
     setTaskActionBusy(true);
     setError(null);
     try {
-      await api.runTask(activeTask.id);
+      await api.runTask(activeTask.id, isManualTakeover ? { manualControl: true } : undefined);
       setTaskRunning(true);
       setTasks((prev) =>
         prev.map((t) => (t.id === activeTask.id ? { ...t, status: "running" } : t)),
       );
       setLogs((prev) => [
-        { level: "info", message: "已触发后台编排运行", at: new Date().toLocaleTimeString() },
+        {
+          level: "info",
+          message: isManualTakeover ? "已以人工接管模式启动任务" : "已触发后台编排运行",
+          at: new Date().toLocaleTimeString(),
+        },
         ...prev,
       ]);
     } catch (err) {
@@ -1080,45 +1086,66 @@ export function App(): React.ReactElement {
               <div className="flex min-w-0 items-center gap-1.5">
                 <StatusBadge status={activeTask.status} />
                 {(taskRunning || activeTask.status === "running") && (
-                  <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[var(--color-ok)] tabular-nums">
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
-                    {taskRunInfo ? `R${taskRunInfo.round}/${taskRunInfo.maxRounds}` : "运行中"}
-                  </span>
+                  <>
+                    <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[var(--color-ok)] tabular-nums">
+                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
+                      {taskRunInfo ? `R${taskRunInfo.round}/${taskRunInfo.maxRounds}` : "运行中"}
+                    </span>
+                    {taskRunInfo?.manualControl && (
+                      <span className="rounded border border-[var(--color-accent)]/40 bg-[var(--color-accent)]/10 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-accent)]">
+                        人工接管
+                      </span>
+                    )}
+                  </>
                 )}
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
-                {(activeTask.status === "active" || activeTask.status === "pending") && (
+                {(activeTask.status === "active" ||
+                  activeTask.status === "pending" ||
+                  activeTask.status === "finished" ||
+                  activeTask.status === "completed") && (
                   <Button
                     size="xs"
                     variant="primary"
                     disabled={taskActionBusy || taskRunning}
                     onClick={() => void handleRunTask()}
+                    title={
+                      activeTask.status === "finished" || activeTask.status === "completed"
+                        ? "任务已完成，点击后由人工接管手动启停"
+                        : "启动后台编排运行"
+                    }
                   >
                     <IconPlay size={10} />
                     <span>{taskRunning ? "运行中…" : "启动"}</span>
                   </Button>
                 )}
-                <Button
-                  size="xs"
-                  variant="secondary"
-                  disabled={taskActionBusy}
-                  onClick={() => void handleToggleTaskStatus()}
-                >
-                  {taskRunning ||
+                {(taskRunning ||
                   activeTask.status === "running" ||
                   activeTask.status === "active" ||
-                  activeTask.status === "pending" ? (
-                    <>
-                      <IconStop size={10} />
-                      <span>停止</span>
-                    </>
-                  ) : (
-                    <>
-                      <IconPlay size={10} />
-                      <span>恢复</span>
-                    </>
-                  )}
-                </Button>
+                  activeTask.status === "pending" ||
+                  activeTask.status === "stopped") && (
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    disabled={taskActionBusy}
+                    onClick={() => void handleToggleTaskStatus()}
+                  >
+                    {taskRunning ||
+                    activeTask.status === "running" ||
+                    activeTask.status === "active" ||
+                    activeTask.status === "pending" ? (
+                      <>
+                        <IconStop size={10} />
+                        <span>停止</span>
+                      </>
+                    ) : (
+                      <>
+                        <IconPlay size={10} />
+                        <span>恢复</span>
+                      </>
+                    )}
+                  </Button>
+                )}
                 <Button
                   size="xs"
                   variant="danger"
@@ -1957,6 +1984,13 @@ export function App(): React.ReactElement {
                     }}
                     focusedToolCall={focusedToolCall}
                     liveRevision={agentDetailRevision}
+                    models={modelCatalog?.models}
+                    defaultAgentModel={settingsMeta?.runtime.agentModel}
+                    onManualAgentStarted={(agentId) => {
+                      setSelectedAgentId(agentId);
+                      void refreshTaskAgents(activeTask.id);
+                    }}
+                    onError={setError}
                   />
                 </Suspense>
               ) : (

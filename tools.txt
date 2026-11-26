@@ -12,6 +12,7 @@ WORDLISTS (/usr/share/wordlists/)
   passwords/ (1/line -> hydra -P / john --wordlist=): common-100.txt (199), common-1k.txt (1k), common-10k.txt (10k), common-100k.txt (100k), pwdb-top1k.txt, chinese-top1k.txt, chinese-top10k.txt, chinese-top100k.txt, ncsc-100k.txt, honeypot-multi.txt, darkweb-top10k.txt, probable-top12k.txt, corporate.txt, ssh-top20.txt, worst-500.txt, default-passwords.txt, cirt-net.txt, vnc-defaults.txt, rockyou-50.txt, rockyou-75.txt (`rockyou.txt.gz` only if WITH_FULL_ROCKYOU=1; `.gz` native).
   usernames/ (hydra -L): honeypot-ssh-1000.txt, names.txt, firstnames-usa-1000.txt, lastnames-usa-1000.txt.
   default-creds/ (user:pass vendor/device defaults -> hydra -C): all.txt (1511), users.txt, passwords.txt, sources/.
+  ctf-micro/: paths.txt (366; leading `/`, `-u http://targetFUZZ`), passwords.txt (1238), usernames.txt (50), sqli.txt (170), lfi.txt (118), flag_hunting.txt.
   - TIERING: escalate `passwords/common-100.txt` -> `common-1k.txt` / `chinese-top1k.txt` -> `chinese-top10k.txt` / `common-10k.txt` -> `chinese-top100k.txt` / `ncsc-100k.txt` / `common-100k.txt` / `honeypot-multi.txt` as needed.
 
 CREDENTIAL TESTING & HASHES

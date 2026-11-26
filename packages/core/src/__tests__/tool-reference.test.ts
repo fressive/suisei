@@ -20,6 +20,8 @@ describe("merged single-file tool reference", () => {
 
     expect(content).toContain("ffuf");
     expect(content).toContain("onelistforallmicro.txt");
+    expect(content).toContain("ctf-micro/");
+    expect(content).toContain("flag_hunting.txt");
     expect(content).not.toContain("NO BLIND ESCALATION");
     expect(content).not.toContain("ONLY on concrete target hint");
     expect(content).toContain("passwords/common-100.txt");

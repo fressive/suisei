@@ -30,20 +30,28 @@ description: Calibrated Web path, hidden route, and two-segment REST API discove
 
 ## 二、快速执行流程（纯 `ffuf`）
 
-### 1. 第一阶段：先验契约 + JS 路由 + 单层基线扫（`onelistforallmicro.txt`）
+### 1. 第一阶段：先验契约 + JS 路由 + 单层基线扫（`onelistforallmicro.txt` / `ctf-micro/paths.txt`）
 
 ```bash
 # 先验提取首页 & JS 里的相对路径（也可先保存 JS 到 artifacts/ 后用 rg 提取）
 curl -sS --noproxy '*' --max-time 8 "http://TARGET:PORT/" \
   | rg -o '"/(?:api|v1|v2|internal|admin|entry|auth)[^"]*"' | tr -d '"' | sort -u > ./artifacts/js_routes.txt
 
-# 测 JS 路由 + micro 词表（自动校准 -ac，显式保留 401/403/405/500）
+# 测 micro 词表（自动校准 -ac，显式保留 401/403/405/500）
 env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
   ffuf -noninteractive -t 10 -maxtime 60 \
   -w /usr/share/wordlists/onelistforallmicro.txt \
   -u 'http://TARGET:PORT/FUZZ' \
   -mc 200,201,204,301,302,307,308,401,403,405,500 \
   -ac -of json -o ./artifacts/ffuf_micro.json
+
+# 补充 CTF 高频敏感路径（注意 paths.txt 每行自带前导 `/`，目标 URL 写 http://TARGET:PORTFUZZ）
+env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
+  ffuf -noninteractive -t 10 -maxtime 60 \
+  -w /usr/share/wordlists/ctf-micro/paths.txt \
+  -u 'http://TARGET:PORTFUZZ' \
+  -mc 200,201,204,301,302,307,308,401,403,405,500 \
+  -ac -of json -o ./artifacts/ffuf_ctf_paths.json
 
 jq -r '.results[] | "\(.status) len=\(.length) /\(.input.FUZZ)"' ./artifacts/ffuf_micro.json | head -n 40
 ```
@@ -109,6 +117,9 @@ jq -r '.results[] | "\(.status) len=\(.length) /\(.input.P1)/\(.input.P2)"' ./ar
 ```
 
 - 仍未命中且目标无防刷限制时，可把 `P1` 替换为 `/usr/share/wordlists/onelistforallmicro.txt` 直接跑 `-u 'http://TARGET:PORT/FUZZ/flag'`，并补跑一轮 **`-X POST`**。
+- **跳板内网或遇到 429 限流时**：
+  - 经跳板容器或受限容器打内网时，先用 `load_skill(name="pivot-http-proxy")` 封装出 `http://127.0.0.1:18080`，然后给 `ffuf` 加 `-x http://127.0.0.1:18080 -t 2`；
+  - 遇到外层网关 429 限流时，立即切换安全档位 **`-t 2 -rate 3 -p 0.3`**（勿硬撞 429 后直接放弃）。
 - 需要 `onelistforallshort.txt`、扩展名爆破（`-e`）、二级递归（`-recursion`）及已认证状态重扫模板，按需 `read`：`references/ffuf-templates.md`。
 
 ---

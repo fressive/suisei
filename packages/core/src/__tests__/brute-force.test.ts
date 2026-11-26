@@ -138,6 +138,18 @@ describe("brute-force discipline", () => {
     expect(script).toContain(
       "passwords honeypot-multi.txt Passwords/Honeypot-Captures/multiplesources-passwords-fabian-fingerle.de.txt",
     );
+    expect(script).toContain("42aef6ea7f3af714a822710b4f350e9cf55dcd2f");
+    for (const file of [
+      "flag_hunting.txt",
+      "lfi.txt",
+      "passwords.txt",
+      "paths.txt",
+      "sqli.txt",
+      "usernames.txt",
+    ]) {
+      expect(script).toContain(`ctf-micro ${file} docker/worker/wordlists/ctf-micro/${file}`);
+    }
+    expect(BRUTE_FORCE_LIST_PATHS.ctfMicro).toBe("/usr/share/wordlists/ctf-micro/");
   });
 
   it("mounts password-spray-fuzz skill and generates Product@xxx, person-name mutations, template transfers, and spray-ordered pairs", () => {

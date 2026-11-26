@@ -1,10 +1,11 @@
 #!/bin/sh
 # Install curated credential wordlists (passwords / usernames / device default
-# creds) derived from SecLists into /usr/share/wordlists.
+# creds) derived from SecLists and compact CTF micro-wordlists from muteki
+# into /usr/share/wordlists.
 #
-# Every file is pinned twice - by the SecLists commit (SECLISTS_COMMIT) and by
-# its own sha256 - so an upstream rewrite fails the build loudly instead of
-# silently shipping different content.
+# Every file is pinned twice - by the upstream commit (SECLISTS_COMMIT /
+# MUTEKI_COMMIT) and by its own sha256 - so an upstream rewrite fails the
+# build loudly instead of silently shipping different content.
 #
 # Merge semantics (verified against the pinned commit):
 #   * default-creds/all.txt       `user:pass`, split on the FIRST colon, so a
@@ -13,11 +14,13 @@
 #   * default-creds/passwords.txt everything after the first colon
 #
 # Usage:
-#   SECLISTS_COMMIT=<sha> install-wordlists.sh             # install
-#   SECLISTS_COMMIT=<sha> install-wordlists.sh --refresh   # print a fresh manifest
+#   SECLISTS_COMMIT=<sha> install-wordlists.sh                  # install
+#   SECLISTS_COMMIT=<sha> install-wordlists.sh --refresh        # refresh SecLists manifest
+#   MUTEKI_COMMIT=<sha>   install-wordlists.sh --refresh-muteki # refresh ctf-micro manifest
 #
 # Environment:
 #   SECLISTS_COMMIT    SecLists commit to fetch from (required)
+#   MUTEKI_COMMIT      FishCodeTech/muteki commit for ctf-micro (pinned default)
 #   WITH_FULL_ROCKYOU  "1" to also install the full rockyou dump (default 0)
 #   DEST               install root (default /usr/share/wordlists)
 
@@ -25,6 +28,8 @@ set -eu
 
 SECLISTS_COMMIT="${SECLISTS_COMMIT:?SECLISTS_COMMIT must be set}"
 SECLISTS_RAW="https://raw.githubusercontent.com/danielmiessler/SecLists/${SECLISTS_COMMIT}"
+MUTEKI_COMMIT="${MUTEKI_COMMIT:-42aef6ea7f3af714a822710b4f350e9cf55dcd2f}"
+MUTEKI_RAW="https://raw.githubusercontent.com/FishCodeTech/muteki/${MUTEKI_COMMIT}"
 DEST="${DEST:-/usr/share/wordlists}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT INT TERM
@@ -69,38 +74,60 @@ pairs ftp-betterdefaultpasslist.txt Passwords/Default-Credentials/ftp-betterdefa
 pairs avaya_defaultpasslist.txt Passwords/Default-Credentials/avaya_defaultpasslist.txt 5ea604c7a296146eb14750d09128bb3c581445cb0efac89ac103d37513390de2
 '
 
+# group | install name | muteki path | sha256
+CTF_MICRO_MANIFEST='
+ctf-micro flag_hunting.txt docker/worker/wordlists/ctf-micro/flag_hunting.txt 63bcc7f081675a744eb42e7495f7b898fbab688e610a830eca60426209c1faab
+ctf-micro lfi.txt docker/worker/wordlists/ctf-micro/lfi.txt 22f9b6e5135c715d8efeae8f8ff6a6286dd023f6ce1dc7b896a03b16dfa788e7
+ctf-micro passwords.txt docker/worker/wordlists/ctf-micro/passwords.txt 193d4a3c3e821ae538eebbdcae241183eebc7e7bd9290127b27591f8c5d4aa2c
+ctf-micro paths.txt docker/worker/wordlists/ctf-micro/paths.txt 6495f518f3fb9c3aa7deeeca46fe770fb9d5ffb3e54e249c7eab0e68531c66de
+ctf-micro sqli.txt docker/worker/wordlists/ctf-micro/sqli.txt 1cadbb18a33d498194f6fc4893ea489bac0c25032ac121a38038de3a96c60500
+ctf-micro usernames.txt docker/worker/wordlists/ctf-micro/usernames.txt c555f619874eebdcd523c9a750881e6160ddf30057dd00db0aa8f251dfc7d81e
+'
+
 ROCKYOU_SHA256=47c070a029bcdb4cbd0e02c69fed136ef46dce4048ddbadf177daa5e885b8172
 
-# Optional local mirror of the SecLists tree.
+# Optional local mirror of the SecLists (and optional ctf-micro) tree.
 #
 # Some build hosts cannot reach raw.githubusercontent.com (e.g. an IPv6-only DNS
 # answer on a host without IPv6 egress, or 443 blocked to the GitHub CDN).
 # When WORDLIST_MIRROR points at a directory laid out like SecLists — i.e.
 # `<mirror>/Passwords/Common-Credentials/...` — the files are read from there
-# instead of being fetched. The sha256 gate is unchanged, so a mirror serving
-# different content still fails the build.
+# instead of being fetched. For ctf-micro, `<mirror>/docker/worker/wordlists/ctf-micro/...`
+# or `<mirror>/ctf-micro/...` are both checked before falling back upstream.
+# The sha256 gate is unchanged, so a mirror serving different content still fails the build.
 WORDLIST_MIRROR="${WORDLIST_MIRROR:-}"
 
-# Fetch one SecLists file and install it only if its digest matches.
-# $1 = SecLists-relative path, $2 = expected sha256, $3 = destination file
+# Fetch one wordlist file and install it only if its digest matches.
+# $1 = source-relative path, $2 = expected sha256, $3 = destination file
+# $4 = upstream raw base URL (default SECLISTS_RAW), $5 = optional mirror-alt path
 #
 # `-4` forces IPv4: a build host whose DNS prefers the AAAA record but has no
 # IPv6 egress otherwise hangs on every download.
 fetch() {
   src="$1"; want="$2"; dst="$3"
+  base_url="${4:-$SECLISTS_RAW}"
+  mirror_alt="${5:-}"
+  dl_ok=0
   if [ -n "$WORDLIST_MIRROR" ]; then
     case "$WORDLIST_MIRROR" in
       http://*|https://*)
-        wget -4 -q --tries=5 --timeout=20 "$WORDLIST_MIRROR/$src" -O "$WORK/dl" ;;
+        if wget -4 -q --tries=5 --timeout=20 "$WORDLIST_MIRROR/$src" -O "$WORK/dl"; then
+          dl_ok=1
+        elif [ -n "$mirror_alt" ] && wget -4 -q --tries=5 --timeout=20 "$WORDLIST_MIRROR/$mirror_alt" -O "$WORK/dl"; then
+          dl_ok=1
+        fi ;;
       *)
         if [ -f "$WORDLIST_MIRROR/$src" ]; then
           cp "$WORDLIST_MIRROR/$src" "$WORK/dl"
-        else
-          wget -4 -q --tries=5 --timeout=20 "$SECLISTS_RAW/$src" -O "$WORK/dl"
+          dl_ok=1
+        elif [ -n "$mirror_alt" ] && [ -f "$WORDLIST_MIRROR/$mirror_alt" ]; then
+          cp "$WORDLIST_MIRROR/$mirror_alt" "$WORK/dl"
+          dl_ok=1
         fi ;;
     esac
-  else
-    wget -4 -q --tries=5 --timeout=20 "$SECLISTS_RAW/$src" -O "$WORK/dl"
+  fi
+  if [ "$dl_ok" -eq 0 ]; then
+    wget -4 -q --tries=5 --timeout=20 "$base_url/$src" -O "$WORK/dl"
   fi
   got="$(sha256sum "$WORK/dl" | cut -d' ' -f1)"
   if [ "$got" != "$want" ]; then
@@ -121,7 +148,18 @@ if [ "${1:-}" = "--refresh" ]; then
   exit 0
 fi
 
-mkdir -p "$DEST/passwords" "$DEST/usernames" "$DEST/default-creds/sources" "$WORK/pairs"
+if [ "${1:-}" = "--refresh-muteki" ]; then
+  # Print a fresh manifest for a newer MUTEKI_COMMIT; paste it back above.
+  printf '%s\n' "$CTF_MICRO_MANIFEST" > "$WORK/ctf_micro_manifest"
+  while read -r group name path sha; do
+    case "$group" in ''|'#'*) continue ;; esac
+    wget -4 -q --tries=5 "$MUTEKI_RAW/$path" -O "$WORK/dl"
+    printf '%s %s %s %s\n' "$group" "$name" "$path" "$(sha256sum "$WORK/dl" | cut -d' ' -f1)"
+  done < "$WORK/ctf_micro_manifest"
+  exit 0
+fi
+
+mkdir -p "$DEST/passwords" "$DEST/usernames" "$DEST/default-creds/sources" "$DEST/ctf-micro" "$WORK/pairs"
 
 # Read the manifest from a file rather than a pipe: a `while read` fed by a
 # pipe runs in a subshell, so `exit 1` inside it would not fail the build.
@@ -135,6 +173,15 @@ while read -r group name path sha; do
     *) echo "unknown manifest group: $group" >&2; exit 1 ;;
   esac
 done < "$WORK/manifest"
+
+printf '%s\n' "$CTF_MICRO_MANIFEST" > "$WORK/ctf_micro_manifest"
+while read -r group name path sha; do
+  case "$group" in ''|'#'*) continue ;; esac
+  case "$group" in
+    ctf-micro) fetch "$path" "$sha" "$DEST/ctf-micro/$name" "$MUTEKI_RAW" "ctf-micro/$name" ;;
+    *) echo "unknown ctf-micro manifest group: $group" >&2; exit 1 ;;
+  esac
+done < "$WORK/ctf_micro_manifest"
 
 # Merge the `user:pass` sources. Split on the FIRST colon so a password may
 # contain colons; drop rows without a user or without a password.

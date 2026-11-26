@@ -347,12 +347,13 @@ docker exec suisei /usr/local/bin/landlock-exec --selftest
 ├── onelistforall*.txt          # Web 路径词表（仅供 ffuf，勿用于爆破）
 ├── passwords/                  # 每行一个口令
 ├── usernames/                  # 每行一个用户名
-└── default-creds/              # `user:pass` 设备与厂商默认凭据
+├── default-creds/              # `user:pass` 设备与厂商默认凭据
+└── ctf-micro/                  # 轻量 CTF 专项词表（paths/passwords/usernames/sqli/lfi/flag_hunting）
 ```
 
-对应的环境变量：`PASSWORD_WORDLISTS`、`USERNAME_WORDLISTS`、`DEFAULT_CREDS_LIST`。
+对应的环境变量：`PASSWORD_WORDLISTS`、`USERNAME_WORDLISTS`、`DEFAULT_CREDS_LIST`、`CTF_MICRO_WORDLISTS`。
 
-词表由 `scripts/install-wordlists.sh` 从 SecLists 拉取，**按 commit + 每个文件自身的
+词表由 `scripts/install-wordlists.sh` 从 SecLists 与 `FishCodeTech/muteki`（`ctf-micro`）拉取，**按 commit + 每个文件自身的
 sha256 双重固定**，上游改写会让构建直接失败而不是悄悄换内容。
 
 默认不装完整 rockyou（1430 万条 / 约 53MB），因为它与平台「无依据不爆破、限定词表规模」

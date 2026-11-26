@@ -9,6 +9,7 @@ description: Comprehensive asset discovery, service/port enumeration, reverse-pr
 
 配套文件（位于本 Skill 目录下）：
 - `scripts/asset_fingerprint.py`：内置无代理 HTTP/TCP 指纹与 Web 框架探测脚本（支持 `--deep`、`--subnet`、`--json`）。
+- `scripts/config_path_gen.py`：上下文敏感的本地/内网配置文件路径交叉生成器（当目录不可列举但存在 LFI/文件读取原语时，传入 `--dirs` 与上下文 `--stems` 自动生成 `<stem>_<role><ext>` 候选矩阵，避免临场手写遗漏双词组合）。
 - `references/fingerprints.md`：常见 Web 框架（Flask/Django/FastAPI/Next.js/Nuxt/Express/NestJS/Spring/Laravel/ThinkPHP/Rails/ASP.NET/Go）、CMS 与数据库服务指纹表及反代隔跳判断规则。
 
 ---
@@ -52,9 +53,10 @@ nmap -sT -Pn --top-ports 1000 --max-retries 2 172.20.0.3 -oN ./artifacts/nmap_ho
 
 对发现的非 HTTP 端口（`21/22/3306/5432/6379/9200` 等），确认精确版本 Banner（如 `OpenSSH_8.9p1`、`Redis 7.0.15`）及认证状态，防止与 HTTP 端口混淆。
 
-### 3. 联动路由探测与已知漏洞库
+### 3. 联动路由探测、配置文件路径生成与已知漏洞库
 
 - **需要进一步枚举隐藏 Web 路由 / 双段 REST API（如 `/entry/flag`）时**：调用 `load_skill(name="web-path-discovery")`（或按其 `ffuf -ac` + `clusterbomb` 流程推进），勿手写低效目录爆破脚本。
+- **存在文件读取原语但无法列目录时**：先用 `config_path_gen.py --dirs <已知目录> --stems <Context Seeds/服务词根> --out ./artifacts/cfg_paths.txt` 生成标准化候选矩阵再批量读取，禁止仅凭几十个单词猜名即下 `negative/*` 结论。
 - **识别到明确产品名 / Web 框架 / 版本号后**：立即供 `vollection` 查询 CVE（如嵌套栈则同时查上层产品与底层框架，例如 `dify` + `next.js`、`gradio` + `fastapi`）。
 
 ---

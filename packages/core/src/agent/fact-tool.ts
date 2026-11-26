@@ -148,6 +148,20 @@ export function normalizeNegativeFactPath(rawPath: string, content: string): str
   return path;
 }
 
+const SWEEPING_NEGATIVE_CLAIM_RE =
+  /(?:无弱口令|无隐藏|无有效路由|无其他端点|不存在(?:任何)?(?:配置文件|凭据|敏感文件|隐藏)|未发现(?:任何)?(?:路由|端点|凭据|配置文件|接口))/i;
+
+const CONCRETE_NEGATIVE_BOUNDARY_RE =
+  /(?:onelistforall|common-100|common-1k|common-10k|cred_fuzz_gen|config_path_gen|ffuf|hydra|clusterbomb|status=|HTTP\s*\d{3}|-ac\b|\b\d+\s*(?:个|条|次|req|entries|paths))/i;
+
+function negativeScopeGuidance(path: string, content: string): string | undefined {
+  if (!path.startsWith("negative/")) return undefined;
+  if (SWEEPING_NEGATIVE_CLAIM_RE.test(content) && !CONCRETE_NEGATIVE_BOUNDARY_RE.test(content)) {
+    return "[范围提示] 该负结论未注明已测词表、工具参数或状态码/数量边界。仅少量手写候选未命中时建议记录局部范围或改用 ffuf / 生成器覆盖后再封口，避免小样本假阴性误排路线。";
+  }
+  return undefined;
+}
+
 /**
  * Validate and persist a single agent-discovered Fact into the Fact graph.
  *
@@ -308,15 +322,16 @@ export function createFactTool(options: FactToolOptions): ToolDefinition<typeof 
       }
 
       const extraHint = options.onRecord?.(outcome.fact, { created: outcome.created });
+      const scopeHint = negativeScopeGuidance(outcome.fact.path, outcome.fact.content);
       const shortId = outcome.fact.id.slice(0, 8);
       const statusText = outcome.created
         ? `已实时写入 Fact [${shortId}] (${outcome.fact.path}): ${outcome.fact.content}`
         : `该 Fact 已存在 [${shortId}] (${outcome.fact.path}): ${outcome.fact.content}`;
       const baseGuidance = `如需基于此发现继续验证/利用并记录下一跳事实，可在 record_fact 的 basedOn 中引用 \`${shortId}\`（或写入 possibilities 的 from）。`;
-      const text =
-        typeof extraHint === "string" && extraHint.trim().length > 0
-          ? `${statusText}\n${baseGuidance}\n${extraHint.trim()}`
-          : `${statusText}\n${baseGuidance}`;
+      const extraLines = [extraHint, scopeHint]
+        .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+        .map((s) => s.trim());
+      const text = [statusText, baseGuidance, ...extraLines].join("\n");
 
       return {
         content: [

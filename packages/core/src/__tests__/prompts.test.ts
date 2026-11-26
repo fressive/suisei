@@ -458,6 +458,7 @@ describe("interrupted summary prompt", () => {
     expect(sysPrompt).toContain("/usr/share/wordlists/passwords/");
     expect(sysPrompt).toContain("/usr/share/wordlists/usernames/");
     expect(sysPrompt).toContain("/usr/share/wordlists/default-creds/all.txt");
+    expect(sysPrompt).toContain("/usr/share/wordlists/ctf-micro/");
   });
 
   it("preserves stable KV-cache prefixes across tasks, sibling subagents, stepped fact windows, and supervisor ticks", () => {
@@ -869,5 +870,28 @@ describe("interrupted summary prompt", () => {
       progressEntries: [],
     });
     expect(interruptedPrompt).toContain("negative/vuln/<cve-id>");
+
+    const seededPrompt = buildDiscoveryPrompt({
+      possibility,
+      taskId: "task_1",
+      context: {
+        ...emptyContext,
+        contextSeeds: {
+          products: ["FastAPI"],
+          envPrefixes: ["billing"],
+          serviceNames: ["internal-store"],
+          usernames: ["alice"],
+        },
+      },
+      goals: [goal],
+      assets: [],
+      workspace: "/tmp/ws",
+      progressLogPath: "/tmp/ws/progress.log",
+    });
+    expect(seededPrompt).toContain("Context Seeds");
+    expect(seededPrompt).toContain("FastAPI");
+    expect(seededPrompt).toContain("billing");
+    expect(seededPrompt).toContain("internal-store");
+    expect(seededPrompt).toContain("alice");
   });
 });

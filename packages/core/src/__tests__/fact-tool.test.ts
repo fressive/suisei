@@ -310,4 +310,38 @@ describe("record_fact tool", () => {
       banner: "PostgreSQL 16.2",
     });
   });
+
+  it("attaches scope boundary guidance on sweeping negative/* facts without concrete bounds", async () => {
+    const { graph, task, resolveAsset } = setup();
+    const tool = createFactTool({
+      graph,
+      taskId: task.id,
+      agentKey: "agent-neg",
+      resolveAsset,
+    });
+
+    const vague = await tool.execute(
+      "neg-vague",
+      {
+        content: "目标后台无弱口令，未发现任何隐藏路由",
+        path: "negative/auth/login",
+      },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect((vague.content[0] as { text: string }).text).toContain("[范围提示]");
+
+    const concrete = await tool.execute(
+      "neg-concrete",
+      {
+        content: "使用 ffuf -ac 配合 onelistforallmicro.txt 共 5000 条探测，全部返回 status=404，未发现任何隐藏路由",
+        path: "negative/recon/routes",
+      },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect((concrete.content[0] as { text: string }).text).not.toContain("[范围提示]");
+  });
 });

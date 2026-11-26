@@ -88,6 +88,7 @@ jq -r '.results[] | "\(.status) len=\(.length) words=\(.words) \(.input.HNAME) -
 - **Query 载体**：`ffuf -noninteractive -t 10 -w ./artifacts/q_names.txt -u 'http://TARGET:PORT/ENDPOINT?FUZZ=<TOKEN>' -ac`；
 - **Cookie 载体**：`ffuf -noninteractive -t 10 -w ./artifacts/c_names.txt -u 'http://TARGET:PORT/ENDPOINT' -b 'FUZZ=<TOKEN>' -ac`；
 - **POST JSON Body**：`ffuf -noninteractive -t 10 -X POST -H 'Content-Type: application/json' -w ./artifacts/b_names.txt -u 'http://TARGET:PORT/ENDPOINT' -d '{"FUZZ":"<TOKEN>"}' -ac`。
+- **经跳板或遇 429 限流**：通过 `pivot-http-proxy` 暴露本地代理后为 `ffuf` 加 `-x http://127.0.0.1:18080 -t 2`；遇 429 限流时加 **`-t 2 -rate 3 -p 0.3`**。
 
 更完整的多模式模板与对比过滤命令按需 `read`：`references/token-formats.md`。
 

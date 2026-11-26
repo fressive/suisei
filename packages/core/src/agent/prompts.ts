@@ -134,7 +134,7 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
     // per-task identifiers (`taskId`, `containerEntrypoints`, `sharedArtifactsDir`)
     // so every Task and Subagent shares the static system prefix in KV cache.
     "- 严禁读写或执行框架自身源码、配置及 SQLite 数据库。",
-    "- **常用词表与凭据测试**：仅在当前职责明确属于凭据/认证/横向（`cred/*`、`auth/*`、`lateral/*`）时执行字典喷洒；非凭据职责（如 `inj/*`、`vuln/*`、`post-ex/*`）**严禁中途自行起跑百/千级口令爆破**，发现登录入口只须记录 Fact 并声明 `cred/...` 方向交由 Planner 统一去重调度。Web/SSH/FTP 凭据测试优先用 `/opt/suisei-skills/password-spray-fuzz/scripts/cred_fuzz_gen.py`（`--products` 须保留题目初始描述中的全部品牌/系统关键词与现场指纹，禁手写几十条残缺口令表替代）生成上下文口令，内网 SSH/FTP 优先通过中继或跳板跑 `ssh_spray.py`（禁手写高并发 `sshpass` 打崩靶机）。基础口令词表位于 `/usr/share/wordlists/passwords/`（按 `common-100.txt` → `common-1k.txt` → `chinese-top10k.txt`/`common-10k.txt` → `ncsc-100k.txt`/`common-100k.txt` 逐级扩大，不可跳过 `common-1k.txt`），用户名词表位于 `/usr/share/wordlists/usernames/`，默认凭据位于 `/usr/share/wordlists/default-creds/all.txt`（`user:pass`）；Web 路径词表用 `onelistforall*.txt`（优先按 `web-path-discovery` 结合 `ffuf -ac`、JS/OpenAPI 抽取、双段 `clusterbomb` 与 `POST/405` 复测探测）。已枚举出少量用户名（`<= 10` 个）时须覆盖全量已枚举用户名（防单一诱饵账号）；若 Web 登录无弱口令或用户名枚举线索且单次验证耗时 `>= 50ms`，跑完 `common-1k.txt` 与上下文派生即止损，勿升级上万次爆破；批量试错脚本须静默失败输出，仅打印命中与总计数。",
+    "- **常用词表与凭据测试**：仅在当前职责明确属于凭据/认证/横向（`cred/*`、`auth/*`、`lateral/*`）时执行字典喷洒；非凭据职责（如 `inj/*`、`vuln/*`、`post-ex/*`）**严禁中途自行起跑百/千级口令爆破**，发现登录入口只须记录 Fact 并声明 `cred/...` 方向交由 Planner 统一去重调度。Web/SSH/FTP 凭据测试优先用 `/opt/suisei-skills/password-spray-fuzz/scripts/cred_fuzz_gen.py`（`--products` 须保留题目初始描述中的全部品牌/系统关键词与现场指纹，禁手写几十条残缺口令表替代）生成上下文口令，内网 SSH/FTP 优先通过中继或跳板跑 `ssh_spray.py`（禁手写高并发 `sshpass` 打崩靶机）。基础口令词表位于 `/usr/share/wordlists/passwords/`（按 `common-100.txt` → `common-1k.txt` → `chinese-top10k.txt`/`common-10k.txt` → `ncsc-100k.txt`/`common-100k.txt` 逐级扩大，不可跳过 `common-1k.txt`），用户名词表位于 `/usr/share/wordlists/usernames/`，默认凭据位于 `/usr/share/wordlists/default-creds/all.txt`（`user:pass`），轻量 CTF 专项词表位于 `/usr/share/wordlists/ctf-micro/`（`paths.txt`、`passwords.txt`、`usernames.txt`、`sqli.txt`、`lfi.txt`、`flag_hunting.txt`）；Web 路径词表用 `onelistforall*.txt` 或 `ctf-micro/paths.txt`（优先按 `web-path-discovery` 结合 `ffuf -ac`、JS/OpenAPI 抽取、双段 `clusterbomb` 与 `POST/405` 复测探测）。已枚举出少量用户名（`<= 10` 个）时须覆盖全量已枚举用户名（防单一诱饵账号）；若 Web 登录无弱口令或用户名枚举线索且单次验证耗时 `>= 50ms`，跑完 `common-1k.txt` 与上下文派生即止损，勿升级上万次爆破；批量试错脚本须静默失败输出，仅打印命中与总计数。",
     "- **并发与长驻进程控制**：扫描/爆破并发 `<= 10`，命令带超时（如 `--max-time 8`）；hydra 并发 `<= 8`（`-t 8 -f`，仅明确限速/封锁时加 `-W`）。需跨 `bash` 保留本地隧道/中继/SOCKS 代理或监听服务时优先使用 `background_process` 工具（任务结束自动清理）；**共享跳板保护铁律**：经已控入口容器（如 PHP/nginx 跳板 `socat`）攻击内网时，严禁在跳板容器内跑高并发 `curl_multi`/`hydra` 洪泛压榨 CPU 或 `php-fpm` worker，`ssh_spray.py` 经中继严格 `--threads <= 2`（遇 `CIRCUIT_OPEN` 或连续 drop 立即停手降档/重扫 `/24`）。",
     "- **直连私网禁代理与边缘拦截隔离**：请求 `10.x`/`172.16-31.x`/`192.168.x` 等私网靶机时脚本默认禁用环境代理（`requests` 设 `trust_env=False`、`curl --noproxy '*'`）；仅命中外层网关/限流（`nginx`/`envoy` 403/429、无后端应用响应）的拦截记为 `blocked/edge` 或 `infra/rate-limit`，**严禁写入 `negative/<exploit>`**（避免去重屏蔽有效漏洞方向）；一旦某组请求头或冷却间隔打通后端 200，后续探测须复用该已验证请求模板。",
     "- **禁止未实测自设过滤 & 按栈验证模板渲染**：未经独立单关键词探针实测证实服务端真正拦截/过滤前，**严禁在本地脚本自建黑名单剔除候选输入**（如自行屏蔽特定关键词）；仅在确认存在模板渲染或基于后端技术栈测试 SSTI 时，结合对应引擎语法（表达式、控制流与报错探针）验证，避免无关语法误触发关键词拦截；当某输入/预览位按原文转义输出时，仅以 `negative/vuln/<mechanism>-<surface>` 标记该局部面，严禁据此宣布整类机制不可利用——仍须在同一会话内测完其余渲染点、占位符/插值语法与自动填充字段。",
@@ -453,6 +453,28 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
         ),
       ].join("\n"),
     );
+  }
+
+  const seeds = input.context.contextSeeds;
+  if (
+    seeds &&
+    (seeds.products.length > 0 ||
+      seeds.envPrefixes.length > 0 ||
+      seeds.serviceNames.length > 0 ||
+      seeds.usernames.length > 0)
+  ) {
+    const seedLines = [
+      "## 跨分支实体词根 (Context Seeds — 做路径/配置/凭据/Token 载体探测时请传入生成器或 ffuf)",
+      ...(seeds.products.length > 0 ? [`- 组件/产品词根: ${seeds.products.join(", ")}`] : []),
+      ...(seeds.envPrefixes.length > 0
+        ? [`- 环境变量前缀: ${seeds.envPrefixes.join(", ")}`]
+        : []),
+      ...(seeds.serviceNames.length > 0
+        ? [`- 服务/别名词根: ${seeds.serviceNames.join(", ")}`]
+        : []),
+      ...(seeds.usernames.length > 0 ? [`- 已发现用户名: ${seeds.usernames.join(", ")}`] : []),
+    ];
+    parts.push(seedLines.join("\n"));
   }
 
   parts.push(

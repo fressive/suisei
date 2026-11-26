@@ -49,6 +49,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PASSWORD_WORDLISTS=/usr/share/wordlists/passwords \
     USERNAME_WORDLISTS=/usr/share/wordlists/usernames \
     DEFAULT_CREDS_LIST=/usr/share/wordlists/default-creds/all.txt \
+    CTF_MICRO_WORDLISTS=/usr/share/wordlists/ctf-micro \
     PATH="/opt/ctf-venv/bin:${PATH}"
 
 # System, network, database, OCR/stego, archive, and binary-triage toolchains
@@ -224,26 +225,34 @@ RUN python3 -m venv /opt/ctf-venv \
     && /opt/ctf-venv/bin/python -c "import ddddocr, PIL, pwn; ddddocr.DdddOcr(show_ad=False)"
 
 # Credential wordlists (passwords / usernames / device default creds) from
-# SecLists. Every file is pinned by the SecLists commit AND its own sha256;
-# the install script fails the build loudly on any mismatch.
+# SecLists and compact CTF micro-wordlists from muteki. Every file is pinned by
+# the upstream commit AND its own sha256; the install script fails the build
+# loudly on any mismatch.
 #
 # Placed after the apt and venv layers on purpose: editing the wordlist
 # manifest must not invalidate (and force a rebuild of) the toolchain layers.
 ARG SECLISTS_COMMIT=64e7d0b910015fa4e8dffa9fed7aba7d73e4673d
+ARG MUTEKI_COMMIT=42aef6ea7f3af714a822710b4f350e9cf55dcd2f
 # Full rockyou.txt.gz (14.3M entries, ~53 MB). Off by default: the tiered
 # lists already cover realistic weak passwords, and a 14M-entry list works
 # against the platform's "no brute force without evidence" rule.
 ARG WITH_FULL_ROCKYOU=0
-# Optional local mirror of the SecLists tree, for build hosts that cannot reach
-# raw.githubusercontent.com. Point it at a directory laid out like SecLists
-# (e.g. /opt/seclists); the sha256 gate is unchanged either way.
+# Optional local mirror of the SecLists (and optional ctf-micro) tree, for build
+# hosts that cannot reach raw.githubusercontent.com. Point it at a directory laid
+# out like SecLists (e.g. /opt/seclists); the sha256 gate is unchanged either way.
 ARG WORDLIST_MIRROR=""
 COPY scripts/install-wordlists.sh /usr/local/bin/install-wordlists.sh
 RUN chmod 0755 /usr/local/bin/install-wordlists.sh \
     && WORDLIST_MIRROR="${WORDLIST_MIRROR}" install-wordlists.sh \
     && test -s /usr/share/wordlists/passwords/common-100k.txt \
     && test -s /usr/share/wordlists/usernames/honeypot-ssh-1000.txt \
-    && test -s /usr/share/wordlists/default-creds/all.txt
+    && test -s /usr/share/wordlists/default-creds/all.txt \
+    && test -s /usr/share/wordlists/ctf-micro/paths.txt \
+    && test -s /usr/share/wordlists/ctf-micro/passwords.txt \
+    && test -s /usr/share/wordlists/ctf-micro/usernames.txt \
+    && test -s /usr/share/wordlists/ctf-micro/sqli.txt \
+    && test -s /usr/share/wordlists/ctf-micro/lfi.txt \
+    && test -s /usr/share/wordlists/ctf-micro/flag_hunting.txt
 
 # Additional kernel-PoC headers/libs placed after heavy toolchain/venv/wordlist
 # layers so adding C headers does not bust the 2GB upstream layer cache.
@@ -280,6 +289,7 @@ RUN chmod 0755 /opt/suisei-skills/password-spray-fuzz/scripts/cred_fuzz_gen.py \
     && chmod 0755 /opt/suisei-skills/linux-exploit-suggester/scripts/privesc_enum.sh \
     && chmod 0755 /opt/suisei-skills/linux-exploit-suggester/scripts/poc_build.sh \
     && chmod 0755 /opt/suisei-skills/asset-discovery/scripts/asset_fingerprint.py \
+    && chmod 0755 /opt/suisei-skills/asset-discovery/scripts/config_path_gen.py \
     && chmod 0755 /opt/suisei-skills/pivot-http-proxy/scripts/pivot_proxy.py
 
 # Landlock fallback for the Subagent sandbox. Landlock is an LSM and needs no

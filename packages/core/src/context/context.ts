@@ -1,5 +1,5 @@
 import type { Repositories } from "../repositories/interfaces.ts";
-import type { Fact, Possibility } from "../types.ts";
+import type { Asset, Fact, Possibility } from "../types.ts";
 
 /**
  * Context mechanism (spec §5).
@@ -263,12 +263,148 @@ export interface AssembleContextInput {
   includeFactIds?: string[];
 }
 
+export interface ContextSeeds {
+  products: string[];
+  envPrefixes: string[];
+  serviceNames: string[];
+  usernames: string[];
+}
+
 export interface AssembledContext {
   scope: Fact[];
   delta: Fact[];
   pruned: PrunedContext;
   /** Facts the agent has now seen and should record as seen. */
   seenFactIds: string[];
+  /** Cross-branch context stems extracted from task Facts & Assets. */
+  contextSeeds?: ContextSeeds;
+}
+
+const NOISE_ENV_KEYS = new Set([
+  "PATH",
+  "HOME",
+  "PWD",
+  "LANG",
+  "TERM",
+  "USER",
+  "HOSTNAME",
+  "SHELL",
+  "LC_ALL",
+  "NODE_ENV",
+  "PYTHON_VERSION",
+  "GOSU_VERSION",
+  "PG_SHA256",
+  "PG_MAJOR",
+  "PG_VERSION",
+]);
+
+const NOISE_SERVICE_SLUGS = new Set([
+  "utf-8",
+  "x-forwarded-for",
+  "x-real-ip",
+  "user-agent",
+  "content-type",
+  "content-length",
+  "cache-control",
+  "accept-encoding",
+  "accept-language",
+  "set-cookie",
+  "scram-sha-256",
+  "non-interactive",
+  "http-1",
+  "text-html",
+  "text-plain",
+  "application-json",
+  "form-data",
+]);
+
+const ENV_KEY_RE = /\b([A-Z][A-Z0-9]{1,20})_(?:TOKEN|KEY|SECRET|PASS|PASSWORD|URL|URI|HOST|PORT|USER|USERNAME|DB|DSN|API)\b/g;
+const KEBAB_SERVICE_RE = /\b([a-z][a-z0-9]{1,16}(?:-[a-z0-9]{2,16})+)\b/g;
+const PASSWD_USER_RE = /(?:^|\s)([a-z_][a-z0-9_-]{1,20}):[^:\s]*:(?:100\d|[1-9]\d{3,4}):\d+:/gm;
+
+function pushLimited(target: string[], seen: Set<string>, raw: string, max: number): void {
+  const val = raw.trim();
+  if (!val || target.length >= max) return;
+  const key = val.toLowerCase();
+  if (seen.has(key)) return;
+  seen.add(key);
+  target.push(val);
+}
+
+/**
+ * Extract compact, cross-branch entity seeds (products, env prefixes, internal
+ * service aliases, and discovered usernames) across all non-negative task Facts
+ * and Assets so downstream probing subagents never lose early recon terms due
+ * to `scope`/`delta` pruning.
+ */
+export function extractContextSeeds(
+  facts: readonly Fact[],
+  assets: readonly Asset[],
+  maxPerCategory = 8,
+): ContextSeeds {
+  const products: string[] = [];
+  const envPrefixes: string[] = [];
+  const serviceNames: string[] = [];
+  const usernames: string[] = [];
+
+  const seenProd = new Set<string>();
+  const seenEnv = new Set<string>();
+  const seenSvc = new Set<string>();
+  const seenUser = new Set<string>();
+
+  for (const asset of assets) {
+    if (asset.meta?.["container_status"] === "stopped") continue;
+    if (typeof asset.meta?.["product"] === "string") {
+      pushLimited(products, seenProd, asset.meta["product"], maxPerCategory);
+    }
+    if (Array.isArray(asset.meta?.["components"])) {
+      for (const comp of asset.meta["components"]) {
+        if (comp && typeof comp.name === "string") {
+          pushLimited(products, seenProd, comp.name, maxPerCategory);
+        }
+      }
+    }
+    if (asset.name && !/^\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?$/.test(asset.name.trim())) {
+      const hostOnly = asset.name.trim().replace(/^https?:\/\//i, "").split(/[:/]/)[0] ?? "";
+      if (hostOnly && !/^localhost$/i.test(hostOnly)) {
+        pushLimited(serviceNames, seenSvc, hostOnly, maxPerCategory);
+      }
+    }
+  }
+
+  for (const fact of facts) {
+    if (
+      fact.path.startsWith("negative/") ||
+      fact.path.startsWith("blocked/") ||
+      fact.path.startsWith("infra/")
+    ) {
+      continue;
+    }
+    const text = fact.content;
+
+    for (const match of text.matchAll(ENV_KEY_RE)) {
+      const fullKey = match[0];
+      const prefix = match[1];
+      if (!fullKey || !prefix || NOISE_ENV_KEYS.has(fullKey)) continue;
+      pushLimited(envPrefixes, seenEnv, prefix.toLowerCase(), maxPerCategory);
+    }
+
+    for (const match of text.matchAll(KEBAB_SERVICE_RE)) {
+      const slug = match[1];
+      if (!slug || NOISE_SERVICE_SLUGS.has(slug) || /^cve-\d{4}/.test(slug)) continue;
+      if (/^(?:bctf|tsec|task|agent|goal|pos|fact)-/i.test(slug)) continue;
+      pushLimited(serviceNames, seenSvc, slug, maxPerCategory);
+    }
+
+    for (const match of text.matchAll(PASSWD_USER_RE)) {
+      const user = match[1];
+      if (user && !/^(?:nobody|www-data|sync|daemon)$/i.test(user)) {
+        pushLimited(usernames, seenUser, user, maxPerCategory);
+      }
+    }
+  }
+
+  return { products, envPrefixes, serviceNames, usernames };
 }
 
 export function assembleContext(input: AssembleContextInput): AssembledContext {
@@ -310,6 +446,10 @@ export function assembleContext(input: AssembleContextInput): AssembledContext {
 
   // The delta is capped independently of the scope budget.
   const cappedDelta = delta.slice(0, budget.maxDeltaFacts);
+  const contextSeeds = extractContextSeeds(
+    input.repos.facts.listByTask(input.taskId),
+    input.repos.assets.listByTask(input.taskId),
+  );
 
   return {
     scope: orderedScope,
@@ -322,5 +462,11 @@ export function assembleContext(input: AssembleContextInput): AssembledContext {
         ...cappedDelta.map((f) => f.id),
       ]),
     ],
+    ...(contextSeeds.products.length > 0 ||
+    contextSeeds.envPrefixes.length > 0 ||
+    contextSeeds.serviceNames.length > 0 ||
+    contextSeeds.usernames.length > 0
+      ? { contextSeeds }
+      : {}),
   };
 }

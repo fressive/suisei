@@ -150,4 +150,29 @@ describe("ffuf-based token-usage-fuzz & web-path-discovery skills", () => {
       await new Promise<void>((resolveClose) => proxyOnlyServer.close(() => resolveClose()));
     }
   });
+
+  it("config_path_gen.py deterministically expands directory x stem x role x extension candidates", async () => {
+    const skillDir = resolveAssetDiscoverySkillDir(REPO_ROOT);
+    expect(skillDir).toBeDefined();
+    const genPath = join(skillDir!, "scripts", "config_path_gen.py");
+    expect(existsSync(genPath)).toBe(true);
+
+    const { stdout } = await execFileAsync(
+      "python3",
+      [genPath, "--dirs", "/var/lib/postgresql,/app", "--stems", "alpha,beta", "--max", "200"],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    const lines = stdout.trim().split("\n");
+    expect(lines.length).toBeGreaterThan(20);
+    expect(lines).toContain("/var/lib/postgresql/alpha_credentials.conf");
+    expect(lines).toContain("/var/lib/postgresql/beta-secret.env");
+    expect(lines).toContain("/app/alpha_config.json");
+
+    const webPathMd = readFileSync(join(resolveWebPathDiscoverySkillDir(REPO_ROOT)!, "SKILL.md"), "utf8");
+    expect(webPathMd).toContain("pivot-http-proxy");
+    expect(webPathMd).toContain("-rate 3");
+    const tokenMd = readFileSync(join(resolveTokenUsageFuzzSkillDir(REPO_ROOT)!, "SKILL.md"), "utf8");
+    expect(tokenMd).toContain("pivot-http-proxy");
+    expect(tokenMd).toContain("-rate 3");
+  });
 });

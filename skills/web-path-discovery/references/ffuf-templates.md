@@ -9,7 +9,7 @@ curl -sS --noproxy '*' -i --max-time 8 "http://TARGET:PORT/__not_exist_probe_9a1
 curl -sS --noproxy '*' -i --max-time 8 "http://TARGET:PORT/api/__not_exist_probe_9a1b__" | wc -c
 ```
 
-## 2. 第一梯队：`onelistforallmicro.txt`（GET + POST 双轮校验）
+## 2. 第一梯队：`onelistforallmicro.txt` + `ctf-micro/paths.txt`（GET + POST 双轮校验）
 
 ```bash
 # GET 扫描（保留 401/403/405/500，启用 -ac 自动校准）
@@ -19,6 +19,14 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u AL
   -u 'http://TARGET:PORT/FUZZ' \
   -mc 200,201,204,301,302,307,308,401,403,405,500 \
   -ac -of json -o ./artifacts/ffuf_micro_get.json
+
+# CTF 高频路径字典（paths.txt 自带前导 `/`，因此用 PORTFUZZ 拼接避免双斜杠）
+env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
+  ffuf -noninteractive -t 10 -maxtime 60 \
+  -w /usr/share/wordlists/ctf-micro/paths.txt \
+  -u 'http://TARGET:PORTFUZZ' \
+  -mc 200,201,204,301,302,307,308,401,403,405,500 \
+  -ac -of json -o ./artifacts/ffuf_ctf_paths_get.json
 
 # 对只注册 POST 的路由或遇到大量 404/405 的 API 服务补测 POST
 env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \

@@ -23,6 +23,7 @@ export const BRUTE_FORCE_LIST_PATHS = {
   passwords: "/usr/share/wordlists/passwords/",
   usernames: "/usr/share/wordlists/usernames/",
   defaultCreds: "/usr/share/wordlists/default-creds/all.txt",
+  ctfMicro: "/usr/share/wordlists/ctf-micro/",
 } as const;
 
 /**

@@ -46,9 +46,9 @@ python3 "$SKILL_DIR/scripts/cred_fuzz_gen.py" \
 
 ## 三、先横向喷洒（Spray）再纵向扩容（Tiered Fuzz）
 
-1. **快速横向（<15s）**：先用 `--tier 100` 生成高优 `spray_pairs.txt` 扫全量用户，再试 `/usr/share/wordlists/default-creds/all.txt`。
+1. **快速横向（<15s）**：先用 `--tier 100` 生成高优 `spray_pairs.txt` 扫全量用户，再试 `/usr/share/wordlists/default-creds/all.txt`（未知用户名时也可补充 `/usr/share/wordlists/ctf-micro/usernames.txt`）。
 2. **梯度扩容（禁止跳级）**：
-   - **Tier 1 (`1k`)**：`/usr/share/wordlists/passwords/pwdb-top1k.txt`、`chinese-top1k.txt`、`common-1k.txt`
+   - **Tier 1 (`1k`)**：`/usr/share/wordlists/passwords/pwdb-top1k.txt`、`chinese-top1k.txt`、`common-1k.txt`、`/usr/share/wordlists/ctf-micro/passwords.txt`
    - **Tier 2 (`10k`)**：`common-10k.txt`、`chinese-top10k.txt`、`darkweb-top10k.txt`
    - **Tier 3 (`100k`，仅限无其他入口且目标无惩罚时)**：`common-100k.txt`、`chinese-top100k.txt`、`ncsc-100k.txt`
 3. **换梯度 = 换配速**：进入下一梯度前必须回看上一轮 `[SUMMARY]` 与 `probe/cred/<service>` 事实，若延迟增长或接近惩罚窗口先降档/休整。

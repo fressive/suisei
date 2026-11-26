@@ -34,6 +34,7 @@ TIER_FILES = {
         "common-100.txt",
         "ssh-top20.txt",
         "default-passwords.txt",
+        "../ctf-micro/passwords.txt",
         "common-1k.txt",
         "chinese-top1k.txt",
         "pwdb-top1k.txt",
@@ -41,6 +42,7 @@ TIER_FILES = {
     ],
     "10k": [
         "common-100.txt",
+        "../ctf-micro/passwords.txt",
         "common-1k.txt",
         "chinese-top1k.txt",
         "pwdb-top1k.txt",

@@ -200,4 +200,55 @@ describe("context mechanism", () => {
     expect(pruned.kept.map((f) => f.id)).toContain("1");
     expect(pruned.kept.map((f) => f.id)).not.toContain("3");
   });
+
+  it("extracts cross-branch Context Seeds across non-negative task Facts and Assets", () => {
+    const task = setup();
+    graph.createAsset({
+      projectId: task.projectId,
+      taskId: task.id,
+      kind: "host",
+      name: "api-gateway:8080",
+      state: "alive",
+      product: "FastAPI",
+    });
+    const f1 = graph.addFact({
+      taskId: task.id,
+      content: "从环境读取到 BILLING_TOKEN 与 internal-store 地址，用户 alice:x:1001:1001:",
+      path: "recon/env",
+    })!;
+    graph.addFact({
+      taskId: task.id,
+      content: "忽略负向测试 fake-noise-slug与 IGNORED_TOKEN",
+      path: "negative/recon/noise",
+    });
+    const direct = graph.addFact({
+      taskId: task.id,
+      content: "下游只看这个直接来源",
+      path: "harvest/read",
+    })!;
+    const possibility = graph.declarePossibility({
+      taskId: task.id,
+      description: "继续收割",
+      from: [direct.id],
+      path: "harvest/read",
+    });
+
+    const ctx = assembleContext({
+      repos,
+      taskId: task.id,
+      possibility,
+      agentKey: "agent-seeds",
+    });
+
+    // Even though f1 is outside `harvest/read` scope and already past possibility seq,
+    // its entity seeds remain preserved in `contextSeeds`.
+    expect(ctx.contextSeeds).toBeDefined();
+    expect(ctx.contextSeeds?.products).toContain("FastAPI");
+    expect(ctx.contextSeeds?.envPrefixes).toContain("billing");
+    expect(ctx.contextSeeds?.envPrefixes).not.toContain("ignored");
+    expect(ctx.contextSeeds?.serviceNames).toContain("api-gateway");
+    expect(ctx.contextSeeds?.serviceNames).toContain("internal-store");
+    expect(ctx.contextSeeds?.serviceNames).not.toContain("fake-noise-slug");
+    expect(ctx.contextSeeds?.usernames).toContain("alice");
+  });
 });

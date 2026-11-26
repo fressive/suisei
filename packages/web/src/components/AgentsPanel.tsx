@@ -156,6 +156,7 @@ export function AgentsPanel({
   const [transcriptFilter, setTranscriptFilter] = useState<TranscriptFilter>("all");
   const [expandThinking, setExpandThinking] = useState(true);
   const [expandTools, setExpandTools] = useState(true);
+  const [expandPrompts, setExpandPrompts] = useState(false);
   const [detail, setDetail] = useState<AgentRunDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
@@ -414,16 +415,16 @@ export function AgentsPanel({
       <div
         className={`${
           selectedAgentId ? "hidden md:flex" : "flex flex-1"
-        } min-h-0 w-full shrink-0 flex-col bg-[var(--color-panel)] md:w-80 md:flex-none md:border-r md:border-[var(--color-border)]`}
+        } min-h-0 min-w-0 w-full shrink-0 flex-col overflow-hidden bg-[var(--color-panel)] md:w-80 md:flex-none md:border-r md:border-[var(--color-border)]`}
       >
         <div className="shrink-0 space-y-2 border-b border-[var(--color-border)] bg-[var(--color-panel-2)]/25 p-3">
-          <div className="flex items-center justify-between gap-2">
-            <div>
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--color-text)]">
-                <IconAgents size={13} className="text-[var(--color-accent)]" />
-                <span>Agent 派生列表</span>
+                <IconAgents size={13} className="shrink-0 text-[var(--color-accent)]" />
+                <span className="truncate">Agent 派生列表</span>
               </div>
-              <div className="mt-0.5 font-mono text-[10px] text-[var(--color-muted)] tabular-nums">
+              <div className="mt-0.5 font-mono text-[10px] leading-relaxed text-[var(--color-muted)] tabular-nums">
                 Planner {counts.planners}
                 {counts.summarizers > 0 ? ` · Summary ${counts.summarizers}` : ""}
                 {counts.supervisors > 0 ? ` · Supervisor ${counts.supervisors}` : ""} · Subagent{" "}
@@ -433,11 +434,6 @@ export function AgentsPanel({
                 {counts.manuals > 0 ? ` · 人工 ${counts.manuals}` : ""}
                 {counts.running > 0 ? ` · 运行中 ${counts.running}` : ""}
               </div>
-              {totalAgentTokens.total.totalTokens > 0 && (
-                <div className="mt-1 font-mono text-[10px]">
-                  <TokenSummaryInline summary={totalAgentTokens} label="累计" />
-                </div>
-              )}
             </div>
             <div className="flex shrink-0 items-center gap-1">
               <Button
@@ -458,6 +454,12 @@ export function AgentsPanel({
               </Button>
             </div>
           </div>
+
+          {totalAgentTokens.total.totalTokens > 0 && (
+            <div className="font-mono text-[10px]">
+              <TokenSummaryInline summary={totalAgentTokens} label="累计" />
+            </div>
+          )}
 
           <div className="flex flex-wrap gap-1">
             {(
@@ -578,16 +580,16 @@ export function AgentsPanel({
                     <button
                       type="button"
                       onClick={() => onSelectAgent(agent.id)}
-                      className={`w-full cursor-pointer rounded-lg border px-2.5 py-2 text-left text-xs transition-all ${
+                      className={`w-full cursor-pointer overflow-hidden rounded-lg border px-2.5 py-2 text-left text-xs transition-all ${
                         selected
                           ? "border-[var(--color-accent)]/70 bg-[var(--color-panel-2)] text-[var(--color-text)] ring-1 ring-[var(--color-accent)]/25"
                           : "border-[var(--color-border)]/70 bg-[var(--color-bg)]/45 hover:border-[var(--color-border)] hover:bg-[var(--color-panel-2)]/65"
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <div className="flex min-w-0 items-center gap-1.5">
+                      <div className="flex min-w-0 items-center justify-between gap-1.5">
+                        <div className="flex min-w-0 flex-1 items-center gap-1.5">
                           {depth > 0 && (
-                            <span className="font-mono text-[10px] text-[var(--color-muted)]/70">
+                            <span className="shrink-0 font-mono text-[10px] text-[var(--color-muted)]/70">
                               └─
                             </span>
                           )}
@@ -601,11 +603,11 @@ export function AgentsPanel({
                             {kindMeta.label}
                           </span>
                           {agent.round !== null && (
-                            <span className="font-mono text-[10px] text-[var(--color-muted)] tabular-nums">
+                            <span className="shrink-0 font-mono text-[10px] text-[var(--color-muted)] tabular-nums">
                               R{agent.round}
                             </span>
                           )}
-                          <span className="truncate font-mono text-[10px] text-[var(--color-text)]">
+                          <span className="min-w-0 truncate font-mono text-[10px] text-[var(--color-text)]">
                             {agent.id}
                           </span>
                         </div>
@@ -692,7 +694,7 @@ export function AgentsPanel({
       <div
         className={`${
           selectedAgentId ? "flex" : "hidden md:flex"
-        } min-h-0 min-w-0 flex-1 flex-col bg-[var(--color-bg)]/40`}
+        } min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--color-bg)]/40`}
       >
         {!selectedAgentId ? (
           <div className="flex flex-1 items-center justify-center p-6 text-xs text-[var(--color-muted)]">
@@ -861,7 +863,10 @@ export function AgentsPanel({
                   ))}
                 </div>
 
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button size="xs" variant="ghost" onClick={() => setExpandPrompts((v) => !v)}>
+                    {expandPrompts ? "折叠提示词" : "展开提示词"}
+                  </Button>
                   <Button size="xs" variant="ghost" onClick={() => setExpandThinking((v) => !v)}>
                     {expandThinking ? "折叠思考" : "展开思考"}
                   </Button>
@@ -924,6 +929,7 @@ export function AgentsPanel({
                       blocks={visibleBlocks}
                       toolResultsByCallId={toolResultsByCallId}
                       focusedToolCall={activeFocusedTarget}
+                      expandPrompts={expandPrompts}
                       expandThinking={expandThinking || transcriptFilter === "thinking"}
                       expandTools={expandTools || transcriptFilter === "tools"}
                     />
@@ -981,6 +987,7 @@ function MessageCard({
   blocks,
   toolResultsByCallId,
   focusedToolCall,
+  expandPrompts,
   expandThinking,
   expandTools,
 }: {
@@ -989,6 +996,7 @@ function MessageCard({
   blocks: IndexedMessageBlock[];
   toolResultsByCallId: Map<string, AgentTranscriptMessage>;
   focusedToolCall: FocusedToolCall | null;
+  expandPrompts: boolean;
   expandThinking: boolean;
   expandTools: boolean;
 }): React.ReactElement {
@@ -1117,7 +1125,9 @@ function MessageCard({
                         {block.name}
                       </strong>
                     </span>
-                    {block.id && <span className="text-[var(--color-muted)]">({block.id})</span>}
+                    {block.id && (
+                      <span className="break-all text-[var(--color-muted)]">({block.id})</span>
+                    )}
                     {isTargetToolCall && (
                       <span className="rounded bg-[var(--color-accent)]/20 px-1.5 py-0.2 text-[9px] font-semibold text-[var(--color-accent)]">
                         已定位
@@ -1179,6 +1189,41 @@ function MessageCard({
               >
                 [Image: {block.mimeType}]
               </div>
+            );
+          }
+
+          const isCollapsiblePrompt =
+            block.type === "text" &&
+            (message.role === "system" ||
+              (message.role === "user" && block.text.length > 420));
+
+          if (isCollapsiblePrompt) {
+            const firstLine =
+              block.text
+                .split(/\r?\n/)
+                .map((l) => l.trim())
+                .find(Boolean) ?? "";
+            const preview =
+              firstLine.length > 84 ? `${firstLine.slice(0, 81)}...` : firstLine;
+            return (
+              <details
+                key={originalIndex}
+                open={expandPrompts}
+                className="rounded-lg border border-[var(--color-border)]/70 bg-[var(--color-bg)]/60 px-3 py-2"
+              >
+                <summary className="flex cursor-pointer select-none items-center justify-between gap-2 font-mono text-[10px] text-[var(--color-muted)]">
+                  <span className="min-w-0 truncate">
+                    {message.role === "system" ? "系统提示词" : "任务初始 Prompt"}
+                    {preview ? ` · ${preview}` : ""}
+                  </span>
+                  <span className="shrink-0 opacity-75">
+                    {block.text.length} chars
+                  </span>
+                </summary>
+                <pre className="mt-2 whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-[var(--color-text)]">
+                  {block.text}
+                </pre>
+              </details>
             );
           }
 

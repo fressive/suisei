@@ -290,7 +290,7 @@ RUN chmod 0755 /opt/suisei-skills/password-spray-fuzz/scripts/cred_fuzz_gen.py \
     && chmod 0755 /opt/suisei-skills/linux-exploit-suggester/scripts/privesc_enum.sh \
     && chmod 0755 /opt/suisei-skills/linux-exploit-suggester/scripts/poc_build.sh \
     && chmod 0755 /opt/suisei-skills/asset-discovery/scripts/asset_fingerprint.py \
-    && chmod 0755 /opt/suisei-skills/asset-discovery/scripts/config_path_gen.py \
+    && chmod 0755 /opt/suisei-skills/config-path-fuzz/scripts/config_path_gen.py \
     && chmod 0755 /opt/suisei-skills/pivot-http-proxy/scripts/pivot_proxy.py
 
 # Landlock fallback for the Subagent sandbox. Landlock is an LSM and needs no

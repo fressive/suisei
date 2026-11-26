@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
 import {
   resolveAssetDiscoverySkillDir,
+  resolveConfigPathFuzzSkillDir,
   resolveTokenUsageFuzzSkillDir,
   resolveWebPathDiscoverySkillDir,
 } from "../orchestrator/brute-force.ts";
@@ -151,9 +152,11 @@ describe("ffuf-based token-usage-fuzz & web-path-discovery skills", () => {
     }
   });
 
-  it("config_path_gen.py deterministically expands directory x stem x role x extension candidates", async () => {
-    const skillDir = resolveAssetDiscoverySkillDir(REPO_ROOT);
+  it("config-path-fuzz deterministically expands directory x stem x role x extension candidates", async () => {
+    const skillDir = resolveConfigPathFuzzSkillDir(REPO_ROOT);
     expect(skillDir).toBeDefined();
+    const skillMd = readFileSync(join(skillDir!, "SKILL.md"), "utf8");
+    expect(skillMd).toContain("name: config-path-fuzz");
     const genPath = join(skillDir!, "scripts", "config_path_gen.py");
     expect(existsSync(genPath)).toBe(true);
 

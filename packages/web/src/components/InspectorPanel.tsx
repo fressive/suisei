@@ -78,7 +78,9 @@ function formatAgentSourceLabel(source: FactSourceLink): string {
             ? "Supervisor"
             : source.agentKind === "reporter"
               ? "Report"
-              : "Judge";
+              : source.agentKind === "manual"
+                ? "人工"
+                : "Judge";
   const roundSuffix = source.round !== null ? ` R${source.round}` : "";
   return `${kindLabel}${roundSuffix} · ${source.agentId.slice(0, 12)}`;
 }
@@ -166,7 +168,7 @@ export function InspectorPanel({
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div className="flex h-full min-h-0 flex-col overflow-hidden">
       {selectedNode && (
         <SelectedNodeCard
           graph={graph}
@@ -182,7 +184,7 @@ export function InspectorPanel({
       )}
 
       {/* Tab bar */}
-      <div className="flex shrink-0 items-stretch overflow-x-auto border-b border-[var(--color-border)] bg-[var(--color-panel)]">
+      <div className="flex shrink-0 items-stretch overflow-x-auto border-b border-[var(--color-border)] bg-[var(--color-panel)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         <TabButton
           active={tab === "goals"}
           onClick={() => setTab("goals")}
@@ -340,7 +342,7 @@ function TabButton({
     <button
       type="button"
       onClick={onClick}
-      className={`flex min-w-fit flex-1 cursor-pointer items-center justify-center gap-1 whitespace-nowrap border-b-2 px-1.5 py-2.5 text-[11px] font-medium transition-colors sm:px-2 ${
+      className={`flex min-w-0 shrink-0 flex-1 cursor-pointer items-center justify-center gap-1 whitespace-nowrap border-b-2 px-1 py-2 text-[11px] font-medium transition-colors sm:px-1.5 ${
         active
           ? "border-[var(--color-accent)] bg-[var(--color-panel-2)]/35 text-[var(--color-accent)]"
           : "border-transparent text-[var(--color-muted)] hover:bg-[var(--color-panel-2)]/20 hover:text-[var(--color-text)]"
@@ -432,20 +434,23 @@ function SelectedNodeCard({
     badge = "FACT";
     body = (
       <>
-        <p className="mt-1 whitespace-pre-wrap text-xs leading-relaxed text-[var(--color-text)]">
+        <p className="mt-1 whitespace-pre-wrap break-words text-xs leading-relaxed text-[var(--color-text)]">
           {fact.content}
         </p>
-        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10px] text-[var(--color-muted)]">
-          <span>path: {fact.path}</span>
+        <div className="mt-2 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10px] text-[var(--color-muted)]">
+          <span className="break-all">path: {fact.path}</span>
           <span>origin: {fact.origin}</span>
           <span>seq: #{fact.seq}</span>
-          {fact.discoveredBy && <span>by: {fact.discoveredBy}</span>}
+          {fact.discoveredBy && <span className="break-all">by: {fact.discoveredBy}</span>}
         </div>
         {factSource && (
-          <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[10px] text-[var(--color-muted)]">
-            <span>来源 Agent: {formatAgentSourceLabel(factSource)}</span>
+          <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[10px] text-[var(--color-muted)]">
+            <span className="shrink-0">来源 Agent: {formatAgentSourceLabel(factSource)}</span>
             {factSource.toolCallId && (
-              <span className="truncate text-[var(--color-warn)]">
+              <span
+                className="min-w-0 max-w-full truncate text-[var(--color-warn)]"
+                title={factSource.toolCallId}
+              >
                 call: {factSource.toolCallId}
               </span>
             )}
@@ -687,7 +692,7 @@ function SelectedNodeCard({
   }
 
   return (
-    <div className="shrink-0 border-b border-[var(--color-border)] bg-[var(--color-panel-2)]/55 px-3.5 py-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
+    <div className="max-h-[38vh] shrink-0 overflow-y-auto overflow-x-hidden border-b border-[var(--color-border)] bg-[var(--color-panel-2)]/55 px-3 py-2.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] sm:px-3.5 sm:py-3">
       <div className="flex items-center justify-between gap-2">
         <span
           className="rounded-full px-2 py-0.5 font-mono text-[9px] font-semibold tracking-wide"

@@ -135,11 +135,13 @@ export function TokenSummaryInline({
   const tooltip = buildTokenTooltip(safe);
 
   const inner = (
-    <span className="inline-flex items-center gap-1 whitespace-nowrap">
-      <span className="text-[var(--color-muted)]">{label}</span>
-      <strong className="text-[var(--color-text)]">{formatTokensCompact(total.totalTokens)}</strong>
+    <span className="inline-flex max-w-full flex-wrap items-center gap-x-1 gap-y-0.5">
+      <span className="whitespace-nowrap text-[var(--color-muted)]">{label}</span>
+      <strong className="whitespace-nowrap text-[var(--color-text)]">
+        {formatTokensCompact(total.totalTokens)}
+      </strong>
       {total.totalTokens > 0 && (
-        <span className="hidden text-[10px] text-[var(--color-muted)] sm:inline">
+        <span className="hidden whitespace-nowrap text-[10px] text-[var(--color-muted)] sm:inline">
           (I <span className="text-[var(--color-accent)]">{formatTokensCompact(total.input)}</span>{" "}
           / O <span className="text-[var(--color-warn)]">{formatTokensCompact(total.output)}</span>{" "}
           / C <span className="text-[var(--color-ok)]">{formatTokensCompact(total.cached)}</span>)

@@ -1080,7 +1080,7 @@ export function App(): React.ReactElement {
               title="打开当前项目设置"
               className="hidden cursor-pointer items-center gap-1.5 rounded-md border border-[var(--color-border)]/80 bg-[var(--color-panel-2)]/65 px-2.5 py-1 text-[11px] text-[var(--color-muted)] transition-colors hover:border-[var(--color-accent)]/50 hover:text-[var(--color-text)] lg:inline-flex"
             >
-              <span className="max-w-36 truncate font-medium text-[var(--color-text)]">
+              <span className="max-w-36 truncate font-medium text-[var(--color-text)] sm:max-w-52 xl:max-w-72">
                 {focusedProject.title}
               </span>
               <IconSettings size={12} className="opacity-70" />
@@ -1374,17 +1374,17 @@ export function App(): React.ReactElement {
 
       {/* Main layout (single active pane on mobile, 2/3 columns on lg+) */}
       <div
-        className={`grid min-h-0 flex-1 ${
+        className={`grid min-h-0 flex-1 overflow-hidden ${
           isProjectView
-            ? "grid-cols-1 lg:grid-cols-[296px_1fr]"
-            : "grid-cols-1 lg:grid-cols-[296px_1fr_360px]"
+            ? "grid-cols-1 lg:grid-cols-[276px_minmax(0,1fr)] xl:grid-cols-[288px_minmax(0,1fr)]"
+            : "grid-cols-1 lg:grid-cols-[276px_minmax(0,1fr)_360px] xl:grid-cols-[288px_minmax(0,1fr)_392px]"
         }`}
       >
         {/* Left sidebar: Projects + Tasks + Docked Live logs */}
         <aside
           className={`${
             effectiveMobilePane === "sidebar" ? "flex" : "hidden"
-          } min-h-0 flex-col border-[var(--color-border)] bg-[var(--color-panel)] lg:flex lg:border-r`}
+          } min-h-0 min-w-0 flex-col overflow-hidden border-[var(--color-border)] bg-[var(--color-panel)] lg:flex lg:border-r`}
         >
           {/* Projects (independently scrollable & collapsible so long project lists never obscure tasks) */}
           <div className="flex shrink-0 flex-col border-b border-[var(--color-border)]">
@@ -2124,7 +2124,7 @@ export function App(): React.ReactElement {
           <aside
             className={`${
               effectiveMobilePane === "inspector" ? "flex" : "hidden"
-            } min-h-0 flex-col border-[var(--color-border)] bg-[var(--color-panel)] lg:flex lg:border-l`}
+            } min-h-0 min-w-0 flex-col overflow-hidden border-[var(--color-border)] bg-[var(--color-panel)] lg:flex lg:border-l`}
           >
             <InspectorPanel
               projectId={activeTask?.projectId ?? selectedProjectId}

@@ -66,6 +66,7 @@ let cachedDefaultTokenUsageFuzzSkillDir: string | null | undefined;
 let cachedDefaultWebPathDiscoverySkillDir: string | null | undefined;
 let cachedDefaultAssetDiscoverySkillDir: string | null | undefined;
 let cachedDefaultPivotHttpProxySkillDir: string | null | undefined;
+let cachedDefaultConfigPathFuzzSkillDir: string | null | undefined;
 
 function resolveBuiltinSkillDir(skillName: string, repoRoot?: string): string | undefined {
   const candidates: string[] = [`/opt/suisei-skills/${skillName}`];
@@ -174,5 +175,18 @@ export function resolvePivotHttpProxySkillDir(repoRoot?: string): string | undef
   }
   const found = resolveBuiltinSkillDir("pivot-http-proxy", repoRoot);
   if (!repoRoot) cachedDefaultPivotHttpProxySkillDir = found ?? null;
+  return found;
+}
+
+/**
+ * Resolve the built-in `config-path-fuzz` Pi Skill directory (`SKILL.md` +
+ * `scripts/config_path_gen.py`) from `/opt/suisei-skills` or `<repoRoot>/skills/config-path-fuzz`.
+ */
+export function resolveConfigPathFuzzSkillDir(repoRoot?: string): string | undefined {
+  if (!repoRoot && cachedDefaultConfigPathFuzzSkillDir !== undefined) {
+    return cachedDefaultConfigPathFuzzSkillDir ?? undefined;
+  }
+  const found = resolveBuiltinSkillDir("config-path-fuzz", repoRoot);
+  if (!repoRoot) cachedDefaultConfigPathFuzzSkillDir = found ?? null;
   return found;
 }

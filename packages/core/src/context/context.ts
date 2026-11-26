@@ -316,11 +316,45 @@ const NOISE_SERVICE_SLUGS = new Set([
   "text-plain",
   "application-json",
   "form-data",
+  "pc-linux-musl",
+  "pc-linux-gnu",
+  "x86-64",
+  "little-endian",
+  "big-endian",
+  "python-requests",
+  "dot-segments",
+  "server-status",
+  "status-code",
+  "rate-limit",
+  "soft-404",
+  "brute-force",
+  "path-traversal",
+  "file-read",
+  "double-encoding",
+  "url-encoding",
+  "same-origin",
+  "cross-origin",
+  "read-only",
+  "no-proxy",
+  "pre-auth",
+  "single-byte",
+  "multi-byte",
+  "non-ascii",
+  "next-action",
+  "next-url",
 ]);
 
 const ENV_KEY_RE = /\b([A-Z][A-Z0-9]{1,20})_(?:TOKEN|KEY|SECRET|PASS|PASSWORD|URL|URI|HOST|PORT|USER|USERNAME|DB|DSN|API)\b/g;
 const KEBAB_SERVICE_RE = /\b([a-z][a-z0-9]{1,16}(?:-[a-z0-9]{2,16})+)\b/g;
+const HIGH_SIGNAL_HOST_RE =
+  /(?:https?:\/\/|host(?:addr)?=|\/\/)([a-z][a-z0-9-]{2,24})\b|\b([a-z][a-z0-9-]{2,24}):\d{2,5}\b|\b([a-z][a-z0-9]{1,16}-(?:db|api|svc|service|agent|proxy|web|app|worker|server|cache|auth|gateway|node|host))\b/gi;
+const NOISE_SLUG_PREFIX_RE = /^(?:[a-z]+\d{2,4}|\d{2,4}|task|agent|goal|pos|fact|cve|ghsa|cwe)-/i;
 const PASSWD_USER_RE = /(?:^|\s)([a-z_][a-z0-9_-]{1,20}):[^:\s]*:(?:100\d|[1-9]\d{3,4}):\d+:/gm;
+
+function isNoisyServiceSlug(raw: string): boolean {
+  const low = raw.trim().toLowerCase();
+  return !low || NOISE_SERVICE_SLUGS.has(low) || NOISE_SLUG_PREFIX_RE.test(low);
+}
 
 function pushLimited(target: string[], seen: Set<string>, raw: string, max: number): void {
   const val = raw.trim();
@@ -346,6 +380,7 @@ export function extractContextSeeds(
   const envPrefixes: string[] = [];
   const serviceNames: string[] = [];
   const usernames: string[] = [];
+  const maxServiceNames = Math.max(maxPerCategory, 12);
 
   const seenProd = new Set<string>();
   const seenEnv = new Set<string>();
@@ -366,20 +401,21 @@ export function extractContextSeeds(
     }
     if (asset.name && !/^\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?$/.test(asset.name.trim())) {
       const hostOnly = asset.name.trim().replace(/^https?:\/\//i, "").split(/[:/]/)[0] ?? "";
-      if (hostOnly && !/^localhost$/i.test(hostOnly)) {
-        pushLimited(serviceNames, seenSvc, hostOnly, maxPerCategory);
+      if (hostOnly && !/^localhost$/i.test(hostOnly) && !isNoisyServiceSlug(hostOnly)) {
+        pushLimited(serviceNames, seenSvc, hostOnly, maxServiceNames);
       }
     }
   }
 
-  for (const fact of facts) {
-    if (
-      fact.path.startsWith("negative/") ||
-      fact.path.startsWith("blocked/") ||
-      fact.path.startsWith("infra/")
-    ) {
-      continue;
-    }
+  const eligibleFacts = facts.filter(
+    (fact) =>
+      !fact.path.startsWith("negative/") &&
+      !fact.path.startsWith("blocked/") &&
+      !fact.path.startsWith("infra/"),
+  );
+
+  // Pass 1: Extract high-confidence service/host aliases (`hint/*`, `__origin__`, URLs, `host=`, `name:port`, `*-db`/`*-api`/etc.).
+  for (const fact of eligibleFacts) {
     const text = fact.content;
 
     for (const match of text.matchAll(ENV_KEY_RE)) {
@@ -389,17 +425,37 @@ export function extractContextSeeds(
       pushLimited(envPrefixes, seenEnv, prefix.toLowerCase(), maxPerCategory);
     }
 
-    for (const match of text.matchAll(KEBAB_SERVICE_RE)) {
-      const slug = match[1];
-      if (!slug || NOISE_SERVICE_SLUGS.has(slug) || /^cve-\d{4}/.test(slug)) continue;
-      if (/^(?:bctf|tsec|task|agent|goal|pos|fact)-/i.test(slug)) continue;
-      pushLimited(serviceNames, seenSvc, slug, maxPerCategory);
+    for (const match of text.matchAll(HIGH_SIGNAL_HOST_RE)) {
+      const candidate = match[1] ?? match[2] ?? match[3];
+      if (candidate && !isNoisyServiceSlug(candidate)) {
+        pushLimited(serviceNames, seenSvc, candidate.toLowerCase(), maxServiceNames);
+      }
+    }
+
+    if (fact.path.startsWith("hint/") || fact.path === "__origin__") {
+      for (const match of text.matchAll(KEBAB_SERVICE_RE)) {
+        const slug = match[1];
+        if (slug && !isNoisyServiceSlug(slug)) {
+          pushLimited(serviceNames, seenSvc, slug, maxServiceNames);
+        }
+      }
     }
 
     for (const match of text.matchAll(PASSWD_USER_RE)) {
       const user = match[1];
       if (user && !/^(?:nobody|www-data|sync|daemon)$/i.test(user)) {
         pushLimited(usernames, seenUser, user, maxPerCategory);
+      }
+    }
+  }
+
+  // Pass 2: Backfill remaining non-noisy kebab service aliases from other facts.
+  for (const fact of eligibleFacts) {
+    if (serviceNames.length >= maxServiceNames) break;
+    for (const match of fact.content.matchAll(KEBAB_SERVICE_RE)) {
+      const slug = match[1];
+      if (slug && !isNoisyServiceSlug(slug)) {
+        pushLimited(serviceNames, seenSvc, slug, maxServiceNames);
       }
     }
   }

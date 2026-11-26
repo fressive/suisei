@@ -10,6 +10,7 @@ import type { Fact, Possibility } from "../types.ts";
 import {
   resolveAssetDiscoverySkillDir,
   resolveCaptchaSkillDir,
+  resolveConfigPathFuzzSkillDir,
   resolveLinuxExploitSuggesterSkillDir,
   resolvePasswordSpraySkillDir,
   resolvePivotHttpProxySkillDir,
@@ -20,9 +21,10 @@ import { isBinaryCategory } from "./category.ts";
 
 export type BuiltinSkillName =
   | "asset-discovery"
-  | "password-spray-fuzz"
   | "captcha-solver"
+  | "config-path-fuzz"
   | "linux-exploit-suggester"
+  | "password-spray-fuzz"
   | "pivot-http-proxy"
   | "token-usage-fuzz"
   | "web-path-discovery";
@@ -75,6 +77,9 @@ const WEB_PATH_DISCOVERY_SIGNAL_RE =
 
 const ASSET_DISCOVERY_SIGNAL_RE =
   /(?:\b(?:fingerprint|banner|tech.?stack|framework|wappalyzer|nmap|port.?scan|service.?discovery|asset.?discovery|subnet|\/24|server.?header)\b|资产(?:探测|发现|识别|清点|盘点|测绘)|组件识别|框架识别|指纹(?:识别|探测|提取|采集)|端口(?:扫描|探测|发现)|内网(?:扫描|探测|网段|服务发现)|服务(?:指纹|发现|识别))/i;
+
+const CONFIG_PATH_FUZZ_SIGNAL_RE =
+  /(?:\b(?:lfi|pg_read_file|load_file|config_path_gen|read_file|mountinfo|arbitrary.?file.?read)\b|文件读取|任意文件读|目录不可列举|配置文件|凭据文件)/i;
 
 const PIVOT_PROXY_SIGNAL_RE =
   /(?:\b(?:\/?dev\/tcp|socks5?|http[_-]?proxy|https[_-]?proxy|pivot|tunnel|jump[_-]?host|regeorg|chisel|socat|ssrf)\b|跳板(?:机|容器)?|内网代理|端口转发|隧道|缺(?:少|乏)?\s*(?:curl|python|ffuf|sqlmap|工具)|没有\s*(?:curl|python|wget|nc|ffuf|sqlmap))/i;
@@ -182,6 +187,15 @@ export function selectOnDemandSkills(input: SelectOnDemandSkillsInput): OnDemand
       triggerSummary: "跳板机缺少 Web 工具时的 HTTP(S) 代理封装（RCE /dev/tcp/nc/php/python、SSRF、SOCKS5 或自定义桥接转 127.0.0.1 代理供 ffuf/sqlmap/curl 调用）",
     });
   }
+  const configPathFuzzDir = resolveConfigPathFuzzSkillDir(input.repoRoot);
+  if (configPathFuzzDir) {
+    resolved.push({
+      name: "config-path-fuzz",
+      dir: configPathFuzzDir,
+      skillMdPath: join(configPathFuzzDir, "SKILL.md"),
+      triggerSummary: "LFI/DB读文件且目录不可列举时的配置文件与凭据路径交叉生成（config_path_gen.py + /proc 词根提取 + 存在性状态标定）",
+    });
+  }
 
   const shouldMount = (name: BuiltinSkillName): boolean => {
     switch (name) {
@@ -248,6 +262,15 @@ export function selectOnDemandSkills(input: SelectOnDemandSkillsInput): OnDemand
             pathLower.startsWith("enum") ||
             pathLower.startsWith("lateral") ||
             ASSET_DISCOVERY_SIGNAL_RE.test(corpus))
+        );
+      case "config-path-fuzz":
+        return (
+          canUseWebVulnIntel &&
+          !pathLower.includes("captcha") &&
+          (pathLower.startsWith("file") ||
+            pathLower.startsWith("harvest/read") ||
+            (pathLower.startsWith("cred") && CONFIG_PATH_FUZZ_SIGNAL_RE.test(corpus)) ||
+            CONFIG_PATH_FUZZ_SIGNAL_RE.test(corpus))
         );
       case "pivot-http-proxy":
         return (

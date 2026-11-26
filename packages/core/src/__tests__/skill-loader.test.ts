@@ -52,13 +52,14 @@ describe("on-demand skill loading (skill 按需加载)", () => {
     expect(selection.deferredSkills.map((s) => s.name).sort()).toEqual([
       "asset-discovery",
       "captcha-solver",
+      "config-path-fuzz",
       "linux-exploit-suggester",
       "password-spray-fuzz",
       "pivot-http-proxy",
       "token-usage-fuzz",
       "web-path-discovery",
     ]);
-    expect(selection.extraReadOnlyPaths).toHaveLength(7);
+    expect(selection.extraReadOnlyPaths).toHaveLength(8);
   });
 
   it("mounts password-spray-fuzz only when auth/credential/spray signals exist", () => {
@@ -74,6 +75,7 @@ describe("on-demand skill loading (skill 按需加载)", () => {
     expect(selection.deferredSkills.map((s) => s.name).sort()).toEqual([
       "asset-discovery",
       "captcha-solver",
+      "config-path-fuzz",
       "linux-exploit-suggester",
       "pivot-http-proxy",
       "token-usage-fuzz",
@@ -206,9 +208,15 @@ describe("on-demand skill loading (skill 按需加载)", () => {
     expect(pivotText).toContain("pivot-http-proxy");
     expect(pivotText).toContain("references/relay-backends.md");
     expect(pivotText).toContain("pivot_proxy.py");
+
+    const cfgRes = await tool.execute("tc_cfg", { name: "config-path-fuzz" } as never, undefined as never, undefined as never);
+    expect(cfgRes.isError).not.toBe(true);
+    const cfgText = (cfgRes.content[0] as { text: string }).text;
+    expect(cfgText).toContain("config-path-fuzz");
+    expect(cfgText).toContain("config_path_gen.py");
   });
 
-  it("mounts pivot-http-proxy when jump-host/RCE-lacking-tools/SSRF/tunnel signals exist while keeping binary clean", () => {
+  it("mounts pivot-http-proxy and config-path-fuzz on matching signals while keeping asset-discovery and binary clean", () => {
     const pivotSelection = selectOnDemandSkills({
       category: "web",
       possibility: { description: "跳板容器缺少 curl 和 python3，利用 /dev/tcp 封装代理访问内网", path: "pivot/internal" },
@@ -226,6 +234,17 @@ describe("on-demand skill loading (skill 按需加载)", () => {
       repoRoot: REPO_ROOT,
     });
     expect(binaryPivot.mountedBuiltinNames).not.toContain("pivot-http-proxy");
+    expect(binaryPivot.mountedBuiltinNames).not.toContain("config-path-fuzz");
+
+    const fileReadCred = selectOnDemandSkills({
+      category: "web",
+      possibility: { description: "目录不可列举，用 pg_read_file 枚举配置文件与凭据文件", path: "cred/db" },
+      facts: [makeFact("exploit/sqli", "已获得文件读取能力")],
+      assets: [makeAsset("10.0.177.1:80")],
+      repoRoot: REPO_ROOT,
+    });
+    expect(fileReadCred.mountedBuiltinNames).toContain("config-path-fuzz");
+    expect(fileReadCred.mountedBuiltinNames).not.toContain("asset-discovery");
   });
 
   it("mounts token-usage-fuzz when token/jwt/bearer/api-key usage signals exist", () => {

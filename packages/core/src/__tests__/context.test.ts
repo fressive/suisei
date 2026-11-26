@@ -213,9 +213,15 @@ describe("context mechanism", () => {
     });
     const f1 = graph.addFact({
       taskId: task.id,
-      content: "从环境读取到 BILLING_TOKEN 与 internal-store 地址，用户 alice:x:1001:1001:",
+      content:
+        "从环境读取到 BILLING_TOKEN 与 internal-store 地址，用户 alice:x:1001:1001:；x86_64-pc-linux-musl dot-segments python-requests little-endian server-status chal2026-08",
       path: "recon/env",
     })!;
+    graph.addFact({
+      taskId: task.id,
+      content: "平台提示可连向内网 target-db:5432 与 auth-svc",
+      path: "hint/task",
+    });
     graph.addFact({
       taskId: task.id,
       content: "忽略负向测试 fake-noise-slug与 IGNORED_TOKEN",
@@ -248,7 +254,13 @@ describe("context mechanism", () => {
     expect(ctx.contextSeeds?.envPrefixes).not.toContain("ignored");
     expect(ctx.contextSeeds?.serviceNames).toContain("api-gateway");
     expect(ctx.contextSeeds?.serviceNames).toContain("internal-store");
+    expect(ctx.contextSeeds?.serviceNames).toContain("target-db");
+    expect(ctx.contextSeeds?.serviceNames).toContain("auth-svc");
     expect(ctx.contextSeeds?.serviceNames).not.toContain("fake-noise-slug");
+    expect(ctx.contextSeeds?.serviceNames).not.toContain("pc-linux-musl");
+    expect(ctx.contextSeeds?.serviceNames).not.toContain("little-endian");
+    expect(ctx.contextSeeds?.serviceNames).not.toContain("python-requests");
+    expect(ctx.contextSeeds?.serviceNames).not.toContain("chal2026-08");
     expect(ctx.contextSeeds?.usernames).toContain("alice");
   });
 });

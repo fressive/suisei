@@ -45,8 +45,12 @@ describe("layout classes", () => {
   });
 
   it("hides the rightmost task inspector panel and expands center column on lg+ in project view", () => {
-    expect(app).toContain('"grid-cols-1 lg:grid-cols-[296px_1fr]"');
-    expect(app).toContain('"grid-cols-1 lg:grid-cols-[296px_1fr_360px]"');
+    expect(app).toContain(
+      '"grid-cols-1 lg:grid-cols-[276px_minmax(0,1fr)] xl:grid-cols-[288px_minmax(0,1fr)]"',
+    );
+    expect(app).toContain(
+      '"grid-cols-1 lg:grid-cols-[276px_minmax(0,1fr)_360px] xl:grid-cols-[288px_minmax(0,1fr)_392px]"',
+    );
     expect(app).toContain("max-h-[34vh] space-y-1 overflow-y-auto");
     expect(app).toMatch(/\{!isProjectView && \(\s*<aside/);
   });

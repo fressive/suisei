@@ -10,6 +10,7 @@ description: Expose any restricted jump-host or foothold primitive (RCE via bash
 配套文件（位于本 Skill 目录下）：
 - `scripts/pivot_proxy.py`：零第三方依赖的本地多线程 HTTP/HTTPS 代理封装器（支持 `socks5`、`rce-http`、`ssrf`、`cmd` 四种后端及 `--tls-mitm`、`--rps` 限速）。
 - `references/relay-backends.md`：4 类受限环境（`bash` `/dev/tcp`、精简 `nc`/`php`/`python`、SSRF、自定义协议/DB RCE 桥接）的完整命令模板与排错指南。
+- `references/custom-templates.md`：当目标有定制鉴权、Cookie/CSRF 会话、加密/签名参数或特殊解包逻辑时，可直接复制到 `./artifacts/` 并只改 `forward_request` / `forward` 函数的两个可修改模板（`--mode cmd` 插件模板 + 独立单文件代理模板）。
 
 ---
 
@@ -67,7 +68,13 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u AL
 sqlmap -u 'http://172.20.0.5:8080/api/item?id=1' --proxy='http://127.0.0.1:18080' --batch --threads=2 --timeout=12
 ```
 
-### 4. 关键工程边界
+### 4. 按需定制代理脚本（非标接口/特殊会话）
+
+若跳板需要登录 Cookie、动态 CSRF、签名加密或自定义协议解包，**不要从零重写 HTTP 代理服务器**：先 `read` `references/custom-templates.md`，按需二选一复制到 `./artifacts/` 后只改 `TODO` 转发函数：
+- **模板 A（`./artifacts/bridge.py`）**：只写 ~30 行 `forward_request(req)`，挂在 `pivot_proxy.py --mode cmd --bridge-cmd 'python3 ./artifacts/bridge.py'` 下，直接继承 `CONNECT --tls-mitm` 与 `--rps` 限速。
+- **模板 B（`./artifacts/standalone_proxy.py`）**：独立单文件代理，内置持久化 `requests.Session`（`trust_env = False`），适合需要跨请求维持登录态或重写请求/响应的场景。
+
+### 5. 关键工程边界
 
 - **低并发 + 限速**：经单跳 RCE/SSRF 转发时，工具并发严格控制在 `<= 2~4` 并设置 `--rps 2~5`，防止把跳板 Web 进程打挂。
 - **HTTPS 内网服务**：`--mode socks5` 原生透明支持 `CONNECT`；`rce-http` / `ssrf` / `cmd` 如需访问内网 `https://` 且工具会发 `CONNECT`，启动代理时加上 `--tls-mitm`（配合 `curl -k -x`；`ffuf` 默认不校验证书）。

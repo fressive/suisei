@@ -14,14 +14,32 @@ describe("pivot-http-proxy skill", () => {
       join(REPO_ROOT, "skills/pivot-http-proxy/references/relay-backends.md"),
       "utf8",
     );
+    const tmplMd = readFileSync(
+      join(REPO_ROOT, "skills/pivot-http-proxy/references/custom-templates.md"),
+      "utf8",
+    );
     expect(skillMd).toContain("name: pivot-http-proxy");
     expect(skillMd).toContain("/dev/tcp");
     expect(skillMd).toContain("pivot_proxy.py");
+    expect(skillMd).toContain("custom-templates.md");
     expect(skillMd).toContain("ffuf");
     expect(refsMd).toContain("--mode ssrf");
     expect(refsMd).toContain("--mode rce-http");
     expect(refsMd).toContain("--mode socks5");
     expect(refsMd).toContain("--mode cmd");
+    expect(tmplMd).toContain("def forward_request(");
+    expect(tmplMd).toContain("def forward(");
+
+    const blocks = [...tmplMd.matchAll(/```python\n([\s\S]*?)```/g)].map((m) => m[1] ?? "");
+    expect(blocks).toHaveLength(2);
+    execFileSync(
+      "python3",
+      [
+        "-c",
+        `import ast, sys\nfor src in ${JSON.stringify(blocks)}:\n    ast.parse(src)\nprint("OK")`,
+      ],
+      { encoding: "utf-8", timeout: 10_000 },
+    );
   });
 
   it("executes rce-http (bash /dev/tcp), ssrf, socks5, and cmd backends cleanly as a local HTTP proxy", () => {

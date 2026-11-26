@@ -161,7 +161,7 @@ export const CHAIN_RULES: readonly ChainRule[] = [
       !READ_NEGATIVE_HINT.test(fact.content),
     path: () => "harvest/read",
     describe: () =>
-      "已获得任意文件读取/数据库读取 —— 用同一手法直接读取 flag 与凭据（先查 /flag*、/challenge/flag*、/root/、应用配置与 /etc/shadow；目录列表不可用且已知存在配置文件时，优先用题面/服务词根如 vault/ledger/sentinel/sync 组合 _credentials.conf/.conf/.json/.env 批测；若常规路径未命中，立即读取 /proc/self/mountinfo、/proc/1/environ、/proc/self/cmdline 定位挂载与启动路径，读 /proc 返回 0 字节时用 raw socket 或忽略 Content-Length），不要另起无关路线",
+      "已获得任意文件读取/数据库读取 —— 用同一手法直接读取 flag 与凭据（先查 /flag*、/challenge/flag*、/root/、应用配置与 /etc/shadow；目录列表不可用且已知存在配置文件时，优先从当前题面与已发现服务名派生专有词根组合 .conf/.json/.env/.yml 批测；若常规路径未命中，立即读取 /proc/self/mountinfo、/proc/1/environ、/proc/self/cmdline 定位挂载与启动路径，读 /proc 返回 0 字节时用 raw socket 或忽略 Content-Length），不要另起无关路线",
   },
   {
     kind: "audit",

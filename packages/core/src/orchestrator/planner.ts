@@ -294,7 +294,7 @@ export function buildPlanPrompt(
   const categoryRules = isBinary
     ? [
         "- **围绕二进制本体与服务突破**：若入口 HTTP 仅用于静态下载样本且程序无网络交互，禁止再声明或派发 `vuln/known-cve`、Web 字典爆破（`ffuf`/`dirsearch`）或全端口/UDP 扫描；交互式二进制服务优先派发 checksec/协议解析逆向、缺陷定位与泄露/利用验证。",
-        "- **约束建模优先于盲目猜解**：发现自研 VM/字节码、被裁减/死代码 handler 或多组常量表时，优先派发联合全部已知表与死操作数/常量的等价表达式与仿真求解，兼容大小写前缀（`FLAG{`/`flag{`）。",
+        "- **约束建模优先于盲目猜解**：发现自研 VM/字节码或自定义编码/加密变换时，优先派发逆向提取分发逻辑与常量表并做等价表达式/约束求解，兼容大小写前缀（`FLAG{`/`flag{`）。",
       ]
     : [];
 
@@ -309,7 +309,7 @@ export function buildPlanPrompt(
     ...(isBinary
       ? []
       : [
-          "4. **高开销分支止损与主线收敛**：已有 RCE/DB 注入且存在明确内网服务坐标（如 `*_URL`、`vault-db`）时，优先排查完所有内网服务认证头（同脚本测 `Bearer`/`X-*-Token`/`X-Api-Key`）与业务路径，严禁提前派发内核 LPE；无用户名/弱口令线索的慢速 Web 登录（`>=50ms`/次）在 `common-1k` 与上下文派生后即止损，勿继续派发上万次爆破。",
+          "4. **高开销分支止损与主线收敛**：已有 RCE/DB 注入且存在明确内网服务坐标（如 `*_URL`/`*_HOST` 等服务地址环境变量）时，优先排查完所有内网服务认证头（同脚本测 `Bearer`/`X-*-Token`/`X-Api-Key`）与业务路径，严禁提前派发内核 LPE；无用户名/弱口令线索的慢速 Web 登录（`>=50ms`/次）在 `common-1k` 与上下文派生后即止损，勿继续派发上万次爆破。",
         ]),
   ];
   const exampleJson = `{ "declare": [{ "description": "...", "from": ["fact_id"], "path": "${isBinary ? "binary/analysis" : "cred/ssh"}" }], "dispatch": ["@new:0"], "reasoning": "..." }`;

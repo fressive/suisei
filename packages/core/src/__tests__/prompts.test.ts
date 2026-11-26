@@ -822,6 +822,23 @@ describe("interrupted summary prompt", () => {
     const sysPrompt = buildDiscoverySystemPrompt({ taskId: "task_1" });
     expect(sysPrompt).toContain("单 CVE 最多做 2–3 次实质性适配");
     expect(sysPrompt).toContain("negative/vuln/<cve-id>");
+    expect(sysPrompt).not.toContain("Bottle");
+    expect(sysPrompt).not.toContain("%import");
+    expect(sysPrompt).not.toContain("vault/ledger/sentinel");
+    expect(sysPrompt).not.toContain("死操作数");
+
+    const planClean = buildPlanPrompt(
+      {
+        taskId: "task_1",
+        taskTitle: "clean-test",
+        goals: [goal],
+        facts: [],
+        possibilities: [],
+      },
+      40,
+    );
+    expect(planClean).not.toContain("vault-db");
+    expect(planClean).not.toContain("死操作数");
 
     const interruptedPrompt = buildInterruptedSummaryPrompt({
       possibility,

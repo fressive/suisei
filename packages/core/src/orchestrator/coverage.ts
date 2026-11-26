@@ -176,7 +176,7 @@ export const BINARY_SURFACE_FAMILIES: readonly SurfaceFamily[] = [
     label: "求解仿真与利用验证",
     namespaces: ["exploit", "solve", "patch", "dynamic", "rop", "shell"],
     probes: [
-      "Python 静态等价表达式合成（含跨表组合+位旋转+死操作数）与全可打印 ASCII/大小写无关前缀筛选",
+      "Python 静态逆向约束求解与等价变换还原（如位旋转/XOR/多表组合，兼容大小写前缀）",
       "gdb/qemu 动态断点/补丁仿真、基址/Canary 泄露及 ROP/GOT/堆利用验证",
     ],
   },

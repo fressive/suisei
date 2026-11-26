@@ -63,6 +63,7 @@ let cachedDefaultCaptchaSkillDir: string | null | undefined;
 let cachedDefaultLinuxPrivescSkillDir: string | null | undefined;
 let cachedDefaultTokenUsageFuzzSkillDir: string | null | undefined;
 let cachedDefaultWebPathDiscoverySkillDir: string | null | undefined;
+let cachedDefaultAssetDiscoverySkillDir: string | null | undefined;
 
 function resolveBuiltinSkillDir(skillName: string, repoRoot?: string): string | undefined {
   const candidates: string[] = [`/opt/suisei-skills/${skillName}`];
@@ -143,5 +144,19 @@ export function resolveWebPathDiscoverySkillDir(repoRoot?: string): string | und
   }
   const found = resolveBuiltinSkillDir("web-path-discovery", repoRoot);
   if (!repoRoot) cachedDefaultWebPathDiscoverySkillDir = found ?? null;
+  return found;
+}
+
+/**
+ * Resolve the built-in `asset-discovery` Pi Skill directory (`SKILL.md` +
+ * `scripts/asset_fingerprint.py` + `references/fingerprints.md`) from
+ * `/opt/suisei-skills` or `<repoRoot>/skills/asset-discovery`.
+ */
+export function resolveAssetDiscoverySkillDir(repoRoot?: string): string | undefined {
+  if (!repoRoot && cachedDefaultAssetDiscoverySkillDir !== undefined) {
+    return cachedDefaultAssetDiscoverySkillDir ?? undefined;
+  }
+  const found = resolveBuiltinSkillDir("asset-discovery", repoRoot);
+  if (!repoRoot) cachedDefaultAssetDiscoverySkillDir = found ?? null;
   return found;
 }

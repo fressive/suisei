@@ -182,7 +182,7 @@ export const CHAIN_RULES: readonly ChainRule[] = [
       /(主机|host|服务|端口|port|网段|可达|recon|扫描)/i.test(fact.content),
     path: (fact) => `recon/${slug(fact.path)}`,
     describe: () =>
-      "发现新主机 / 新可达网段 —— 对新目标做侦察与指纹识别，寻找入口服务（不要重复扫描已知主机）",
+      "发现新主机 / 新可达网段 —— 对新目标做侦察与组件/Web 框架指纹识别（结合 asset-discovery 沉淀 product/version/banner），寻找入口服务（不要重复扫描已知主机）",
   },
 ];
 

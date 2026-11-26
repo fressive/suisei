@@ -7,6 +7,7 @@ import { assertSandboxPathAllowed, type SubagentSandboxOptions } from "../agent/
 import type { VulnerabilityIntelPlugin } from "../plugins/types.ts";
 import type { Fact, Possibility } from "../types.ts";
 import {
+  resolveAssetDiscoverySkillDir,
   resolveCaptchaSkillDir,
   resolveLinuxExploitSuggesterSkillDir,
   resolvePasswordSpraySkillDir,
@@ -16,6 +17,7 @@ import {
 import { isBinaryCategory } from "./category.ts";
 
 export type BuiltinSkillName =
+  | "asset-discovery"
   | "password-spray-fuzz"
   | "captcha-solver"
   | "linux-exploit-suggester"
@@ -67,6 +69,9 @@ const TOKEN_USAGE_SIGNAL_RE =
 
 const WEB_PATH_DISCOVERY_SIGNAL_RE =
   /(?:\b(?:ffuf|dirsearch|gobuster|feroxbuster|onelistforall|openapi|swagger|api-docs|sourcemap|robots\.txt|sitemap\.xml|soft-?404|405\s+method\s+not\s+allowed)\b|\.js\.map\b|路径(?:探测|枚举|发现|扫描|爆破)|目录(?:探测|枚举|发现|扫描|爆破)|路由(?:探测|枚举|发现|提取)|隐藏(?:路径|路由|接口|端点)|端点(?:探测|枚举|发现)|(?:web|api)\s*(?:路径|路由|端点|接口)(?:探测|枚举|发现|扫描))/i;
+
+const ASSET_DISCOVERY_SIGNAL_RE =
+  /(?:\b(?:fingerprint|banner|tech.?stack|framework|wappalyzer|nmap|port.?scan|service.?discovery|asset.?discovery|subnet|\/24|server.?header)\b|资产(?:探测|发现|识别|清点|盘点|测绘)|组件识别|框架识别|指纹(?:识别|探测|提取|采集)|端口(?:扫描|探测|发现)|内网(?:扫描|探测|网段|服务发现)|服务(?:指纹|发现|识别))/i;
 
 function buildSignalCorpus(input: SelectOnDemandSkillsInput): string {
   const chunks: string[] = [input.possibility.description, input.possibility.path];
@@ -153,6 +158,15 @@ export function selectOnDemandSkills(input: SelectOnDemandSkillsInput): OnDemand
       triggerSummary: "基于 ffuf 的 Web 路径与隐藏路由探测（-ac 自动校准、JS/OpenAPI 提取、clusterbomb 双段路由与 POST/405 复测）",
     });
   }
+  const assetDiscoveryDir = resolveAssetDiscoverySkillDir(input.repoRoot);
+  if (assetDiscoveryDir) {
+    resolved.push({
+      name: "asset-discovery",
+      dir: assetDiscoveryDir,
+      skillMdPath: join(assetDiscoveryDir, "SKILL.md"),
+      triggerSummary: "全流程资产探测与组件/Web 框架识别（asset_fingerprint.py 多跳反代拆解、.1 网关诱饵过滤、服务 Banner 与结构化沉淀）",
+    });
+  }
 
   const shouldMount = (name: BuiltinSkillName): boolean => {
     switch (name) {
@@ -195,6 +209,15 @@ export function selectOnDemandSkills(input: SelectOnDemandSkillsInput): OnDemand
             pathLower.startsWith("enum") ||
             pathLower.startsWith("source") ||
             WEB_PATH_DISCOVERY_SIGNAL_RE.test(corpus))
+        );
+      case "asset-discovery":
+        return (
+          canUseWebVulnIntel &&
+          !pathLower.includes("captcha") &&
+          (pathLower.startsWith("recon") ||
+            pathLower.startsWith("enum") ||
+            pathLower.startsWith("lateral") ||
+            ASSET_DISCOVERY_SIGNAL_RE.test(corpus))
         );
     }
   };

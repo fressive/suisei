@@ -50,13 +50,14 @@ describe("on-demand skill loading (skill 按需加载)", () => {
     expect(selection.mountedBuiltinNames).toEqual([]);
     expect(selection.additionalSkillPaths).toEqual([]);
     expect(selection.deferredSkills.map((s) => s.name).sort()).toEqual([
+      "asset-discovery",
       "captcha-solver",
       "linux-exploit-suggester",
       "password-spray-fuzz",
       "token-usage-fuzz",
       "web-path-discovery",
     ]);
-    expect(selection.extraReadOnlyPaths).toHaveLength(5);
+    expect(selection.extraReadOnlyPaths).toHaveLength(6);
   });
 
   it("mounts password-spray-fuzz only when auth/credential/spray signals exist", () => {
@@ -70,6 +71,7 @@ describe("on-demand skill loading (skill 按需加载)", () => {
 
     expect(selection.mountedBuiltinNames).toEqual(["password-spray-fuzz"]);
     expect(selection.deferredSkills.map((s) => s.name).sort()).toEqual([
+      "asset-discovery",
       "captcha-solver",
       "linux-exploit-suggester",
       "token-usage-fuzz",
@@ -175,6 +177,13 @@ describe("on-demand skill loading (skill 按需加载)", () => {
     expect(pathText).toContain("web-path-discovery");
     expect(pathText).toContain("references/ffuf-templates.md");
     expect(pathText).toContain("ffuf");
+
+    const assetRes = await tool.execute("tc_asset", { name: "asset-discovery" } as never, undefined as never, undefined as never);
+    expect(assetRes.isError).not.toBe(true);
+    const assetText = (assetRes.content[0] as { text: string }).text;
+    expect(assetText).toContain("asset-discovery");
+    expect(assetText).toContain("references/fingerprints.md");
+    expect(assetText).toContain("asset_fingerprint.py");
   });
 
   it("mounts token-usage-fuzz when token/jwt/bearer/api-key usage signals exist", () => {
@@ -198,6 +207,7 @@ describe("on-demand skill loading (skill 按需加载)", () => {
       repoRoot: REPO_ROOT,
     });
     expect(webRecon.mountedBuiltinNames).toContain("web-path-discovery");
+    expect(webRecon.mountedBuiltinNames).toContain("asset-discovery");
 
     const binaryRecon = selectOnDemandSkills({
       category: "binary",
@@ -207,6 +217,7 @@ describe("on-demand skill loading (skill 按需加载)", () => {
       repoRoot: REPO_ROOT,
     });
     expect(binaryRecon.mountedBuiltinNames).not.toContain("web-path-discovery");
+    expect(binaryRecon.mountedBuiltinNames).not.toContain("asset-discovery");
     expect(binaryRecon.mountedBuiltinNames).not.toContain("token-usage-fuzz");
   });
 

@@ -9,6 +9,7 @@ description: Comprehensive asset discovery, service/port enumeration, reverse-pr
 
 配套文件（位于本 Skill 目录下）：
 - `scripts/asset_fingerprint.py`：内置无代理 HTTP/TCP 指纹与 Web 框架探测脚本（支持 `--deep`、`--subnet`、`--json`）。
+- `scripts/nuclei_probe.py`：轻量沙箱安全 Nuclei 包装脚本（内置完整 `/usr/share/nuclei-templates`，自动禁用更新与 OAST、无代理直连、限流防打挂），支持 `tech` / `panels` / `exposures` / `vulns` / `misconfig` / `default-logins` / `network` / `cve` 模式做指纹补充与定向 CVE 验证。
 - `references/fingerprints.md`：常见 Web 框架（Flask/Django/FastAPI/Next.js/Nuxt/Express/NestJS/Spring/Laravel/ThinkPHP/Rails/ASP.NET/Go）、CMS 与数据库服务指纹表及反代隔跳判断规则。
 
 ---
@@ -40,6 +41,21 @@ python3 /opt/suisei-skills/asset-discovery/scripts/asset_fingerprint.py "http://
 
 若目标存在前端 JS bundle（`/assets/*.js`、`/_next/static/*.js`），立即结合 `rg -o` 提取硬编码路由与内部接口线索；需要深入特征比对时按需 `read`：`references/fingerprints.md`。
 
+**补充轻量 Nuclei 指纹与暴露面快筛**（当 `asset_fingerprint.py` 未能认出具体开源产品/版本，或需要快速排查常见后台面板、敏感信息暴露时执行）：
+
+```bash
+# 1) 技术栈与后台面板识别（仅跑 technologies + exposed-panels，禁 OAST/更新检查）
+python3 /opt/suisei-skills/asset-discovery/scripts/nuclei_probe.py "http://TARGET:PORT/" --mode tech --out ./artifacts/nuclei_tech.json
+
+# 2) 敏感路径/配置/接口文档轻量暴露检测（exposures）
+python3 /opt/suisei-skills/asset-discovery/scripts/nuclei_probe.py "http://TARGET:PORT/" --mode exposures --out ./artifacts/nuclei_exp.json
+
+# 3) 仅在已识别产品或明确 CVE 时定向复验（禁止不带 --id/--tags 全库盲扫 CVE）
+python3 /opt/suisei-skills/asset-discovery/scripts/nuclei_probe.py "http://TARGET:PORT/" --mode cve --tags PRODUCT --out ./artifacts/nuclei_cve.json
+```
+
+> 若目标在跳板内网，先按 `pivot-http-proxy` 启动本地代理，再给 `nuclei_probe.py` 加 `--proxy http://127.0.0.1:18080 --rate-limit 2 --concurrency 2`。
+
 ### 2. 内网服务发现与非 HTTP Banner 抓取（仅经已控容器/跳板）
 
 ```bash
@@ -54,9 +70,9 @@ nmap -sT -Pn --top-ports 1000 --max-retries 2 172.20.0.3 -oN ./artifacts/nmap_ho
 
 ### 3. 联动路由探测、配置文件生成与已知漏洞库
 
-- **需要进一步枚举隐藏 Web 路由 / 双段 REST API（如 `/entry/flag`）时**：调用 `load_skill(name="web-path-discovery")`（或按其 `ffuf -ac` + `clusterbomb` 流程推进），勿手写低效目录爆破脚本。
-- **后续获得文件读取原语且目录不可列举时**：调用 `load_skill(name="config-path-fuzz")` 用 `config_path_gen.py` 生成标准路径矩阵。
-- **识别到明确产品名 / Web 框架 / 版本号后**：立即供 `vollection` 查询 CVE（如嵌套栈则同时查上层产品与底层框架，例如 `dify` + `next.js`、`gradio` + `fastapi`）。
+- **需要进一步枚举隐藏 Web 路由 / 双段 REST API（如 `/entry/flag`）时**：用 `read` 读取 `/opt/suisei-skills/web-path-discovery/SKILL.md`（按其 `ffuf -ac` + `clusterbomb` 流程推进），勿手写低效目录爆破脚本。
+- **后续获得文件读取原语且目录不可列举时**：用 `read` 读取 `/opt/suisei-skills/config-path-fuzz/SKILL.md` 用 `config_path_gen.py` 生成标准路径矩阵。
+- **识别到明确产品名 / 插件 / 版本号后**：调用 `vollection` 查 CVE（如嵌套栈则分别查上层产品与底层核心包，例如 `dify` + `next.js`、`gradio`；用核心短名而非带斜杠的复合运行时串）。通用 Web 框架/运行时（`fastapi`、`starlette`、`gunicorn`、`flask`、`uvicorn`、`apache httpd`、`nginx`）无准确版本时不应作为查库重点，占位版本（`0.1.0`、`9.5 (Alpha)`）直接忽略。
 
 ---
 

@@ -109,11 +109,30 @@ export function parseSkillFrontmatter(markdown: string): {
   const body = match[1] ?? "";
   let name: string | null = null;
   let description: string | null = null;
-  for (const line of body.split(/\r?\n/)) {
+  const lines = body.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
     const kv = line.match(/^([A-Za-z0-9_-]+)\s*:\s*(.*)$/);
     if (!kv) continue;
     const key = kv[1];
-    const val = (kv[2] ?? "").trim().replace(/^["']|["']$/g, "");
+    const rawVal = (kv[2] ?? "").trim();
+    let val = rawVal.replace(/^["']|["']$/g, "");
+    if (/^[>|][+-]?$/.test(rawVal)) {
+      const folded: string[] = [];
+      let j = i + 1;
+      while (j < lines.length) {
+        const nextLine = lines[j] ?? "";
+        if (nextLine.trim() === "") {
+          j += 1;
+          continue;
+        }
+        if (!/^\s+/.test(nextLine)) break;
+        folded.push(nextLine.trim());
+        j += 1;
+      }
+      val = folded.join(" ");
+      i = j - 1;
+    }
     if (key === "name") name = val || null;
     if (key === "description") description = val || null;
   }

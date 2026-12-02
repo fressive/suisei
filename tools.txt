@@ -4,9 +4,10 @@ Non-interactive/JSON output, explicit timeouts (`curl --max-time 8`), concurrenc
 
 WEB ENUM & ASSET FINGERPRINTING
   python3 /opt/suisei-skills/asset-discovery/scripts/asset_fingerprint.py "http://target:port/" --deep --out ./artifacts/asset_fp.json
+  python3 /opt/suisei-skills/asset-discovery/scripts/nuclei_probe.py "http://target:port/" --mode tech --out ./artifacts/nuclei.json
   ffuf -noninteractive -t 10 -maxtime 60 -w /usr/share/wordlists/onelistforallmicro.txt -u 'http://target/FUZZ' -of json -o ./artifacts/ffuf.json
-  - `asset_fingerprint.py`: HTTP/TCP banner + Web framework/component fingerprinter (see `/opt/suisei-skills/asset-discovery/SKILL.md`).
-  - `ffuf`: try `onelistforallmicro.txt` first, then `$ONELISTFORALL` (`onelistforallshort.txt`); Web paths only (creds use `/usr/share/wordlists/passwords/`).
+  - `asset_fingerprint.py`: banner/framework fp; `nuclei_probe.py`: tech|exposures|cve (`--tags <prod>`, `/usr/share/nuclei-templates`).
+  - `ffuf`: `onelistforallmicro.txt` first, then `$ONELISTFORALL` (`onelistforallshort.txt`); Web paths only (creds: `/usr/share/wordlists/passwords/`).
 
 WORDLISTS (/usr/share/wordlists/)
   passwords/ (1/line -> hydra -P / john --wordlist=): common-100.txt (199), common-1k.txt (1k), common-10k.txt (10k), common-100k.txt (100k), pwdb-top1k.txt, chinese-top1k.txt, chinese-top10k.txt, chinese-top100k.txt, ncsc-100k.txt, honeypot-multi.txt, darkweb-top10k.txt, probable-top12k.txt, corporate.txt, ssh-top20.txt, worst-500.txt, default-passwords.txt, cirt-net.txt, vnc-defaults.txt, rockyou-50.txt, rockyou-75.txt (`rockyou.txt.gz` only if WITH_FULL_ROCKYOU=1; `.gz` native).

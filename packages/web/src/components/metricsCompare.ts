@@ -65,18 +65,31 @@ export function buildTokenComparisonRows(
 /**
  * Order rows for the comparison table.
  *
- * `totalDelta` puts the tasks whose token spend moved the most first (largest
- * absolute change), which is what someone auditing a regression wants to see
- * immediately. `input`/`output`/`cached`/`calls` order by that dimension's
- * absolute change; `title` sorts alphabetically.
+ * `totalDelta` and `cacheHitRate` sort signed values descending (positive to
+ * negative, without `Math.abs`). `input`/`output`/`cached`/`calls` order by
+ * that dimension's absolute change; `title` sorts alphabetically.
  */
 export type TokenComparisonSortKey =
   | "totalDelta"
+  | "cacheHitRate"
   | "input"
   | "output"
   | "cached"
   | "calls"
   | "title";
+
+/**
+ * Colour a delta by direction.
+ *
+ * For consumption metrics (`higherIsBetter = false`), an increase is amber and a
+ * decrease is emerald. For rate metrics like cache hit rate (`higherIsBetter = true`),
+ * an increase is emerald (green) and a decrease is amber (yellow).
+ */
+export function deltaToneClass(delta: number, higherIsBetter = false): string {
+  if (delta > 0) return higherIsBetter ? "text-emerald-400" : "text-amber-400";
+  if (delta < 0) return higherIsBetter ? "text-amber-400" : "text-emerald-400";
+  return "text-[var(--color-muted)]";
+}
 
 export function sortTokenComparisonRows(
   rows: readonly TokenComparisonRow[],
@@ -84,6 +97,8 @@ export function sortTokenComparisonRows(
 ): TokenComparisonRow[] {
   const items = [...rows];
   switch (key) {
+    case "cacheHitRate":
+      return items.sort((a, b) => b.cacheHitRateDelta - a.cacheHitRateDelta);
     case "input":
       return items.sort((a, b) => Math.abs(b.inputDelta) - Math.abs(a.inputDelta));
     case "output":
@@ -96,6 +111,6 @@ export function sortTokenComparisonRows(
       return items.sort((a, b) => a.title.localeCompare(b.title));
     case "totalDelta":
     default:
-      return items.sort((a, b) => Math.abs(b.totalTokensDelta) - Math.abs(a.totalTokensDelta));
+      return items.sort((a, b) => b.totalTokensDelta - a.totalTokensDelta);
   }
 }

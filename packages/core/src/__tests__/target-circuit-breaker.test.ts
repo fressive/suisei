@@ -445,4 +445,69 @@ describe("target circuit breaker (靶机熔断)", () => {
       db.close();
     }
   });
+
+  it("skips auto-recovery when shouldSkipHealthCheck reports goals already satisfied during status check", async () => {
+    const { db, repos, graph, task } = setupGraph(true);
+    try {
+      graph.createAsset({
+        projectId: task.projectId,
+        taskId: task.id,
+        kind: "host",
+        name: "10.0.177.2:80",
+        state: "alive",
+        meta: { unique_code: "bctf2026-08", container_status: "available" },
+      });
+
+      const startContainer = vi.fn(async () => ({
+        addresses: ["10.0.177.9:80"],
+        status: "available",
+      }));
+      let skip = false;
+      const plugins = createPluginRegistry();
+      plugins.providers.set("tsec-benchmark", {
+        kind: "tsec-benchmark",
+        label: "TSec",
+        supportsContainer: true,
+        createPlugin: () => ({
+          kind: "tsec-benchmark",
+          fetchTasks: async () => [],
+          getChallengeStatus: async () => {
+            // Simulate onAllGoalsPassed closing the container mid-check.
+            skip = true;
+            return {
+              externalId: task.externalId!,
+              containerStatus: "stopped",
+              addresses: [],
+            };
+          },
+          startContainer,
+          closeContainer: async () => ({ closed: true }),
+          submitFlag: async () => ({ accepted: false, message: "" }),
+        }),
+      });
+
+      const check = createTaskTargetHealthChecker({
+        graph,
+        repos,
+        plugins,
+        shouldSkipHealthCheck: () => skip,
+      });
+
+      const result = await check({
+        taskId: task.id,
+        round: 2,
+        previousRoundFactCount: 1,
+        previousRoundEffectiveRuns: 1,
+        previousRoundTimeoutRuns: 0,
+        previousRoundNetworkOutages: 0,
+        recentFacts: [],
+        recentRuns: [],
+      });
+
+      expect(result).toEqual({ healthy: true });
+      expect(startContainer).not.toHaveBeenCalled();
+    } finally {
+      db.close();
+    }
+  });
 });

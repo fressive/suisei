@@ -936,6 +936,16 @@ export class TaskRunner {
         this.log("info", `task ${taskId} 已完成`);
         break;
       }
+      if (!manualControl && orchestrator.areTaskGoalsCovered(taskId)) {
+        if (inFlight.size > 0) {
+          await waitForOneSettled();
+          continue;
+        }
+        if (orchestrator.openGoals(taskId).length === 0) {
+          graph.syncTaskCompletion(taskId);
+          break;
+        }
+      }
 
       const nextCycle = rounds + 1;
       const concurrencyDecision = resolveDynamicConcurrencyLimit(nextCycle, task);

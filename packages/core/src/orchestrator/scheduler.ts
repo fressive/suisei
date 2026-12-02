@@ -248,6 +248,7 @@ export class TaskScheduler {
   private remoteRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private remotePreparePaused = false;
   private reconciling = false;
+  private pendingCapacityResume = false;
   private remotePrepareTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
   private inPump = false;
@@ -355,6 +356,7 @@ export class TaskScheduler {
 
   private clearRemoteCapacityPause(): void {
     this.remoteCapacityPaused = false;
+    this.pendingCapacityResume = false;
     this.clearRemoteRetryTimer();
   }
 
@@ -370,8 +372,15 @@ export class TaskScheduler {
     const timer = setTimeout(() => {
       this.remoteRetryTimer = null;
       if (this.disposed) return;
+      if (this.options.reconcileRemoteContainers) {
+        // Wait for async container reclamation before clearing capacity pause
+        // and pumping, otherwise pump() races ahead into an exhausted platform.
+        this.pendingCapacityResume = true;
+        this.reclaimOrphanedRemoteContainers();
+        this.emitState();
+        return;
+      }
       this.remoteCapacityPaused = false;
-      this.reclaimOrphanedRemoteContainers();
       this.pump();
       this.emitState();
     }, delayMs);
@@ -408,6 +417,10 @@ export class TaskScheduler {
       .finally(() => {
         this.reconciling = false;
         if (!this.disposed) {
+          if (this.pendingCapacityResume) {
+            this.pendingCapacityResume = false;
+            this.remoteCapacityPaused = false;
+          }
           this.pump();
           this.emitState();
         }

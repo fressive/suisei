@@ -708,6 +708,81 @@ describe("TaskScheduler dispatching & constraints", () => {
     }
   });
 
+  it("waits for async reconcileRemoteContainers to settle before pumping the queue again", async () => {
+    const db = new Database(":memory:");
+    try {
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const project = graph.createProject("Async Reconcile");
+      const r1 = graph.createTask({
+        projectId: project.id,
+        title: "remote-1",
+        origin: "tsec",
+        meta: { requiresContainer: true },
+        goals: [],
+      });
+
+      const settings = {
+        ...loadRuntimeSettings(repos.settings),
+        autoScheduleEnabled: true,
+        maxConcurrentTasks: 2,
+        maxConcurrentRemoteTasks: 2,
+        maxConcurrentLocalTasks: 2,
+        platformMaxContainers: 3,
+      };
+
+      let platformFull = true;
+      let prepareAttempts = 0;
+      const events: string[] = [];
+      const running = new Set<string>();
+
+      const scheduler = new TaskScheduler({
+        graph,
+        repos,
+        getSettings: () => settings,
+        isTaskRunning: (id) => running.has(id),
+        listRunningTaskIds: () => Array.from(running),
+        remoteCapacityRetryMs: 10,
+        reconcileRemoteContainers: async () => {
+          events.push("reconcile-begin");
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          platformFull = false;
+          events.push("reconcile-end");
+          return 1;
+        },
+        prepareTask: async (_taskId, requiresRemote) => {
+          prepareAttempts += 1;
+          events.push(`prepare-${prepareAttempts}:${platformFull ? "full" : "ok"}`);
+          if (requiresRemote && platformFull) {
+            throw new Error("max active challenge instances reached (3)");
+          }
+        },
+        startTask: (taskId) => {
+          running.add(taskId);
+          graph.setTaskStatus(taskId, "running");
+          events.push(`start:${taskId}`);
+        },
+      });
+
+      scheduler.enqueue([r1.id]);
+      await new Promise((resolve) => setTimeout(resolve, 90));
+
+      // Exactly 2 prepare attempts: initial capacity failure, then post-reconcile launch.
+      // No wasted mid-reconcile attempt racing against the async reconcile call.
+      expect(prepareAttempts).toBe(2);
+      expect(events).toEqual([
+        "prepare-1:full",
+        "reconcile-begin",
+        "reconcile-end",
+        "prepare-2:ok",
+        `start:${r1.id}`,
+      ]);
+      scheduler.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
   it("holds remote slot while an async terminal container close is in flight", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "suisei-sched-closing-race-"));
     const dbPath = join(tempDir, "test.db");

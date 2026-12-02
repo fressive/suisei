@@ -308,4 +308,144 @@ describe("remote container release: close retry & orphan reconciliation", () => 
     expect(released).toBe(1);
     expect(closedIds).toEqual(["done-1"]);
   });
+
+  it("issues an unconditional close when upgrading force:false to force:true even after a prior soft close", async () => {
+    const { app } = makeApp();
+    try {
+      let closeCalls = 0;
+      let containerAlive = true;
+      app.registerPlatformProvider(
+        makeProvider({
+          closeContainer: async () => {
+            closeCalls += 1;
+            containerAlive = false;
+            return { closed: true };
+          },
+          getChallengeStatus: async (externalId) => ({
+            externalId,
+            containerStatus: containerAlive ? "available" : "stopped",
+            addresses: containerAlive ? ["10.0.0.5:80"] : [],
+          }),
+        }),
+      );
+
+      const project = app.graph.createProject("ForceUpgrade", {
+        settings: {
+          platform: { kind: "reclaim-mock", baseUrl: "https://bench.example.com", token: "tok" },
+        },
+      });
+      const task = app.graph.createTask({
+        projectId: project.id,
+        title: "chal-upgrade",
+        origin: "chal-upgrade",
+        externalId: "chal-upgrade",
+        meta: { requiresContainer: true },
+        goals: [],
+      });
+
+      // Soft close closes the initial container.
+      await expect(app.closeTaskContainer(task.id, { force: false })).resolves.toBe(true);
+      expect(closeCalls).toBe(1);
+
+      // Suppose something restarted an epoch-2 container before task became finished.
+      containerAlive = true;
+      app.graph.setTaskStatus(task.id, "finished");
+
+      // An explicit force:true close must NOT short-circuit on the cached soft close.
+      await expect(app.closeTaskContainer(task.id, { force: true })).resolves.toBe(true);
+      expect(closeCalls).toBe(2);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("wires Suisei's TaskScheduler to reconcileRemoteContainers on capacity pause", async () => {
+    const { app } = makeApp();
+    try {
+      let leakedAlive = true;
+      const closedIds: string[] = [];
+      const startedIds: string[] = [];
+      app.registerPlatformProvider(
+        makeProvider({
+          closeContainer: async (externalId) => {
+            closedIds.push(externalId);
+            if (externalId === "leaked-done") {
+              leakedAlive = false;
+            }
+            return { closed: true };
+          },
+          startContainer: async (externalId) => {
+            if (leakedAlive) {
+              throw new Error("max active challenge instances reached (3)");
+            }
+            startedIds.push(externalId);
+            return { addresses: ["10.0.0.8:80"], status: "available" };
+          },
+          listChallengeStatuses: async () => [
+            {
+              externalId: "leaked-done",
+              containerStatus: leakedAlive ? "available" : "stopped",
+              addresses: leakedAlive ? ["10.0.0.7:80"] : [],
+            },
+          ],
+          getChallengeStatus: async (externalId) => ({
+            externalId,
+            containerStatus: externalId === "leaked-done" && leakedAlive ? "available" : "stopped",
+            addresses: externalId === "leaked-done" && leakedAlive ? ["10.0.0.7:80"] : [],
+          }),
+        }),
+      );
+      app.updateRuntimeSettings({
+        autoScheduleEnabled: true,
+        platformMaxContainers: 1,
+        maxConcurrentTasks: 1,
+        maxConcurrentRemoteTasks: 1,
+        maxConcurrentLocalTasks: 1,
+      });
+      // Speed up capacity retry in this integration test.
+      (app.scheduler as unknown as { options: { remoteCapacityRetryMs?: number } }).options.remoteCapacityRetryMs =
+        15;
+
+      const project = app.graph.createProject("SchedulerReconcile", {
+        settings: {
+          platform: { kind: "reclaim-mock", baseUrl: "https://bench.example.com", token: "tok" },
+        },
+      });
+      const leaked = app.graph.createTask({
+        projectId: project.id,
+        title: "leaked-done",
+        origin: "leaked-done",
+        externalId: "leaked-done",
+        meta: { requiresContainer: true },
+        goals: [],
+      });
+      app.graph.setTaskStatus(leaked.id, "finished");
+
+      const queued = app.graph.createTask({
+        projectId: project.id,
+        title: "next-queued",
+        origin: "next-queued",
+        externalId: "next-queued",
+        meta: { requiresContainer: true },
+        goals: [],
+      });
+
+      app.taskRunner.run = async (taskId) => ({
+        taskId,
+        rounds: 1,
+        completed: false,
+        factsAdded: 0,
+        possibilitiesDeclared: 0,
+        goalsSatisfied: [],
+      });
+
+      app.scheduler.enqueue([queued.id]);
+      await new Promise((resolve) => setTimeout(resolve, 120));
+
+      expect(closedIds).toContain("leaked-done");
+      expect(startedIds).toEqual(["next-queued"]);
+    } finally {
+      await app.close();
+    }
+  });
 });

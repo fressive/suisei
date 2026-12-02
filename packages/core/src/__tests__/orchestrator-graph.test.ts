@@ -722,6 +722,7 @@ describe("causal graph connectivity & multi-target integration", () => {
         workspaces,
         timeoutMs: 30_000,
         goalWrapUpGraceMs: 30,
+        forceStopFactGraceMs: 25,
         log: () => undefined,
       });
 
@@ -967,6 +968,7 @@ describe("causal graph connectivity & multi-target integration", () => {
         workspaces,
         timeoutMs: 30_000,
         summaryTimeoutMs: 1_000,
+        forceStopFactGraceMs: 25,
         log: () => undefined,
       });
       const pStalled = graph.declarePossibility({
@@ -2610,6 +2612,7 @@ describe("causal graph connectivity & multi-target integration", () => {
         maxToolCallsWithoutFact: 5,
         timeoutMs: 10_000,
         summaryTimeoutMs: 1_000,
+        forceStopFactGraceMs: 25,
         log: () => undefined,
       });
 
@@ -2706,6 +2709,7 @@ describe("causal graph connectivity & multi-target integration", () => {
         maxTotalTokens: 100_000,
         timeoutMs: 45 * 60 * 1000, // Clamped internally to <= 30m
         summaryTimeoutMs: 1_000,
+        forceStopFactGraceMs: 25,
         log: () => undefined,
       });
 
@@ -3051,6 +3055,7 @@ describe("causal graph connectivity & multi-target integration", () => {
         maxToolCallsWithoutFact: 12,
         timeoutMs: 10_000,
         summaryTimeoutMs: 1_000,
+        forceStopFactGraceMs: 25,
         log: () => undefined,
       });
 
@@ -3196,6 +3201,106 @@ describe("causal graph connectivity & multi-target integration", () => {
       expect(concluded.toFactId).toBeTruthy();
       expect(graph.getFact(concluded.toFactId!)?.path).toBe("negative/vuln/cve-2024-00001");
       expect(graph.listOpenPossibilities(task.id).some((p) => p.id === pNoRelease.id)).toBe(false);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("steers an active Subagent to call record_fact before forcibly stopping it on budget/supervisor stop", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-orch-force-stop-fact-"));
+    try {
+      const db = new Database(":memory:");
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const checker = new CheckerService(graph, repos, new CheckerRegistry());
+      const workspaces = new WorkspaceManager(tempDir);
+
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        timeoutMs: 30_000,
+        forceStopFactGraceMs: 500,
+        summaryTimeoutMs: 1_000,
+        log: () => undefined,
+      });
+
+      const project = graph.createProject("GracefulForceStop");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "Graceful stop fact flush",
+        origin: "web",
+        goals: [{ description: "get flag", checkerKind: "manual" }],
+      });
+      const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+      const p1 = graph.declarePossibility({
+        taskId: task.id,
+        description: "深度枚举后台管理入口",
+        from: [origin.id],
+        path: "recon/admin",
+      });
+
+      let notifyReady!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        notifyReady = resolve;
+      });
+      let summaryInvoked = false;
+      let steeredNotices: string[] = [];
+      let bgToolBlockedAfterNotice = false;
+
+      runPromptHook = async (tools, _prompt, ctx) => {
+        if (ctx.sessionTools !== undefined) {
+          summaryInvoked = true;
+          return JSON.stringify({ facts: [], possibilities: [] });
+        }
+        notifyReady();
+        // Poll briefly for the force-stop steer notification before calling record_fact.
+        for (let i = 0; i < 40; i += 1) {
+          if ((ctx.steeredMessages?.length ?? 0) > 0 || ctx.isAborted()) break;
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        steeredNotices = [...(ctx.steeredMessages ?? [])];
+
+        // During the grace window, new exploration tools (shouldStopExploring) are refused while record_fact succeeds.
+        const bgTool = tools.find((t) => t.name === "background_process")!;
+        const bgRes = await bgTool.execute(
+          "call_bg_blocked",
+          { action: "start", command: "echo hi" },
+          new AbortController().signal,
+        );
+        bgToolBlockedAfterNotice = bgRes.isError === true;
+
+        const recordFact = tools.find((t) => t.name === "record_fact")!;
+        const factRes = await recordFact.execute(
+          "call_grace_fact",
+          {
+            content: "发现 /admin-backup/export 接口返回 200（暂存配置摘要）",
+            path: "recon/admin",
+          },
+          new AbortController().signal,
+        );
+        expect(factRes.isError).toBeFalsy();
+        return JSON.stringify({ facts: [], possibilities: [] });
+      };
+
+      const dispatchPromise = orchestrator.dispatch({
+        taskId: task.id,
+        possibility: p1,
+        agentKey: "agent-grace-fact",
+      });
+      await ready;
+      expect(orchestrator.stopTaskAgents(task.id, "task_time_budget_exhausted")).toBe(1);
+
+      const res = await dispatchPromise;
+      expect(steeredNotices.some((msg) => msg.includes("record_fact"))).toBe(true);
+      expect(bgToolBlockedAfterNotice).toBe(true);
+      expect(summaryInvoked).toBe(false);
+      expect(res.stopReason).toBe("task_time_budget_exhausted");
+      expect(res.committed.map((f) => f.content)).toContain(
+        "发现 /admin-backup/export 接口返回 200（暂存配置摘要）",
+      );
+      expect(graph.getPossibility(p1.id)?.toFactId).toBe(res.committed[0]!.id);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

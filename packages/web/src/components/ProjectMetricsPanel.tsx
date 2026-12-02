@@ -12,6 +12,7 @@ import { Button, SectionTitle } from "./ui.tsx";
 import { formatTokensExact } from "./TokenUsagePanel.tsx";
 import {
   buildTokenComparisonRows,
+  deltaToneClass,
   sortTokenComparisonRows,
   type TokenComparisonRow,
   type TokenComparisonSortKey,
@@ -100,11 +101,9 @@ function cacheHitRate(counters: TokenUsageCounters): number {
   return denominator > 0 ? counters.cacheRead / denominator : 0;
 }
 
-/** Colour a delta by direction: more tokens is not automatically "worse". */
-function deltaClass(delta: number): string {
-  if (delta > 0) return "text-amber-400";
-  if (delta < 0) return "text-emerald-400";
-  return "text-[var(--color-muted)]";
+/** Colour a delta by direction: more tokens is amber, less is emerald; cache hit rate is inverted. */
+function deltaClass(delta: number, higherIsBetter = false): string {
+  return deltaToneClass(delta, higherIsBetter);
 }
 
 export function ProjectMetricsPanel({
@@ -448,6 +447,7 @@ export function ProjectMetricsPanel({
               <KpiCard
                 label="Cache 命中率 Δ"
                 value={fmtSignedPct(comparison.tokenSummary.deltas.cacheHitRateDelta)}
+                valueClassName={deltaClass(comparison.tokenSummary.deltas.cacheHitRateDelta, true)}
                 sub={`${fmtPct(comparison.tokenSummary.baseline.cacheHitRate)} → ${fmtPct(comparison.tokenSummary.candidate.cacheHitRate)}`}
               />
             </div>
@@ -465,7 +465,8 @@ export function ProjectMetricsPanel({
                     onChange={(e) => setTokenSortBy(e.target.value as TokenComparisonSortKey)}
                     className="rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-2 py-1 text-[11px] text-[var(--color-text)]"
                   >
-                    <option value="totalDelta">Total 变化（幅度大→小）</option>
+                    <option value="totalDelta">Total 变化（正→负）</option>
+                    <option value="cacheHitRate">Cache 命中率变化（正→负）</option>
                     <option value="input">Input 变化（幅度大→小）</option>
                     <option value="output">Output 变化（幅度大→小）</option>
                     <option value="cached">Cached 变化（幅度大→小）</option>
@@ -549,7 +550,7 @@ export function ProjectMetricsPanel({
                         <td className="py-1.5 pr-3">
                           {fmtPct(cacheHitRate(row.baseline))} →{" "}
                           {fmtPct(cacheHitRate(row.candidate))}
-                          <span className={deltaClass(row.cacheHitRateDelta)}>
+                          <span className={deltaClass(row.cacheHitRateDelta, true)}>
                             {" "}
                             {fmtSignedPct(row.cacheHitRateDelta)}
                           </span>
@@ -770,16 +771,22 @@ export function ProjectMetricsPanel({
 function KpiCard({
   label,
   value,
+  valueClassName,
   sub,
 }: {
   label: string;
   value: string;
+  valueClassName?: string;
   sub?: string;
 }): React.ReactElement {
   return (
     <div className="suisei-subcard rounded-lg border border-[var(--color-border)] px-3 py-2.5">
       <div className="text-[10px] text-[var(--color-muted)]">{label}</div>
-      <div className="mt-1 font-mono text-base font-semibold text-[var(--color-text)] tabular-nums">
+      <div
+        className={`mt-1 font-mono text-base font-semibold tabular-nums ${
+          valueClassName ?? "text-[var(--color-text)]"
+        }`}
+      >
         {value}
       </div>
       {sub && (

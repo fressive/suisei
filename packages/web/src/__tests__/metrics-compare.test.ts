@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { MatchedTaskComparison, TaskMetrics, TokenUsageCounters } from "../api.ts";
 import {
   buildTokenComparisonRows,
+  deltaToneClass,
   sortTokenComparisonRows,
   type TokenComparisonRow,
 } from "../components/metricsCompare.ts";
@@ -188,30 +189,53 @@ describe("A/B token comparison rows", () => {
     expect(byTitle).toEqual(["big", "mid", "small"]);
 
     const byOutput = sortTokenComparisonRows(
-      [
-        matched("a", counters({ output: 10 }), counters({ output: 500 })),
+      buildTokenComparisonRows([
         matched("b", counters({ output: 10 }), counters({ output: 20 })),
-      ],
+        matched("a", counters({ output: 10 }), counters({ output: 500 })),
+      ]),
       "output",
     ).map((r) => r.title);
     expect(byOutput).toEqual(["a", "b"]);
   });
 
-  it("treats a decrease as a large change too (magnitude, not direction)", () => {
+  it("sorts totalDelta and cacheHitRate from positive to negative without Math.abs, and uses green/amber for cache hit rate", () => {
     const rows: TokenComparisonRow[] = [
       {
         ...buildTokenComparisonRows([
-          matched("x", counters({ totalTokens: 100 }), counters({ totalTokens: 50 })),
+          matched("neg", counters({ totalTokens: 200 }), counters({ totalTokens: 50 })),
         ])[0]!,
+        cacheHitRateDelta: -0.4,
       },
       {
         ...buildTokenComparisonRows([
-          matched("y", counters({ totalTokens: 100 }), counters({ totalTokens: 130 })),
+          matched("pos", counters({ totalTokens: 100 }), counters({ totalTokens: 130 })),
         ])[0]!,
+        cacheHitRateDelta: 0.25,
+      },
+      {
+        ...buildTokenComparisonRows([
+          matched("zero", counters({ totalTokens: 100 }), counters({ totalTokens: 100 })),
+        ])[0]!,
+        cacheHitRateDelta: 0,
       },
     ];
-    const sorted = sortTokenComparisonRows(rows, "totalDelta").map((r) => r.title);
-    expect(sorted).toEqual(["x", "y"]);
+    expect(sortTokenComparisonRows(rows, "totalDelta").map((r) => r.title)).toEqual([
+      "pos",
+      "zero",
+      "neg",
+    ]);
+    expect(sortTokenComparisonRows(rows, "cacheHitRate").map((r) => r.title)).toEqual([
+      "pos",
+      "zero",
+      "neg",
+    ]);
+
+    // Cache hit rate: increase -> green (emerald), decrease -> yellow (amber).
+    expect(deltaToneClass(0.15, true)).toBe("text-emerald-400");
+    expect(deltaToneClass(-0.15, true)).toBe("text-amber-400");
+    // Token consumption: increase -> amber, decrease -> emerald.
+    expect(deltaToneClass(100)).toBe("text-amber-400");
+    expect(deltaToneClass(-100)).toBe("text-emerald-400");
   });
 
   it("returns an empty list when no tasks matched", () => {

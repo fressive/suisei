@@ -271,6 +271,10 @@ export interface TargetHealthCheckerOptions {
   maxAutoRestarts?: number;
   maxUnreachableRounds?: number;
   probeTimeoutMs?: number;
+  /** Skip health checks / auto-recovery once goals are satisfied or shutdown begins. */
+  shouldSkipHealthCheck?: (taskId: string) => boolean;
+  /** Invoked after auto-recovery starts a replacement remote container instance. */
+  onContainerRestarted?: (taskId: string) => void;
   log?: (level: "info" | "warn" | "error", message: string) => void;
 }
 
@@ -310,10 +314,22 @@ export function createTaskTargetHealthChecker(
       return { healthy: false, tripped: false, reason: "aborted" };
     }
 
+    const isCheckObsolete = (): boolean => {
+      if (input.signal?.aborted) return true;
+      const latest = options.graph.getTask(input.taskId);
+      if (!latest || latest.status === "stopped" || latest.status === "finished" || latest.status === "completed") {
+        return true;
+      }
+      return Boolean(options.shouldSkipHealthCheck?.(input.taskId));
+    };
+
     const task = options.graph.getTask(input.taskId);
     if (!task) return { healthy: false, tripped: true, reason: "task not found" };
     if (task.status === "stopped" || task.status === "finished" || task.status === "completed") {
       return { healthy: false, tripped: false, reason: `task is ${task.status}` };
+    }
+    if (options.shouldSkipHealthCheck?.(input.taskId)) {
+      return { healthy: true };
     }
 
     const assets = options.graph.listTaskAssets(input.taskId);
@@ -327,6 +343,9 @@ export function createTaskTargetHealthChecker(
       resolved?.provider.supportsContainer && task.externalId ? resolved.plugin : undefined;
 
     const tryRecoverContainer = async (triggerReason: string): Promise<TargetHealthCheckResult> => {
+      if (isCheckObsolete()) {
+        return { healthy: true };
+      }
       if (!plugin?.startContainer || !task.externalId) {
         return { healthy: false, tripped: false, reason: triggerReason };
       }
@@ -346,7 +365,11 @@ export function createTaskTargetHealthChecker(
         if (plugin.closeContainer) {
           await plugin.closeContainer(task.externalId).catch(() => undefined);
         }
+        if (isCheckObsolete()) {
+          return { healthy: true };
+        }
         const started = await plugin.startContainer(task.externalId);
+        options.onContainerRestarted?.(input.taskId);
         state.autoRestarts += 1;
         state.startFailureStreak = 0;
         if (started.addresses.length > 0) {

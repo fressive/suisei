@@ -563,6 +563,13 @@ export class Suisei {
         repos: this.repos,
         plugins: this.plugins,
         workspaces: this.workspaces,
+        shouldSkipHealthCheck: (taskId) =>
+          this.shuttingDown ||
+          this.orchestrator.areTaskGoalsCovered(taskId) ||
+          this.terminalCloseStates.has(taskId),
+        onContainerRestarted: (taskId) => {
+          this.terminalCloseStates.delete(taskId);
+        },
         ...(options.probeTargetEndpoints ? { probeEndpoints: options.probeTargetEndpoints } : {}),
         log: emitLog,
       }),
@@ -639,6 +646,7 @@ export class Suisei {
       onDisposedLaunch: async (taskId) => {
         await this.closeTaskContainer(taskId, { force: false });
       },
+      reconcileRemoteContainers: () => this.reconcileRemoteContainers(),
       startTask: (taskId) => this.startTaskRun(taskId),
       onStateChange: (state) => {
         this.api?.emit({ type: "scheduler_updated", state });
@@ -1415,7 +1423,11 @@ export class Suisei {
       }
       let tracked!: Promise<boolean>;
       tracked = existing.promise
-        .then((closed) => (closed ? true : this.executeCloseTaskContainer(taskId, { force: true })))
+        .catch(() => false)
+        // A prior soft close does not satisfy a force close: if another path
+        // (e.g. target recovery) started a new instance afterwards, `force: true`
+        // must still issue an unconditional platform close.
+        .then(() => this.executeCloseTaskContainer(taskId, { force: true }))
         .then((closed) => {
           this.pruneTerminalCloseState(taskId, tracked, closed);
           return closed;
@@ -1516,6 +1528,14 @@ export class Suisei {
       const resolved = resolveProjectPlatform(project, this.plugins);
       const plugin = resolved?.plugin;
       if (!resolved?.provider.supportsContainer || !plugin?.listChallengeStatuses) continue;
+      const hasCandidateTask = this.graph.listTasks(project.id).some(
+        (task) =>
+          Boolean(task.externalId) &&
+          RECONCILABLE_TERMINAL_STATUSES.has(task.status) &&
+          !this.isTaskRunning(task.id) &&
+          !this.activeRuns.has(task.id),
+      );
+      if (!hasCandidateTask) continue;
 
       let statuses: Awaited<ReturnType<NonNullable<typeof plugin.listChallengeStatuses>>>;
       try {

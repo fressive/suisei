@@ -159,6 +159,8 @@ interface ActiveSubagent {
   committedFacts?: number;
   stopReason?: TaskStopReason;
   stopDetail?: string;
+  pendingForceStopReason?: TaskStopReason;
+  forceStopTimer?: NodeJS.Timeout;
   wrapUpTimer?: NodeJS.Timeout;
   finalizing?: boolean;
   summaryAbort?: () => void;
@@ -201,6 +203,11 @@ export interface OrchestratorOptions {
    * after `submit_result` passes all remaining open Goals before aborting it.
    */
   goalWrapUpGraceMs?: number;
+  /**
+   * Grace window (ms) given to an active Agent after steering it to call `record_fact`
+   * before forcibly aborting its session (defaults to 15_000). Set `0` to abort immediately.
+   */
+  forceStopFactGraceMs?: number;
   /**
    * Debounce window (ms) for micro-batching new Fact broadcasts to active sibling
    * Subagents within the same Task. Defaults to 200ms.
@@ -343,7 +350,54 @@ interface ActiveManualAgent {
   agentKey: string;
   controller: AbortController;
   handle?: AgentSessionHandle;
+  steer?: (text: string) => Promise<unknown>;
   stopReason?: TaskStopReason | "timeout";
+  pendingForceStopReason?: TaskStopReason;
+  forceStopTimer?: NodeJS.Timeout;
+}
+
+const DEFAULT_FORCE_STOP_FACT_GRACE_MS = 15_000;
+
+function shouldNotifyBeforeForceStop(reason: TaskStopReason): boolean {
+  return (
+    reason !== "goal_satisfied" &&
+    reason !== "llm_quota_exhausted" &&
+    reason !== "llm_auth_error" &&
+    reason !== "llm_retry_exhausted" &&
+    reason !== "llm_error" &&
+    reason !== "target_unavailable"
+  );
+}
+
+function describeForceStopReason(reason: TaskStopReason | "timeout"): string {
+  switch (reason) {
+    case "supervisor_stalled":
+      return "Supervisor 判定探索停滞";
+    case "supervisor_terminated":
+      return "Supervisor 终止重复或低效探索线";
+    case "turn_budget_exhausted":
+      return "达到单 Agent 收敛/轮次上限";
+    case "task_time_budget_exhausted":
+      return "达到任务时间预算上限";
+    case "task_cost_budget_exhausted":
+      return "达到任务费用/Token 上限";
+    case "task_paused":
+      return "任务正在暂停";
+    case "task_stopped":
+      return "任务被要求停止";
+    case "timeout":
+      return "即将达到单 Agent 超时上限";
+    default:
+      return reason;
+  }
+}
+
+function buildForceStopFactPrompt(reason: TaskStopReason | "timeout", graceSec: number): string {
+  const why = describeForceStopReason(reason);
+  if (reason === "timeout") {
+    return `超时预警（${why}）：系统约 ${graceSec} 秒后将强制终止当前会话。请立即停止新扫描与新试错，马上调用 \`record_fact\` 将尚未落盘的全部已确认事实（端口、路径、凭据、组件版本、利用线索或已排除负边界）写入图谱，并在最后直接输出简洁 JSON（\`facts\` / \`possibilities\`）收工！`;
+  }
+  return `强制停止预警（${why}）：系统将在约 ${graceSec} 秒后强制终止当前会话。请立即停止一切新命令与继续试错，马上调用 \`record_fact\` 将目前已确认的客观发现、线索与已排除负边界写入图谱，并直接输出最终 JSON 收尾！`;
 }
 
 export interface RecoverAgentOptions {
@@ -495,7 +549,14 @@ export class Orchestrator {
     message: string,
   ): boolean {
     const sub = this.activeByTask.get(taskId)?.get(agentKey);
-    if (sub && !sub.stopReason && !sub.finalizing && !sub.controller.signal.aborted && sub.steer) {
+    if (
+      sub &&
+      !sub.stopReason &&
+      !sub.pendingForceStopReason &&
+      !sub.finalizing &&
+      !sub.controller.signal.aborted &&
+      sub.steer
+    ) {
       void Promise.resolve(sub.steer(message)).catch(() => undefined);
       return true;
     }
@@ -504,6 +565,7 @@ export class Orchestrator {
       manual &&
       manual.taskId === taskId &&
       !manual.stopReason &&
+      !manual.pendingForceStopReason &&
       !manual.controller.signal.aborted
     ) {
       const session = manual.handle?.session as
@@ -625,18 +687,26 @@ export class Orchestrator {
       for (const entry of this.activeRecoverById.values()) {
         if (entry.taskId !== taskId) continue;
         if (options?.excludeAgentKey && entry.agentKey === options.excludeAgentKey) continue;
-        if (entry.stopReason || entry.controller.signal.aborted) continue;
-        this.abortManualEntry(entry, reason);
-        stopped += 1;
+        if (
+          this.requestEntryForceStop(entry, reason, (finalReason) =>
+            this.abortManualEntry(entry, finalReason),
+          )
+        ) {
+          stopped += 1;
+        }
       }
     }
     if (reason === "task_stopped" || reason === "task_paused") {
       for (const entry of this.activeManualById.values()) {
         if (entry.taskId !== taskId) continue;
         if (options?.excludeAgentKey && entry.agentKey === options.excludeAgentKey) continue;
-        if (entry.stopReason || entry.controller.signal.aborted) continue;
-        this.abortManualEntry(entry, reason);
-        stopped += 1;
+        if (
+          this.requestEntryForceStop(entry, reason, (finalReason) =>
+            this.abortManualEntry(entry, finalReason),
+          )
+        ) {
+          stopped += 1;
+        }
       }
     }
     if (stopped > 0) {
@@ -673,21 +743,35 @@ export class Orchestrator {
     let total = 0;
     for (const [taskId, active] of this.activeByTask) {
       if (active.size === 0) continue;
-      const stopped = this.abortTaskMap(active, reason);
+      const stopped = this.abortTaskMap(active, reason, { maxGraceMs: 8_000 });
       if (stopped > 0) {
         total += stopped;
         this.log("info", `程序正在暂停任务，终止 task ${taskId} 的 ${stopped} 个 Subagent`);
       }
     }
     for (const entry of this.activeManualById.values()) {
-      if (entry.stopReason || entry.controller.signal.aborted) continue;
-      this.abortManualEntry(entry, reason);
-      total += 1;
+      if (
+        this.requestEntryForceStop(
+          entry,
+          reason,
+          (finalReason) => this.abortManualEntry(entry, finalReason),
+          { maxGraceMs: 8_000 },
+        )
+      ) {
+        total += 1;
+      }
     }
     for (const entry of this.activeRecoverById.values()) {
-      if (entry.stopReason || entry.controller.signal.aborted) continue;
-      this.abortManualEntry(entry, reason);
-      total += 1;
+      if (
+        this.requestEntryForceStop(
+          entry,
+          reason,
+          (finalReason) => this.abortManualEntry(entry, finalReason),
+          { maxGraceMs: 8_000 },
+        )
+      ) {
+        total += 1;
+      }
     }
     return total;
   }
@@ -696,12 +780,94 @@ export class Orchestrator {
   stopManualAgent(agentKey: string, reason: TaskStopReason = "task_stopped"): boolean {
     const entry = this.activeManualById.get(agentKey);
     if (!entry || entry.stopReason || entry.controller.signal.aborted) return false;
-    this.abortManualEntry(entry, reason);
-    this.log("info", `已手动停止人工 Agent ${agentKey}`);
+    const signalled = this.requestEntryForceStop(entry, reason, (finalReason) =>
+      this.abortManualEntry(entry, finalReason),
+    );
+    if (signalled) {
+      this.log("info", `已向人工 Agent ${agentKey} 发送停止指令`);
+    }
+    return signalled;
+  }
+
+  private clearForceStopTimer(entry: { forceStopTimer?: NodeJS.Timeout }): void {
+    if (!entry.forceStopTimer) return;
+    clearTimeout(entry.forceStopTimer);
+    entry.forceStopTimer = undefined;
+  }
+
+  private requestEntryForceStop<
+    T extends {
+      taskId: string;
+      agentKey: string;
+      controller: AbortController;
+      steer?: (text: string) => Promise<unknown>;
+      handle?: unknown;
+      stopReason?: TaskStopReason | "timeout";
+      pendingForceStopReason?: TaskStopReason;
+      forceStopTimer?: NodeJS.Timeout;
+    },
+  >(
+    entry: T,
+    reason: TaskStopReason,
+    abortImmediately: (finalReason: TaskStopReason) => void,
+    options?: { maxGraceMs?: number },
+  ): boolean {
+    if (entry.stopReason || entry.controller.signal.aborted) return false;
+
+    const rawGraceMs = Math.max(
+      0,
+      this.options.forceStopFactGraceMs ?? DEFAULT_FORCE_STOP_FACT_GRACE_MS,
+    );
+    const graceMs =
+      options?.maxGraceMs !== undefined ? Math.min(rawGraceMs, options.maxGraceMs) : rawGraceMs;
+
+    if (!shouldNotifyBeforeForceStop(reason)) {
+      this.clearForceStopTimer(entry);
+      entry.pendingForceStopReason = undefined;
+      abortImmediately(reason);
+      return true;
+    }
+
+    if (entry.pendingForceStopReason) {
+      return false;
+    }
+
+    if (graceMs <= 0 || !entry.handle || typeof entry.steer !== "function") {
+      if (entry.handle && typeof entry.steer === "function") {
+        void Promise.resolve(entry.steer(buildForceStopFactPrompt(reason, 0))).catch(
+          () => undefined,
+        );
+      }
+      abortImmediately(reason);
+      return true;
+    }
+
+    entry.pendingForceStopReason = reason;
+    const graceSec = Math.max(1, Math.ceil(graceMs / 1000));
+    this.log(
+      "info",
+      `agent ${entry.agentKey}: 准备强制停止 (${describeForceStopReason(reason)})，已通知其先调用 record_fact 写入 Fact（宽限 ${graceSec}s）`,
+    );
+    void Promise.resolve(entry.steer(buildForceStopFactPrompt(reason, graceSec))).catch(
+      () => undefined,
+    );
+
+    entry.forceStopTimer = setTimeout(() => {
+      entry.forceStopTimer = undefined;
+      if (entry.stopReason || entry.controller.signal.aborted) return;
+      const finalReason = entry.pendingForceStopReason ?? reason;
+      this.log(
+        "warn",
+        `agent ${entry.agentKey}: 写入 Fact 收尾宽限超时 (${graceSec}s)，执行强制终止`,
+      );
+      abortImmediately(finalReason);
+    }, graceMs);
+    entry.forceStopTimer.unref?.();
     return true;
   }
 
   private abortManualEntry(entry: ActiveManualAgent, reason: TaskStopReason): void {
+    this.clearForceStopTimer(entry);
     entry.stopReason = reason;
     entry.controller.abort(reason);
     if (entry.handle) {
@@ -712,7 +878,7 @@ export class Orchestrator {
   private abortTaskMap(
     active: Map<string, ActiveSubagent>,
     reason: TaskStopReason,
-    options?: { excludeAgentKey?: string },
+    options?: { excludeAgentKey?: string; maxGraceMs?: number },
   ): number {
     let stopped = 0;
     for (const [key, entry] of active) {
@@ -733,8 +899,16 @@ export class Orchestrator {
         continue;
       }
       if (entry.stopReason) continue;
-      this.abortSubagent(entry, reason);
-      stopped += 1;
+      if (
+        this.requestEntryForceStop(
+          entry,
+          reason,
+          (finalReason) => this.abortSubagent(entry, finalReason),
+          options?.maxGraceMs !== undefined ? { maxGraceMs: options.maxGraceMs } : undefined,
+        )
+      ) {
+        stopped += 1;
+      }
     }
     return stopped;
   }
@@ -752,8 +926,9 @@ export class Orchestrator {
   ): boolean {
     const entry = this.activeByTask.get(taskId)?.get(agentKey);
     if (!entry || entry.stopReason || entry.finalizing) return false;
-    this.abortSubagent(entry, reason);
-    return true;
+    return this.requestEntryForceStop(entry, reason, (finalReason) =>
+      this.abortSubagent(entry, finalReason),
+    );
   }
 
   private registerActiveAgent(taskId: string, agentKey: string): ActiveSubagent {
@@ -773,6 +948,7 @@ export class Orchestrator {
 
   private unregisterActiveAgent(entry: ActiveSubagent): void {
     this.clearWrapUpTimer(entry);
+    this.clearForceStopTimer(entry);
     const taskAgents = this.activeByTask.get(entry.taskId);
     if (!taskAgents) return;
     taskAgents.delete(entry.agentKey);
@@ -816,7 +992,12 @@ export class Orchestrator {
     const taskAgents = this.activeByTask.get(taskId);
     if (!taskAgents) return undefined;
     for (const entry of taskAgents.values()) {
-      if (entry.possibilityId !== possibilityId || entry.stopReason || entry.finalizing) {
+      if (
+        entry.possibilityId !== possibilityId ||
+        entry.stopReason ||
+        entry.pendingForceStopReason ||
+        entry.finalizing
+      ) {
         continue;
       }
       const activeBashElapsedMs = entry.activeBash
@@ -848,6 +1029,7 @@ export class Orchestrator {
       if (
         entry.possibilityId === possibilityId &&
         !entry.stopReason &&
+        !entry.pendingForceStopReason &&
         !entry.finalizing &&
         !entry.controller.signal.aborted &&
         entry.steer
@@ -1013,6 +1195,7 @@ export class Orchestrator {
       for (const [recipientKey, entry] of taskAgents) {
         if (
           entry.stopReason ||
+          entry.pendingForceStopReason ||
           entry.finalizing ||
           entry.controller.signal.aborted ||
           !entry.steer
@@ -1060,6 +1243,7 @@ export class Orchestrator {
 
   private abortSubagent(entry: ActiveSubagent, reason: TaskStopReason): void {
     this.clearWrapUpTimer(entry);
+    this.clearForceStopTimer(entry);
     entry.stopReason = reason;
     entry.controller.abort(reason);
     if (entry.handle) {
@@ -1132,6 +1316,11 @@ export class Orchestrator {
   /** Goals that are still open. */
   openGoals(taskId: string): Goal[] {
     return this.options.graph.listGoals(taskId).filter((goal) => !goal.satisfied);
+  }
+
+  /** Whether every Goal is already persisted as satisfied or marked passed in flight. */
+  areTaskGoalsCovered(taskId: string): boolean {
+    return this.areAllTaskGoalsCovered(taskId);
   }
 
   /** Assets visible to a Task (both task-owned and shared project assets). */
@@ -1719,6 +1908,7 @@ export class Orchestrator {
         },
         shouldStopExploring: () =>
           Boolean(entry.stopReason) ||
+          Boolean(entry.pendingForceStopReason) ||
           this.areAllTaskGoalsCovered(possibility.taskId) ||
           this.isTaskHalted(possibility.taskId),
       };
@@ -2145,9 +2335,16 @@ export class Orchestrator {
           : "轮次收敛提醒：当前已执行较多轮工具调用，上下文已显著膨胀。除非即将完成 Goal 验证，否则请立即停止发散试错，调用 `record_fact` 写明已确认事实与已排除边界后直接输出最终 JSON 收工。";
         void Promise.resolve(steerFn.call(handle!.session, message)).catch(() => undefined);
       };
+      const triggerBudgetForceStop = (detail: string): void => {
+        entry.stopDetail = detail;
+        this.requestEntryForceStop(entry, "turn_budget_exhausted", (finalReason) =>
+          this.abortSubagent(entry, finalReason),
+        );
+      };
       const checkSubagentBudget = (): void => {
         if (
           entry.stopReason ||
+          entry.pendingForceStopReason ||
           entry.controller.signal.aborted ||
           this.areAllTaskGoalsCovered(possibility.taskId) ||
           this.isTaskHalted(possibility.taskId)
@@ -2173,8 +2370,7 @@ export class Orchestrator {
             "warn",
             `agent ${agentKey}: 连续 ${toolCallsSinceLastFact} 次工具调用未产出新 Fact，触发收敛回收`,
           );
-          entry.stopDetail = "被收敛回收：连续多步未产出新 Fact";
-          this.abortSubagent(entry, "turn_budget_exhausted");
+          triggerBudgetForceStop("被收敛回收：连续多步未产出新 Fact");
           return;
         }
         if (
@@ -2186,8 +2382,7 @@ export class Orchestrator {
             "warn",
             `agent ${agentKey}: 连续 ${consecutiveNegativeFacts} 条负结论且 ${toolCallsSinceLastPositiveFact} 次调用无正向突破，触发收敛回收`,
           );
-          entry.stopDetail = "被收敛回收：连续多次负结论且无正向突破";
-          this.abortSubagent(entry, "turn_budget_exhausted");
+          triggerBudgetForceStop("被收敛回收：连续多次负结论且无正向突破");
           return;
         }
         if (maxTotalToolCalls > 0 && toolExecutionCount >= maxTotalToolCalls) {
@@ -2195,8 +2390,9 @@ export class Orchestrator {
             "warn",
             `agent ${agentKey}: 总工具调用次数达到硬上限 (${toolExecutionCount}/${maxTotalToolCalls})，触发收敛回收`,
           );
-          entry.stopDetail = `被收敛回收：达到单 Subagent 总调用次数硬上限 (${toolExecutionCount}/${maxTotalToolCalls})`;
-          this.abortSubagent(entry, "turn_budget_exhausted");
+          triggerBudgetForceStop(
+            `被收敛回收：达到单 Subagent 总调用次数硬上限 (${toolExecutionCount}/${maxTotalToolCalls})`,
+          );
           return;
         }
         if (maxTotalTokens > 0 && totalTokens >= maxTotalTokens) {
@@ -2204,8 +2400,9 @@ export class Orchestrator {
             "warn",
             `agent ${agentKey}: 累计 Token 消耗达到硬上限 (${totalTokens}/${maxTotalTokens})，触发收敛回收`,
           );
-          entry.stopDetail = `被收敛回收：达到单 Subagent 总 Token 硬上限 (${totalTokens}/${maxTotalTokens})`;
-          this.abortSubagent(entry, "turn_budget_exhausted");
+          triggerBudgetForceStop(
+            `被收敛回收：达到单 Subagent 总 Token 硬上限 (${totalTokens}/${maxTotalTokens})`,
+          );
         }
       };
       const steerUnsub =
@@ -2330,6 +2527,40 @@ export class Orchestrator {
       if (agentTimeoutMs >= 1_000) {
         scheduleHalfTimeFactReminder();
       }
+      let preTimeoutTimer: ReturnType<typeof setTimeout> | undefined;
+      const rawGraceMs = Math.max(
+        0,
+        this.options.forceStopFactGraceMs ?? DEFAULT_FORCE_STOP_FACT_GRACE_MS,
+      );
+      const preTimeoutWarnMs = Math.min(20_000, rawGraceMs);
+      if (
+        preTimeoutWarnMs > 0 &&
+        agentTimeoutMs >= Math.max(40_000, preTimeoutWarnMs * 2)
+      ) {
+        const warnDelayMs = Math.max(1_000, turnDeadline - preTimeoutWarnMs - Date.now());
+        preTimeoutTimer = setTimeout(() => {
+          preTimeoutTimer = undefined;
+          if (
+            entry.stopReason ||
+            entry.pendingForceStopReason ||
+            entry.controller.signal.aborted ||
+            this.areAllTaskGoalsCovered(possibility.taskId) ||
+            this.isTaskHalted(possibility.taskId) ||
+            typeof entry.steer !== "function"
+          ) {
+            return;
+          }
+          const graceSec = Math.max(1, Math.round(preTimeoutWarnMs / 1000));
+          this.log(
+            "info",
+            `agent ${agentKey}: 即将达到单 Agent 超时上限，已通知其先调用 record_fact 写入已确认事实（约 ${graceSec}s 后超时）`,
+          );
+          void Promise.resolve(
+            entry.steer(buildForceStopFactPrompt("timeout", graceSec)),
+          ).catch(() => undefined);
+        }, warnDelayMs);
+        preTimeoutTimer.unref?.();
+      }
       let text: string;
       try {
         for (;;) {
@@ -2348,6 +2579,7 @@ export class Orchestrator {
               lengthResumeAttempt < maxLengthResumes &&
               !result.timedOut &&
               !entry.stopReason &&
+              !entry.pendingForceStopReason &&
               !entry.controller.signal.aborted &&
               !pendingJudgments.some((v) => v.passed) &&
               !this.isTaskHalted(possibility.taskId) &&
@@ -2367,7 +2599,10 @@ export class Orchestrator {
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             const interrupted =
-              result.timedOut || entry.stopReason !== undefined || entry.controller.signal.aborted;
+              result.timedOut ||
+              entry.stopReason !== undefined ||
+              entry.pendingForceStopReason !== undefined ||
+              entry.controller.signal.aborted;
             const transient = isTransientProviderError(message);
             if (interrupted || transientAttempt >= transientRetries || !transient) {
               if (!interrupted && transient && !isLlmApiError(error)) {
@@ -2403,9 +2638,14 @@ export class Orchestrator {
       } finally {
         steerUnsub?.();
         if (steerTimer) clearTimeout(steerTimer);
+        if (preTimeoutTimer) clearTimeout(preTimeoutTimer);
       }
       lastText = text;
       this.clearWrapUpTimer(entry);
+      this.clearForceStopTimer(entry);
+      if (!entry.stopReason && entry.pendingForceStopReason) {
+        entry.stopReason = entry.pendingForceStopReason;
+      }
 
       const hasPassedVerdict = pendingJudgments.some((v) => v.passed);
 
@@ -2923,6 +3163,13 @@ export class Orchestrator {
         ],
       });
       entry.handle = handle;
+      const manualSession = handle.session as unknown as
+        | { steer?: (text: string) => Promise<unknown> }
+        | undefined;
+      if (typeof manualSession?.steer === "function") {
+        const steerFn = manualSession.steer;
+        entry.steer = (text: string) => steerFn.call(manualSession, text);
+      }
 
       if (entry.stopReason || entry.controller.signal.aborted) {
         throw new Error("已手动停止");
@@ -2944,6 +3191,10 @@ export class Orchestrator {
         entry,
         result,
       );
+      this.clearForceStopTimer(entry);
+      if (!entry.stopReason && entry.pendingForceStopReason) {
+        entry.stopReason = entry.pendingForceStopReason;
+      }
       result.text = text;
       if (entry.stopReason || entry.controller.signal.aborted) {
         throw new Error("已手动停止");
@@ -2980,6 +3231,7 @@ export class Orchestrator {
       }
       return result;
     } finally {
+      this.clearForceStopTimer(entry);
       untrack?.();
       this.activeManualById.delete(agentKey);
       handle?.dispose();
@@ -3116,7 +3368,10 @@ export class Orchestrator {
         ...(this.options.repoRoot ? { repoRoot: this.options.repoRoot } : {}),
         deadlineMs: Date.now() + recoverTimeoutMs,
         shouldStopExploring: () =>
-          Boolean(entry.stopReason) || entry.controller.signal.aborted || this.isTaskHalted(taskId),
+          Boolean(entry.stopReason) ||
+          Boolean(entry.pendingForceStopReason) ||
+          entry.controller.signal.aborted ||
+          this.isTaskHalted(taskId),
       };
       const modelRuntime = this.options.getModelRuntime
         ? await this.options.getModelRuntime()
@@ -3157,6 +3412,13 @@ export class Orchestrator {
         ],
       });
       entry.handle = handle;
+      const recoverSession = handle.session as unknown as
+        | { steer?: (text: string) => Promise<unknown> }
+        | undefined;
+      if (typeof recoverSession?.steer === "function") {
+        const steerFn = recoverSession.steer;
+        entry.steer = (text: string) => steerFn.call(recoverSession, text);
+      }
 
       if (entry.stopReason || entry.controller.signal.aborted) {
         throw new Error("恢复任务已停止");
@@ -3178,6 +3440,10 @@ export class Orchestrator {
         entry,
         promptState,
       );
+      this.clearForceStopTimer(entry);
+      if (!entry.stopReason && entry.pendingForceStopReason) {
+        entry.stopReason = entry.pendingForceStopReason;
+      }
 
       if (promptState.timedOut) {
         throw new Error("RecoverAgent 执行超时");
@@ -3227,6 +3493,7 @@ export class Orchestrator {
         error: errText,
       };
     } finally {
+      this.clearForceStopTimer(entry);
       if (onExternalAbort && options.signal) {
         options.signal.removeEventListener("abort", onExternalAbort);
       }
@@ -3897,7 +4164,24 @@ export class Orchestrator {
     let messages = rawMessages;
     let tokenUsage: TokenUsageSummary | undefined = rawTranscript?.tokenUsage;
 
+    // If the session wrapped up cleanly during the pre-stop Fact grace window without aborting,
+    // commit any final JSON submission in `lastText` before deciding whether read-only summary is needed.
+    const completedGraceCleanly =
+      Boolean(options.entry.pendingForceStopReason) && !options.entry.controller.signal.aborted;
+    if (completedGraceCleanly && options.lastText?.trim()) {
+      if (options.context) {
+        graph.markSeen(options.agentKey, options.context.seenFactIds);
+      }
+      await this.commitCandidates(
+        options.result,
+        options.possibility,
+        options.lastText,
+        options.fallbackConfirmedFactIds ?? [],
+      );
+    }
+
     const shouldSummarize =
+      !(completedGraceCleanly && options.result.committed.length > 0) &&
       options.reason !== "goal_satisfied" &&
       options.reason !== "task_paused" &&
       options.reason !== "task_time_budget_exhausted" &&

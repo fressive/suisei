@@ -4,6 +4,7 @@ import {
   type CheckerKind,
   type ModelCatalogResponse,
   type PlatformSyncResult,
+  type PossibilitySelectionMode,
   type Project,
   type ProjectSettings,
   type SettingsResponse,
@@ -62,6 +63,10 @@ export function ProjectModal({
   const [platformToken, setPlatformToken] = useState("");
   const [platformTeamId, setPlatformTeamId] = useState("");
   const [platformMaxContainers, setPlatformMaxContainers] = useState("");
+  const [taskTimeBudgetMinutes, setTaskTimeBudgetMinutes] = useState("");
+  const [taskCostBudgetUsd, setTaskCostBudgetUsd] = useState("");
+  const [taskTokenBudgetM, setTaskTokenBudgetM] = useState("");
+  const [possibilitySelectionMode, setPossibilitySelectionMode] = useState<"" | PossibilitySelectionMode>("");
   const [autoHintAfterMinutes, setAutoHintAfterMinutes] = useState("");
   const [autoHintAfterRounds, setAutoHintAfterRounds] = useState("");
   const [autoHintAfterTokensM, setAutoHintAfterTokensM] = useState("");
@@ -109,6 +114,25 @@ export function ProjectModal({
           ? String(project.settings.platform.maxContainers)
           : "",
       );
+      setTaskTimeBudgetMinutes(
+        project.settings.taskTimeBudgetMinutes !== undefined &&
+          project.settings.taskTimeBudgetMinutes !== null
+          ? String(project.settings.taskTimeBudgetMinutes)
+          : "",
+      );
+      setTaskCostBudgetUsd(
+        project.settings.taskCostBudgetUsd !== undefined &&
+          project.settings.taskCostBudgetUsd !== null
+          ? String(project.settings.taskCostBudgetUsd)
+          : "",
+      );
+      setTaskTokenBudgetM(
+        project.settings.taskTokenBudgetM !== undefined &&
+          project.settings.taskTokenBudgetM !== null
+          ? String(project.settings.taskTokenBudgetM)
+          : "",
+      );
+      setPossibilitySelectionMode(project.settings.possibilitySelectionMode ?? "");
       setAutoHintAfterMinutes(
         project.settings.autoHintAfterMinutes !== undefined &&
           project.settings.autoHintAfterMinutes !== null
@@ -145,6 +169,10 @@ export function ProjectModal({
       setPlatformBaseUrl("");
       setPlatformTeamId("");
       setPlatformMaxContainers("");
+      setTaskTimeBudgetMinutes("");
+      setTaskCostBudgetUsd("");
+      setTaskTokenBudgetM("");
+      setPossibilitySelectionMode("");
       setAutoHintAfterMinutes("");
       setAutoHintAfterRounds("");
       setAutoHintAfterTokensM("");
@@ -170,12 +198,13 @@ export function ProjectModal({
       raw: string,
       label: string,
       integerOnly = false,
+      invalidTab: "general" | "platform" | "defaults" = "platform",
     ): number | null => {
       const trimmed = raw.trim();
       if (!trimmed) return null;
       const num = Number(trimmed);
       if (!Number.isFinite(num) || num < 0 || (integerOnly && !Number.isInteger(num))) {
-        setTab("platform");
+        setTab(invalidTab);
         throw new Error(
           integerOnly ? `${label}需为 >= 0 的整数（留空继承全局）` : `${label}需为 >= 0 的数字（留空继承全局）`,
         );
@@ -195,6 +224,25 @@ export function ProjectModal({
       visionModel: visionModel.trim(),
       autoReportEnabled,
       reportTemplate: reportTemplate.trim(),
+      taskTimeBudgetMinutes: parseOptionalThreshold(
+        taskTimeBudgetMinutes,
+        "任务总时间预算 (分钟)",
+        false,
+        "defaults",
+      ),
+      taskCostBudgetUsd: parseOptionalThreshold(
+        taskCostBudgetUsd,
+        "任务总 Cost 上限 ($ USD)",
+        false,
+        "defaults",
+      ),
+      taskTokenBudgetM: parseOptionalThreshold(
+        taskTokenBudgetM,
+        "任务总 Token 上限 (M)",
+        false,
+        "defaults",
+      ),
+      possibilitySelectionMode: possibilitySelectionMode || null,
       autoHintAfterMinutes: parseOptionalThreshold(
         autoHintAfterMinutes,
         "自动获取提示分钟数",
@@ -368,7 +416,7 @@ export function ProjectModal({
             ? `项目 ID: ${effectiveProject.id} · 创建于 ${new Date(effectiveProject.createdAt).toLocaleString("zh-CN")}`
             : "项目可本地创建，也可绑定 CTF / Benchmark 平台插件一键同步题目"
         }
-        widthClass="max-w-xl"
+        widthClass="max-w-3xl"
         onClose={onClose}
         footer={
           <div className="flex w-full items-center justify-between gap-2">
@@ -763,11 +811,119 @@ export function ProjectModal({
                 </div>
               </div>
 
-              <div className="rounded border border-[var(--color-border)] bg-[var(--color-bg)]/60 p-3">
-                <div className="mb-2 text-[11px] font-medium text-[var(--color-text)]">
+              <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/60 p-3.5">
+                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-medium text-[var(--color-text)]">
+                      项目级预算与 Possibility 调度策略
+                    </div>
+                    <div className="text-[10px] text-[var(--color-muted)]">
+                      留空继承全局系统设置，数值填 0 表示在本项目中禁用对应预算限制
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  <Field label="单任务时间预算 (分钟)" hint="超限释放容器重排">
+                    <TextInput
+                      type="number"
+                      min={0}
+                      step="any"
+                      value={taskTimeBudgetMinutes}
+                      onChange={(e) => setTaskTimeBudgetMinutes(e.target.value)}
+                      placeholder={
+                        settingsMeta?.runtime.taskTimeBudgetMinutes
+                          ? `继承全局: ${settingsMeta.runtime.taskTimeBudgetMinutes}m`
+                          : "继承全局 (不限制)"
+                      }
+                    />
+                  </Field>
+                  <Field label="单任务 Cost 上限 ($)" hint="累计费用上限 ($)">
+                    <TextInput
+                      type="number"
+                      min={0}
+                      step="any"
+                      value={taskCostBudgetUsd}
+                      onChange={(e) => setTaskCostBudgetUsd(e.target.value)}
+                      placeholder={
+                        settingsMeta?.runtime.taskCostBudgetUsd
+                          ? `继承全局: $${settingsMeta.runtime.taskCostBudgetUsd}`
+                          : "继承全局 (不限制)"
+                      }
+                    />
+                  </Field>
+                  <Field label="单任务 Token 上限 (M)" hint="百万 Token 兜底上限">
+                    <TextInput
+                      type="number"
+                      min={0}
+                      step="any"
+                      value={taskTokenBudgetM}
+                      onChange={(e) => setTaskTokenBudgetM(e.target.value)}
+                      placeholder={
+                        settingsMeta?.runtime.taskTokenBudgetM
+                          ? `继承全局: ${settingsMeta.runtime.taskTokenBudgetM}M`
+                          : "继承全局 (不限制)"
+                      }
+                    />
+                  </Field>
+                </div>
+
+                <div className="mt-3">
+                  <div className="mb-1.5 text-[11px] font-medium text-[var(--color-text)]">
+                    Possibility 派发选择方式
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    {(
+                      [
+                        {
+                          value: "",
+                          label: "继承全局",
+                          sub:
+                            (settingsMeta?.runtime.possibilitySelectionMode ?? "llm") ===
+                            "programmatic_cost"
+                              ? "当前全局: A* 最小 Cost"
+                              : "当前全局: LLM 直接选择",
+                        },
+                        {
+                          value: "llm",
+                          label: "LLM 直接选择",
+                          sub: "按 Planner plan.dispatch",
+                        },
+                        {
+                          value: "programmatic_cost",
+                          label: "A* 最小 Cost 优先",
+                          sub: "清单权重 + 历史惩罚排序",
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const active = possibilitySelectionMode === opt.value;
+                      return (
+                        <button
+                          key={opt.value || "inherit"}
+                          type="button"
+                          onClick={() => setPossibilitySelectionMode(opt.value)}
+                          className={`cursor-pointer rounded-md border px-2.5 py-2 text-left transition-all ${
+                            active
+                              ? "border-[var(--color-accent)] bg-[var(--color-accent)]/12 text-[var(--color-text)]"
+                              : "border-[var(--color-border)] bg-[var(--color-panel-2)]/35 text-[var(--color-muted)] hover:border-[var(--color-muted)]/60 hover:text-[var(--color-text)]"
+                          }`}
+                        >
+                          <div className="text-[11px] font-medium text-[var(--color-text)]">
+                            {opt.label}
+                          </div>
+                          <div className="text-[10px] text-[var(--color-muted)]">{opt.sub}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/60 p-3.5">
+                <div className="mb-2.5 text-xs font-medium text-[var(--color-text)]">
                   项目级模型覆盖（留空则继承全局系统设置）
                 </div>
-                <div className="space-y-2.5">
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                   <Field label="探索 Agent 模型 (agentModel)">
                     <ModelInput
                       value={agentModel}
@@ -794,7 +950,7 @@ export function ProjectModal({
                   </Field>
                   <Field
                     label="监管 Supervisor 模型 (supervisorModel)"
-                    hint="按需语义复核与停滞评估；留空时继承全局或 Planner 模型"
+                    hint="按需复核与停滞评估；留空继承全局/Planner"
                   >
                     <ModelInput
                       value={supervisorModel}
@@ -809,7 +965,7 @@ export function ProjectModal({
                   </Field>
                   <Field
                     label="独立评判 Judge 模型 (judgeModel)"
-                    hint="建议与探索 Agent 使用不同 provider，确保评判独立性"
+                    hint="建议与探索模型使用不同 Provider"
                   >
                     <ModelInput
                       value={judgeModel}
@@ -824,7 +980,7 @@ export function ProjectModal({
                   </Field>
                   <Field
                     label="独立视觉 Vision 模型 (visionModel)"
-                    hint="供 inspect_image 工具调用；留空继承全局设置"
+                    hint="供 inspect_image 工具调用；留空继承全局"
                   >
                     <ModelInput
                       value={visionModel}

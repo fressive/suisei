@@ -4,12 +4,15 @@ import {
   type CustomModelConfig,
   type ModelCatalogEntry,
   type ModelCatalogResponse,
+  type ModelConfigImportResponse,
   type ModelTestResult,
   type ProviderCatalogEntry,
   type RuntimeSettings,
   type SettingsResponse,
 } from "../api.ts";
+import { ConfigTransferModal, type ConfigTransferMode } from "./ConfigTransferModal.tsx";
 import { sortCatalogModels } from "./ModelPicker.tsx";
+import { IconDownload, IconUpload } from "./icons.tsx";
 import { Button, ConfirmModal, Field, Modal, Select, TextInput } from "./ui.tsx";
 
 export type ModelsModalTab = "catalog" | "providers" | "custom";
@@ -80,6 +83,7 @@ export function ModelsModal({
 }: ModelsModalProps): React.ReactElement | null {
   const [tab, setTab] = useState<ModelsModalTab>(initialTab);
   const [refreshing, setRefreshing] = useState(false);
+  const [transferMode, setTransferMode] = useState<ConfigTransferMode | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -260,6 +264,21 @@ export function ModelsModal({
     } finally {
       setTestingRef(null);
     }
+  };
+
+  const handleImportedModels = async (result: ModelConfigImportResponse): Promise<void> => {
+    setError(null);
+    await onRefreshCatalog();
+    if (settingsMeta) {
+      onSettingsSaved({ ...settingsMeta, runtime: result.runtime });
+    }
+    const maskedHint =
+      result.skippedMaskedKeys.length > 0
+        ? `（注意：${result.skippedMaskedKeys.length} 个 Provider 的脱敏 API Key 已跳过：${result.skippedMaskedKeys.join(", ")}）`
+        : "";
+    setNotice(
+      `已导入模型配置：更新 ${result.importedProviders.length} 个 Provider、${result.updatedCredentials.length} 个凭据及角色模型路由${maskedHint}`,
+    );
   };
 
   const handleSaveApiKey = async (providerId: string): Promise<void> => {
@@ -505,14 +524,34 @@ export function ModelsModal({
               ))}
             </div>
 
-            <Button
-              size="xs"
-              variant="ghost"
-              onClick={() => void handleRefresh()}
-              disabled={refreshing}
-            >
-              {refreshing ? "刷新中…" : "刷新目录"}
-            </Button>
+            <div className="flex items-center gap-1.5">
+              <Button
+                size="xs"
+                variant="secondary"
+                onClick={() => setTransferMode("import")}
+                title="粘贴 Base64 字符串或从文件导入已启用模型与角色路由"
+              >
+                <IconUpload size={11} />
+                <span>导入 Base64</span>
+              </Button>
+              <Button
+                size="xs"
+                variant="secondary"
+                onClick={() => setTransferMode("export")}
+                title="将当前启用的模型与角色路由导出为 Base64 字符串或文件（含 API Key、Base URL、Thinking、Vision 等）"
+              >
+                <IconDownload size={11} />
+                <span>导出 Base64</span>
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => void handleRefresh()}
+                disabled={refreshing}
+              >
+                {refreshing ? "刷新中…" : "刷新目录"}
+              </Button>
+            </div>
           </div>
 
           {error && (
@@ -1050,6 +1089,14 @@ export function ModelsModal({
         busy={deletingProvider}
         onConfirm={() => void handleDeleteProvider()}
         onClose={() => setConfirmDeleteProvider(null)}
+      />
+
+      <ConfigTransferModal
+        open={transferMode !== null}
+        kind="models"
+        mode={transferMode ?? "export"}
+        onClose={() => setTransferMode(null)}
+        onImportedModels={handleImportedModels}
       />
     </>
   );

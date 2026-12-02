@@ -80,7 +80,9 @@ function formatAgentSourceLabel(source: FactSourceLink): string {
               ? "Report"
               : source.agentKind === "manual"
                 ? "人工"
-                : "Judge";
+                : source.agentKind === "recover"
+                  ? "Recover"
+                  : "Judge";
   const roundSuffix = source.round !== null ? ` R${source.round}` : "";
   return `${kindLabel}${roundSuffix} · ${source.agentId.slice(0, 12)}`;
 }
@@ -633,6 +635,38 @@ function SelectedNodeCard({
         <div className="mt-1 break-words font-mono text-[10px] text-[var(--color-muted)]">
           Banner: {fp.banner || "-"}
         </div>
+        {Array.isArray(asset.meta["open_ports"]) && asset.meta["open_ports"].length > 0 && (
+          <div className="mt-1 break-words font-mono text-[10px] text-[var(--color-muted)]">
+            开放端口:{" "}
+            {(asset.meta["open_ports"] as Array<Record<string, unknown>>)
+              .map((p) => {
+                const port = p["port"];
+                const svc = typeof p["service"] === "string" && p["service"] ? p["service"] : "tcp";
+                const prod = typeof p["product"] === "string" && p["product"] ? p["product"] : "";
+                const ver = typeof p["version"] === "string" && p["version"] ? p["version"] : "";
+                return prod ? `${port}/${svc} (${ver ? `${prod} ${ver}` : prod})` : `${port}/${svc}`;
+              })
+              .join(", ")}
+          </div>
+        )}
+        {Array.isArray(asset.meta["discovered_urls"]) && asset.meta["discovered_urls"].length > 0 && (
+          <div className="mt-1 break-all font-mono text-[10px] text-[var(--color-muted)]">
+            HTTP 入口: {(asset.meta["discovered_urls"] as string[]).join(", ")}
+          </div>
+        )}
+        {Array.isArray(asset.meta["verified_cves"]) && asset.meta["verified_cves"].length > 0 && (
+          <div className="mt-1 flex flex-wrap items-center gap-1 font-mono text-[10px] text-[var(--color-danger,#ef4444)]">
+            <span>实测 CVE:</span>
+            {(asset.meta["verified_cves"] as Array<Record<string, unknown>>).map((v, idx) => (
+              <span
+                key={`${String(v["cveId"] ?? v["templateId"] ?? idx)}`}
+                className="rounded border border-red-500/40 bg-red-500/10 px-1.5 py-0.2"
+              >
+                {String(v["cveId"] ?? v["templateId"])}
+              </span>
+            ))}
+          </div>
+        )}
         <div className="mt-1 flex flex-wrap items-center gap-1 font-mono text-[10px] text-[var(--color-muted)]">
           <span>组件:</span>
           {fp.components.length === 0 ? (

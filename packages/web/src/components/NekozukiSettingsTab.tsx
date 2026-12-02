@@ -219,7 +219,13 @@ export function NekozukiSettingsTab({ onStatusSynced }: NekozukiSettingsTabProps
           </div>
           <StatusTag
             ok={Boolean(status?.effectiveActive)}
-            label={status?.effectiveActive ? "插件已激活" : "未配置"}
+            label={
+              status?.disabledByEnv
+                ? "已通过 NEKOZUKI_DISABLE 禁用"
+                : status?.effectiveActive
+                  ? "插件已激活"
+                  : "未配置"
+            }
           />
         </div>
 

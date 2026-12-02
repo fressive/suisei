@@ -69,6 +69,7 @@ const AGENT_KIND_META: Record<AgentKind, { label: string; color: string }> = {
   judge: { label: "Judge", color: "#34d399" },
   reporter: { label: "Report", color: "#f472b6" },
   manual: { label: "人工", color: "#fb923c" },
+  recover: { label: "Recover", color: "#2dd4bf" },
 };
 
 function formatDuration(ms: number | null | undefined): string {
@@ -326,6 +327,7 @@ export function AgentsPanel({
     let judges = 0;
     let reporters = 0;
     let manuals = 0;
+    let recovers = 0;
     let running = 0;
     for (const a of agents) {
       if (a.kind === "planner") planners += 1;
@@ -335,9 +337,20 @@ export function AgentsPanel({
       else if (a.kind === "judge") judges += 1;
       else if (a.kind === "reporter") reporters += 1;
       else if (a.kind === "manual") manuals += 1;
+      else if (a.kind === "recover") recovers += 1;
       if (a.status === "running") running += 1;
     }
-    return { planners, summarizers, supervisors, subagents, judges, reporters, manuals, running };
+    return {
+      planners,
+      summarizers,
+      supervisors,
+      subagents,
+      judges,
+      reporters,
+      manuals,
+      recovers,
+      running,
+    };
   }, [agents]);
 
   const handleLaunchManualAgent = async (): Promise<void> => {
@@ -431,6 +444,7 @@ export function AgentsPanel({
                 {counts.subagents}
                 {counts.judges > 0 ? ` · Judge ${counts.judges}` : ""}
                 {counts.reporters > 0 ? ` · Report ${counts.reporters}` : ""}
+                {counts.recovers > 0 ? ` · Recover ${counts.recovers}` : ""}
                 {counts.manuals > 0 ? ` · 人工 ${counts.manuals}` : ""}
                 {counts.running > 0 ? ` · 运行中 ${counts.running}` : ""}
               </div>

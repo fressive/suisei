@@ -38,6 +38,10 @@ export interface TaskQueueEntry {
 export interface SchedulerState {
   enabled: boolean;
   policy: SchedulePolicy;
+  pausedReason?: "remote_capacity" | "remote_prepare" | "llm_quota" | "disabled" | null;
+  llmQuotaPausedUntil?: string | null;
+  preparingTaskIds?: string[];
+  closingRemoteTaskIds?: string[];
   limits: {
     platformMaxContainers: number;
     total: number;
@@ -69,6 +73,8 @@ export interface ProjectPlatformConfig {
   lastSyncedAt?: string;
 }
 
+export type PossibilitySelectionMode = "llm" | "programmatic_cost";
+
 export interface ProjectSettings {
   agentModel?: string;
   plannerModel?: string;
@@ -81,6 +87,10 @@ export interface ProjectSettings {
   scope?: string;
   autoReportEnabled?: boolean;
   reportTemplate?: string;
+  taskTimeBudgetMinutes?: number | null;
+  taskCostBudgetUsd?: number | null;
+  taskTokenBudgetM?: number | null;
+  possibilitySelectionMode?: PossibilitySelectionMode | null;
   autoHintAfterMinutes?: number | null;
   autoHintAfterRounds?: number | null;
   autoHintAfterTokensM?: number | null;
@@ -163,7 +173,8 @@ export type AgentKind =
   | "supervisor"
   | "summarizer"
   | "reporter"
-  | "manual";
+  | "manual"
+  | "recover";
 export type AgentRunStatus = "running" | "completed" | "failed" | "timeout";
 
 export type AgentMessageBlock =
@@ -507,6 +518,8 @@ export interface Fact {
   origin: "agent" | "external" | "system";
   discoveredBy: string | null;
   createdAt: string;
+  dynamic?: boolean;
+  containerEpoch?: number;
   seq: number;
 }
 
@@ -579,6 +592,10 @@ export interface RuntimeSettings {
   timeoutMs: number;
   maxRounds: number;
   maxDispatchPerRound: number;
+  taskTimeBudgetMinutes?: number;
+  taskCostBudgetUsd?: number;
+  taskTokenBudgetM?: number;
+  possibilitySelectionMode?: PossibilitySelectionMode;
   autoScheduleEnabled: boolean;
   requeueOnMaxRounds?: boolean;
   factDedupEnabled: boolean;
@@ -920,6 +937,7 @@ export interface NekozukiStatus {
   baseUrl: string;
   mode: NekozukiLookupMode;
   effectiveActive: boolean;
+  disabledByEnv?: boolean;
   bundle: NekozukiOfflineBundleStatus;
   download: NekozukiDownloadStatus;
   skill: {
@@ -1239,7 +1257,7 @@ export interface ProjectMetricsComparison {
   tokenSummary: {
     baseline: TokenUsageTotals;
     candidate: TokenUsageTotals;
-    deltas: TokenUsageTotals & { cacheHitRateDelta: number };
+    deltas: Omit<TokenUsageTotals, "cacheHitRate"> & { cacheHitRateDelta: number };
   };
   matchedTasks: MatchedTaskComparison[];
   onlyInBaseline: Array<{ taskId: string; title: string; externalId: string | null }>;
@@ -2025,6 +2043,48 @@ export const api = {
       body: JSON.stringify(input),
     }),
 
+  exportModelConfigBase64: (options?: { includeSecrets?: boolean }) => {
+    const query = new URLSearchParams({ format: "base64" });
+    if (options?.includeSecrets === false) query.set("includeSecrets", "0");
+    return request<Base64ConfigExportResponse>(`/api/models/export?${query.toString()}`);
+  },
+
+  exportModelConfigDownload: async (options?: {
+    includeSecrets?: boolean;
+  }): Promise<{ blob: Blob; filename: string }> => {
+    const query = new URLSearchParams({ format: "base64", download: "1" });
+    if (options?.includeSecrets === false) query.set("includeSecrets", "0");
+    return downloadConfigAttachment(
+      `/api/models/export?${query.toString()}`,
+      `suisei-models-${new Date().toISOString().slice(0, 10)}.b64.txt`,
+    );
+  },
+
+  importModelConfig: (payload: string | Record<string, unknown>) =>
+    request<ModelConfigImportResponse>("/api/models/import", {
+      method: "POST",
+      ...(typeof payload === "string"
+        ? { headers: { "Content-Type": "text/plain; charset=utf-8" }, body: payload }
+        : { body: JSON.stringify(payload) }),
+    }),
+
+  exportConcurrencyConfigBase64: () =>
+    request<Base64ConfigExportResponse>("/api/settings/concurrency/export?format=base64"),
+
+  exportConcurrencyConfigDownload: async (): Promise<{ blob: Blob; filename: string }> =>
+    downloadConfigAttachment(
+      "/api/settings/concurrency/export?format=base64&download=1",
+      `suisei-concurrency-${new Date().toISOString().slice(0, 10)}.b64.txt`,
+    ),
+
+  importConcurrencyConfig: (payload: string | Record<string, unknown>) =>
+    request<ConcurrencyConfigImportResponse>("/api/settings/concurrency/import", {
+      method: "POST",
+      ...(typeof payload === "string"
+        ? { headers: { "Content-Type": "text/plain; charset=utf-8" }, body: payload }
+        : { body: JSON.stringify(payload) }),
+    }),
+
   getSchedulerState: (projectId?: string) =>
     request<SchedulerState>(
       projectId ? `/api/scheduler?projectId=${encodeURIComponent(projectId)}` : "/api/scheduler",
@@ -2111,6 +2171,45 @@ export const api = {
     return subscribeEventSource(`/api/events${query}`, onEvent, onStatus);
   },
 };
+
+export interface Base64ConfigExportResponse {
+  format: string;
+  encoding: "base64";
+  exportedAt: string;
+  includeSecrets?: boolean;
+  base64: string;
+}
+
+export interface ModelConfigImportResponse {
+  importedProviders: string[];
+  updatedCredentials: string[];
+  skippedMaskedKeys: string[];
+  runtime: RuntimeSettings;
+}
+
+export interface ConcurrencyConfigImportResponse {
+  importedKeys: string[];
+  runtime: RuntimeSettings;
+}
+
+async function downloadConfigAttachment(
+  url: string,
+  fallbackFilename: string,
+): Promise<{ blob: Blob; filename: string }> {
+  const response = await fetch(url);
+  if (!response.ok) {
+    const body = (await response.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `${response.status} ${response.statusText}`);
+  }
+  const blob = await response.blob();
+  if (blob.size === 0) {
+    throw new Error("导出失败：服务端返回了空配置");
+  }
+  const disposition = response.headers.get("Content-Disposition") ?? "";
+  const match = /filename="([^"]+)"/i.exec(disposition);
+  const filename = match?.[1] || fallbackFilename;
+  return { blob, filename };
+}
 
 export function triggerBrowserDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);

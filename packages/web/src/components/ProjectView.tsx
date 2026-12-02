@@ -1797,6 +1797,31 @@ export function ProjectView({
                         <span className="text-[var(--color-muted)]">
                           ({POLICY_LABELS[schedulerState.policy] ?? schedulerState.policy})
                         </span>
+                        {schedulerState.pausedReason === "remote_capacity" && (
+                          <span className="shrink-0 rounded border border-[var(--color-warn)]/40 bg-[var(--color-warn)]/12 px-1.5 py-0.5 font-mono text-[9px] text-[var(--color-warn)]">
+                            等待远程容器槽位…
+                          </span>
+                        )}
+                        {schedulerState.pausedReason === "remote_prepare" && (
+                          <span className="shrink-0 rounded border border-[var(--color-warn)]/40 bg-[var(--color-warn)]/12 px-1.5 py-0.5 font-mono text-[9px] text-[var(--color-warn)]">
+                            远程容器冷却重试中…
+                          </span>
+                        )}
+                        {schedulerState.pausedReason === "llm_quota" && (
+                          <span className="shrink-0 rounded border border-[var(--color-warn)]/40 bg-[var(--color-warn)]/12 px-1.5 py-0.5 font-mono text-[9px] text-[var(--color-warn)]">
+                            LLM 配额冷却中…
+                          </span>
+                        )}
+                        {(schedulerState.preparingTaskIds?.length ?? 0) > 0 && (
+                          <span className="shrink-0 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)] px-1.5 py-0.5 font-mono text-[9px] text-[var(--color-muted)]">
+                            准备容器 {schedulerState.preparingTaskIds!.length}
+                          </span>
+                        )}
+                        {(schedulerState.closingRemoteTaskIds?.length ?? 0) > 0 && (
+                          <span className="shrink-0 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)] px-1.5 py-0.5 font-mono text-[9px] text-[var(--color-muted)]">
+                            回收容器 {schedulerState.closingRemoteTaskIds!.length}
+                          </span>
+                        )}
                       </div>
 
                       <div className="flex flex-wrap items-center gap-1.5">

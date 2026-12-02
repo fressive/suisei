@@ -2295,6 +2295,7 @@ export function App(): React.ReactElement {
             onUpdateUiPrefs={handleUpdateUiPrefs}
             onSettingsSaved={setSettingsMeta}
             onRefreshSettings={refreshSettings}
+            onRefreshCatalog={refreshModelCatalog}
             onOpenModels={() => setModelsModalOpen(true)}
             onClose={() => setSettingsModalOpen(false)}
           />

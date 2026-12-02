@@ -1,13 +1,22 @@
 import { useEffect, useState } from "react";
 import {
   api,
+  type ConcurrencyConfigImportResponse,
   type ModelCatalogResponse,
+  type ModelConfigImportResponse,
+  type PossibilitySelectionMode,
   type RuntimeSettings,
   type SchedulePolicy,
   type SettingsResponse,
   type ThinkingLevel,
 } from "../api.ts";
 import type { GraphLayoutName, UiPreferences } from "../state.ts";
+import {
+  ConfigTransferModal,
+  type ConfigTransferKind,
+  type ConfigTransferMode,
+} from "./ConfigTransferModal.tsx";
+import { IconDownload, IconUpload } from "./icons.tsx";
 import { extractProviderFromModelRef, ModelInput } from "./ModelPicker.tsx";
 import { VollectionSettingsTab } from "./VollectionSettingsTab.tsx";
 import { NekozukiSettingsTab } from "./NekozukiSettingsTab.tsx";
@@ -22,11 +31,21 @@ interface SettingsModalProps {
   onUpdateUiPrefs: (next: UiPreferences) => void;
   onSettingsSaved: (updated: SettingsResponse) => void;
   onRefreshSettings: () => Promise<void>;
+  onRefreshCatalog?: () => Promise<ModelCatalogResponse | null>;
   onOpenModels?: () => void;
   onClose: () => void;
 }
 
-type SettingsTab = "runtime" | "web-access" | "vollection" | "nekozuki" | "ui" | "checkers" | "env";
+type SettingsTab =
+  | "models"
+  | "budget"
+  | "scheduler"
+  | "web-access"
+  | "vollection"
+  | "nekozuki"
+  | "ui"
+  | "checkers"
+  | "env";
 
 export function SettingsModal({
   open,
@@ -36,19 +55,114 @@ export function SettingsModal({
   onUpdateUiPrefs,
   onSettingsSaved,
   onRefreshSettings,
+  onRefreshCatalog,
   onOpenModels,
   onClose,
 }: SettingsModalProps): React.ReactElement | null {
-  const [tab, setTab] = useState<SettingsTab>("runtime");
+  const [tab, setTab] = useState<SettingsTab>("models");
   const [form, setForm] = useState<RuntimeSettings | null>(null);
   const [timeoutSeconds, setTimeoutSeconds] = useState("720");
+  const [taskTimeBudgetMinutesInput, setTaskTimeBudgetMinutesInput] = useState("0");
+  const [taskCostBudgetUsdInput, setTaskCostBudgetUsdInput] = useState("0");
+  const [taskTokenBudgetMInput, setTaskTokenBudgetMInput] = useState("0");
   const [autoHintMinutesInput, setAutoHintMinutesInput] = useState("0");
   const [autoHintRoundsInput, setAutoHintRoundsInput] = useState("0");
   const [autoHintTokensMInput, setAutoHintTokensMInput] = useState("0");
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [transferDialog, setTransferDialog] = useState<{
+    kind: ConfigTransferKind;
+    mode: ConfigTransferMode;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  const applySettingsRuntimeResult = (
+    runtime: RuntimeSettings,
+    syncForm: (next: RuntimeSettings) => void,
+  ): void => {
+    const nextMeta: SettingsResponse = settingsMeta
+      ? { ...settingsMeta, runtime }
+      : {
+          runtime,
+          checkers: { programmatic: [], llm: [] },
+          plugins: { inputs: [], outputs: [], providers: [] },
+          concurrency: { global: 0, perTask: {}, perProvider: {} },
+          environment: {},
+        };
+    onSettingsSaved(nextMeta);
+    syncForm(runtime);
+  };
+
+  const handleImportedModels = async (result: ModelConfigImportResponse): Promise<void> => {
+    setError(null);
+    await onRefreshCatalog?.();
+    applySettingsRuntimeResult(result.runtime, (r) => {
+      setForm((prev) =>
+        prev
+          ? {
+              ...prev,
+              agentModel: r.agentModel,
+              plannerModel: r.plannerModel,
+              supervisorModel: r.supervisorModel,
+              judgeModel: r.judgeModel,
+              visionModel: r.visionModel,
+              provider: r.provider,
+              thinkingLevel: r.thinkingLevel,
+            }
+          : { ...r },
+      );
+    });
+    const maskedHint =
+      result.skippedMaskedKeys.length > 0
+        ? `（已跳过 ${result.skippedMaskedKeys.length} 个脱敏 API Key：${result.skippedMaskedKeys.join(", ")}）`
+        : "";
+    setNotice(
+      `已导入模型配置：更新 ${result.importedProviders.length} 个 Provider、${result.updatedCredentials.length} 个凭据及角色模型路由${maskedHint}`,
+    );
+  };
+
+  const handleImportedConcurrency = (result: ConcurrencyConfigImportResponse): void => {
+    setError(null);
+    applySettingsRuntimeResult(result.runtime, (r) => {
+      setForm((prev) =>
+        prev
+          ? {
+              ...prev,
+              maxConcurrentSubagents: r.maxConcurrentSubagents,
+              maxConcurrentPerTask: r.maxConcurrentPerTask,
+              maxConcurrentPerProvider: r.maxConcurrentPerProvider,
+              timeoutMs: r.timeoutMs,
+              maxRounds: r.maxRounds,
+              maxDispatchPerRound: r.maxDispatchPerRound,
+              taskTimeBudgetMinutes: r.taskTimeBudgetMinutes,
+              taskCostBudgetUsd: r.taskCostBudgetUsd,
+              taskTokenBudgetM: r.taskTokenBudgetM,
+              possibilitySelectionMode: r.possibilitySelectionMode,
+              dynamicSubagentBudget: r.dynamicSubagentBudget,
+              autoScheduleEnabled: r.autoScheduleEnabled,
+              requeueOnMaxRounds: r.requeueOnMaxRounds,
+              schedulePolicy: r.schedulePolicy,
+              platformMaxContainers: r.platformMaxContainers,
+              maxConcurrentTasks: r.maxConcurrentTasks,
+              maxConcurrentRemoteTasks: r.maxConcurrentRemoteTasks,
+              maxConcurrentLocalTasks: r.maxConcurrentLocalTasks,
+              autoHintAfterMinutes: r.autoHintAfterMinutes,
+              autoHintAfterRounds: r.autoHintAfterRounds,
+              autoHintAfterTokensM: r.autoHintAfterTokensM,
+            }
+          : { ...r },
+      );
+      setTimeoutSeconds(String(Math.round(r.timeoutMs / 1000)));
+      setTaskTimeBudgetMinutesInput(String(r.taskTimeBudgetMinutes ?? 0));
+      setTaskCostBudgetUsdInput(String(r.taskCostBudgetUsd ?? 0));
+      setTaskTokenBudgetMInput(String(r.taskTokenBudgetM ?? 0));
+      setAutoHintMinutesInput(String(r.autoHintAfterMinutes ?? 0));
+      setAutoHintRoundsInput(String(r.autoHintAfterRounds ?? 0));
+      setAutoHintTokensMInput(String(r.autoHintAfterTokensM ?? 0));
+    });
+    setNotice(`已导入并应用 ${result.importedKeys.length} 项并发与调度配置参数`);
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -57,6 +171,9 @@ export function SettingsModal({
     if (settingsMeta) {
       setForm({ ...settingsMeta.runtime });
       setTimeoutSeconds(String(Math.round(settingsMeta.runtime.timeoutMs / 1000)));
+      setTaskTimeBudgetMinutesInput(String(settingsMeta.runtime.taskTimeBudgetMinutes ?? 0));
+      setTaskCostBudgetUsdInput(String(settingsMeta.runtime.taskCostBudgetUsd ?? 0));
+      setTaskTokenBudgetMInput(String(settingsMeta.runtime.taskTokenBudgetM ?? 0));
       setAutoHintMinutesInput(String(settingsMeta.runtime.autoHintAfterMinutes ?? 0));
       setAutoHintRoundsInput(String(settingsMeta.runtime.autoHintAfterRounds ?? 0));
       setAutoHintTokensMInput(String(settingsMeta.runtime.autoHintAfterTokensM ?? 0));
@@ -105,6 +222,24 @@ export function SettingsModal({
       return;
     }
 
+    const parsedTaskTimeBudgetMinutes =
+      taskTimeBudgetMinutesInput.trim() === "" ? 0 : Number(taskTimeBudgetMinutesInput.trim());
+    if (!Number.isFinite(parsedTaskTimeBudgetMinutes) || parsedTaskTimeBudgetMinutes < 0) {
+      setError("单任务总时间预算必须 >= 0 分钟（0 表示不限制）");
+      return;
+    }
+    const parsedTaskCostBudgetUsd =
+      taskCostBudgetUsdInput.trim() === "" ? 0 : Number(taskCostBudgetUsdInput.trim());
+    if (!Number.isFinite(parsedTaskCostBudgetUsd) || parsedTaskCostBudgetUsd < 0) {
+      setError("单任务 USD 费用上限必须 >= 0（0 表示不限制）");
+      return;
+    }
+    const parsedTaskTokenBudgetM =
+      taskTokenBudgetMInput.trim() === "" ? 0 : Number(taskTokenBudgetMInput.trim());
+    if (!Number.isFinite(parsedTaskTokenBudgetM) || parsedTaskTokenBudgetM < 0) {
+      setError("单任务 Token 上限（M）必须 >= 0（0 表示不限制）");
+      return;
+    }
     const parsedHintMinutes =
       autoHintMinutesInput.trim() === "" ? 0 : Number(autoHintMinutesInput.trim());
     const parsedHintRounds =
@@ -135,6 +270,9 @@ export function SettingsModal({
       const payload: Partial<RuntimeSettings> = {
         ...form,
         timeoutMs: Math.round(timeoutSecNum * 1000),
+        taskTimeBudgetMinutes: parsedTaskTimeBudgetMinutes,
+        taskCostBudgetUsd: parsedTaskCostBudgetUsd,
+        taskTokenBudgetM: parsedTaskTokenBudgetM,
         autoHintAfterMinutes: parsedHintMinutes,
         autoHintAfterRounds: parsedHintRounds,
         autoHintAfterTokensM: parsedHintTokensM,
@@ -152,6 +290,9 @@ export function SettingsModal({
       onSettingsSaved(nextMeta);
       setForm({ ...result.runtime });
       setTimeoutSeconds(String(Math.round(result.runtime.timeoutMs / 1000)));
+      setTaskTimeBudgetMinutesInput(String(result.runtime.taskTimeBudgetMinutes ?? 0));
+      setTaskCostBudgetUsdInput(String(result.runtime.taskCostBudgetUsd ?? 0));
+      setTaskTokenBudgetMInput(String(result.runtime.taskTokenBudgetM ?? 0));
       setAutoHintMinutesInput(String(result.runtime.autoHintAfterMinutes ?? 0));
       setAutoHintRoundsInput(String(result.runtime.autoHintAfterRounds ?? 0));
       setAutoHintTokensMInput(String(result.runtime.autoHintAfterTokensM ?? 0));
@@ -173,7 +314,9 @@ export function SettingsModal({
   };
 
   const tabs: Array<{ id: SettingsTab; label: string }> = [
-    { id: "runtime", label: "模型与调度" },
+    { id: "models", label: "模型路由" },
+    { id: "budget", label: "探索与预算" },
+    { id: "scheduler", label: "并发与调度" },
     { id: "web-access", label: "联网搜索" },
     { id: "vollection", label: "漏洞库" },
     { id: "nekozuki", label: "技巧库" },
@@ -182,34 +325,57 @@ export function SettingsModal({
     { id: "env", label: "运行环境" },
   ];
 
+  const isRuntimeTab = tab === "models" || tab === "budget" || tab === "scheduler";
+  const effectiveSelectionMode = form?.possibilitySelectionMode ?? "llm";
+
   return (
-    <Modal
-      open={open}
-      title="系统设置"
-      subtitle="配置模型路由、并发限制、图谱视图偏好与运行时状态"
-      widthClass="max-w-3xl"
-      onClose={onClose}
-      footer={
-        tab === "runtime" ? (
-          <>
-            <Button variant="ghost" onClick={onClose} disabled={saving}>
-              关闭
+    <>
+      <Modal
+        open={open}
+        title="系统设置"
+        subtitle="分角色模型路由、A* 探索与费用预算控制、并发调度与插件配置"
+        widthClass="max-w-4xl"
+        onClose={onClose}
+        footer={
+          isRuntimeTab ? (
+            <div className="flex w-full flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--color-muted)]">
+                <span
+                  className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                    effectiveSelectionMode === "programmatic_cost"
+                      ? "border-[var(--color-accent)]/45 bg-[var(--color-accent)]/12 text-[var(--color-accent)]"
+                      : "border-[var(--color-border)] bg-[var(--color-panel-2)] text-[var(--color-text)]"
+                  }`}
+                >
+                  {effectiveSelectionMode === "programmatic_cost" ? "A* 最小 Cost" : "LLM 选择"}
+                </span>
+                <span>
+                  预算：
+                  {Number(taskCostBudgetUsdInput) > 0 ? `$${taskCostBudgetUsdInput}` : "无费用上限"}
+                  {" / "}
+                  {Number(taskTokenBudgetMInput) > 0 ? `${taskTokenBudgetMInput}M Token` : "无 Token 上限"}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button variant="ghost" onClick={onClose} disabled={saving}>
+                  关闭
+                </Button>
+                <Button
+                  variant="primary"
+                  onClick={() => void handleSaveRuntime()}
+                  disabled={saving || !form}
+                >
+                  {saving ? "保存中…" : "保存并生效"}
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <Button variant="secondary" onClick={onClose}>
+              完成
             </Button>
-            <Button
-              variant="primary"
-              onClick={() => void handleSaveRuntime()}
-              disabled={saving || !form}
-            >
-              {saving ? "保存中…" : "保存并生效"}
-            </Button>
-          </>
-        ) : (
-          <Button variant="secondary" onClick={onClose}>
-            完成
-          </Button>
-        )
-      }
-    >
+          )
+        }
+      >
       <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-border)] pb-2.5">
           <div className="flex flex-wrap gap-1 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/65 p-1">
@@ -254,30 +420,56 @@ export function SettingsModal({
           </div>
         )}
 
-        {tab === "runtime" && form && (
-          <div className="space-y-4">
-            <div className="rounded border border-[var(--color-border)] bg-[var(--color-bg)]/50 p-3">
-              <div className="mb-2.5 flex items-center justify-between gap-2">
-                <div className="text-[11px] font-medium text-[var(--color-text)]">
-                  分角色模型配置
+        {tab === "models" && form && (
+          <div className="space-y-3.5">
+            <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/55 p-3.5">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-medium text-[var(--color-text)]">
+                    分角色模型路由配置
+                  </div>
+                  <div className="text-[10px] text-[var(--color-muted)]">
+                    为不同 Agent 角色绑定独立模型；留空字段自动沿用全局或上一级默认模型
+                  </div>
                 </div>
-                {onOpenModels && (
+                <div className="flex flex-wrap items-center gap-1.5">
                   <Button
                     size="xs"
                     variant="secondary"
-                    onClick={() => {
-                      onClose();
-                      onOpenModels();
-                    }}
+                    onClick={() => setTransferDialog({ kind: "models", mode: "import" })}
+                    title="粘贴 Base64 字符串或从文件恢复 Provider、API Key 与角色模型路由"
                   >
-                    管理 Provider / API Key / 测试 →
+                    <IconUpload size={11} />
+                    <span>导入 Base64</span>
                   </Button>
-                )}
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() => setTransferDialog({ kind: "models", mode: "export" })}
+                    title="仅将当前启用的模型与角色路由导出为 Base64（含 API Key、Base URL、Thinking、Vision 等）"
+                  >
+                    <IconDownload size={11} />
+                    <span>导出 Base64</span>
+                  </Button>
+                  {onOpenModels && (
+                    <Button
+                      size="xs"
+                      variant="primary"
+                      onClick={() => {
+                        onClose();
+                        onOpenModels();
+                      }}
+                    >
+                      管理 Provider / Key →
+                    </Button>
+                  )}
+                </div>
               </div>
-              <div className="space-y-2.5">
+
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 <Field
                   label="探索 Subagent 模型 (agentModel)"
-                  hint="留空则使用 Pi 默认模型或环境变量 SUISEI_AGENT_MODEL"
+                  hint="留空则使用 Pi 默认或环境变量 SUISEI_AGENT_MODEL"
                 >
                   <ModelInput
                     value={form.agentModel}
@@ -289,7 +481,7 @@ export function SettingsModal({
 
                 <Field
                   label="主控 Planner 模型 (plannerModel)"
-                  hint="负责读取图谱、声明新方向与派发决策"
+                  hint="负责读取图谱、声明新方向（cost_profile）与规划"
                 >
                   <ModelInput
                     value={form.plannerModel}
@@ -301,7 +493,7 @@ export function SettingsModal({
 
                 <Field
                   label="监管 Supervisor 模型 (supervisorModel)"
-                  hint="仅在结构规则出现灰色重叠或需要读 progress.log 判定停滞时按需调用，留空则沿用 Planner 模型"
+                  hint="仅在灰色重叠或怀疑停滞时按需调用，留空沿用 Planner"
                 >
                   <ModelInput
                     value={form.supervisorModel}
@@ -313,7 +505,7 @@ export function SettingsModal({
 
                 <Field
                   label="独立评判 Judge 模型 (judgeModel)"
-                  hint="spec §6.2 约束：建议与探索模型使用不同 provider，避免自证"
+                  hint="spec §6.2：建议与探索模型使用不同 Provider，避免自证"
                 >
                   <ModelInput
                     value={form.judgeModel}
@@ -325,39 +517,25 @@ export function SettingsModal({
 
                 <Field
                   label="独立视觉 Vision 模型 (visionModel)"
-                  hint="供 inspect_image 工具单轮看图使用（自动转 PNG 放大去噪，不占用主对话历史）；留空则沿用支持图像的 agentModel"
+                  hint="供 inspect_image 看图工具使用；留空沿用支持图像的 agentModel"
                 >
                   <ModelInput
                     value={form.visionModel ?? ""}
                     onChange={(next) => setForm({ ...form, visionModel: next })}
                     catalog={modelCatalog}
-                    placeholder="留空则回退至支持图像的 agentModel"
+                    placeholder="留空回退至支持图像的 agentModel"
                   />
                 </Field>
 
-                {(() => {
-                  const agentProv = extractProviderFromModelRef(form.agentModel, modelCatalog);
-                  const judgeProv = extractProviderFromModelRef(form.judgeModel, modelCatalog);
-                  if (agentProv && judgeProv && agentProv === judgeProv) {
-                    return (
-                      <div className="rounded border border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 px-2.5 py-1.5 text-[10px] text-[var(--color-warn)]">
-                        提示：探索 Agent 与 Judge 当前使用同一 Provider（{agentProv}），spec §6.2
-                        建议更换不同 Provider 以保证独立评判。
-                      </div>
-                    );
-                  }
-                  return null;
-                })()}
-
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                  <Field label="Provider 限流分组名">
+                <div className="grid grid-cols-2 gap-2.5">
+                  <Field label="Provider 限流分组名" hint="同组共享并发限制">
                     <TextInput
                       value={form.provider}
                       onChange={(e) => setForm({ ...form, provider: e.target.value })}
                       placeholder="例如：openai"
                     />
                   </Field>
-                  <Field label="思考深度 (Thinking Level)">
+                  <Field label="思考深度 (Thinking)" hint="Agent 默认推理强度">
                     <Select
                       value={form.thinkingLevel}
                       onChange={(e) =>
@@ -375,14 +553,228 @@ export function SettingsModal({
                   </Field>
                 </div>
               </div>
+
+              {(() => {
+                const agentProv = extractProviderFromModelRef(form.agentModel, modelCatalog);
+                const judgeProv = extractProviderFromModelRef(form.judgeModel, modelCatalog);
+                if (agentProv && judgeProv && agentProv === judgeProv) {
+                  return (
+                    <div className="mt-3 rounded border border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 px-2.5 py-1.5 text-[11px] text-[var(--color-warn)]">
+                      提示：探索 Agent 与 Judge 当前使用同一 Provider（{agentProv}），spec §6.2
+                      建议更换不同 Provider 以保证独立评判。
+                    </div>
+                  );
+                }
+                return null;
+              })()}
+            </div>
+          </div>
+        )}
+
+        {tab === "budget" && form && (
+          <div className="space-y-3.5">
+            <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/55 p-3.5">
+              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-medium text-[var(--color-text)]">
+                    Possibility 探索派发选择策略
+                  </div>
+                  <div className="text-[10px] text-[var(--color-muted)]">
+                    控制每轮从图谱开放池（Open List）中选取哪几个探索方向派发 Subagent（可在项目设置中单独覆盖）
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <ModeChoiceCard
+                  selected={(form.possibilitySelectionMode ?? "llm") === "llm"}
+                  title="LLM 直接选择 (plan.dispatch)"
+                  badge="默认"
+                  description="保留 Planner 的原有派发顺序与每轮声明替换（supersedeUnclaimed）行为，适合完全依赖 LLM 全局推理决定先后次序。"
+                  onSelect={() => setForm({ ...form, possibilitySelectionMode: "llm" })}
+                />
+                <ModeChoiceCard
+                  selected={form.possibilitySelectionMode === "programmatic_cost"}
+                  title="程序化 A* 最小 Cost 优先"
+                  badge="A* + 清单"
+                  accent
+                  description="Planner 声明方向与 11 项 cost_profile 清单，系统保留开放池并按 f(p)=g(p)+1.5h(p)、历史费用与 (asset, family) 失败惩罚/饱和冷却排序。"
+                  onSelect={() =>
+                    setForm({ ...form, possibilitySelectionMode: "programmatic_cost" })
+                  }
+                />
+              </div>
+
+              <div className="mt-2.5 rounded border border-[var(--color-border)]/70 bg-[var(--color-panel-2)]/35 px-2.5 py-1.5 text-[10px] leading-relaxed text-[var(--color-muted)]">
+                <span className="font-medium text-[var(--color-text)]">清单加权因子：</span>
+                <code>expected_cost</code>（easy/middle/hard）· <code>scope</code>（single/multi/broad）·{" "}
+                <code>need_bruteforce</code> · <code>need_heavy_analysis</code> ·{" "}
+                <code>estimated_turns</code> · <code>preconditions_met</code> ·{" "}
+                <code>requires_state_mutation</code> · <code>requires_external_dependency</code> ·{" "}
+                <code>reproducibility</code> · <code>direct_signal_strength</code> ·{" "}
+                <code>goal_proximity</code>（同方向连续无突破达到 3 次自动饱和冻结，出现新正 Fact 自动解冻）。
+              </div>
             </div>
 
-            <div className="rounded border border-[var(--color-border)] bg-[var(--color-bg)]/50 p-3">
-              <div className="mb-2.5 text-[11px] font-medium text-[var(--color-text)]">
-                三层并发与运行循环预算
+            <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/55 p-3.5">
+              <div className="mb-2.5">
+                <div className="text-xs font-medium text-[var(--color-text)]">
+                  单任务预算上限（全局默认值，0 表示不限制）
+                </div>
+                <div className="text-[10px] text-[var(--color-muted)]">
+                  时间预算满后移至队尾等待续跑；Cost / Token 达到上限后将立即安全中止并停止后续轮次
+                </div>
               </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <Field
+                  label="总时间预算 (分钟)"
+                  hint="按活跃运行时间计，超限轮换队列"
+                >
+                  <TextInput
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={taskTimeBudgetMinutesInput}
+                    onChange={(e) => setTaskTimeBudgetMinutesInput(e.target.value)}
+                    placeholder="0"
+                  />
+                </Field>
+                <Field
+                  label="总 Cost 上限 ($ USD)"
+                  hint="累计全部 Agent 美元费用硬上限"
+                >
+                  <TextInput
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={taskCostBudgetUsdInput}
+                    onChange={(e) => setTaskCostBudgetUsdInput(e.target.value)}
+                    placeholder="0"
+                  />
+                </Field>
+                <Field
+                  label="总 Token 上限 (M)"
+                  hint="百万 Token 兜底上限（兼容 $0 网关）"
+                >
+                  <TextInput
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={taskTokenBudgetMInput}
+                    onChange={(e) => setTaskTokenBudgetMInput(e.target.value)}
+                    placeholder="0"
+                  />
+                </Field>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
+              <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/55 p-3.5">
+                <div className="mb-2 text-xs font-medium text-[var(--color-text)]">
+                  核心探索行为开关
+                </div>
+                <div className="divide-y divide-[var(--color-border)]/50 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)]/35 px-3">
+                  <ToggleRow
+                    label="Fact 内容 LLM 语义去重"
+                    description="写入非保留路径 Fact 时由 LLM 判重并复用既有 ID"
+                    checked={form.factDedupEnabled}
+                    onChange={(checked) => setForm({ ...form, factDedupEnabled: checked })}
+                  />
+                  <ToggleRow
+                    label="动态 Subagent 并发配额"
+                    description="第 1 轮单线探路，后续按分支数与有效产出自动扩缩容"
+                    checked={form.dynamicSubagentBudget ?? true}
+                    onChange={(checked) => setForm({ ...form, dynamicSubagentBudget: checked })}
+                  />
+                  <ToggleRow
+                    label="公网情报检索 (pi-web-access)"
+                    description="允许 DiscoverAgent 使用 web_search / fetch_content"
+                    checked={form.webAccessEnabled ?? true}
+                    onChange={(checked) => setForm({ ...form, webAccessEnabled: checked })}
+                  />
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/55 p-3.5">
+                <div className="mb-1 text-xs font-medium text-[var(--color-text)]">
+                  平台提示自动获取 (Auto Hint)
+                </div>
+                <p className="mb-2.5 text-[10px] leading-relaxed text-[var(--color-muted)]">
+                  支持提示的平台题目超过任一阈值且尚未获取提示时自动拉取并广播（0 为关闭）。
+                </p>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  <Field label="运行分钟数" hint="活跃分钟阈值">
+                    <TextInput
+                      type="number"
+                      min={0}
+                      step="any"
+                      value={autoHintMinutesInput}
+                      onChange={(e) => setAutoHintMinutesInput(e.target.value)}
+                      placeholder="0"
+                    />
+                  </Field>
+                  <Field label="探索轮数" hint="完成轮次阈值">
+                    <TextInput
+                      type="number"
+                      min={0}
+                      step={1}
+                      value={autoHintRoundsInput}
+                      onChange={(e) => setAutoHintRoundsInput(e.target.value)}
+                      placeholder="0"
+                    />
+                  </Field>
+                  <Field label="Token 数 (M)" hint="百万 Token 阈值">
+                    <TextInput
+                      type="number"
+                      min={0}
+                      step="any"
+                      value={autoHintTokensMInput}
+                      onChange={(e) => setAutoHintTokensMInput(e.target.value)}
+                      placeholder="0"
+                    />
+                  </Field>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === "scheduler" && form && (
+          <div className="space-y-3.5">
+            <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/55 p-3.5">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-medium text-[var(--color-text)]">
+                    Agent 并发池与单次循环限制
+                  </div>
+                  <div className="text-[10px] text-[var(--color-muted)]">
+                    控制全局 / 单任务 / 单 Provider 的并发 Subagent 上限以及单轮超时、轮数配额
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() => setTransferDialog({ kind: "concurrency", mode: "import" })}
+                    title="粘贴 Base64 字符串或从文件导入全部并发与调度策略配置并立即生效"
+                  >
+                    <IconUpload size={11} />
+                    <span>导入并发 Base64</span>
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() => setTransferDialog({ kind: "concurrency", mode: "export" })}
+                    title="将当前已生效的全部并发上限、运行预算与任务调度并发配置导出为 Base64"
+                  >
+                    <IconDownload size={11} />
+                    <span>导出并发 Base64</span>
+                  </Button>
+                </div>
+              </div>
+
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-                <Field label="全局并发上限">
+                <Field label="全局并发上限" hint="所有运行中 Subagent 总槽位">
                   <TextInput
                     type="number"
                     min={1}
@@ -395,7 +787,7 @@ export function SettingsModal({
                     }
                   />
                 </Field>
-                <Field label="单任务并发上限">
+                <Field label="单任务并发上限" hint="同一 Task 内并发行程上限">
                   <TextInput
                     type="number"
                     min={1}
@@ -408,7 +800,7 @@ export function SettingsModal({
                     }
                   />
                 </Field>
-                <Field label="单 Provider 上限">
+                <Field label="单 Provider 上限" hint="同一 LLM Provider 并发限流">
                   <TextInput
                     type="number"
                     min={1}
@@ -421,10 +813,7 @@ export function SettingsModal({
                     }
                   />
                 </Field>
-              </div>
-
-              <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-                <Field label="单 Agent 超时 (秒, 上限 900)">
+                <Field label="单 Agent 超时 (秒)" hint="允许范围 1 ~ 900 秒">
                   <TextInput
                     type="number"
                     min={1}
@@ -433,7 +822,7 @@ export function SettingsModal({
                     onChange={(e) => setTimeoutSeconds(e.target.value)}
                   />
                 </Field>
-                <Field label="单次运行最大轮数">
+                <Field label="单次运行最大轮数" hint="Planner 最多规划推进轮次">
                   <TextInput
                     type="number"
                     min={1}
@@ -443,7 +832,7 @@ export function SettingsModal({
                     }
                   />
                 </Field>
-                <Field label="每轮最大派发数">
+                <Field label="每轮最大派发数" hint="每轮最高并发 Possibility 数">
                   <TextInput
                     type="number"
                     min={1}
@@ -459,91 +848,24 @@ export function SettingsModal({
               </div>
             </div>
 
-            <div className="rounded border border-[var(--color-border)] bg-[var(--color-bg)]/50 p-3">
-              <div className="mb-1 text-[11px] font-medium text-[var(--color-text)]">
-                平台提示自动获取策略 (Auto Hint)
-              </div>
-              <p className="mb-2.5 text-[10px] text-[var(--color-muted)]">
-                当支持提示的平台题目在运行期间超过任一设定阈值且尚未获取提示时，系统将自动向平台获取提示、写入 Fact 图谱并实时广播给探索中的 Agent（0 表示关闭该项触发）。
-              </p>
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-                <Field label="超过运行分钟数 (分钟)" hint="按任务累计活跃运行时间计算，0 为关闭">
-                  <TextInput
-                    type="number"
-                    min={0}
-                    step="any"
-                    value={autoHintMinutesInput}
-                    onChange={(e) => setAutoHintMinutesInput(e.target.value)}
-                    placeholder="0"
-                  />
-                </Field>
-                <Field label="超过探索轮数 (轮)" hint="跑完设定轮数并进入下一轮时触发，0 为关闭">
-                  <TextInput
-                    type="number"
-                    min={0}
-                    step={1}
-                    value={autoHintRoundsInput}
-                    onChange={(e) => setAutoHintRoundsInput(e.target.value)}
-                    placeholder="0"
-                  />
-                </Field>
-                <Field label="超过 Token 数 (M)" hint="单位为百万 Token (1M = 1,000,000)，0 为关闭">
-                  <TextInput
-                    type="number"
-                    min={0}
-                    step="any"
-                    value={autoHintTokensMInput}
-                    onChange={(e) => setAutoHintTokensMInput(e.target.value)}
-                    placeholder="0"
-                  />
-                </Field>
-              </div>
-            </div>
-
-            <div className="rounded border border-[var(--color-border)] bg-[var(--color-bg)]/50 p-3">
-              <div className="mb-2 text-[11px] font-medium text-[var(--color-text)]">
-                任务队列自动调度与并发约束
+            <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/55 p-3.5">
+              <div className="mb-2.5 text-xs font-medium text-[var(--color-text)]">
+                任务队列自动调度 (TaskScheduler) 与容器资源约束
               </div>
 
-              <div className="mb-3 space-y-2 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)]/40 px-2.5 py-1.5">
+              <div className="mb-3 divide-y divide-[var(--color-border)]/50 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)]/35 px-3">
                 <ToggleRow
                   label="启用队列自动调度 (TaskScheduler)"
-                  description="开启后，有空余槽位时自动按队列顺序启动 pending / active 任务并托管远程容器启停"
+                  description="有空余槽位时自动按队列顺序启动 pending / active 任务并托管远程容器启停"
                   checked={form.autoScheduleEnabled}
                   onChange={(checked) => setForm({ ...form, autoScheduleEnabled: checked })}
                 />
-                <div className="border-t border-[var(--color-border)]/50 pt-1.5">
-                  <ToggleRow
-                    label="超过最大轮数后自动重排至队尾"
-                    description="开启后，任务跑满 maxRounds 仍未完成时（未被手动暂停/停止或触发熔断），自动移至调度队列末尾等待空余槽位继续运行；默认关闭"
-                    checked={form.requeueOnMaxRounds ?? false}
-                    onChange={(checked) => setForm({ ...form, requeueOnMaxRounds: checked })}
-                  />
-                </div>
-                <div className="border-t border-[var(--color-border)]/50 pt-1.5">
-                  <ToggleRow
-                    label="启用 Fact 内容 LLM 语义去重"
-                    description="开启后，写入非保留路径 Fact 时由 LLM 判断是否与同任务已有事实等价（重复则复用既有 Fact ID）；关闭后仅保留精确文本去重"
-                    checked={form.factDedupEnabled}
-                    onChange={(checked) => setForm({ ...form, factDedupEnabled: checked })}
-                  />
-                </div>
-                <div className="border-t border-[var(--color-border)]/50 pt-1.5">
-                  <ToggleRow
-                    label="启用公网情报检索扩展 (pi-web-access)"
-                    description="开启后，DiscoverAgent 可使用 web_search / fetch_content 检索公开 CVE、PoC 与文档（详细搜索源与 API Key 可在「联网搜索」标签页配置）"
-                    checked={form.webAccessEnabled ?? true}
-                    onChange={(checked) => setForm({ ...form, webAccessEnabled: checked })}
-                  />
-                </div>
-                <div className="border-t border-[var(--color-border)]/50 pt-1.5">
-                  <ToggleRow
-                    label="启用基于实际因果复杂度的动态 Subagent 并发配额"
-                    description="默认开启；第 1 轮保守单线探路，后续轮次按实时分支数、剩余 Flag 数与有效产出率在 1..每轮最大派发数 之间自动扩缩容（关闭则按固定并发派发）"
-                    checked={form.dynamicSubagentBudget ?? true}
-                    onChange={(checked) => setForm({ ...form, dynamicSubagentBudget: checked })}
-                  />
-                </div>
+                <ToggleRow
+                  label="超过最大轮数后自动重排至队尾"
+                  description="任务跑满 maxRounds 仍未完成时（未手动停止或触发熔断），自动排至队列末尾等待续跑"
+                  checked={form.requeueOnMaxRounds ?? false}
+                  onChange={(checked) => setForm({ ...form, requeueOnMaxRounds: checked })}
+                />
               </div>
 
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -634,7 +956,7 @@ export function SettingsModal({
               {(form.maxConcurrentRemoteTasks > form.platformMaxContainers ||
                 form.maxConcurrentRemoteTasks > form.maxConcurrentTasks ||
                 form.maxConcurrentLocalTasks > form.maxConcurrentTasks) && (
-                <div className="mt-2 rounded border border-[var(--color-danger)]/50 bg-[var(--color-danger)]/10 px-2.5 py-1.5 text-[11px] text-[var(--color-danger)]">
+                <div className="mt-2.5 rounded border border-[var(--color-danger)]/50 bg-[var(--color-danger)]/10 px-2.5 py-1.5 text-[11px] text-[var(--color-danger)]">
                   配置冲突：含远程环境并发需 {"<="} 平台最大容器数与总量上限，不含远程环境并发需{" "}
                   {"<="} 总量上限。
                 </div>
@@ -644,7 +966,7 @@ export function SettingsModal({
                 form.maxConcurrentLocalTasks <= form.maxConcurrentTasks &&
                 form.maxConcurrentRemoteTasks + form.maxConcurrentLocalTasks >
                   form.maxConcurrentTasks && (
-                  <div className="mt-2 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)]/40 px-2.5 py-1.5 text-[10px] text-[var(--color-muted)]">
+                  <div className="mt-2.5 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)]/40 px-2.5 py-1.5 text-[10px] text-[var(--color-muted)]">
                     提示：混合执行时仍严格受总并发上限 ({form.maxConcurrentTasks})
                     约束，实际总运行数不会超过 {form.maxConcurrentTasks}。
                   </div>
@@ -961,6 +1283,67 @@ export function SettingsModal({
         )}
       </div>
     </Modal>
+
+      <ConfigTransferModal
+        open={transferDialog !== null}
+        kind={transferDialog?.kind ?? "models"}
+        mode={transferDialog?.mode ?? "export"}
+        onClose={() => setTransferDialog(null)}
+        onImportedModels={handleImportedModels}
+        onImportedConcurrency={handleImportedConcurrency}
+      />
+    </>
+  );
+}
+
+function ModeChoiceCard({
+  selected,
+  title,
+  badge,
+  description,
+  accent = false,
+  onSelect,
+}: {
+  selected: boolean;
+  title: string;
+  badge: string;
+  description: string;
+  accent?: boolean;
+  onSelect: () => void;
+}): React.ReactElement {
+  return (
+    <button
+      type="button"
+      onClick={onSelect}
+      className={`flex cursor-pointer flex-col rounded-lg border p-3 text-left transition-all ${
+        selected
+          ? "border-[var(--color-accent)] bg-[var(--color-accent)]/10 shadow-[inset_0_0_0_1px_rgba(99,179,237,0.18)]"
+          : "border-[var(--color-border)] bg-[var(--color-panel-2)]/30 hover:border-[var(--color-muted)]/60 hover:bg-[var(--color-panel-2)]/60"
+      }`}
+    >
+      <div className="mb-1.5 flex w-full items-center justify-between gap-2">
+        <span className="flex items-center gap-2 text-xs font-medium text-[var(--color-text)]">
+          <span
+            className={`inline-block h-3 w-3 rounded-full border p-[2px] ${
+              selected ? "border-[var(--color-accent)]" : "border-[var(--color-muted)]/60"
+            }`}
+          >
+            {selected && <span className="block h-full w-full rounded-full bg-[var(--color-accent)]" />}
+          </span>
+          {title}
+        </span>
+        <span
+          className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[9px] ${
+            selected || accent
+              ? "border border-[var(--color-accent)]/35 bg-[var(--color-accent)]/12 text-[var(--color-accent)]"
+              : "border border-[var(--color-border)] bg-[var(--color-bg)] text-[var(--color-muted)]"
+          }`}
+        >
+          {badge}
+        </span>
+      </div>
+      <p className="text-[10px] leading-relaxed text-[var(--color-muted)]">{description}</p>
+    </button>
   );
 }
 
@@ -976,17 +1359,21 @@ function ToggleRow({
   onChange: (checked: boolean) => void;
 }): React.ReactElement {
   return (
-    <label className="flex cursor-pointer items-start justify-between gap-3 py-1">
+    <label className="flex cursor-pointer items-center justify-between gap-3 py-2">
       <div>
         <div className="text-xs text-[var(--color-text)]">{label}</div>
-        <div className="text-[10px] text-[var(--color-muted)]">{description}</div>
+        <div className="text-[10px] leading-snug text-[var(--color-muted)]">{description}</div>
       </div>
-      <input
-        type="checkbox"
-        checked={checked}
-        onChange={(e) => onChange(e.target.checked)}
-        className="mt-1 h-3.5 w-3.5 accent-[var(--color-accent)]"
-      />
+      <span className="relative inline-flex shrink-0 items-center">
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={(e) => onChange(e.target.checked)}
+          className="peer sr-only"
+        />
+        <span className="h-5 w-9 rounded-full border border-[var(--color-border)] bg-[var(--color-bg)] transition-colors peer-checked:border-[var(--color-accent)] peer-checked:bg-[var(--color-accent)]/85" />
+        <span className="pointer-events-none absolute left-0.5 h-3.5 w-3.5 rounded-full bg-[var(--color-text)] shadow-xs transition-transform peer-checked:translate-x-4 peer-checked:bg-white" />
+      </span>
     </label>
   );
 }

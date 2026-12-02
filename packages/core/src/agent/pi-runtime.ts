@@ -13,15 +13,19 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import {
+  applyKnownModelCompatOverrides,
   classifyLlmErrorMessage,
   isAdaptiveThinkingRequiredError,
+  isDeveloperRoleUnsupportedError,
   LlmApiError,
   isLlmApiError,
   isLlmAuthError,
   isLlmDeferrableError,
   isLlmQuotaExhaustedError,
   isLlmRetryExhaustedError,
+  markDeveloperRoleUnsupported,
   withAdaptiveThinkingSupport,
+  withoutDeveloperRoleSupport,
 } from "./llm-errors.ts";
 import { createSandboxedBuiltinTools, type SubagentSandboxOptions } from "./sandbox-tools.ts";
 import { capThinkingLevel } from "./thinking-policy.ts";
@@ -152,6 +156,9 @@ export async function createSubagentSession(
     if (!resolvedThinking && resolved.thinkingLevel) {
       resolvedThinking = resolved.thinkingLevel;
     }
+  }
+  if (resolvedModel) {
+    resolvedModel = applyKnownModelCompatOverrides(resolvedModel);
   }
   if (options.maxThinkingLevel && resolvedThinking) {
     resolvedThinking = capThinkingLevel(resolvedThinking, options.maxThinkingLevel);
@@ -388,14 +395,28 @@ interface MutableRuntimeSession {
   };
 }
 
-async function prepareAdaptiveThinkingRetry(
+async function prepareModelCompatRetry(
   session: AgentSession,
+  errorMessage: string,
+  appliedPatches: Set<"adaptive_thinking" | "developer_role">,
 ): Promise<"reprompt" | "continue" | false> {
   const mutable = session as unknown as MutableRuntimeSession;
   const activeModel = mutable.model ?? mutable.agent?.state?.model;
   if (!activeModel) return false;
 
-  const patchedModel = withAdaptiveThinkingSupport(activeModel);
+  let patchedModel: Record<string, unknown> | undefined;
+  let forceLowThinking = false;
+  if (isAdaptiveThinkingRequiredError(errorMessage) && !appliedPatches.has("adaptive_thinking")) {
+    appliedPatches.add("adaptive_thinking");
+    patchedModel = withAdaptiveThinkingSupport(activeModel);
+    forceLowThinking = true;
+  } else if (isDeveloperRoleUnsupportedError(errorMessage) && !appliedPatches.has("developer_role")) {
+    appliedPatches.add("developer_role");
+    markDeveloperRoleUnsupported(activeModel);
+    patchedModel = withoutDeveloperRoleSupport(activeModel);
+  }
+  if (!patchedModel) return false;
+
   if (mutable.agent?.state) {
     mutable.agent.state.model = patchedModel;
   }
@@ -406,15 +427,17 @@ async function prepareAdaptiveThinkingRetry(
       // Synthetic/mocked providers may lack auth check; state.model is already patched.
     }
   }
-  if (typeof mutable.setThinkingLevel === "function") {
-    mutable.setThinkingLevel("low");
-  } else if (mutable.agent?.state) {
-    mutable.agent.state.thinkingLevel = "low";
+  if (forceLowThinking) {
+    if (typeof mutable.setThinkingLevel === "function") {
+      mutable.setThinkingLevel("low");
+    } else if (mutable.agent?.state) {
+      mutable.agent.state.thinkingLevel = "low";
+    }
   }
 
   const msgs = mutable.agent?.state?.messages;
   if (!Array.isArray(msgs) || msgs.length === 0) {
-    return typeof mutable.agent?.continue === "function" ? "reprompt" : "reprompt";
+    return "reprompt";
   }
 
   while (
@@ -424,11 +447,22 @@ async function prepareAdaptiveThinkingRetry(
   ) {
     msgs.pop();
   }
+  if (
+    msgs.length > 0 &&
+    msgs[msgs.length - 1]?.role === "user" &&
+    typeof mutable.agent?.continue === "function"
+  ) {
+    return "continue";
+  }
   if (msgs.length > 0 && msgs[msgs.length - 1]?.role === "user") {
     msgs.pop();
     return "reprompt";
   }
   return typeof mutable.agent?.continue === "function" ? "continue" : "reprompt";
+}
+
+function isDeterministicCompatError(message: string): boolean {
+  return isAdaptiveThinkingRequiredError(message) || isDeveloperRoleUnsupportedError(message);
 }
 
 async function runSessionTurn(
@@ -466,11 +500,11 @@ async function runSessionTurn(
       if (Number.isFinite(attempt) && attempt > retryAttempts) {
         retryAttempts = attempt;
       }
-      // Do not waste 14s+ backing off on deterministic quota/plan exhaustion, auth, or adaptive-thinking errors.
+      // Do not waste 14s+ backing off on deterministic quota/plan exhaustion, auth, or compat errors.
       const errorMsg = typeof record.errorMessage === "string" ? record.errorMessage : "";
       if (
         errorMsg &&
-        (classifyLlmErrorMessage(errorMsg) !== "other" || isAdaptiveThinkingRequiredError(errorMsg))
+        (classifyLlmErrorMessage(errorMsg) !== "other" || isDeterministicCompatError(errorMsg))
       ) {
         queueMicrotask(() => {
           (handle.session as { abortRetry?: () => void }).abortRetry?.();
@@ -509,9 +543,9 @@ async function runSessionTurn(
  * Run a prompt to completion and return the final assistant text.
  *
  * `prompt()` resolves when the run finishes, including Pi's own retries.
- * When the session finishes with `stopReason === "error"`, retries once with
- * adaptive thinking enabled if the provider rejected `disabled`/`none` thinking,
- * otherwise throws `LlmApiError`.
+ * When the session finishes with `stopReason === "error"`, retries once per
+ * recoverable compatibility mismatch (adaptive thinking requirement or
+ * unsupported `"developer"` instruction role), otherwise throws `LlmApiError`.
  */
 export async function runPrompt(
   handle: AgentSessionHandle,
@@ -519,23 +553,27 @@ export async function runPrompt(
   onText?: (delta: string) => void,
 ): Promise<string> {
   let attempt = await runSessionTurn(handle, () => handle.session.prompt(prompt), onText);
+  const appliedPatches = new Set<"adaptive_thinking" | "developer_role">();
 
-  if (
+  while (
     attempt.failure.failed &&
     attempt.failure.errorMessage &&
-    isAdaptiveThinkingRequiredError(attempt.failure.errorMessage)
+    isDeterministicCompatError(attempt.failure.errorMessage)
   ) {
-    const recoveryMode = await prepareAdaptiveThinkingRetry(handle.session);
-    if (recoveryMode) {
-      const mutable = handle.session as unknown as MutableRuntimeSession;
-      attempt = await runSessionTurn(
-        handle,
-        recoveryMode === "continue" && mutable.agent?.continue
-          ? () => mutable.agent!.continue!()
-          : () => handle.session.prompt(prompt),
-        onText,
-      );
-    }
+    const recoveryMode = await prepareModelCompatRetry(
+      handle.session,
+      attempt.failure.errorMessage,
+      appliedPatches,
+    );
+    if (!recoveryMode) break;
+    const mutable = handle.session as unknown as MutableRuntimeSession;
+    attempt = await runSessionTurn(
+      handle,
+      recoveryMode === "continue" && mutable.agent?.continue
+        ? () => mutable.agent!.continue!()
+        : () => handle.session.prompt(prompt),
+      onText,
+    );
   }
 
   if (attempt.failure.failed) {

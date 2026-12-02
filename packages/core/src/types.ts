@@ -29,7 +29,8 @@ export type AgentKind =
   | "supervisor"
   | "summarizer"
   | "reporter"
-  | "manual";
+  | "manual"
+  | "recover";
 export type AgentRunStatus = "running" | "completed" | "failed" | "timeout";
 
 export type AgentMessageBlock =
@@ -247,6 +248,8 @@ export interface TaskMeta {
   lastContainerAddresses?: string[];
   /** ISO timestamp of the latest container restart/reset. */
   containerRestartedAt?: string;
+  /** ISO timestamp resetting the active time-budget window after time-budget rotation. */
+  timeBudgetResetAt?: string;
   /**
    * Optional per-task override controlling automatic ReportAgent generation
    * when this Task reaches `finished` (`undefined` inherits Project's `autoReportEnabled`).
@@ -269,6 +272,10 @@ export interface TaskQueueEntry {
 export interface SchedulerState {
   enabled: boolean;
   policy: SchedulePolicy;
+  pausedReason?: "remote_capacity" | "remote_prepare" | "llm_quota" | "disabled" | null;
+  llmQuotaPausedUntil?: string | null;
+  preparingTaskIds?: string[];
+  closingRemoteTaskIds?: string[];
   limits: {
     platformMaxContainers: number;
     total: number;
@@ -305,6 +312,14 @@ export interface ProjectSettings {
   autoReportEnabled?: boolean;
   /** Custom Markdown report template for Tasks in this Project (uses built-in default when omitted/empty). */
   reportTemplate?: string;
+  /** Project override: hard task-level active execution time budget in minutes (`null`/`undefined` inherits global, `0` disables). */
+  taskTimeBudgetMinutes?: number | null;
+  /** Project override: hard task-level cumulative USD cost limit (`null`/`undefined` inherits global, `0` disables). */
+  taskCostBudgetUsd?: number | null;
+  /** Project override: hard task-level cumulative token limit in millions (`M`) (`null`/`undefined` inherits global, `0` disables). */
+  taskTokenBudgetM?: number | null;
+  /** Project override: how open Possibilities are selected for dispatch (`"llm"` or `"programmatic_cost"`; `null`/`undefined` inherits global). */
+  possibilitySelectionMode?: PossibilitySelectionMode | null;
   /** Project override: auto-fetch platform hint after active minutes exceed this (`null`/`undefined` inherits global, `0` disables). */
   autoHintAfterMinutes?: number | null;
   /** Project override: auto-fetch platform hint after task rounds exceed this (`null`/`undefined` inherits global, `0` disables). */
@@ -335,6 +350,35 @@ export type VollectionLookupMode = "auto" | "online" | "offline";
 /** Runtime mode for the Nekozuki CTF tricks knowledge plugin. */
 export type NekozukiLookupMode = "auto" | "online" | "offline";
 
+/** Strategy used to pick open Possibilities for Subagent dispatch each round. */
+export type PossibilitySelectionMode = "llm" | "programmatic_cost";
+
+export type PossibilityExpectedCost = "easy" | "middle" | "hard";
+export type PossibilityScope = "single_target" | "multi_step" | "broad_scan";
+export type PossibilityEstimatedTurns = "few" | "moderate" | "many";
+export type PossibilityReproducibility = "high" | "medium" | "low";
+export type PossibilitySignalStrength = "strong" | "medium" | "weak";
+export type PossibilityGoalProximity = "direct_goal" | "pivot" | "discovery";
+
+/**
+ * Structured, domain-agnostic cost & readiness checklist emitted by the LLM
+ * (Planner / Subagent / Summarizer) when proposing a Possibility, then scored
+ * deterministically by the A* programmatic selector.
+ */
+export interface PossibilityCostProfile {
+  expectedCost?: PossibilityExpectedCost;
+  scope?: PossibilityScope;
+  needBruteforce?: boolean;
+  needHeavyAnalysis?: boolean;
+  estimatedTurns?: PossibilityEstimatedTurns;
+  preconditionsMet?: boolean;
+  requiresStateMutation?: boolean;
+  requiresExternalDependency?: boolean;
+  reproducibility?: PossibilityReproducibility;
+  directSignalStrength?: PossibilitySignalStrength;
+  goalProximity?: PossibilityGoalProximity;
+}
+
 /** Global runtime and execution settings, editable via API/WebUI. */
 export interface RuntimeSettings {
   agentModel: string;
@@ -352,6 +396,14 @@ export interface RuntimeSettings {
   maxDispatchPerRound: number;
   /** Automatically dispatch queued Tasks within concurrency limits. */
   autoScheduleEnabled: boolean;
+  /** Global task-level active execution time budget in minutes (`0` disables / unlimited). */
+  taskTimeBudgetMinutes?: number;
+  /** Global task-level cumulative USD cost cap (`0` disables / unlimited). */
+  taskCostBudgetUsd?: number;
+  /** Global task-level cumulative token cap in millions (`M`, `0` disables / unlimited). */
+  taskTokenBudgetM?: number;
+  /** Possibility selection policy: `"llm"` (default, uses `plan.dispatch`) or `"programmatic_cost"` (A* minimum-cost). */
+  possibilitySelectionMode?: PossibilitySelectionMode;
   /** Re-queue an unfinished Task to the tail of the scheduler queue when it exhausts `maxRounds`. */
   requeueOnMaxRounds?: boolean;
   /** Enable pure-LLM semantic deduplication for non-reserved Facts. */
@@ -497,6 +549,14 @@ export interface Fact {
   discoveredBy: string | null;
   createdAt: string;
   /**
+   * True when this Fact represents volatile container-runtime state (cookies,
+   * tokens, registered accounts, runtime writes) that must be rebuilt on reset.
+   * Static facts (`cred/*`, leaks, vulns) omit this / stay `false`.
+   */
+  dynamic?: boolean;
+  /** Container epoch active when this Fact was recorded. */
+  containerEpoch?: number;
+  /**
    * Insertion sequence — a monotonic counter within the database.
    *
    * Timestamps have millisecond resolution, so two Facts written in the same
@@ -504,6 +564,44 @@ export interface Fact {
    * which the context delta relies on ("discovered after X").
    */
   seq: number;
+}
+
+export type EdgeOperationSideEffect =
+  | "read_only"
+  | "state_setup"
+  | "reversible_write"
+  | "destructive";
+
+/**
+ * Compact structured record of a concrete command/action executed to reach
+ * a child Fact along a `Possibility` edge.
+ */
+export interface EdgeOperation {
+  seq: number;
+  tool: string;
+  /** Asset-parameterized command or action invocation (never full stdout). */
+  command: string;
+  sideEffect: EdgeOperationSideEffect;
+  /** True when re-running this operation restores runtime state on a fresh target/epoch. */
+  replayable: boolean;
+  /** Lightweight hint of volatile runtime outputs captured (e.g. "cookie", "token", "nonce"). */
+  extracts?: string[];
+  exitCode?: number;
+  containerEpoch?: number;
+  capturedAt?: string;
+}
+
+/**
+ * Logical retraction record for a Fact invalidated after a polluted or
+ * negative-state exploration edge (Facts remain physically append-only).
+ */
+export interface FactRetraction {
+  factId: string;
+  taskId: string;
+  retractedByPossibilityId: string | null;
+  reason: string;
+  containerEpoch: number | null;
+  createdAt: string;
 }
 
 export interface Possibility {
@@ -535,6 +633,10 @@ export interface Possibility {
   supersededAt: string | null;
   /** Insertion sequence — total order against Facts. */
   seq: number;
+  /** Structured forward operations executed along this edge to produce its target Fact(s). */
+  operations?: EdgeOperation[];
+  /** Optional structured cost & readiness checklist used by the A* Possibility selector. */
+  costProfile?: PossibilityCostProfile;
 }
 
 /** A Possibility plus its supporting and produced Facts (the hyperedge). */

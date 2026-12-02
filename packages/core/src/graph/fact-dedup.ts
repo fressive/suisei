@@ -33,7 +33,14 @@ export type FactDeduplicator = (
  * bypass LLM semantic deduplication.
  */
 export function isReservedFactPath(path: string, origin?: Fact["origin"]): boolean {
-  return path.startsWith("__") || path.startsWith("validation/") || origin === "system";
+  return (
+    path.startsWith("__") ||
+    path.startsWith("validation/") ||
+    path.startsWith("hint/") ||
+    path.startsWith("intel/") ||
+    path.startsWith("asset/") ||
+    origin === "system"
+  );
 }
 
 /** Build the single-turn LLM prompt comparing a new Fact against existing ones. */

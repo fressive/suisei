@@ -8,7 +8,11 @@ import { GraphService } from "../graph/graph-service.ts";
 import { CheckerService } from "../checker/checker-service.ts";
 import { CheckerRegistry } from "../checker/types.ts";
 import { ConcurrencyLimiter } from "../orchestrator/concurrency.ts";
-import { resolveRoundSubagentBudget } from "../orchestrator/dynamic-budget.ts";
+import {
+  resolveInitialDynamicMaxRounds,
+  resolveRequeuedMaxRounds,
+  resolveRoundSubagentBudget,
+} from "../orchestrator/dynamic-budget.ts";
 import { DEFAULT_RUNTIME_SETTINGS, loadRuntimeSettings } from "../settings.ts";
 import { TaskRunner } from "../orchestrator/task-runner.ts";
 import { Orchestrator } from "../orchestrator/orchestrator.ts";
@@ -385,5 +389,267 @@ describe("dynamic subagent budget & per-task concurrency override", () => {
     const repos = createSqliteRepositories(db);
     expect(DEFAULT_RUNTIME_SETTINGS.dynamicSubagentBudget).toBe(true);
     expect(loadRuntimeSettings(repos.settings).dynamicSubagentBudget).toBe(true);
+  });
+
+  it("scales initial maxRounds by prior difficulty while keeping minimum >= 50% of ceiling", () => {
+    for (const baseMaxRounds of [6, 8, 10, 12, 15, 20]) {
+      const trivial = resolveInitialDynamicMaxRounds({
+        baseMaxRounds,
+        expectedFlags: 1,
+        meta: { difficulty: "trivial" },
+      });
+      const easy = resolveInitialDynamicMaxRounds({
+        baseMaxRounds,
+        expectedFlags: 1,
+        meta: { difficulty: "easy" },
+      });
+      const medium = resolveInitialDynamicMaxRounds({
+        baseMaxRounds,
+        expectedFlags: 1,
+        meta: { difficulty: "medium" },
+      });
+      const hard = resolveInitialDynamicMaxRounds({
+        baseMaxRounds,
+        expectedFlags: 1,
+        meta: { difficulty: "hard" },
+      });
+      const expert = resolveInitialDynamicMaxRounds({
+        baseMaxRounds,
+        expectedFlags: 1,
+        meta: { difficulty: "expert" },
+      });
+
+      expect(trivial.enabled).toBe(true);
+      expect(trivial.minRounds).toBeGreaterThanOrEqual(Math.ceil(trivial.ceiling * 0.5));
+      expect(trivial.initialMaxRounds).toBeGreaterThanOrEqual(trivial.ceiling * 0.5);
+      expect(trivial.initialMaxRounds).toBeLessThanOrEqual(easy.initialMaxRounds);
+      expect(easy.initialMaxRounds).toBeLessThanOrEqual(medium.initialMaxRounds);
+      expect(medium.initialMaxRounds).toBeLessThanOrEqual(hard.initialMaxRounds);
+      expect(hard.initialMaxRounds).toBeLessThanOrEqual(expert.initialMaxRounds);
+      expect(expert.initialMaxRounds).toBe(expert.ceiling);
+    }
+
+    const sample10 = resolveInitialDynamicMaxRounds({
+      baseMaxRounds: 10,
+      expectedFlags: 1,
+      meta: { difficulty: "简单" },
+    });
+    expect(sample10).toMatchObject({
+      initialMaxRounds: 9,
+      minRounds: 8,
+      hardRounds: 13,
+      ceiling: 16,
+    });
+
+    // Respects explicit caller override or small (<6) unit-test bounds
+    const pinned = resolveInitialDynamicMaxRounds({
+      baseMaxRounds: 10,
+      explicitMaxRounds: 4,
+      expectedFlags: 1,
+      meta: { difficulty: "expert" },
+    });
+    expect(pinned.enabled).toBe(false);
+    expect(pinned.initialMaxRounds).toBe(4);
+  });
+
+  it("defers maxRounds expansion until a subsequent re-queued run and ignores dead zero-finding tasks", () => {
+    const plan = resolveInitialDynamicMaxRounds({
+      baseMaxRounds: 10,
+      expectedFlags: 1,
+      meta: { difficulty: "easy" },
+    });
+    expect(plan.initialMaxRounds).toBe(9);
+
+    // First run never escalates even if high complexity is passed
+    const firstRun = resolveRequeuedMaxRounds({
+      plan,
+      hasPriorRun: false,
+      priorAgentFactCount: 3,
+      priorCausal: {
+        tier: "high",
+        difficultyScore: 9,
+        currentMaxCausalDepth: 4,
+        independentOpenBranches: 3,
+        expectedFlagCount: 1,
+        acceptedFlagCount: 0,
+      },
+    });
+    expect(firstRun.escalated).toBe(false);
+    expect(firstRun.maxRounds).toBe(9);
+
+    // Subsequent re-queued run with medium+deep prior findings escalates to hardRounds (13)
+    const medDeep = resolveRequeuedMaxRounds({
+      plan,
+      hasPriorRun: true,
+      priorAgentFactCount: 2,
+      priorCausal: {
+        tier: "medium",
+        difficultyScore: 5,
+        currentMaxCausalDepth: 3,
+        independentOpenBranches: 1,
+        expectedFlagCount: 1,
+        acceptedFlagCount: 0,
+      },
+    });
+    expect(medDeep.escalated).toBe(true);
+    expect(medDeep.maxRounds).toBe(13);
+
+    // Subsequent re-queued run with high prior complexity escalates to ceiling (16)
+    const highEsc = resolveRequeuedMaxRounds({
+      plan,
+      hasPriorRun: true,
+      priorAgentFactCount: 5,
+      priorCausal: {
+        tier: "high",
+        difficultyScore: 9,
+        currentMaxCausalDepth: 4,
+        independentOpenBranches: 3,
+        expectedFlagCount: 1,
+        acceptedFlagCount: 0,
+      },
+    });
+    expect(highEsc.escalated).toBe(true);
+    expect(highEsc.maxRounds).toBe(16);
+
+    // Subsequent run with zero prior agent findings stays at initialMaxRounds (9)
+    const stalled = resolveRequeuedMaxRounds({
+      plan,
+      hasPriorRun: true,
+      priorAgentFactCount: 0,
+      priorCausal: {
+        tier: "low",
+        difficultyScore: 1,
+        currentMaxCausalDepth: 0,
+        independentOpenBranches: 0,
+        expectedFlagCount: 1,
+        acceptedFlagCount: 0,
+      },
+    });
+    expect(stalled.escalated).toBe(false);
+    expect(stalled.maxRounds).toBe(9);
+  });
+
+  it("TaskRunner stops easy Run 1 at initial cap without blocking queue, then expands maxRounds on Run 2", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-dynamic-rounds-"));
+    try {
+      const db = new Database(":memory:");
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const workspaces = new WorkspaceManager(tempDir);
+      const registry = new CheckerRegistry();
+      registry.register({
+        name: "never",
+        check: async () => ({ satisfied: false, detail: "not yet" }),
+      });
+      const checker = new CheckerService(graph, repos, registry);
+
+      const project = graph.createProject("underestimated");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "pig-eats-tiger",
+        origin: "entry target",
+        meta: { difficulty: "easy", level: 1 },
+        goals: [
+          {
+            description: "capture flag",
+            checkerKind: "programmatic",
+            checkerName: "never",
+          },
+        ],
+      });
+      const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+      const g1 = graph.listGoals(task.id)[0]!;
+
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        log: () => undefined,
+      });
+
+      let roundIdx = 0;
+      let lastFact = origin;
+      let pendingPoss = graph.declarePossibility({
+        taskId: task.id,
+        description: "step 1",
+        from: [origin.id],
+        path: "recon/s1",
+      });
+
+      orchestrator.dispatch = (async ({ possibility }: { possibility: { id: string } }) => {
+        roundIdx += 1;
+        const fact = graph.addFact({
+          taskId: task.id,
+          content: `hop ${roundIdx} confirmed finding`,
+          path: `vuln/hop-${roundIdx}`,
+          origin: "agent",
+          from: [lastFact.id],
+          possibilityId: possibility.id,
+        })!;
+        lastFact = fact;
+        if (roundIdx < 7) {
+          pendingPoss = graph.declarePossibility({
+            taskId: task.id,
+            description: `step ${roundIdx + 1}`,
+            from: [lastFact.id],
+            path: `exploit/s${roundIdx + 1}`,
+          });
+        } else if (roundIdx === 7) {
+          repos.goals.markSatisfied(g1.id, fact.id, new Date().toISOString());
+        }
+        return {
+          agentKey: `a${roundIdx}`,
+          possibilityId: possibility.id,
+          committed: [fact],
+          rejected: [],
+          newPossibilities: [],
+          claimedGoalIds: roundIdx === 7 ? [g1.id] : [],
+          timedOut: false,
+        };
+      }) as typeof orchestrator.dispatch;
+
+      const runner = new TaskRunner({
+        graph,
+        repos,
+        checker,
+        orchestrator,
+        planner: {
+          plan: async () => ({ declare: [], dispatch: [], reasoning: "continue" }),
+        },
+        supervisor: {
+          inspect: async () => ({
+            decision: {
+              terminate: [],
+              stalled: [],
+              replan: false,
+              unaddressedGoals: [],
+              reasoning: "dispatch",
+            },
+            candidates: [pendingPoss],
+          }),
+        } as unknown as SupervisorRuntime,
+        maxRounds: 6,
+        maxDispatchPerRound: 1,
+        dynamicSubagentBudget: false,
+        watchdogIntervalMs: 0,
+        log: () => undefined,
+      });
+
+      // Run 1: base=6 -> ceiling=10, min=5, easy initial=5. Even though causal depth grows every
+      // round, Run 1 MUST NOT expand mid-run so downstream tasks are not blocked.
+      const run1 = await runner.run(task.id);
+      expect(run1.completed).toBe(false);
+      expect(run1.maxRoundsExhausted).toBe(true);
+      expect(run1.rounds).toBe(5);
+
+      // Run 2 (re-queued turn): sees accumulated high causal complexity from Run 1,
+      // expands maxRounds up to ceiling (10) at startup, and completes on round 2 (step 7)!
+      const run2 = await runner.run(task.id);
+      expect(run2.completed).toBe(true);
+      expect(run2.rounds).toBe(2);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });

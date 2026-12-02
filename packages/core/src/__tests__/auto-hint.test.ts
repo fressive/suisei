@@ -625,4 +625,441 @@ describe("auto-hint thresholds and triggers", () => {
     expect(hintFacts).toHaveLength(1);
     expect(hintFacts[0]!.content).toContain("Look at JWT kid header");
   });
+
+  it("fetches hint crossed during factSummarizer/planning watchdog and exposes it to Planner in the same round", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-autohint-plan-"));
+    const db = new Database(":memory:");
+    const repos = createSqliteRepositories(db);
+    const graph = new GraphService(repos);
+    const plugins = createPluginRegistry();
+    cleanups.push(async () => {
+      db.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    });
+
+    let hintCalls = 0;
+    const provider: PlatformProvider = {
+      kind: "tsec-benchmark",
+      label: "TSec Benchmark",
+      supportsHint: true,
+      createPlugin: () => ({
+        name: "tsec",
+        async fetchTasks() {
+          return [];
+        },
+        async submit() {
+          return { submitted: false };
+        },
+        async getHint() {
+          hintCalls += 1;
+          return "Check SSRF via gopher://127.0.0.1";
+        },
+      }),
+    };
+    plugins.providers.set(provider.kind, provider);
+
+    const project = graph.createProject("AutoHint Planning", {
+      settings: {
+        autoHintAfterMinutes: 5,
+        platform: { kind: "tsec-benchmark", baseUrl: "https://bench.local", token: "tok" },
+      },
+    });
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "ssrf-chal",
+      origin: "find flag",
+      externalId: "ssrf_01",
+      goals: [{ description: "find flag", checkerKind: "manual", criteria: "ok" }],
+    });
+
+    const checker = new CheckerService(graph, repos, new CheckerRegistry());
+    const workspaces = new WorkspaceManager(tempDir);
+    const orchestrator = new Orchestrator({
+      graph,
+      repos,
+      checker,
+      workspaces,
+      plugins,
+    });
+    orchestrator.dispatch = async ({ possibility }) => ({
+      agentKey: "stub",
+      possibilityId: possibility.id,
+      committed: [],
+      newPossibilities: [],
+      claimedGoalIds: [],
+    });
+
+    let plannerSawHint = false;
+    const runner = new TaskRunner({
+      graph,
+      repos,
+      checker,
+      orchestrator,
+      workspaces,
+      watchdogIntervalMs: 25,
+      factSummarizer: {
+        async summarize() {
+          // Simulate active duration surpassing 5 minutes while summarizing before planning.
+          repos.agentRuns.create(
+            makeRun({
+              id: "run_plan_elapsed",
+              taskId: task.id,
+              kind: "subagent",
+              startedAt: new Date(Date.now() - 6 * 60_000).toISOString(),
+              finishedAt: null,
+              status: "running",
+            }),
+          );
+          await new Promise((resolve) => setTimeout(resolve, 90));
+          return {
+            summary: "summary",
+            coveredFactSeq: 0,
+            coveredFactCount: 0,
+            newFactCount: 0,
+            reused: false,
+            durationMs: 90,
+          };
+        },
+      },
+      maybeAutoFetchHint: (ctx) =>
+        maybeAutoFetchTaskHint({
+          graph,
+          repos,
+          plugins,
+          taskId: ctx.taskId,
+          currentRound: ctx.round,
+          currentRunStartedAtMs: ctx.runStartedAtMs,
+          sessionPlannerIds: ctx.sessionPlannerIds,
+          runtimeSettings: { autoHintAfterMinutes: 0, autoHintAfterRounds: 0, autoHintAfterTokensM: 0 },
+          signal: ctx.signal,
+        }),
+      planner: {
+        async plan(input) {
+          plannerSawHint = input.facts.some((f) => f.path === "hint/ssrf_01");
+          return {
+            declare: [
+              {
+                description: "explore ssrf",
+                from: [input.facts[0]!.id],
+                path: "recon/ssrf",
+              },
+            ],
+            dispatch: [],
+            reasoning: "step",
+          };
+        },
+      },
+    });
+
+    await runner.run(task.id, { maxRounds: 1 });
+    expect(hintCalls).toBe(1);
+    expect(plannerSawHint).toBe(true);
+    expect(graph.listFacts(task.id).some((f) => f.path === "hint/ssrf_01")).toBe(true);
+  });
+
+  it("fetches hint crossed during planning/exit even when no subagent watchdog ticks", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-autohint-exit-"));
+    const db = new Database(":memory:");
+    const repos = createSqliteRepositories(db);
+    const graph = new GraphService(repos);
+    const plugins = createPluginRegistry();
+    cleanups.push(async () => {
+      db.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    });
+
+    let hintCalls = 0;
+    const provider: PlatformProvider = {
+      kind: "tsec-benchmark",
+      label: "TSec Benchmark",
+      supportsHint: true,
+      createPlugin: () => ({
+        name: "tsec",
+        async fetchTasks() {
+          return [];
+        },
+        async submit() {
+          return { submitted: false };
+        },
+        async getHint() {
+          hintCalls += 1;
+          return "Try SQLite JSON1 extension";
+        },
+      }),
+    };
+    plugins.providers.set(provider.kind, provider);
+
+    const project = graph.createProject("AutoHint ExitBoundary", {
+      settings: {
+        autoHintAfterMinutes: 5,
+        platform: { kind: "tsec-benchmark", baseUrl: "https://bench.local", token: "tok" },
+      },
+    });
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "sqli-chal",
+      origin: "find flag",
+      externalId: "sqli_01",
+      goals: [{ description: "find flag", checkerKind: "manual", criteria: "ok" }],
+    });
+
+    const checker = new CheckerService(graph, repos, new CheckerRegistry());
+    const workspaces = new WorkspaceManager(tempDir);
+    const orchestrator = new Orchestrator({
+      graph,
+      repos,
+      checker,
+      workspaces,
+      plugins,
+    });
+
+    const runner = new TaskRunner({
+      graph,
+      repos,
+      checker,
+      orchestrator,
+      workspaces,
+      watchdogIntervalMs: 0,
+      maybeAutoFetchHint: (ctx) =>
+        maybeAutoFetchTaskHint({
+          graph,
+          repos,
+          plugins,
+          taskId: ctx.taskId,
+          currentRound: ctx.round,
+          currentRunStartedAtMs: ctx.runStartedAtMs,
+          sessionPlannerIds: ctx.sessionPlannerIds,
+          runtimeSettings: { autoHintAfterMinutes: 0, autoHintAfterRounds: 0, autoHintAfterTokensM: 0 },
+          signal: ctx.signal,
+        }),
+      planner: {
+        async plan() {
+          // Exceed threshold inside Planner and declare nothing (exiting before dispatch).
+          repos.agentRuns.create(
+            makeRun({
+              id: "run_during_planner",
+              taskId: task.id,
+              kind: "planner",
+              startedAt: new Date(Date.now() - 6 * 60_000).toISOString(),
+              finishedAt: new Date().toISOString(),
+              status: "completed",
+            }),
+          );
+          return {
+            declare: [],
+            dispatch: [],
+            reasoning: "no candidates",
+          };
+        },
+      },
+    });
+
+    await runner.run(task.id, { maxRounds: 1 });
+    expect(hintCalls).toBe(1);
+    const hintFacts = graph.listFacts(task.id).filter((f) => f.path === "hint/sqli_01");
+    expect(hintFacts).toHaveLength(1);
+    expect(hintFacts[0]!.content).toContain("Try SQLite JSON1 extension");
+  });
+
+  it("fires auto-hint immediately via precision deadline timer without waiting for slow watchdog interval", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-autohint-precision-"));
+    const db = new Database(":memory:");
+    const repos = createSqliteRepositories(db);
+    const graph = new GraphService(repos);
+    cleanups.push(async () => {
+      db.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    });
+    let hintCalls = 0;
+    const plugins = createPluginRegistry();
+    const provider: PlatformProvider = {
+      kind: "tsec-benchmark",
+      label: "TSec Benchmark",
+      description: "TSec",
+      checkerName: "tsec-submit",
+      supportsContainer: true,
+      supportsHint: true,
+      supportsTeamId: false,
+      createPlugin: () => ({
+        name: "tsec-benchmark",
+        async startContainer() {
+          return { addresses: [] };
+        },
+        async closeContainer() {
+          return { closed: true };
+        },
+        async fetchTasks() {
+          return [];
+        },
+        async discoverAssets() {
+          return { assets: [], facts: [] };
+        },
+        async submit() {
+          return { submitted: false };
+        },
+        async getHint() {
+          hintCalls += 1;
+          return "Try precision hint";
+        },
+      }),
+    };
+    plugins.providers.set(provider.kind, provider);
+
+    const project = graph.createProject("AutoHint PrecisionTimer", {
+      settings: {
+        autoHintAfterMinutes: 0.001, // ~60ms
+        platform: { kind: "tsec-benchmark", baseUrl: "https://bench.local", token: "tok" },
+      },
+    });
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "precision-chal",
+      origin: "find flag",
+      externalId: "prec_01",
+      goals: [{ description: "find flag", checkerKind: "manual", criteria: "ok" }],
+    });
+
+    const checker = new CheckerService(graph, repos, new CheckerRegistry());
+    const workspaces = new WorkspaceManager(tempDir);
+    const orchestrator = new Orchestrator({
+      graph,
+      repos,
+      checker,
+      workspaces,
+      plugins,
+    });
+    let hintFetchedDuringDispatch = false;
+    orchestrator.dispatch = async ({ possibility }) => {
+      await new Promise((resolve) => setTimeout(resolve, 140));
+      hintFetchedDuringDispatch = hintCalls === 1;
+      return {
+        agentKey: "stub",
+        possibilityId: possibility.id,
+        committed: [],
+        newPossibilities: [],
+        claimedGoalIds: [],
+      };
+    };
+
+    const runner = new TaskRunner({
+      graph,
+      repos,
+      checker,
+      orchestrator,
+      workspaces,
+      watchdogIntervalMs: 60_000, // much slower than 140ms dispatch!
+      resolveAutoHintAfterMinutes: () => 0.001,
+      maybeAutoFetchHint: (ctx) =>
+        maybeAutoFetchTaskHint({
+          graph,
+          repos,
+          plugins,
+          taskId: ctx.taskId,
+          currentRound: ctx.round,
+          currentRunStartedAtMs: ctx.runStartedAtMs,
+          sessionPlannerIds: ctx.sessionPlannerIds,
+          runtimeSettings: { autoHintAfterMinutes: 0, autoHintAfterRounds: 0, autoHintAfterTokensM: 0 },
+          signal: ctx.signal,
+        }),
+      planner: {
+        async plan() {
+          return {
+            declare: [{ description: "step", from: [], path: "recon/prec" }],
+            dispatch: [],
+            reasoning: "step",
+          };
+        },
+      },
+    });
+
+    await runner.run(task.id, { maxRounds: 1 });
+    expect(hintFetchedDuringDispatch).toBe(true);
+    expect(hintCalls).toBe(1);
+    const hintFacts = graph.listFacts(task.id).filter((f) => f.path === "hint/prec_01");
+    expect(hintFacts).toHaveLength(1);
+    expect(hintFacts[0]!.content).toContain("Try precision hint");
+  });
+
+  it("writes hint/<externalId> once without repeating when semantic fact deduplicator would match an existing agent fact", async () => {
+    const db = new Database(":memory:");
+    const repos = createSqliteRepositories(db);
+    let dedupInvocations = 0;
+    const graph = new GraphService(repos, undefined, {
+      factDeduplicator: async (candidate) => {
+        dedupInvocations += 1;
+        return {
+          duplicateOfFactId: candidate.existingFacts[0]?.id ?? null,
+          reason: "same CVE info",
+        };
+      },
+    });
+
+    const project = graph.createProject("dedup-hint-proj", {
+      settings: {
+        platform: {
+          kind: "mock-hint",
+          baseUrl: "http://127.0.0.1:9999",
+          token: "tok",
+        },
+        autoHintAfterRounds: 1,
+      },
+    });
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "chal-dedup-hint",
+      externalId: "chal_dedup",
+      origin: "target app",
+      goals: [{ description: "get flag", checkerKind: "manual" }],
+    });
+    graph.addFact({
+      taskId: task.id,
+      content: "Agent found CVE-2024-34716 on contact form attachment",
+      path: "vuln/cve-2024-34716",
+      origin: "agent",
+    });
+
+    let getHintCalls = 0;
+    const plugins = createPluginRegistry();
+    const provider: PlatformProvider = {
+      kind: "mock-hint",
+      displayName: "Mock",
+      supportsContainer: false,
+      supportsHint: true,
+      createPlugin: () => ({
+        name: "mock-hint",
+        listChallenges: async () => [],
+        getHint: async () => {
+          getHintCalls += 1;
+          return "CVE-2024-34716 PrestaShop contact form attachment XSS";
+        },
+      }),
+    };
+    plugins.providers.set("mock-hint", provider);
+
+    const first = await maybeAutoFetchTaskHint({
+      graph,
+      repos,
+      plugins,
+      taskId: task.id,
+      currentRound: 2,
+      runtimeSettings: loadRuntimeSettings(repos.settings),
+    });
+    const second = await maybeAutoFetchTaskHint({
+      graph,
+      repos,
+      plugins,
+      taskId: task.id,
+      currentRound: 3,
+      runtimeSettings: loadRuntimeSettings(repos.settings),
+    });
+
+    expect(first.fetched).toBe(true);
+    expect(second.fetched).toBe(false);
+    expect(second.skipped).toBe("already_fetched");
+    expect(getHintCalls).toBe(1);
+    expect(dedupInvocations).toBe(0);
+    expect(graph.listFacts(task.id).some((f) => f.path === "hint/chal_dedup")).toBe(true);
+
+    db.close();
+  });
 });

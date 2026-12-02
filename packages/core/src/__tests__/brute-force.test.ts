@@ -104,12 +104,11 @@ describe("brute-force discipline", () => {
       possibilities: [],
     } as never);
 
-    expect(agent).toContain(BRUTE_FORCE_LIST_PATHS.passwords);
-    expect(agent).toContain("common-100.txt");
     expect(agent).not.toContain("禁止在无明显提示下进行爆破");
     expect(agent).not.toContain("无明确线索时禁止直接使用 10 万级词表");
     expect(planner).not.toContain("禁止在无明显提示下规划爆破方向");
     expect(planner).not.toContain("不得规划 10 万级词表");
+    expect(BRUTE_FORCE_LIST_PATHS.passwords).toContain("/usr/share/wordlists/passwords/");
     expect(BRUTE_FORCE_WORDLIST_TIERS[0]).toBe("common-100.txt");
   });
 

@@ -11,10 +11,19 @@ import {
   type PromptAsset,
 } from "../agent/prompts.ts";
 import { serializeAgentTranscript, trackSessionTranscript } from "../agent/transcript.ts";
+import { parsePossibilityCostProfile } from "../graph/possibility-cost.ts";
 import { newId, now } from "../ids.ts";
 import { listOpenPossibilities } from "../graph/open-possibilities.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
-import type { AgentRunRecord, Fact, Goal, Possibility, ThinkingLevel } from "../types.ts";
+import type {
+  AgentRunRecord,
+  Fact,
+  Goal,
+  Possibility,
+  PossibilityCostProfile,
+  PossibilitySelectionMode,
+  ThinkingLevel,
+} from "../types.ts";
 import type { SupervisorDecision } from "../supervisor/supervisor.ts";
 import { isBinaryCategory } from "./category.ts";
 
@@ -74,6 +83,8 @@ export interface PlanInput {
   };
   /** Optional supervision feedback from the previous round / watchdog. */
   supervisorFeedback?: SupervisorDecision;
+  /** Selection mode governing how Possibilities are prioritized (`"llm"` vs `"programmatic_cost"`). */
+  possibilitySelectionMode?: PossibilitySelectionMode;
   /** Optional signal used to abort an in-flight planning call on pause/stop. */
   signal?: AbortSignal;
 }
@@ -85,6 +96,8 @@ export interface Plan {
     /** Fact ids supporting this direction. */
     from: string[];
     path: string;
+    /** Optional structured cost & readiness checklist for programmatic A* prioritization. */
+    costProfile?: PossibilityCostProfile;
   }>;
   /** Possibility ids to dispatch now, in priority order. */
   dispatch: string[];
@@ -295,8 +308,7 @@ export function buildPlanPrompt(
 
   const categoryRules = isBinary
     ? [
-        "- **围绕二进制本体与服务突破**：若入口 HTTP 仅用于静态下载样本且程序无网络交互，禁止再声明或派发 `vuln/known-cve`、Web 字典爆破（`ffuf`/`dirsearch`）或全端口/UDP 扫描；交互式二进制服务优先派发 checksec/协议解析逆向、缺陷定位与泄露/利用验证。",
-        "- **约束建模优先于盲目猜解**：发现自研 VM/字节码或自定义编码/加密变换时，优先派发逆向提取分发逻辑与常量表并做等价表达式/约束求解，兼容大小写前缀（`FLAG{`/`flag{`）。",
+        "- **围绕目标程序与交互服务规划**：仅围绕样本核心机制与缺陷分析派发方向，禁止再声明或派发 `vuln/known-cve` 与无关外部网络/目录探测。",
       ]
     : [];
 
@@ -304,20 +316,23 @@ export function buildPlanPrompt(
   // append-only stepped Facts, and push mutable fields (Assets, Progress,
   // Goals, Coverage, Possibilities, Supervisor feedback) to the tail to maximize KV cache hits.
   const open = listOpenPossibilities(input.possibilities);
-  const dispatchGoalRule = input.manualControl
-    ? `2. \`dispatch\`：按优先级选 <=${maxDispatch} 个立即派发（写已有 id 前 8 位或 ${newRefHint}；不补满即尊重暂缓）；当前处于用户人工接管续跑模式（即使原 Goal 已标记达成，也不要仅因 Goal 满足就返回空 \`[]\`，继续围绕未尽线索或验证假设派发）。`
-    : `2. \`dispatch\`：按优先级选 <=${maxDispatch} 个立即派发（写已有 id 前 8 位或 ${newRefHint}；不补满即尊重暂缓）；全部 Goal 满足时返回 \`[]\`。`;
+  const isProgrammaticCost = input.possibilitySelectionMode === "programmatic_cost";
+  const dispatchGoalRule = isProgrammaticCost
+    ? input.manualControl
+      ? `2. \`dispatch\`：当前启用程序化 A* 最小 Cost 调度，系统将按 \`cost_profile\` 与历史代价自动从全局开放池选取 <=${maxDispatch} 个最优方向（\`dispatch\` 可留空 \`[]\` 或写参考顺序；用户人工续跑模式保持推进）。`
+      : `2. \`dispatch\`：当前启用程序化 A* 最小 Cost 调度，系统将按 \`cost_profile\` 与历史代价自动从全局开放池选取 <=${maxDispatch} 个最优方向（\`dispatch\` 可留空 \`[]\` 或写参考顺序）；全部 Goal 满足时返回 \`[]\`。`
+    : input.manualControl
+      ? `2. \`dispatch\`：按优先级选 <=${maxDispatch} 个立即派发（写已有 id 前 8 位或 ${newRefHint}；不补满即尊重暂缓）；当前处于用户人工接管续跑模式（即使原 Goal 已标记达成，也继续围绕未尽线索或验证假设派发）。`
+      : `2. \`dispatch\`：按优先级选 <=${maxDispatch} 个立即派发（写已有 id 前 8 位或 ${newRefHint}；不补满即尊重暂缓）；全部 Goal 满足时返回 \`[]\`。`;
   const taskSteps = [
-    "1. `declare`：声明新方向（`from` 引用已存在的 fact id）。**你的声明代表当前意图**，本轮未保留在 `declare`/`dispatch` 中的未认领旧方向会被系统替换出队列（想继续保留请原样重声明）。",
+    isProgrammaticCost
+      ? "1. `declare`：声明新方向（`from` 引用已存在 fact id）并填写 `cost_profile` 清单；历史未饱和/不重复方向将留在开放池统一按代价排序。"
+      : "1. `declare`：声明代表当前意图的新方向（`from` 引用已存在 fact id）。未在 `declare`/`dispatch` 保留的未认领旧方向将被替换出队列。",
     dispatchGoalRule,
-    "3. **合并批量探测与源码优先**：同一接口的参数/编码/请求头/WAF绕过变体必须在同一个 Possibility 中通过脚本做矩阵批测，禁止按单个 payload 拆轮次；若存在前端 JS bundle（`/assets/*.js` 等）或已拿 shell/文件读权限，优先安排源码/构建产物（含 `.next/`、`dist/`、路由 manifest）与全量 `env` 审计以提取硬编码凭据、隐藏路由、认证头与过滤逻辑，避免盲扫；仅外层网关 403/429 拦截且已知有效头组合时须延续复用该请求模板。",
-    ...(isBinary
-      ? []
-      : [
-          "4. **高开销分支止损与主线收敛**：已有 RCE/DB 注入且存在明确内网服务坐标（如 `*_URL`/`*_HOST` 等服务地址环境变量）时，优先排查完所有内网服务认证头（同脚本测 `Bearer`/`X-*-Token`/`X-Api-Key`）与业务路径，严禁提前派发内核 LPE；无 RCE/文件读前置时不派发 `post-ex/*`；无用户名/弱口令线索的慢速 Web 登录（`>=50ms`/次）在 `cred/*` 跑完一轮 `common-1k` 与上下文派生后即止损，勿拆出“剩余 N 组未测组合”连续接力爆破；局部预览/单种语法的负结论（如仅测试了预览页）不代表整类渲染/注入已高置信排除，若题干暗示的核心机制仍未解释，应优先继续排查未覆盖的渲染语法、占位字段或触发链路。",
-        ]),
+    "3. **批量收敛与前置门禁**：同类变体合并为单个方向批测，禁止按单个尝试拆轮次；已有源码/配置线索先审计再发散；高开销低收益及已证伪方向及时止损，缺少前置条件时不派发后续阶段。",
+    "4. **代价清单 (`cost_profile`)**：为每条 `declare` 填写客观属性清单以便加权算分：`expected_cost`(easy/middle/hard)、`scope`(single_target/multi_step/broad_scan)、`need_bruteforce`(bool)、`need_heavy_analysis`(bool)、`estimated_turns`(few/moderate/many)、`preconditions_met`(bool)、`requires_state_mutation`(bool)、`requires_external_dependency`(bool)、`reproducibility`(high/medium/low)、`direct_signal_strength`(strong/medium/weak)、`goal_proximity`(direct_goal/pivot/discovery)。",
   ];
-  const exampleJson = `{ "declare": [{ "description": "...", "from": ["fact_id"], "path": "${isBinary ? "binary/analysis" : "cred/ssh"}" }], "dispatch": ["@new:0"], "reasoning": "..." }`;
+  const exampleJson = `{ "declare": [{ "description": "...", "from": ["fact_id"], "path": "${isBinary ? "binary/analysis" : "cred/ssh"}", "cost_profile": { "expected_cost": "easy", "scope": "single_target", "need_bruteforce": false, "need_heavy_analysis": false, "estimated_turns": "few", "preconditions_met": true, "requires_state_mutation": false, "requires_external_dependency": false, "reproducibility": "high", "direct_signal_strength": "strong", "goal_proximity": "pivot" } }], "dispatch": ["${isProgrammaticCost ? "" : "@new:0"}"], "reasoning": "..." }`;
 
   lines.push(
     [
@@ -336,11 +351,11 @@ export function buildPlanPrompt(
   if (activeIntelHints.length > 0) {
     lines.push(
       [
-        "## 可用知识库插件（Subagent 工具）",
+        "## 可用知识库插件与资产漏洞联动",
         ...activeIntelHints,
         ...(hasVollectionHint
           ? [
-              "**规划优先与防打崩/前置校验**：已有组件/版本指纹且未系统排查时，优先声明并派发 `vuln/known-cve` 要求 Subagent 先用 `vollection` 查 PoC（嵌套栈须同时查上层产品与底层框架）；**执行前须核实协议/libc/认证等前置条件**，对 Redis/DB 等有状态内网服务须先排完凭据与读取路径，勿过早派发可能打崩进程的溢出/UAF PoC；**禁重复已知失败 CVE**：凡已在 `negative/*` 记为已修复/特征不符/利用失败的 CVE-ID，严禁换措辞或引用无关新扫描 Fact 重新派发（除非新拿到源码/凭据/容器重启等可解锁前置条件），已知 CVE 排查无果应转向源码/配置/凭据或其它攻击面。",
+              "**已知漏洞规划原则**：`vollection` 同时支持**资产指纹自动联动（`asset_update` / `record_fact`）**与**Subagent 按需精准调用（`vollection`）**。若 `## 已知事实` 中已有组件的 `intel/vollection/*` 或 `intel/nuclei-*` 节点，表明自动初筛已完成，**不再派发泛化通用检索**，请直接围绕已知高相关 CVE（可用 `vuln/known-cve` 路径，结合 `artifacts/vollection/<CVE-ID>/` 自动解压的 PoC）派发验证与利用；仅在平台提示或源码审计给出具体 CVE 编号、特定短产品词、或需核对影响版本范围时按需调用 `vollection(search/detail/extract_poc)`，已在 `negative/*` 排除的编号不再重复派发。",
             ]
           : []),
       ].join("\n"),
@@ -377,7 +392,7 @@ export function buildPlanPrompt(
 
   const epochWarning =
     input.containerEpoch && input.containerEpoch > 1
-      ? `> 容器实例变更: 当前第 ${input.containerEpoch} 个容器实例，优先 \`alive\` 入口；**仅动态状态失效**（内存/临时 webshell、中继脚本、同网段 \`172.x\` IP 角色与动态 Token 需重测），**静态镜像内的代码逻辑、路由表、WAF 规则与已验证无效向量依然有效**，严禁因重启容器而重新派发已证伪向量或重跑基础端口/字典扫描；首轮优先只派发 1 个单脚本快速回归方向，一次性复验既有利用链并刷新内网坐标。`
+      ? `> 容器实例变更: 当前第 ${input.containerEpoch} 个容器实例，优先 \`alive\` 入口；仅动态运行状态与内部地址需一键复验刷新，固有逻辑与已证伪向量保持有效，勿重复基础枚举。`
       : null;
 
   if (input.assets && input.assets.length > 0) {
@@ -413,10 +428,6 @@ export function buildPlanPrompt(
           : []),
       ].join("\n"),
     );
-  }
-
-  if (input.coverageSection && input.coverageSection.trim().length > 0) {
-    lines.push(input.coverageSection.trim());
   }
 
   lines.push(
@@ -534,7 +545,10 @@ export function parsePlan(text: string): Plan | undefined {
         ? item["from"].filter((v): v is string => typeof v === "string" && v.length > 0)
         : [];
       const path = typeof item["path"] === "string" ? item["path"].trim() : "";
-      declare.push({ description, from, path });
+      const costProfile = parsePossibilityCostProfile(
+        item["cost_profile"] ?? item["costProfile"] ?? item,
+      );
+      declare.push({ description, from, path, ...(costProfile ? { costProfile } : {}) });
     }
   }
 

@@ -96,6 +96,7 @@ export interface NekozukiStatus {
   baseUrl: string;
   mode: NekozukiLookupMode;
   effectiveActive: boolean;
+  disabledByEnv?: boolean;
   bundle: NekozukiOfflineBundleStatus;
   download: NekozukiDownloadStatus;
   skill: {
@@ -109,9 +110,21 @@ export interface NekozukiStatus {
 export interface NekozukiServiceOptions {
   dataRoot: string;
   getConfig: () => { baseUrl: string; mode: NekozukiLookupMode };
+  /** Optional read-only prebuilt offline bundle root (e.g. baked into container image). */
+  bundledDir?: string;
+  /** Explicitly disable Nekozuki regardless of configured URL or offline bundles. */
+  disabled?: boolean;
   /** Override HTTP fetch (used in tests). */
   fetchFn?: typeof fetch;
   log?: (level: "info" | "warn" | "error", message: string) => void;
+}
+
+/** Return true when `NEKOZUKI_DISABLE` is set to a truthy flag (`true`, `1`, `yes`). */
+export function isNekozukiDisabledByEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env["NEKOZUKI_DISABLE"];
+  if (typeof raw !== "string") return false;
+  const norm = raw.trim().toLowerCase();
+  return norm === "true" || norm === "1" || norm === "yes";
 }
 
 function stableTrickId(technique: string, title: string): string {
@@ -268,8 +281,10 @@ export class NekozukiService {
   readonly tmpDir: string;
   readonly skillDir: string;
   readonly skillFilePath: string;
+  readonly bundledDir: string | undefined;
 
   private readonly getConfig: () => { baseUrl: string; mode: NekozukiLookupMode };
+  private readonly explicitDisabled: boolean | undefined;
   private readonly fetchFn: typeof fetch;
   private readonly log: (level: "info" | "warn" | "error", message: string) => void;
 
@@ -294,7 +309,13 @@ export class NekozukiService {
     this.tmpDir = join(this.rootDir, "tmp");
     this.skillDir = join(this.rootDir, "skill", "nekozuki-tricks-search");
     this.skillFilePath = join(this.skillDir, "SKILL.md");
+    const bundled =
+      options.bundledDir !== undefined
+        ? options.bundledDir.trim()
+        : (process.env.SUISEI_NEKOZUKI_BUNDLE_DIR ?? "").trim();
+    this.bundledDir = bundled || undefined;
     this.getConfig = options.getConfig;
+    this.explicitDisabled = options.disabled;
     this.fetchFn = options.fetchFn ?? fetch;
     this.log = options.log ?? (() => undefined);
   }
@@ -307,11 +328,68 @@ export class NekozukiService {
     return this.getConfig().mode;
   }
 
+  private resolveActiveBundle(): {
+    corpusDir: string;
+    techniquesDir: string;
+    dbPath: string;
+    metaPath: string;
+    isBundled: boolean;
+  } {
+    if (existsSync(this.dbPath)) {
+      return {
+        corpusDir: this.corpusDir,
+        techniquesDir: this.techniquesDir,
+        dbPath: this.dbPath,
+        metaPath: this.metaPath,
+        isBundled: false,
+      };
+    }
+    if (this.bundledDir) {
+      const bundledCorpusDir = join(this.bundledDir, "corpus");
+      const bundledDbPath = join(bundledCorpusDir, "tricks.db");
+      if (existsSync(bundledDbPath)) {
+        return {
+          corpusDir: bundledCorpusDir,
+          techniquesDir: join(bundledCorpusDir, "techniques"),
+          dbPath: bundledDbPath,
+          metaPath: join(this.bundledDir, "bundle.json"),
+          isBundled: true,
+        };
+      }
+    }
+    return {
+      corpusDir: this.corpusDir,
+      techniquesDir: this.techniquesDir,
+      dbPath: this.dbPath,
+      metaPath: this.metaPath,
+      isBundled: false,
+    };
+  }
+
+  getReadOnlyPaths(): string[] {
+    const active = this.resolveActiveBundle();
+    return active.isBundled && this.bundledDir
+      ? [this.rootDir, this.bundledDir]
+      : [this.rootDir];
+  }
+
   isOfflineBundleInstalled(): boolean {
-    return existsSync(this.dbPath);
+    return existsSync(this.resolveActiveBundle().dbPath);
+  }
+
+  isDisabled(): boolean {
+    if (this.explicitDisabled !== undefined) return this.explicitDisabled;
+    return isNekozukiDisabledByEnv();
+  }
+
+  private assertEnabled(): void {
+    if (this.isDisabled()) {
+      throw new Error("Nekozuki 插件已被 NEKOZUKI_DISABLE 禁用");
+    }
   }
 
   isEffectiveActive(): boolean {
+    if (this.isDisabled()) return false;
     const mode = this.mode;
     const hasOffline = this.isOfflineBundleInstalled();
     const hasOnline = Boolean(this.baseUrl);
@@ -321,9 +399,10 @@ export class NekozukiService {
   }
 
   private readBundleMeta(): NekozukiBundleMeta | undefined {
-    if (!existsSync(this.metaPath)) return undefined;
+    const metaPath = this.resolveActiveBundle().metaPath;
+    if (!existsSync(metaPath)) return undefined;
     try {
-      return JSON.parse(readFileSync(this.metaPath, "utf-8")) as NekozukiBundleMeta;
+      return JSON.parse(readFileSync(metaPath, "utf-8")) as NekozukiBundleMeta;
     } catch {
       return undefined;
     }
@@ -335,14 +414,15 @@ export class NekozukiService {
     bundleBytes: number | null;
   } {
     const meta = this.readBundleMeta();
+    const dbPath = this.resolveActiveBundle().dbPath;
     let totalTechniques: number | null = meta?.totalTechniques ?? null;
     let totalTricks: number | null = meta?.totalTricks ?? null;
     let bundleBytes: number | null = meta?.bundleBytes ?? null;
 
-    if (existsSync(this.dbPath)) {
+    if (existsSync(dbPath)) {
       try {
-        bundleBytes = bundleBytes ?? statSync(this.dbPath).size;
-        const db = new DatabaseSync(this.dbPath, { readOnly: true });
+        bundleBytes = bundleBytes ?? statSync(dbPath).size;
+        const db = new DatabaseSync(dbPath, { readOnly: true });
         try {
           const row = db
             .prepare("SELECT COUNT(*) as tricks, COUNT(DISTINCT technique_name) as techs FROM tricks")
@@ -360,13 +440,14 @@ export class NekozukiService {
   }
 
   getBundleStatus(): NekozukiOfflineBundleStatus {
-    const hasDb = existsSync(this.dbPath);
-    const hasMarkdownDir = existsSync(this.techniquesDir);
+    const active = this.resolveActiveBundle();
+    const hasDb = existsSync(active.dbPath);
+    const hasMarkdownDir = existsSync(active.techniquesDir);
     const meta = this.readBundleMeta();
     const stats = this.inspectBundleStats();
     return {
       installed: hasDb,
-      dir: this.corpusDir,
+      dir: active.corpusDir,
       hasDb,
       hasMarkdownDir,
       totalTechniques: stats.totalTechniques,
@@ -379,6 +460,7 @@ export class NekozukiService {
 
   ensureSkillFile(): string {
     mkdirSync(this.skillDir, { recursive: true });
+    const active = this.resolveActiveBundle();
     const bundle = this.getBundleStatus();
     const lines: string[] = [
       "---",
@@ -393,7 +475,7 @@ export class NekozukiService {
         ? `Configured Nekozuki API: \`${this.baseUrl}\``
         : "Configured Nekozuki API: (not set)",
       bundle.installed
-        ? `Offline corpus directory (read-only inside sandbox): \`${this.corpusDir}\` (${bundle.totalTricks ?? "?"} tricks across ${bundle.totalTechniques ?? "?"} techniques)`
+        ? `Offline corpus directory (read-only inside sandbox): \`${active.corpusDir}\` (${bundle.totalTricks ?? "?"} tricks across ${bundle.totalTechniques ?? "?"} techniques)`
         : "Offline corpus status: not synced yet",
       "",
       "## Preferred Structured Tool (`nekozuki`)",
@@ -411,8 +493,8 @@ export class NekozukiService {
       lines.push(
         "## Offline Corpus Paths (Read-Only in Sandbox)",
         "",
-        `- SQLite FTS5 DB: \`${this.dbPath}\``,
-        `- Markdown technique files: \`${this.techniquesDir}/*.md\``,
+        `- SQLite FTS5 DB: \`${active.dbPath}\``,
+        `- Markdown technique files: \`${active.techniquesDir}/*.md\``,
         "",
       );
     }
@@ -430,6 +512,7 @@ export class NekozukiService {
       baseUrl: this.baseUrl,
       mode: this.mode,
       effectiveActive: active,
+      ...(this.isDisabled() ? { disabledByEnv: true } : {}),
       bundle: this.getBundleStatus(),
       download: { ...this.downloadStatus },
       skill: {
@@ -677,6 +760,7 @@ export class NekozukiService {
   }
 
   async search(input: NekozukiSearchInput): Promise<NekozukiSearchResult> {
+    this.assertEnabled();
     const query = input.query.trim();
     if (!query) {
       throw new Error("检索关键字 query 不能为空");
@@ -791,7 +875,7 @@ export class NekozukiService {
   }
 
   private searchOffline(query: string, limit: number): NekozukiSearchResult {
-    const db = new DatabaseSync(this.dbPath, { readOnly: true });
+    const db = new DatabaseSync(this.resolveActiveBundle().dbPath, { readOnly: true });
     try {
       const tokens = tokenizeQuery(query);
       let rows: Array<Record<string, unknown>> = [];
@@ -842,6 +926,7 @@ export class NekozukiService {
     trickId: string;
     mode?: NekozukiLookupMode;
   }): Promise<NekozukiTrickItem> {
+    this.assertEnabled();
     const trickId = input.trickId.trim();
     if (!trickId) {
       throw new Error("trickId 不能为空");
@@ -851,7 +936,7 @@ export class NekozukiService {
     const hasOnline = Boolean(this.baseUrl);
 
     if (mode !== "online" && hasOffline) {
-      const db = new DatabaseSync(this.dbPath, { readOnly: true });
+      const db = new DatabaseSync(this.resolveActiveBundle().dbPath, { readOnly: true });
       try {
         const row = db
           .prepare("SELECT * FROM tricks WHERE id = ?")
@@ -887,9 +972,10 @@ export class NekozukiService {
     name: string;
     mode?: NekozukiLookupMode;
   }): Promise<{ name: string; content: string; source: "offline" | "online" }> {
+    this.assertEnabled();
     const safeName = sanitizeTechniqueName(input.name);
     const mode = input.mode ?? this.mode;
-    const localPath = join(this.techniquesDir, `${safeName}.md`);
+    const localPath = join(this.resolveActiveBundle().techniquesDir, `${safeName}.md`);
 
     if (mode !== "online" && existsSync(localPath)) {
       return {
@@ -1022,7 +1108,7 @@ export function createNekozukiPlugin(service: NekozukiService): VulnerabilityInt
     getReadOnlyPaths: () => {
       if (!service.isEffectiveActive()) return [];
       service.ensureSkillFile();
-      return [service.rootDir];
+      return service.getReadOnlyPaths();
     },
     getPromptSummary: () => {
       if (!service.isEffectiveActive()) return undefined;

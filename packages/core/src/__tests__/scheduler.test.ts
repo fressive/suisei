@@ -8,8 +8,10 @@ import {
   Suisei,
   TaskScheduler,
   classifyRemoteTask,
+  createPluginRegistry,
   createSqliteRepositories,
   isContainerCapacityError,
+  isRetryablePrepareError,
   loadRuntimeSettings,
   saveRuntimeSettings,
   sortQueuedEntries,
@@ -17,6 +19,7 @@ import {
   type PlatformProvider,
   type Task,
 } from "../index.ts";
+import { prepareTaskContainer } from "../plugins/sync.ts";
 
 function setupGraph() {
   const db = new Database(":memory:");
@@ -640,6 +643,71 @@ describe("TaskScheduler dispatching & constraints", () => {
     }
   });
 
+  it("reclaims orphaned platform instances when capacity is saturated and backs off across attempts", async () => {
+    const { db, repos, graph } = setupGraph();
+    try {
+      const proj = graph.createProject("Orphan Reclaim");
+      const r1 = graph.createTask({
+        projectId: proj.id,
+        title: "r1",
+        origin: "r1",
+        meta: { requiresContainer: true },
+        goals: [],
+      });
+
+      const settings = {
+        ...loadRuntimeSettings(repos.settings),
+        autoScheduleEnabled: true,
+        platformMaxContainers: 3,
+        maxConcurrentTasks: 3,
+        maxConcurrentRemoteTasks: 1,
+        maxConcurrentLocalTasks: 2,
+      };
+
+      let platformFull = true;
+      let reconcileCalls = 0;
+      const started: string[] = [];
+      const running = new Set<string>();
+
+      const scheduler = new TaskScheduler({
+        graph,
+        repos,
+        getSettings: () => settings,
+        isTaskRunning: (id) => running.has(id),
+        listRunningTaskIds: () => Array.from(running),
+        // Keep the retry window short so the test observes the escalation.
+        remoteCapacityRetryMs: 10,
+        reconcileRemoteContainers: async () => {
+          reconcileCalls += 1;
+          // First reconciliation closes the leaked instance and frees the platform.
+          platformFull = false;
+          return 1;
+        },
+        prepareTask: async (_taskId, requiresRemote) => {
+          if (requiresRemote && platformFull) {
+            throw new Error("max active challenge instances reached (3)");
+          }
+        },
+        startTask: (taskId) => {
+          started.push(taskId);
+          running.add(taskId);
+          graph.setTaskStatus(taskId, "running");
+        },
+      });
+
+      scheduler.enqueue([r1.id]);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      // The capacity pause must have triggered reconciliation, which released the
+      // slot so the queued remote task could finally start.
+      expect(reconcileCalls).toBeGreaterThan(0);
+      expect(started).toEqual([r1.id]);
+      scheduler.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
   it("holds remote slot while an async terminal container close is in flight", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "suisei-sched-closing-race-"));
     const dbPath = join(tempDir, "test.db");
@@ -1066,10 +1134,13 @@ describe("TaskScheduler dispatching & constraints", () => {
       expect(runOrder).toEqual([t1.id]);
       expect(app.scheduler.getState().queue).toHaveLength(0);
 
-      // 2) Enabled (requeueOnMaxRounds = true): t1 hits maxRoundsExhausted -> moves behind t2 -> t2 finishes -> t1 runs again & finishes.
+      // 2) Enabled (requeueOnMaxRounds = true): even under difficulty_asc, an easy t1 that
+      // hits maxRoundsExhausted moves behind hard t2 (Wave 1 vs Wave 0) before running again.
       runOrder.length = 0;
-      app.updateRuntimeSettings({ requeueOnMaxRounds: true });
-      app.scheduler.enqueue([t1.id, t2.id]);
+      app.graph.updateTaskMeta(t1.id, { difficulty: "easy", score: 100 });
+      app.graph.updateTaskMeta(t2.id, { difficulty: "hard", score: 500 });
+      app.updateRuntimeSettings({ requeueOnMaxRounds: true, schedulePolicy: "difficulty_asc" });
+      app.scheduler.enqueue([t2.id, t1.id]);
       await new Promise((resolve) => setTimeout(resolve, 120));
       expect(runOrder).toEqual([t1.id, t2.id, t1.id]);
       expect(app.graph.getTask(t1.id)?.status).toBe("finished");
@@ -1078,6 +1149,330 @@ describe("TaskScheduler dispatching & constraints", () => {
     } finally {
       await app.close();
       rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("defers retryable prepareTask failures to queue tail instead of dropping them and exposes pausedReason", async () => {
+    const { db, repos, graph } = setupGraph();
+    try {
+      const proj = graph.createProject("prep-retry-proj");
+      const t1 = graph.createTask({
+        projectId: proj.id,
+        title: "t1-transient",
+        origin: "t1",
+        meta: { requiresContainer: true },
+        goals: [],
+      });
+      const t2 = graph.createTask({
+        projectId: proj.id,
+        title: "t2-next",
+        origin: "t2",
+        meta: { requiresContainer: true },
+        goals: [],
+      });
+
+      const settings = {
+        ...loadRuntimeSettings(repos.settings),
+        autoScheduleEnabled: true,
+        platformMaxContainers: 3,
+        maxConcurrentTasks: 1,
+        maxConcurrentRemoteTasks: 1,
+        maxConcurrentLocalTasks: 1,
+      };
+      const started: string[] = [];
+      const running = new Set<string>();
+      const logs: Array<{ level: string; message: string }> = [];
+      let t1Attempts = 0;
+
+      const scheduler = new TaskScheduler({
+        graph,
+        repos,
+        getSettings: () => settings,
+        isTaskRunning: (id) => running.has(id),
+        listRunningTaskIds: () => Array.from(running),
+        llmRetryBackoffMs: 40,
+        llmMaxRetryBackoffMs: 60,
+        remoteCapacityRetryMs: 120,
+        remotePrepareCooldownMs: 0,
+        prepareTask: async (taskId) => {
+          if (taskId === t1.id) {
+            t1Attempts += 1;
+            if (t1Attempts === 1) {
+              throw Object.assign(new Error("TSec 平台请求超时 (90s)"), {
+                retryable: true,
+                status: 504,
+              });
+            }
+          }
+        },
+        startTask: (taskId) => {
+          started.push(taskId);
+          running.add(taskId);
+          graph.setTaskStatus(taskId, "running");
+        },
+        onLog: (level, message) => {
+          logs.push({ level, message });
+        },
+      });
+
+      expect(isContainerCapacityError(new Error("stop_pending: 容器正在关闭中"))).toBe(true);
+      expect(isRetryablePrepareError(new Error("HTTP 502 Bad Gateway"))).toBe(true);
+      expect(isRetryablePrepareError(new Error("challenge missing permanently"))).toBe(false);
+
+      scheduler.enqueue([t1.id, t2.id]);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+
+      // t1 hit retryable timeout -> moved to back of queue while t2 immediately runs!
+      expect(t1Attempts).toBe(1);
+      expect(started).toEqual([t2.id]);
+      expect(scheduler.getState().queue.map((q) => ({ id: q.taskId, status: q.status }))).toEqual([
+        { id: t2.id, status: "dispatched" },
+        { id: t1.id, status: "queued" },
+      ]);
+      expect(scheduler.getState().pausedReason).toBeNull();
+      expect(logs.some((entry) => entry.level === "warn" && entry.message.includes("t1-transient"))).toBe(
+        true,
+      );
+
+      // Finish t2 after t1's short cooldown elapses -> t1 runs cleanly on retry!
+      await new Promise((resolve) => setTimeout(resolve, 45));
+      running.delete(t2.id);
+      graph.setTaskStatus(t2.id, "finished");
+      scheduler.onTaskRunFinished(t2.id);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+
+      expect(t1Attempts).toBe(2);
+      expect(started).toEqual([t2.id, t1.id]);
+
+      scheduler.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("cools down remote launches briefly and cleans up half-started containers on transient prepare failures", async () => {
+    const { db, repos, graph } = setupGraph();
+    try {
+      const proj = graph.createProject("cooldown-cleanup");
+      const r1 = graph.createTask({
+        projectId: proj.id,
+        title: "r1-fail-transient",
+        origin: "r1",
+        meta: { requiresContainer: true },
+        goals: [],
+      });
+      const r2 = graph.createTask({
+        projectId: proj.id,
+        title: "r2-next-remote",
+        origin: "r2",
+        meta: { requiresContainer: true },
+        goals: [],
+      });
+      const l1 = graph.createTask({
+        projectId: proj.id,
+        title: "l1-local",
+        origin: "l1",
+        meta: { requiresContainer: false },
+        goals: [],
+      });
+
+      const settings = {
+        ...loadRuntimeSettings(repos.settings),
+        autoScheduleEnabled: true,
+        platformMaxContainers: 3,
+        maxConcurrentTasks: 2,
+        maxConcurrentRemoteTasks: 1,
+        maxConcurrentLocalTasks: 1,
+      };
+      const started: string[] = [];
+      const running = new Set<string>();
+      const cleanedUp: string[] = [];
+      let r1Attempts = 0;
+
+      const scheduler = new TaskScheduler({
+        graph,
+        repos,
+        getSettings: () => settings,
+        isTaskRunning: (id) => running.has(id),
+        listRunningTaskIds: () => Array.from(running),
+        llmRetryBackoffMs: 20,
+        llmMaxRetryBackoffMs: 30,
+        remoteCapacityRetryMs: 120,
+        remotePrepareCooldownMs: 70,
+        prepareTask: async (taskId) => {
+          if (taskId === r1.id) {
+            r1Attempts += 1;
+            if (r1Attempts === 1) {
+              throw new Error("resource not ready or request timeout, please retry later");
+            }
+          }
+        },
+        onFailedRemotePrepare: async (taskId) => {
+          cleanedUp.push(taskId);
+        },
+        startTask: (taskId) => {
+          started.push(taskId);
+          running.add(taskId);
+          graph.setTaskStatus(taskId, "running");
+        },
+      });
+
+      scheduler.enqueue([r1.id, r2.id, l1.id]);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      // r1's transient prepare failure must trigger orphan cleanup and hold remote_prepare cooldown,
+      // preventing an immediate storm on r2 while still allowing local task l1 to start!
+      expect(r1Attempts).toBe(1);
+      expect(cleanedUp).toEqual([r1.id]);
+      expect(started).toEqual([l1.id]);
+      expect(scheduler.getState().pausedReason).toBe("remote_prepare");
+
+      // After remotePrepareCooldownMs elapses, r2 starts without hammering and pausedReason clears.
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(started).toContain(r2.id);
+      expect(scheduler.getState().pausedReason).toBeNull();
+
+      scheduler.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("prepareTaskContainer recovers an available container if startContainer timed out after provisioning", async () => {
+    const { db, repos, graph } = setupGraph();
+    try {
+      const plugins = createPluginRegistry();
+      let statusChecks = 0;
+      const plugin: PlatformContainerPlugin = {
+        name: "tsec-test",
+        listChallenges: async () => [],
+        startContainer: async () => {
+          throw new Error("平台返回 504");
+        },
+        closeContainer: async () => ({ closed: true }),
+        getChallengeStatus: async () => {
+          statusChecks += 1;
+          if (statusChecks === 1) {
+            return {
+              externalId: "cvebench-recover",
+              title: "cvebench-recover",
+              containerStatus: "stopped",
+              addresses: [],
+              flagCount: 1,
+              correctFlagCount: 0,
+              isCompleted: false,
+            };
+          }
+          return {
+            externalId: "cvebench-recover",
+            title: "cvebench-recover",
+            containerStatus: "available",
+            addresses: ["10.0.162.135:9090"],
+            flagCount: 1,
+            correctFlagCount: 0,
+            isCompleted: false,
+          };
+        },
+      };
+      const provider: PlatformProvider = {
+        kind: "tsec-test",
+        displayName: "TSec Test",
+        supportsContainer: true,
+        supportsHint: false,
+        createPlugin: () => plugin,
+      };
+      plugins.providers.set("tsec-test", provider);
+
+      const proj = graph.createProject("tsec-probe", {
+        settings: {
+          platform: {
+            kind: "tsec-test",
+            baseUrl: "http://127.0.0.1:9999",
+            token: "tok",
+          },
+        },
+      });
+      const task = graph.createTask({
+        projectId: proj.id,
+        title: "cvebench-recover",
+        externalId: "cvebench-recover",
+        origin: "cvebench-recover",
+        meta: { requiresContainer: true },
+        goals: [],
+      });
+
+      const res = await prepareTaskContainer(graph, repos, task, plugins);
+      expect(res.started).toBe(true);
+      expect(res.containerStatus).toBe("available");
+      expect(res.addresses).toEqual(["10.0.162.135:9090"]);
+      expect(statusChecks).toBe(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("aborts in-flight prepareTask and never starts task when stopped or deleted mid-prepare", async () => {
+    const { db, repos, graph } = setupGraph();
+    try {
+      saveRuntimeSettings(repos.settings, { autoScheduleEnabled: true });
+      const proj = graph.createProject("abort-prepare");
+      const task = graph.createTask({
+        projectId: proj.id,
+        title: "t-prep-abort",
+        externalId: "ext-prep",
+        origin: "target",
+        meta: { requiresContainer: true },
+        goals: [],
+      });
+
+      let prepSignal: AbortSignal | undefined;
+      let releasePrep: (() => void) | undefined;
+      const startedTasks: string[] = [];
+      const cleanedTasks: string[] = [];
+      const errors: string[] = [];
+
+      const scheduler = new TaskScheduler({
+        graph,
+        repos,
+        getSettings: () => loadRuntimeSettings(repos.settings),
+        isTaskRunning: () => false,
+        listRunningTaskIds: () => [],
+        prepareTask: async (_taskId, _requiresRemote, signal) => {
+          prepSignal = signal;
+          await new Promise<void>((resolve) => {
+            releasePrep = resolve;
+          });
+        },
+        onFailedRemotePrepare: async (taskId) => {
+          cleanedTasks.push(taskId);
+        },
+        startTask: (taskId) => {
+          startedTasks.push(taskId);
+        },
+        onLog: (level, msg) => {
+          if (level === "error") errors.push(msg);
+        },
+      });
+
+      scheduler.enqueue([task.id]);
+      await new Promise((r) => setTimeout(r, 10));
+      expect(scheduler.isPreparingTask(task.id)).toBe(true);
+      expect(prepSignal?.aborted).toBe(false);
+
+      // Simulate deleting the project mid-prepare (like DELETE /api/projects/:pid)
+      scheduler.clear(proj.id);
+      graph.deleteProject(proj.id);
+      expect(prepSignal?.aborted).toBe(true);
+
+      releasePrep?.();
+      await scheduler.waitForIdle();
+
+      expect(startedTasks).toEqual([]);
+      expect(cleanedTasks).toContain(task.id);
+      expect(errors).toEqual([]);
+      scheduler.dispose();
+    } finally {
+      db.close();
     }
   });
 });

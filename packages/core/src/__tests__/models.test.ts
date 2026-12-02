@@ -6,7 +6,15 @@ import { describe, expect, it } from "vitest";
 import { createSubagentSession, runPrompt } from "../agent/pi-runtime.ts";
 import { Database } from "../db/database.ts";
 import { maskApiKey, ModelService } from "../models/model-service.ts";
+import {
+  isTsecBenchEnvEnabled,
+  resolveLlmBaseUrl,
+  toTsecBenchLlmUrl,
+  withTsecBenchLlmModelUrl,
+} from "../models/tsec-bench-url.ts";
+import { applyKnownModelCompatOverrides } from "../agent/llm-errors.ts";
 import { createSqliteRepositories } from "../repositories/sqlite/index.ts";
+import { DEFAULT_RUNTIME_SETTINGS, decodeConfigBase64, encodeConfigBase64 } from "../settings.ts";
 
 describe("ModelService", () => {
   it("lists built-in catalog, persists custom providers/keys, and resolves Pi models", async () => {
@@ -490,6 +498,488 @@ describe("ModelService", () => {
       server.close();
       db.close();
       rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("exports enabled providers/models (with apiKey, baseUrl, thinking, vision) and resolved role assignments", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-export-test-"));
+    const authPath = join(tempDir, "auth.json");
+    const db = new Database(":memory:");
+    const repos = createSqliteRepositories(db);
+    const service = new ModelService({
+      settings: repos.settings,
+      authPath,
+      modelsPath: null,
+      refreshOnCreate: false,
+    });
+
+    try {
+      await service.saveCustomProvider({
+        id: "export-gateway",
+        name: "Export Gateway",
+        baseUrl: "https://export.example.com/v1",
+        api: "openai-completions",
+        apiKey: "sk-export-secret-1234",
+        headers: { "X-Env": "prod" },
+        models: [
+          {
+            id: "reason-vision",
+            name: "Reason Vision",
+            reasoning: true,
+            input: ["text", "image"],
+            contextWindow: 128_000,
+            maxTokens: 16_384,
+          },
+          {
+            id: "fast-text",
+            name: "Fast Text",
+            reasoning: false,
+            input: ["text"],
+          },
+          {
+            id: "unused-model",
+            name: "Unused Model",
+            reasoning: false,
+            input: ["text"],
+          },
+        ],
+      });
+
+      // Authenticated built-in provider and unused custom provider should NOT appear
+      // when none of their models are active in roles.
+      await service.setProviderApiKey("openai", "sk-openai-unused-key");
+      await service.saveCustomProvider({
+        id: "unused-provider",
+        name: "Unused Provider",
+        baseUrl: "https://unused.example.com/v1",
+        api: "openai-completions",
+        apiKey: "sk-unused-provider-key",
+        models: [{ id: "idle-model" }],
+      });
+
+      const runtimeSettings = {
+        ...DEFAULT_RUNTIME_SETTINGS,
+        provider: "export-gateway",
+        agentModel: "export-gateway/reason-vision",
+        plannerModel: "export-gateway/fast-text",
+        judgeModel: "export-gateway/fast-text",
+        supervisorModel: "",
+        visionModel: "",
+        thinkingLevel: "high" as const,
+      };
+
+      const exported = await service.exportConfig(runtimeSettings);
+      expect(exported.format).toBe("suisei-model-config/v1");
+      expect(exported.includeSecrets).toBe(true);
+      expect(exported.thinkingLevel).toBe("high");
+      expect(exported.providerGroup).toBe("export-gateway");
+
+      const prov = exported.providers.find((p) => p.id === "export-gateway");
+      expect(exported.providers.map((p) => p.id)).toEqual(["export-gateway"]);
+      expect(prov).toBeDefined();
+      expect(prov?.baseUrl).toBe("https://export.example.com/v1");
+      expect(prov?.api).toBe("openai-completions");
+      expect(prov?.apiKey).toBe("sk-export-secret-1234");
+      expect(prov?.headers).toEqual({ "X-Env": "prod" });
+      expect(prov?.models.map((m) => m.id)).toEqual(["reason-vision", "fast-text"]);
+      expect(prov?.models.find((m) => m.id === "reason-vision")).toMatchObject({
+        ref: "export-gateway/reason-vision",
+        thinking: true,
+        reasoning: true,
+        vision: true,
+        input: ["text", "image"],
+        baseUrl: "https://export.example.com/v1",
+      });
+      expect(prov?.models.find((m) => m.id === "fast-text")).toMatchObject({
+        ref: "export-gateway/fast-text",
+        thinking: false,
+        vision: false,
+        input: ["text"],
+      });
+
+      expect(exported.roles.agent).toMatchObject({
+        modelRef: "export-gateway/reason-vision",
+        effectiveModelRef: "export-gateway/reason-vision",
+        thinkingLevel: "high",
+        thinking: true,
+        vision: true,
+        apiKey: "sk-export-secret-1234",
+        baseUrl: "https://export.example.com/v1",
+        resolved: true,
+      });
+      expect(exported.roles.planner).toMatchObject({
+        modelRef: "export-gateway/fast-text",
+        effectiveModelRef: "export-gateway/fast-text",
+        thinkingLevel: "high",
+        thinking: false,
+        vision: false,
+      });
+      expect(exported.roles.supervisor).toMatchObject({
+        modelRef: "",
+        effectiveModelRef: "export-gateway/fast-text",
+        thinkingLevel: "low",
+      });
+      expect(exported.roles.judge).toMatchObject({
+        modelRef: "export-gateway/fast-text",
+        effectiveModelRef: "export-gateway/fast-text",
+        thinkingLevel: "low",
+      });
+      expect(exported.roles.vision).toMatchObject({
+        modelRef: "",
+        effectiveModelRef: "export-gateway/reason-vision",
+        thinkingLevel: "off",
+        vision: true,
+      });
+
+      const redacted = await service.exportConfig(runtimeSettings, { includeSecrets: false });
+      expect(redacted.includeSecrets).toBe(false);
+      expect(redacted.providers.find((p) => p.id === "export-gateway")?.apiKey).toBe(
+        maskApiKey("sk-export-secret-1234"),
+      );
+      expect(redacted.roles.agent.apiKey).toBe(maskApiKey("sk-export-secret-1234"));
+
+      // Round-trip import into a clean ModelService restores providers, unmasked API keys & role patch.
+      const importTempDir = mkdtempSync(join(tmpdir(), "suisei-import-test-"));
+      const importDb = new Database(":memory:");
+      const importRepos = createSqliteRepositories(importDb);
+      const importService = new ModelService({
+        settings: importRepos.settings,
+        authPath: join(importTempDir, "auth.json"),
+        modelsPath: null,
+        refreshOnCreate: false,
+      });
+      try {
+        const encodedBase64 = encodeConfigBase64(exported);
+        expect(decodeConfigBase64(encodedBase64)).toEqual(exported);
+        const importRes = await importService.importConfig(encodedBase64);
+        expect(importRes.importedProviders).toContain("export-gateway");
+        expect(importRes.updatedCredentials).toContain("export-gateway");
+        expect(importRes.skippedMaskedKeys).toEqual([]);
+        expect(importRes.runtimePatch).toEqual({
+          thinkingLevel: "high",
+          provider: "export-gateway",
+          agentModel: "export-gateway/reason-vision",
+          plannerModel: "export-gateway/fast-text",
+          supervisorModel: "",
+          judgeModel: "export-gateway/fast-text",
+          visionModel: "",
+        });
+
+        await expect(importService.importConfig("!!!not-base64!!!")).rejects.toThrow(
+          /无效的 Base64/,
+        );
+
+        const reExported = await importService.exportConfig({
+          ...DEFAULT_RUNTIME_SETTINGS,
+          ...importRes.runtimePatch,
+        });
+        expect(reExported.providers.find((p) => p.id === "export-gateway")).toMatchObject({
+          baseUrl: "https://export.example.com/v1",
+          apiKey: "sk-export-secret-1234",
+          headers: { "X-Env": "prod" },
+        });
+        expect(
+          reExported.providers
+            .find((p) => p.id === "export-gateway")
+            ?.models.find((m) => m.id === "reason-vision"),
+        ).toMatchObject({
+          thinking: true,
+          vision: true,
+        });
+
+        // Masked export must NOT overwrite existing saved unmasked credential.
+        const maskedImport = await importService.importConfig(redacted);
+        expect(maskedImport.skippedMaskedKeys).toContain("export-gateway");
+        expect(maskedImport.updatedCredentials).not.toContain("export-gateway");
+        const afterMasked = await importService.exportConfig({
+          ...DEFAULT_RUNTIME_SETTINGS,
+          ...importRes.runtimePatch,
+        });
+        expect(afterMasked.providers.find((p) => p.id === "export-gateway")?.apiKey).toBe(
+          "sk-export-secret-1234",
+        );
+
+        await expect(importService.importConfig({ format: "unknown/v9" })).rejects.toThrow(
+          /不支持的模型配置格式/,
+        );
+      } finally {
+        importDb.close();
+        rmSync(importTempDir, { recursive: true, force: true });
+      }
+    } finally {
+      db.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("avoids or recovers from developer role rejection on custom openai-completions reasoning endpoints", async () => {
+    const seenRolesByModel = new Map<string, string[]>();
+    const server = createServer((req, res) => {
+      if (req.url !== "/v1/chat/completions" || req.method !== "POST") {
+        res.writeHead(404).end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          model?: string;
+          messages?: Array<{ role?: string }>;
+        };
+        const modelId = body.model ?? "";
+        const roles = (body.messages ?? []).map((m) => String(m.role ?? ""));
+        seenRolesByModel.set(modelId, [...(seenRolesByModel.get(modelId) ?? []), ...roles]);
+        if (roles.includes("developer")) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: "invalid_parameter_error",
+                param: null,
+                message: "developer is not one of ['system', 'assistant', 'user', 'tool', 'function']",
+                type: "invalid_request_error",
+              },
+            }),
+          );
+          return;
+        }
+        const sse = [
+          `data: ${JSON.stringify({
+            id: "chatcmpl-role-ok",
+            object: "chat.completion.chunk",
+            created: 1700000000,
+            model: modelId,
+            choices: [{ index: 0, delta: { role: "assistant", content: "OK" }, finish_reason: null }],
+          })}\n\n`,
+          `data: ${JSON.stringify({
+            id: "chatcmpl-role-ok",
+            object: "chat.completion.chunk",
+            created: 1700000000,
+            model: modelId,
+            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+            usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 },
+          })}\n\n`,
+          "data: [DONE]\n\n",
+        ].join("");
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.end(sse);
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") {
+      throw new Error("expected tcp address");
+    }
+    const baseUrl = `http://127.0.0.1:${addr.port}/v1`;
+
+    const db = new Database(":memory:");
+    const repos = createSqliteRepositories(db);
+    const tmpDir = mkdtempSync(join(tmpdir(), "suisei-dev-role-"));
+    const service = new ModelService({
+      settings: repos.settings,
+      authPath: join(tmpDir, "auth.json"),
+      modelsPath: null,
+      refreshOnCreate: false,
+    });
+
+    try {
+      // 1. Non-OpenAI reasoning model on custom openai-completions defaults supportsDeveloperRole: false
+      await service.saveCustomProvider({
+        id: "xing-mock",
+        name: "Xing Mock",
+        baseUrl,
+        api: "openai-completions",
+        apiKey: "sk-xing",
+        models: [{ id: "Xing4.1-Preview", reasoning: true }],
+      });
+      const runtime1 = await service.getRuntime();
+      const nonOpenAiSession = await createSubagentSession({
+        cwd: tmpDir,
+        tools: [],
+        systemPrompt: "Follow instructions.",
+        model: "xing-mock/Xing4.1-Preview",
+        modelRuntime: runtime1,
+        thinkingLevel: "high",
+      });
+      try {
+        const reply = await runPrompt(nonOpenAiSession, "Reply OK");
+        expect(reply).toBe("OK");
+        expect(seenRolesByModel.get("Xing4.1-Preview")).toEqual(["system", "user"]);
+      } finally {
+        nonOpenAiSession.dispose();
+      }
+
+      // 2. GPT-prefixed proxy that rejects developer role recovers immediately via compat fallback and caches it
+      await service.saveCustomProvider({
+        id: "strict-gpt-proxy",
+        name: "Strict GPT Proxy",
+        baseUrl,
+        api: "openai-completions",
+        apiKey: "sk-strict",
+        models: [{ id: "gpt-custom-strict", reasoning: true }],
+      });
+      const runtime2 = await service.getRuntime();
+      const firstProxySession = await createSubagentSession({
+        cwd: tmpDir,
+        tools: [],
+        systemPrompt: "Follow instructions.",
+        model: "strict-gpt-proxy/gpt-custom-strict",
+        modelRuntime: runtime2,
+        thinkingLevel: "high",
+      });
+      try {
+        const reply = await runPrompt(firstProxySession, "Reply OK");
+        expect(reply).toBe("OK");
+        // Attempt 1 sent developer -> 400; retry immediately switched to system -> 200
+        expect(seenRolesByModel.get("gpt-custom-strict")).toEqual([
+          "developer",
+          "user",
+          "system",
+          "user",
+        ]);
+      } finally {
+        firstProxySession.dispose();
+      }
+
+      // Subsequent session reuses cached unsupported-developer override with zero 400 retries
+      seenRolesByModel.set("gpt-custom-strict", []);
+      const secondProxySession = await createSubagentSession({
+        cwd: tmpDir,
+        tools: [],
+        systemPrompt: "Follow instructions.",
+        model: "strict-gpt-proxy/gpt-custom-strict",
+        modelRuntime: await service.getRuntime(),
+        thinkingLevel: "high",
+      });
+      try {
+        const reply = await runPrompt(secondProxySession, "Reply OK");
+        expect(reply).toBe("OK");
+        expect(seenRolesByModel.get("gpt-custom-strict")).toEqual(["system", "user"]);
+      } finally {
+        secondProxySession.dispose();
+      }
+    } finally {
+      server.close();
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rewrites LLM API URLs to http://*.tsecbench.gw when tsec_bench / TSEC_BENCH env is true", async () => {
+    expect(isTsecBenchEnvEnabled({})).toBe(false);
+    expect(isTsecBenchEnvEnabled({ tsec_bench: "false" })).toBe(false);
+    expect(isTsecBenchEnvEnabled({ tsec_bench: "true" })).toBe(true);
+    expect(isTsecBenchEnvEnabled({ TSEC_BENCH: "true" })).toBe(true);
+    expect(isTsecBenchEnvEnabled({ TSEC_BENCH: "", tsec_bench: "true" })).toBe(true);
+
+    expect(toTsecBenchLlmUrl("https://api.openai.com/v1")).toBe(
+      "http://api.openai.com.tsecbench.gw/v1",
+    );
+    expect(toTsecBenchLlmUrl("https://api.openai.com")).toBe(
+      "http://api.openai.com.tsecbench.gw",
+    );
+    expect(toTsecBenchLlmUrl("https://api.openai.com/")).toBe(
+      "http://api.openai.com.tsecbench.gw/",
+    );
+    expect(toTsecBenchLlmUrl("https://proxy.example.com:8443/v1")).toBe(
+      "http://proxy.example.com.tsecbench.gw:8443/v1",
+    );
+    expect(toTsecBenchLlmUrl("http://proxy.example.com:8080/v1")).toBe(
+      "http://proxy.example.com.tsecbench.gw:8080/v1",
+    );
+    expect(toTsecBenchLlmUrl("https://api.openai.com.tsecbench.gw/v1")).toBe(
+      "http://api.openai.com.tsecbench.gw/v1",
+    );
+    expect(toTsecBenchLlmUrl("http://api.openai.com.TSECBENCH.GW/v1")).toBe(
+      "http://api.openai.com.tsecbench.gw/v1",
+    );
+    expect(resolveLlmBaseUrl("https://api.openai.com/v1", { tsec_bench: "false" })).toBe(
+      "https://api.openai.com/v1",
+    );
+    expect(resolveLlmBaseUrl("https://api.openai.com/v1", { tsec_bench: "true" })).toBe(
+      "http://api.openai.com.tsecbench.gw/v1",
+    );
+
+    const prevLower = process.env["tsec_bench"];
+    const prevUpper = process.env["TSEC_BENCH"];
+    const tmpDir = mkdtempSync(join(tmpdir(), "suisei-tsec-url-test-"));
+    const db = new Database(":memory:");
+    const repos = createSqliteRepositories(db);
+    try {
+      process.env["tsec_bench"] = "true";
+      delete process.env["TSEC_BENCH"];
+
+      const service = new ModelService({
+        settings: repos.settings,
+        authPath: join(tmpDir, "auth.json"),
+        modelsPath: null,
+        refreshOnCreate: false,
+      });
+
+      // Built-in provider URLs automatically rewrite to http://*.tsecbench.gw while preserving isBuiltIn/isCustom flags.
+      const initialCatalog = await service.listCatalog();
+      const builtinOpenAi = initialCatalog.models.find((m) => m.provider === "openai");
+      expect(builtinOpenAi).toBeDefined();
+      expect(builtinOpenAi!.isCustom).toBe(false);
+      expect(builtinOpenAi!.baseUrl.startsWith("http://")).toBe(true);
+      expect(new URL(builtinOpenAi!.baseUrl).hostname.endsWith(".tsecbench.gw")).toBe(true);
+
+      // Custom providers also register with http://*.tsecbench.gw in runtime & sessions, without double suffixing.
+      await service.saveCustomProvider({
+        id: "whitelisted-proxy",
+        name: "Whitelisted Proxy",
+        baseUrl: "https://llm.internal.example:8443/v1",
+        api: "openai-completions",
+        apiKey: "sk-test",
+        models: [{ id: "model-a" }],
+      });
+      await service.saveCustomProvider({
+        id: "already-suffixed",
+        name: "Already Suffixed",
+        baseUrl: "https://gw.example.com.tsecbench.gw/v1",
+        api: "openai-completions",
+        apiKey: "sk-test-2",
+        models: [{ id: "model-b" }],
+      });
+
+      const resolvedCustom = await service.resolveModel("whitelisted-proxy/model-a");
+      expect(resolvedCustom.model?.baseUrl).toBe("http://llm.internal.example.tsecbench.gw:8443/v1");
+
+      const resolvedSuffixed = await service.resolveModel("already-suffixed/model-b");
+      expect(resolvedSuffixed.model?.baseUrl).toBe("http://gw.example.com.tsecbench.gw/v1");
+
+      const compatModel = applyKnownModelCompatOverrides({
+        provider: "x",
+        id: "y",
+        baseUrl: "https://direct.example.com/v1",
+      });
+      expect(compatModel.baseUrl).toBe("http://direct.example.com.tsecbench.gw/v1");
+
+      const cloned = withTsecBenchLlmModelUrl({ baseUrl: "https://raw.example.com/v1" });
+      expect(cloned.baseUrl).toBe("http://raw.example.com.tsecbench.gw/v1");
+
+      // Session creation via ModelRuntime resolves the whitelisted http://*.tsecbench.gw URL.
+      const session = await createSubagentSession({
+        cwd: tmpDir,
+        tools: [],
+        model: "whitelisted-proxy/model-a",
+        modelRuntime: await service.getRuntime(),
+      });
+      try {
+        expect(session.session.model?.baseUrl).toBe(
+          "http://llm.internal.example.tsecbench.gw:8443/v1",
+        );
+      } finally {
+        session.dispose();
+      }
+    } finally {
+      if (prevLower === undefined) delete process.env["tsec_bench"];
+      else process.env["tsec_bench"] = prevLower;
+      if (prevUpper === undefined) delete process.env["TSEC_BENCH"];
+      else process.env["TSEC_BENCH"] = prevUpper;
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

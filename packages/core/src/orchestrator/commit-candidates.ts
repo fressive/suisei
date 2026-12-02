@@ -78,6 +78,7 @@ export async function commitCandidates(options: CommitOptions): Promise<CommitRe
       content: candidate.content,
       path: candidate.path,
       asset: candidate.asset ?? null,
+      ...(candidate.dynamic !== undefined ? { dynamic: candidate.dynamic } : {}),
       product: candidate.product ?? null,
       version: candidate.version ?? null,
       banner: candidate.banner ?? null,
@@ -205,6 +206,7 @@ export async function commitCandidates(options: CommitOptions): Promise<CommitRe
         from,
         path: candPath,
         creator: agentKey,
+        ...(candidate.costProfile ? { costProfile: candidate.costProfile } : {}),
       });
       result.possibilities.push(declared.id);
       activeOrOpen.push({ ...declared, sources: from });

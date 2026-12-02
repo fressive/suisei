@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { resolve, sep } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { SCHEMA_VERSION } from "../db/schema.ts";
+import { parseEdgeOperations } from "../graph/edge-operations.ts";
+import { parsePossibilityCostProfile } from "../graph/possibility-cost.ts";
 import type { GraphService } from "../graph/graph-service.ts";
 import { computeFactId, newId, now, verifyFactId } from "../ids.ts";
 import type { WorkspaceManager } from "../orchestrator/workspace.ts";
@@ -61,6 +63,8 @@ const VALID_AGENT_KINDS = new Set<AgentRunRecord["kind"]>([
   "supervisor",
   "summarizer",
   "reporter",
+  "manual",
+  "recover",
 ]);
 const VALID_AGENT_STATUSES = new Set<AgentRunStatus>(["running", "completed", "failed", "timeout"]);
 
@@ -1153,6 +1157,9 @@ function validateProjectBundle(raw: unknown): ProjectExportBundle {
             `任务 "${task.title}" 的 Fact (${fid}) 引用了不存在的资产 ${assetId}`,
           );
         }
+        const epochRaw = fObj["containerEpoch"];
+        const containerEpoch =
+          typeof epochRaw === "number" && Number.isFinite(epochRaw) ? epochRaw : undefined;
         return {
           id: fid,
           taskId,
@@ -1165,6 +1172,8 @@ function validateProjectBundle(raw: unknown): ProjectExportBundle {
             typeof fObj["createdAt"] === "string" && fObj["createdAt"]
               ? fObj["createdAt"]
               : task.createdAt,
+          ...(fObj["dynamic"] === true ? { dynamic: true } : {}),
+          ...(containerEpoch !== undefined ? { containerEpoch } : {}),
           seq: typeof fObj["seq"] === "number" && Number.isFinite(fObj["seq"]) ? fObj["seq"] : 0,
         };
       },
@@ -1253,6 +1262,10 @@ function validateProjectBundle(raw: unknown): ProjectExportBundle {
         }
       }
 
+      const parsedOperations = parseEdgeOperations(pObj["operations"]);
+      const parsedCostProfile = parsePossibilityCostProfile(
+        pObj["costProfile"] ?? pObj["cost_profile"],
+      );
       return {
         id: pid,
         taskId,
@@ -1272,7 +1285,10 @@ function validateProjectBundle(raw: unknown): ProjectExportBundle {
             ? pObj["createdAt"]
             : task.createdAt,
         concludedAt: optionalStringOrNull(pObj["concludedAt"]),
+        supersededAt: optionalStringOrNull(pObj["supersededAt"]),
         seq: typeof pObj["seq"] === "number" && Number.isFinite(pObj["seq"]) ? pObj["seq"] : 0,
+        ...(parsedOperations ? { operations: parsedOperations } : {}),
+        ...(parsedCostProfile ? { costProfile: parsedCostProfile } : {}),
         sourceFactIds,
         targetFactIds,
       };
@@ -1478,7 +1494,13 @@ function validateProjectBundle(raw: unknown): ProjectExportBundle {
 
 function validateProjectSettings(settings: ProjectSettings): void {
   const normalizeOptionalNumber = (
-    field: "autoHintAfterMinutes" | "autoHintAfterRounds" | "autoHintAfterTokensM",
+    field:
+      | "taskTimeBudgetMinutes"
+      | "taskCostBudgetUsd"
+      | "taskTokenBudgetM"
+      | "autoHintAfterMinutes"
+      | "autoHintAfterRounds"
+      | "autoHintAfterTokensM",
     integerOnly: boolean,
   ): void => {
     if (!(field in settings)) return;
@@ -1492,9 +1514,23 @@ function validateProjectSettings(settings: ProjectSettings): void {
     }
     settings[field] = integerOnly ? Math.floor(raw) : raw;
   };
+  normalizeOptionalNumber("taskTimeBudgetMinutes", false);
+  normalizeOptionalNumber("taskCostBudgetUsd", false);
+  normalizeOptionalNumber("taskTokenBudgetM", false);
   normalizeOptionalNumber("autoHintAfterMinutes", false);
   normalizeOptionalNumber("autoHintAfterRounds", true);
   normalizeOptionalNumber("autoHintAfterTokensM", false);
+
+  if ("possibilitySelectionMode" in settings) {
+    const rawMode = (settings as unknown as Record<string, unknown>)["possibilitySelectionMode"];
+    if (rawMode === undefined || rawMode === null || rawMode === "") {
+      delete settings.possibilitySelectionMode;
+    } else if (rawMode !== "llm" && rawMode !== "programmatic_cost") {
+      throw new ProjectImportValidationError(
+        "project.settings.possibilitySelectionMode 必须为 'llm' 或 'programmatic_cost'",
+      );
+    }
+  }
 
   const platform = settings.platform;
   if (!platform) return;

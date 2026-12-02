@@ -2,7 +2,7 @@ import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { sanitizeFactAssetDetails } from "../graph/asset-meta.ts";
 import type { GraphService } from "../graph/graph-service.ts";
-import type { Asset, AssetComponent, Fact } from "../types.ts";
+import type { Asset, AssetComponent, EdgeOperation, Fact } from "../types.ts";
 
 /**
  * The `record_fact` tool and shared Fact-recording helper.
@@ -36,6 +36,17 @@ const factSchema = Type.Object({
     Type.Array(Type.String(), {
       description:
         "可选：得出该新事实所直接依赖的前置 Fact id 列表（短 id 或完整 id，如上一步刚记录的漏洞确认 Fact id 或广播收到的 Fact id），用于串联递进因果边（如 LFI 确认 → 绕过利用 → 读 flag）。",
+    }),
+  ),
+  dynamic: Type.Optional(
+    Type.Boolean({
+      description:
+        "可选（默认 false）：仅当该事实属于依赖当前容器运行态的易失状态（如已登录 Cookie/Session/JWT 会话、临时注册账号、写入靶机运行期配置或文件）且容器重启后需要恢复时设为 true；静态硬凭据（cred/*）、源码泄露与漏洞原理勿设为 true。dynamic 事实勿在 content 硬编码完整 Cookie/JWT 原文，应存入共享 artifacts/ 并写明路径与刷新方式。",
+    }),
+  ),
+  stateSetup: Type.Optional(
+    Type.Boolean({
+      description: "dynamic 的兼容别名：设为 true 等同于 dynamic: true。",
     }),
   ),
   product: Type.Optional(
@@ -94,6 +105,10 @@ export interface RecordFactInput {
   path: string;
   asset?: string | null;
   basedOn?: readonly string[];
+  dynamic?: boolean;
+  stateSetup?: boolean;
+  containerEpoch?: number;
+  captureOperations?: (options?: { stateSetupHint?: boolean }) => EdgeOperation[] | undefined;
   product?: string | null;
   version?: string | null;
   banner?: string | null;
@@ -162,6 +177,19 @@ function negativeScopeGuidance(path: string, content: string): string | undefine
   return undefined;
 }
 
+function isNonDynamicFactPath(path: string): boolean {
+  return (
+    path.startsWith("negative/") ||
+    path.startsWith("blocked/") ||
+    path.startsWith("infra/") ||
+    path.startsWith("__") ||
+    path.startsWith("validation/") ||
+    path.startsWith("container/") ||
+    path.startsWith("hint/") ||
+    path.startsWith("state/restored-epoch-")
+  );
+}
+
 /**
  * Validate and persist a single agent-discovered Fact into the Fact graph.
  *
@@ -218,6 +246,13 @@ export async function recordAgentFact(input: RecordFactInput): Promise<RecordFac
     assetId = input.resolveAsset(assetRef, details).id;
   }
 
+  const requestedDynamic = Boolean(input.dynamic ?? input.stateSetup);
+  const isDynamic = requestedDynamic && !isNonDynamicFactPath(path);
+
+  const capturedOperations = input.captureOperations?.({
+    ...(isDynamic ? { stateSetupHint: true } : {}),
+  });
+
   const linkBasedOn = (fact: Fact): void => {
     const refs = (input.basedOn ?? []).map((id) => id.trim()).filter(Boolean);
     if (refs.length === 0) return;
@@ -228,6 +263,7 @@ export async function recordAgentFact(input: RecordFactInput): Promise<RecordFac
       path: fact.path,
       description: `递进推导 (${fact.path})`,
       creator: "causal-link",
+      ...(capturedOperations ? { operations: capturedOperations } : {}),
     });
   };
 
@@ -238,6 +274,8 @@ export async function recordAgentFact(input: RecordFactInput): Promise<RecordFac
     assetId,
     origin: "agent",
     discoveredBy: input.agentKey,
+    dynamic: isDynamic,
+    ...(input.containerEpoch !== undefined ? { containerEpoch: input.containerEpoch } : {}),
   });
   if (outcome.created && outcome.fact) {
     linkBasedOn(outcome.fact);
@@ -264,6 +302,8 @@ export interface FactToolOptions {
   validateFact?: (input: { content: string; path: string; asset?: string | null }) => string | null;
   /** Optional signal aborted when the enclosing Task stops or halts. */
   signal?: AbortSignal;
+  /** Optional callback capturing recent operations executed to reach this Fact. */
+  captureOperations?: (options?: { stateSetupHint?: boolean }) => EdgeOperation[] | undefined;
   /** Called right after resolving/recording the Fact (e.g. heartbeat + agent run tracking); may return an optional extra guidance line. */
   onRecord?: (fact: Fact, meta: { created: boolean }) => string | void;
 }
@@ -278,7 +318,7 @@ export function createFactTool(options: FactToolOptions): ToolDefinition<typeof 
     description:
       "每确认一条可独立复核的客观新发现时立即调用，将单个 Fact 实时写入事实图谱并返回短 id（可用于后续 basedOn 或 possibilities 引用）。不要把所有发现攒到最后才写；已在上下文已知的凭据、漏洞、指纹或同一接口的等价复测不要重复记录，只写增量差异。",
     promptSnippet:
-      "record_fact(content, path, asset?, basedOn?, product?, version?, banner?, components?)",
+      "record_fact(content, path, asset?, basedOn?, dynamic?, product?, version?, banner?, components?)",
     parameters: factSchema,
     async execute(_toolCallId, params, signal) {
       if (options.signal?.aborted || signal?.aborted) {
@@ -305,6 +345,9 @@ export function createFactTool(options: FactToolOptions): ToolDefinition<typeof 
         path: params.path,
         ...(params.asset !== undefined ? { asset: params.asset } : {}),
         ...(params.basedOn !== undefined ? { basedOn: params.basedOn } : {}),
+        ...(params.dynamic !== undefined ? { dynamic: params.dynamic } : {}),
+        ...(params.stateSetup !== undefined ? { stateSetup: params.stateSetup } : {}),
+        ...(options.captureOperations ? { captureOperations: options.captureOperations } : {}),
         ...(params.product !== undefined ? { product: params.product } : {}),
         ...(params.version !== undefined ? { version: params.version } : {}),
         ...(params.banner !== undefined ? { banner: params.banner } : {}),

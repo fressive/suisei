@@ -1,3 +1,5 @@
+import { withTsecBenchLlmModelUrl } from "../models/tsec-bench-url.ts";
+
 export type LlmErrorKind = "retry_exhausted" | "quota_exhausted" | "auth_error" | "other";
 
 const QUOTA_EXHAUSTED_PATTERN = new RegExp(
@@ -16,6 +18,7 @@ const QUOTA_EXHAUSTED_PATTERN = new RegExp(
     "insufficient_quota",
     "quota[ _-]?exceeded",
     "out of budget",
+    "budget\\s*(?:is\\s*)?(?:exhausted|depleted|exceeded)",
     "credit balance is too low",
     "exceeded your current quota",
     "usage limit reached",
@@ -120,12 +123,59 @@ export class LlmApiError extends Error {
 export const ADAPTIVE_THINKING_REQUIRED_RE =
   /requires adaptive thinking|thinking\.type=["']?disabled["']?.*not allowed|reasoning\.effort=none/i;
 
+export const DEVELOPER_ROLE_UNSUPPORTED_RE =
+  /developer\s+is\s+not\s+one\s+of|(?:invalid|unsupported)[^\n]{0,40}role[^\n]{0,20}developer|role[^\n]{0,20}["']?developer["']?[^\n]{0,40}(?:invalid|not\s+(?:allowed|supported|valid|one\s+of)|unsupported)/i;
+
 /**
  * Check whether an LLM error indicates the endpoint rejected disabled/none thinking
  * and requires adaptive thinking (`thinking.type="adaptive"` / non-`off` level).
  */
 export function isAdaptiveThinkingRequiredError(message: string): boolean {
   return Boolean(message) && ADAPTIVE_THINKING_REQUIRED_RE.test(message);
+}
+
+/**
+ * Check whether an LLM error indicates the endpoint rejects `"developer"` role
+ * instruction messages and requires `"system"` instead.
+ */
+export function isDeveloperRoleUnsupportedError(message: string): boolean {
+  return Boolean(message) && DEVELOPER_ROLE_UNSUPPORTED_RE.test(message);
+}
+
+const developerRoleUnsupportedEndpoints = new Set<string>();
+
+function developerRoleCacheKey(model: {
+  provider?: unknown;
+  id?: unknown;
+  baseUrl?: unknown;
+}): string | null {
+  const provider = typeof model.provider === "string" ? model.provider.trim() : "";
+  const id = typeof model.id === "string" ? model.id.trim() : "";
+  const baseUrl = typeof model.baseUrl === "string" ? model.baseUrl.trim() : "";
+  if (!provider && !id && !baseUrl) return null;
+  return `${provider}::${id}::${baseUrl}`;
+}
+
+/** Remember that a `(provider, model, baseUrl)` endpoint rejects `"developer"` role messages. */
+export function markDeveloperRoleUnsupported(model: {
+  provider?: unknown;
+  id?: unknown;
+  baseUrl?: unknown;
+}): void {
+  const key = developerRoleCacheKey(model);
+  if (key) {
+    developerRoleUnsupportedEndpoints.add(key);
+  }
+}
+
+/** Whether a `(provider, model, baseUrl)` endpoint has already rejected `"developer"` role messages. */
+export function isDeveloperRoleKnownUnsupported(model: {
+  provider?: unknown;
+  id?: unknown;
+  baseUrl?: unknown;
+}): boolean {
+  const key = developerRoleCacheKey(model);
+  return key ? developerRoleUnsupportedEndpoints.has(key) : false;
 }
 
 /**
@@ -160,6 +210,42 @@ export function withAdaptiveThinkingSupport<
   };
 }
 
+/**
+ * Patch a model descriptor so `pi-ai` emits `"system"` instead of `"developer"`
+ * for system/instruction messages on OpenAI-compatible endpoints.
+ */
+export function withoutDeveloperRoleSupport<T extends { compat?: Record<string, unknown> }>(
+  model: T,
+): T {
+  return {
+    ...model,
+    compat: {
+      ...model.compat,
+      supportsDeveloperRole: false,
+    },
+  };
+}
+
+/** Apply any process-cached compatibility overrides (e.g. `supportsDeveloperRole: false` and TSec whitelist URL) to a model. */
+export function applyKnownModelCompatOverrides<
+  T extends {
+    provider?: unknown;
+    id?: unknown;
+    baseUrl?: unknown;
+    compat?: Record<string, unknown>;
+  },
+>(model: T): T {
+  let updated = withTsecBenchLlmModelUrl(model);
+  if (
+    (updated.compat as { supportsDeveloperRole?: unknown } | undefined)?.supportsDeveloperRole ===
+      undefined &&
+    isDeveloperRoleKnownUnsupported(updated)
+  ) {
+    updated = withoutDeveloperRoleSupport(updated);
+  }
+  return updated;
+}
+
 /** Check whether `error` is an `LlmApiError`. */
 export function isLlmApiError(error: unknown): error is LlmApiError {
   if (error instanceof LlmApiError) return true;
@@ -186,9 +272,9 @@ export function isLlmAuthError(error: unknown): boolean {
 }
 
 /**
- * Check whether an LLM failure warrants aborting the current round and
- * deferring the task cleanly instead of spinning through remaining rounds.
+ * Check whether an LLM failure warrants aborting the current round after retries
+ * and deferring the task cleanly instead of permanently stopping or spinning.
  */
 export function isLlmDeferrableError(error: unknown): boolean {
-  return isLlmRetryExhaustedError(error) || isLlmQuotaExhaustedError(error);
+  return isLlmApiError(error);
 }

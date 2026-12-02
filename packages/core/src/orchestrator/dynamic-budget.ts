@@ -1,5 +1,38 @@
-import type { DifficultyTier } from "../metrics/causal-difficulty.ts";
+import type { CausalDifficultyMetrics, DifficultyTier } from "../metrics/causal-difficulty.ts";
 import type { TaskMetrics } from "../metrics/task-metrics.ts";
+import type { TaskMeta } from "../types.ts";
+
+export const TASK_DIFFICULTY_RANK: Record<string, number> = {
+  trivial: 0,
+  beginner: 1,
+  easy: 1,
+  简单: 1,
+  初级: 1,
+  入门: 1,
+  normal: 2,
+  medium: 2,
+  中等: 2,
+  中级: 2,
+  hard: 3,
+  困难: 3,
+  高级: 3,
+  expert: 4,
+  insane: 4,
+  extreme: 4,
+  地狱: 4,
+};
+
+/** Parse a difficulty label (or numeric string) into normalized ordinal rank `0..4`. */
+export function parseDifficultyLabelRank(raw: string | undefined): number | undefined {
+  const normalized = raw?.trim().toLowerCase();
+  if (!normalized) return undefined;
+  if (normalized in TASK_DIFFICULTY_RANK) {
+    return TASK_DIFFICULTY_RANK[normalized];
+  }
+  const numeric = Number(normalized);
+  if (!Number.isFinite(numeric)) return undefined;
+  return Math.max(0, Math.min(4, Math.round(numeric)));
+}
 
 export interface DynamicSubagentBudgetInput {
   round: number;
@@ -159,5 +192,169 @@ export function resolveRoundSubagentBudget(
     maxDispatch,
     reason: `运行时分叉 ${branches} 条独立路径、剩余 ${remainingFlags} 个 flag，动态分配 ${maxDispatch} 个 Subagent${restartNote}`,
     signals,
+  };
+}
+
+export interface DynamicMaxRoundsPlan {
+  enabled: boolean;
+  /** Initial round ceiling derived from static difficulty metadata and expected flags. */
+  initialMaxRounds: number;
+  /** Minimum allowable round limit — always >= 50% of `ceiling`. */
+  minRounds: number;
+  /** Escalation target when live complexity reaches elevated/hard depth. */
+  hardRounds: number;
+  /** Maximum dynamic round ceiling for high/expert or underestimated challenges. */
+  ceiling: number;
+  /** Normalized static difficulty rank (`0=trivial` .. `4=expert`), or `2` when unset. */
+  difficultyRank: number;
+  reason: string;
+}
+
+export interface DynamicMaxRoundsInput {
+  baseMaxRounds: number;
+  explicitMaxRounds?: number | undefined;
+  expectedFlags: number;
+  meta?: Pick<TaskMeta, "difficulty" | "level"> | undefined;
+}
+
+const DIFFICULTY_ROUND_MULTIPLIER: readonly number[] = [0.6, 0.85, 1.0, 1.3, 1.6];
+
+function resolveStaticDifficultyRank(meta?: Pick<TaskMeta, "difficulty" | "level">): number {
+  const fromLabel = parseDifficultyLabelRank(meta?.difficulty);
+  if (fromLabel !== undefined) return fromLabel;
+  if (typeof meta?.level === "number" && Number.isFinite(meta.level)) {
+    return Math.max(0, Math.min(4, Math.round(meta.level)));
+  }
+  return 2;
+}
+
+/**
+ * Compute initial `maxRounds` and dynamic bounds from static challenge difficulty.
+ * Enforces `minRounds >= ceil(ceiling * 0.5)` so easier labels still receive at
+ * least half of the maximum round ceiling and can escalate if runtime signals
+ * reveal an underestimated ("扮猪吃老虎") challenge.
+ */
+export function resolveInitialDynamicMaxRounds(
+  input: DynamicMaxRoundsInput,
+): DynamicMaxRoundsPlan {
+  const base = Math.max(1, Math.floor(input.baseMaxRounds));
+  const flags = Math.max(1, Math.floor(input.expectedFlags || 1));
+  const difficultyRank = resolveStaticDifficultyRank(input.meta);
+
+  if (input.explicitMaxRounds !== undefined) {
+    const pinned = Math.max(1, Math.floor(input.explicitMaxRounds));
+    return {
+      enabled: false,
+      initialMaxRounds: pinned,
+      minRounds: pinned,
+      hardRounds: pinned,
+      ceiling: pinned,
+      difficultyRank,
+      reason: "使用显式指定的轮数上限",
+    };
+  }
+
+  // Respect tight test/operator ceilings (< 6 rounds) verbatim without scaling.
+  if (base < 6) {
+    return {
+      enabled: false,
+      initialMaxRounds: base,
+      minRounds: base,
+      hardRounds: base,
+      ceiling: base,
+      difficultyRank,
+      reason: "基准轮数低于动态调节阈值，保持固定轮数",
+    };
+  }
+
+  const multiFlagFloor = flags > 1 && base >= 10 ? Math.min(20, flags * 4) : 0;
+  const ceiling = Math.min(24, Math.max(base, Math.round(base * 1.6), multiFlagFloor));
+  const minRounds = Math.ceil(ceiling * 0.5);
+  const hardRounds = Math.min(ceiling, Math.max(minRounds, Math.round(base * 1.3), multiFlagFloor));
+
+  const multiplier = DIFFICULTY_ROUND_MULTIPLIER[difficultyRank] ?? 1.0;
+  const scaled = Math.round(base * multiplier);
+  const initialMaxRounds = Math.min(ceiling, Math.max(minRounds, scaled, multiFlagFloor));
+
+  const label = input.meta?.difficulty?.trim() || (input.meta?.level !== undefined ? `level=${input.meta.level}` : "default");
+  return {
+    enabled: true,
+    initialMaxRounds,
+    minRounds,
+    hardRounds,
+    ceiling,
+    difficultyRank,
+    reason: `按先验难度 (${label}, rank=${difficultyRank}) 设为 ${initialMaxRounds} 轮（范围 ${minRounds}..${ceiling}）`,
+  };
+}
+
+export interface RequeuedMaxRoundsInput {
+  plan: DynamicMaxRoundsPlan;
+  hasPriorRun: boolean;
+  priorAgentFactCount: number;
+  priorCausal: Pick<
+    CausalDifficultyMetrics,
+    | "tier"
+    | "difficultyScore"
+    | "currentMaxCausalDepth"
+    | "independentOpenBranches"
+    | "expectedFlagCount"
+    | "acceptedFlagCount"
+  >;
+}
+
+export interface RequeuedMaxRoundsResult {
+  escalated: boolean;
+  maxRounds: number;
+  reason?: string;
+}
+
+/**
+ * Determine the round limit for a re-queued / subsequent run of a Task.
+ *
+ * First runs always stay capped at `plan.initialMaxRounds` so underestimated
+ * ("扮猪吃老虎") easy tasks release their slot without starving downstream
+ * tasks in the queue. Only when a task returns for a later run ("后一次入队")
+ * and prior attempts left real findings or elevated causal complexity does it
+ * scale up toward `hardRounds` / `ceiling`.
+ */
+export function resolveRequeuedMaxRounds(
+  input: RequeuedMaxRoundsInput,
+): RequeuedMaxRoundsResult {
+  const { plan, hasPriorRun, priorAgentFactCount, priorCausal } = input;
+  if (!plan.enabled || !hasPriorRun || plan.initialMaxRounds >= plan.ceiling) {
+    return { escalated: false, maxRounds: plan.initialMaxRounds };
+  }
+
+  let target = plan.initialMaxRounds;
+  if (priorCausal.tier === "high") {
+    target = plan.ceiling;
+  } else if (
+    priorCausal.tier === "medium" &&
+    (priorCausal.currentMaxCausalDepth >= 3 || priorCausal.independentOpenBranches >= 2)
+  ) {
+    target = Math.max(target, plan.hardRounds);
+  } else if (
+    priorCausal.acceptedFlagCount > 0 &&
+    priorCausal.acceptedFlagCount < priorCausal.expectedFlagCount
+  ) {
+    target = Math.max(
+      target,
+      plan.hardRounds,
+      Math.min(plan.ceiling, priorCausal.expectedFlagCount * 4),
+    );
+  } else if (priorAgentFactCount > 0) {
+    target = Math.max(target, plan.hardRounds);
+  }
+
+  if (target <= plan.initialMaxRounds) {
+    return { escalated: false, maxRounds: plan.initialMaxRounds };
+  }
+
+  const nextMax = Math.min(plan.ceiling, target);
+  return {
+    escalated: true,
+    maxRounds: nextMax,
+    reason: `后一次入队重跑检测到历史有效进展与复杂度 (tier=${priorCausal.tier}, 深度=${priorCausal.currentMaxCausalDepth}, 分支=${priorCausal.independentOpenBranches}, 历史Fact=${priorAgentFactCount})，动态扩容最大轮数 ${plan.initialMaxRounds} → ${nextMax}`,
   };
 }

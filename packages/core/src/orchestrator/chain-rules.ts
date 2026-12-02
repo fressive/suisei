@@ -69,7 +69,7 @@ export interface ChainRule {
  * `classifyFact` returns the *first* match, so the specific rules come first.
  *
  * The patterns are intentionally loose on wording and strict on shape — an
- * agent writes "凭据", "password", "用户名/口令", "admin:ofbiz" in any
+ * agent writes "凭据", "password", "用户名/口令", "admin:pass" in any
  * combination, and all of those mean the same thing to the next step.
  */
 const CREDENTIAL_HINT =
@@ -140,7 +140,7 @@ export const CHAIN_RULES: readonly ChainRule[] = [
     matches: (fact) => looksLikeCredential(fact.content),
     path: () => "cred/use",
     describe: () =>
-      "已获得凭据 —— 立即用这组凭据尝试登录已发现的服务（SSH / Web 后台 / 数据库 / 域账号），不要停在“已发现凭据”",
+      "已获得凭据 —— 立即用这组凭据验证已发现的关联服务与入口，不要停在“已发现凭据”",
   },
   {
     kind: "execution",
@@ -150,7 +150,7 @@ export const CHAIN_RULES: readonly ChainRule[] = [
       !EXECUTION_NEGATIVE_HINT.test(fact.content),
     path: () => "harvest/exec",
     describe: () =>
-      "已获得命令/代码执行 —— 立即在目标上定位并读取 flag（根目录、/flag*、网站根目录、全量环境变量、数据库），若存在本地应用源码、构建产物或配置（/srv/app、/app、.next/、dist/、/var/www 等）优先直接审计核心路由、鉴权与配置（含请求头与构建产物），再探测内网服务（携带 *_TOKEN/*_KEY 时单脚本同测 Bearer 与 X-*-Token 等多请求头），勿先盲扫或过早转入内核提权",
+      "已获得执行权限 —— 立即定位目标数据并审计当前环境中的本地应用代码、配置与关联内部服务，勿先做无根据的外部盲扫",
   },
   {
     kind: "read",
@@ -161,7 +161,7 @@ export const CHAIN_RULES: readonly ChainRule[] = [
       !READ_NEGATIVE_HINT.test(fact.content),
     path: () => "harvest/read",
     describe: () =>
-      "已获得任意文件读取/数据库读取 —— 用同一手法直接读取 flag 与凭据（先查 /flag*、/challenge/flag*、/root/、应用配置与 /etc/shadow；目录列表不可用且已知存在配置文件时，优先从当前题面与已发现服务名派生专有词根组合 .conf/.json/.env/.yml 批测；若常规路径未命中，立即读取 /proc/self/mountinfo、/proc/1/environ、/proc/self/cmdline 定位挂载与启动路径，读 /proc 返回 0 字节时用 raw socket 或忽略 Content-Length），不要另起无关路线",
+      "已获得数据/文件读取能力 —— 直接沿当前读取路径检索目标数据、环境运行状态与关键配置，不要另起无关路线",
   },
   {
     kind: "audit",
@@ -173,7 +173,7 @@ export const CHAIN_RULES: readonly ChainRule[] = [
       !SOURCE_BUNDLE_NEGATIVE_HINT.test(fact.content),
     path: () => "source/audit",
     describe: () =>
-      "发现前端 JS bundle / 源码线索 —— 立即拉取并审计源码、API 路由、硬编码凭据、鉴权校验与隐藏参数，不要盲目字典猜解",
+      "发现源码或前端产物线索 —— 立即获取并审计路由、鉴权、参数与硬编码凭据，不要盲目字典猜解",
   },
   {
     kind: "host",
@@ -182,7 +182,7 @@ export const CHAIN_RULES: readonly ChainRule[] = [
       /(主机|host|服务|端口|port|网段|可达|recon|扫描)/i.test(fact.content),
     path: (fact) => `recon/${slug(fact.path)}`,
     describe: () =>
-      "发现新主机 / 新可达网段 —— 对新目标做侦察与组件/Web 框架指纹识别（结合 asset-discovery 沉淀 product/version/banner），寻找入口服务（不要重复扫描已知主机）",
+      "发现新主机或可达网段 —— 对新目标做基础侦察与组件指纹识别，寻找可用入口（勿重复扫描已知主机）",
   },
 ];
 

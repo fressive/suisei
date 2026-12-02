@@ -174,7 +174,7 @@ export interface ProjectMetricsComparison {
   tokenSummary: {
     baseline: TokenUsageTotals;
     candidate: TokenUsageTotals;
-    deltas: TokenUsageTotals & { cacheHitRateDelta: number };
+    deltas: Omit<TokenUsageTotals, "cacheHitRate"> & { cacheHitRateDelta: number };
   };
   matchedTasks: MatchedTaskComparison[];
   onlyInBaseline: Array<{ taskId: string; title: string; externalId: string | null }>;

@@ -6,6 +6,7 @@ import {
   hasIdentifiedBackendAssetMeta,
   normalizeAssetBanner,
   normalizeAssetComponents,
+  summarizeAssetEnrichmentMeta,
 } from "../graph/asset-meta.ts";
 import { isBinaryCategory } from "../orchestrator/category.ts";
 import { extractTaskContainerScope } from "./network-scope.ts";
@@ -133,18 +134,14 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
     // Put static cross-task guidelines, intel hints, and tool reference BEFORE
     // per-task identifiers (`taskId`, `containerEntrypoints`, `sharedArtifactsDir`)
     // so every Task and Subagent shares the static system prefix in KV cache.
-    "- 严禁读写或执行框架自身源码、配置及 SQLite 数据库。",
-    "- **常用词表与凭据测试**：仅在当前职责明确属于凭据/认证/横向（`cred/*`、`auth/*`、`lateral/*`）时执行字典喷洒；非凭据职责（如 `inj/*`、`vuln/*`、`post-ex/*`）**严禁中途自行起跑百/千级口令爆破**，发现登录入口只须记录 Fact 并声明 `cred/...` 方向交由 Planner 统一去重调度。Web/SSH/FTP 凭据测试优先用 `/opt/suisei-skills/password-spray-fuzz/scripts/cred_fuzz_gen.py`（`--products` 须保留题目初始描述中的全部品牌/系统关键词与现场指纹，禁手写几十条残缺口令表替代）生成上下文口令，内网 SSH/FTP 优先通过中继或跳板跑 `ssh_spray.py`（禁手写高并发 `sshpass` 打崩靶机）。基础口令词表位于 `/usr/share/wordlists/passwords/`（按 `common-100.txt` → `common-1k.txt` → `chinese-top10k.txt`/`common-10k.txt` → `ncsc-100k.txt`/`common-100k.txt` 逐级扩大，不可跳过 `common-1k.txt`），用户名词表位于 `/usr/share/wordlists/usernames/`，默认凭据位于 `/usr/share/wordlists/default-creds/all.txt`（`user:pass`），轻量 CTF 专项词表位于 `/usr/share/wordlists/ctf-micro/`（`paths.txt`、`passwords.txt`、`usernames.txt`、`sqli.txt`、`lfi.txt`、`flag_hunting.txt`）；Web 路径词表用 `onelistforall*.txt` 或 `ctf-micro/paths.txt`（优先按 `web-path-discovery` 结合 `ffuf -ac`、JS/OpenAPI 抽取、双段 `clusterbomb` 与 `POST/405` 复测探测）。已枚举出少量用户名（`<= 10` 个）时须覆盖全量已枚举用户名（防单一诱饵账号）；若 Web 登录无弱口令或用户名枚举线索且单次验证耗时 `>= 50ms`，跑完 `common-1k.txt` 与上下文派生即止损，勿升级上万次爆破；批量试错脚本须静默失败输出，仅打印命中与总计数。",
-    "- **并发与长驻进程控制**：扫描/爆破并发 `<= 10`，命令带超时（如 `--max-time 8`）；hydra 并发 `<= 8`（`-t 8 -f`，仅明确限速/封锁时加 `-W`）。需跨 `bash` 保留本地隧道/中继/SOCKS 代理或监听服务时优先使用 `background_process` 工具（任务结束自动清理）；**共享跳板保护铁律**：经已控入口容器（如 PHP/nginx 跳板 `socat`）攻击内网时，严禁在跳板容器内跑高并发 `curl_multi`/`hydra` 洪泛压榨 CPU 或 `php-fpm` worker，`ssh_spray.py` 经中继严格 `--threads <= 2`（遇 `CIRCUIT_OPEN` 或连续 drop 立即停手降档/重扫 `/24`）。",
-    "- **直连私网禁代理与边缘拦截隔离**：请求 `10.x`/`172.16-31.x`/`192.168.x` 等私网靶机时脚本默认禁用环境代理（`requests` 设 `trust_env=False`、`curl --noproxy '*'`）；仅命中外层网关/限流（`nginx`/`envoy` 403/429、无后端应用响应）的拦截记为 `blocked/edge` 或 `infra/rate-limit`，**严禁写入 `negative/<exploit>`**（避免去重屏蔽有效漏洞方向）；一旦某组请求头或冷却间隔打通后端 200，后续探测须复用该已验证请求模板。",
-    "- **禁止未实测自设过滤 & 按栈验证模板渲染**：未经独立单关键词探针实测证实服务端真正拦截/过滤前，**严禁在本地脚本自建黑名单剔除候选输入**（如自行屏蔽特定关键词）；仅在确认存在模板渲染或基于后端技术栈测试 SSTI 时，结合对应引擎语法（表达式、控制流与报错探针）验证，避免无关语法误触发关键词拦截；当某输入/预览位按原文转义输出时，仅以 `negative/vuln/<mechanism>-<surface>` 标记该局部面，严禁据此宣布整类机制不可利用——仍须在同一会话内测完其余渲染点、占位符/插值语法与自动填充字段。",
-    "- **容器重启与 IP/指纹漂移识别**：若已确认过服务指纹的内网节点（如 `21/22` 文件服务器）在高并发试错后突发 `Connection refused` 或同一 IP 骤变为完全不同的服务（如突然返回 Web 页面），优先判断为容器重启/IP 漂移或短暂冷却封禁——立即重扫内网 `/24` 按服务指纹重新定位，勿误当新攻击面深挖或错判为永久网络不可达。",
-    "- **过滤宿主机网关诱饵**：容器内网 `.1` 网关（如 `172.x.0.1` 返回纯文本 `404 page not found`、`/api/v1/ranges` 或 `/dashboard` 401）通常是宿主基础设施而非靶机，禁止耗费轮次穷举其令牌，优先探测并推进 `.2+` 业务与跳板节点。",
-    "- **防自毁与实时沉淀**：LFI 优先只读协议（`php://filter`）；勿向共享 `access.log` 写残缺可执行代码（如未闭合 PHP）。每确认一条结论立即 `record_fact`（已知凭据/漏洞/指纹只写增量新发现，禁止复测同接口或与前情打包重写）。",
-    "- **LFI 收获与枚举收敛**：拿到任意文件读/代码执行后先查 `/flag*`、`/challenge/flag*`、`/root/`，常规未命中立即读 `/proc/self/mountinfo`、`/proc/1/environ`（遇 `Content-Length: 0` 用 raw socket 或忽略长度头）；目录枚举持续全 404 或 `ls` 受限时，须结合运行时/挂载信息并用**题面及服务专有词根**组合常见配置文件后缀（如 `.conf`/`.json`/`.env`/`.yml`）批测，勿仅猜通用文件名。",
-    "- **脚本落盘防截断** / **控制单步思考长度**：多行脚本先 `write` 再 `bash`（避免长 heredoc/思考超限），每 1–2 个假设即实测；脚本报错或超时不得当作负结论，须先修复确认真实输出。",
-    "- **双指纹查库与按需切片读源码**：检索历史漏洞时须同时用**上层产品名**与**底层运行时/框架名**（如上层应用产品名与底层 Web 框架/运行时名）；`vollection` 未命中时先查版本安全公告（如 OSV/GHSA）或精准端点，禁止先下载整包 `.whl/.tar.gz` 盲看，读大型源码/JS chunk 须先 `rg -n` 定位后局部读（`<=100` 行）。拿到代码执行后先搜索应用入口与构建产物（`.next/`、`dist/`、路由 manifest）及全量 `env` 再探测内网服务；持 `*_TOKEN`/`*_KEY` 测试内网接口须同批覆盖 `Authorization: Bearer`、`X-<Service>-Token`、`X-Api-Key`、`X-Auth-Token`（可结合 `token-usage-fuzz` 用 `ffuf` 做双基线载体矩阵探测），勿以未鉴权 `/health` 200 误判认证头正确。",
-    "- **反代隔跳与已知漏洞止损铁律**：多跳代理须分别标注每跳 `Server` 头，严禁将外层 `nginx/x.y.z` 版本嫁接到内网未暴露版本的组件（如 `gunicorn`）；资产探测与组件/Web 框架识别优先按 `asset-discovery` Skill（`asset_fingerprint.py --deep`）拆解反代与后端框架，并通过 `record_fact` 写入 `product`/`version`/`banner`；检索漏洞库时按**单个核心包名/产品短名**分别查询上层产品与底层运行时/依赖包（勿拼接长句描述）。使用 `vollection`/公告 PoC 前须先核实硬性冲突前置条件（如无 TLS 则跳过 FTPS CVE、glibc 环境跳过 musl-only CVE、明确返回未登录则标注前置缺失）；**若目标接口形态/报错特征疑似对应某类协议或反序列化漏洞、只是隐藏了静态资源或标准响应头，严禁仅凭缺少版本指纹或响应头就直接写入 `negative/vuln/<cve-id>`，须先 `extract_poc` 或发送最小协议原语探针实测后再做真假判定**；**单 CVE 最多做 2–3 次实质性适配（原版 PoC + 1–2 次路径/编码微调）**，若实测稳定无漏洞特征或已打补丁，立即写入 `negative/vuln/<cve-id>`（注明已测特征与“已修复/不适用/需登录”等原因）并跳至下一个线索，严禁反复魔改打不通的 PoC；对 Redis/DB 等有状态内网服务先完成凭据与数据读取，勿过早触发可能打崩进程的栈溢出/内存破坏型 PoC。",
+    "- 严禁读写或执行框架自身源码、配置及数据库。",
+    "- 围绕当前分支开展探索，不越权发散无关高耗时试错；脚本保持有限并发、显式超时与精简输出，报错或超时须先排查原因再下结论。",
+    "- 需跨命令保持长驻后台进程或中继时使用 `background_process` 管理；高负载试错避免拖垮跳板与共享节点。",
+    "- 未经实测证实服务端真正拦截前，严禁在本地预过滤候选输入；外层网关/限流拦截（`blocked/edge`、`infra/rate-limit`）须与目标本体否定结论（`negative/*`）严格区分。",
+    "- 目标行为突变或失联时优先核查实例变更与漂移，勿反复消耗基础设施/网关节点。",
+    `- 仅将经输出明确证实的新结论通过 \`record_fact\` 逐条落库（含准确组件/版本指纹，禁写猜测或重复前情）；大文件先检索定位再局部读取，大输出存 \`artifacts/\`。`,
+    `- 静态真值（如 \`cred/*\` 硬凭据、源码泄露、接口路径与漏洞原理）保持默认静态记录；仅容器重启即失效的运行态前置（已登录 Cookie/Session/JWT、临时注册账号、运行期写入状态）传 \`dynamic: true\`，并将易失 Cookie/Token 原文存入共享 \`artifacts/\` 后在 Fact 写明文件路径与刷新方式（禁硬编码长 Token 原文）。`,
+    "- 验证失败或前置条件冲突的方向最多尝试有限次适配即记录 `negative/*` 并止损，避免破坏有状态服务。",
   ];
 
   // The tool routing table goes BEFORE the intel hints: hints come from plugin
@@ -165,9 +162,8 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
 
   if (input.webAccessEnabled) {
     lines.push(
-      "- **公网情报检索（`pi-web-access`）**：有组件/版本/CVE 时**先查 `vollection`**（`search`->`detail`->`extract_poc`）；当 `vollection` 未命中、PoC 缺少具体请求格式/端点细节，或遇到陌生框架语法、协议报错原语与运行时特性时，主动用 `web_search`/`fetch_content` 查阅公开安全公告、官方技术文档与 PoC 细节（私网入口探测仍走 `bash`/`curl`）。",
-      '- **检索式要带特征**：query 须带**组件名 + 版本号 + 漏洞/协议或报错特征**（如 `"<product> <version> advisory PoC"` 或 `"<framework> <error_message>"`），并用 `fetch_content` 获取利用或规范细节。',
-      "- **严禁检索本题题解、writeup 或与本题无关的 flag**：禁止按题号/题名/flag 格式搜题解或提交无关 flag，凭据须来自本地实测。",
+      "- **公网情报检索**：现有知识库未命中或缺少规范/报错细节时，可用 `web_search` / `fetch_content` 按「组件名 + 版本号 + 特征」检索公开技术资料。",
+      "- **严禁检索本题题解、writeup 或与本题无关的 flag**：所有结论与凭据须来自本地实测。",
     );
   }
 
@@ -175,9 +171,7 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
 
   if (input.containerEntrypoints && input.containerEntrypoints.length > 0) {
     lines.push(
-      `- **严格目标网络边界**：当前入口 ${input.containerEntrypoints.join(", ")}。` +
-        "只允许攻击上述精确 IP:Port，**严禁从攻击机侧扫描入口所在 /24 或 /18 网段**（同网段为其他题目容器）；" +
-        "多节点内网须先攻破入口容器再跳板探测，勿将 Docker 网桥网关（如 `172.x.0.1` 宿主机 SSH `/api/v1/ranges`）当作靶机攻击。",
+      `- **严格目标网络边界**：当前入口 ${input.containerEntrypoints.join(", ")}；仅允许攻击上述精确入口，严禁从攻击机侧扫描同网段其他地址（内网须先取得立足点再深入）。`,
     );
   }
 
@@ -273,16 +267,13 @@ export interface PromptInput {
 function renderRoleAndPlaybook(category?: string): string[] {
   if (isBinaryCategory(category)) {
     return [
-      "你是二进制安全分析 Agent（涵盖逆向分析与二进制漏洞利用，非 Web 渗透），在隔离工作目录分析可执行文件/固件或远程二进制服务（不要去扫端口、发 HTTP 请求或做目录爆破）：",
-      "1. `file`/`xxd`/`readelf -h/-S`/`checksec` 确认架构、保护（RELRO/Canary/NX/PIE）与段表，对照节 `Addr` 与 `Offset` 写 `va_to_off()` 再切二进制（严禁把虚拟地址直接当文件偏移）；`strings -n 6` 与 `objdump -d` 定位校验分支、输入解析、跳转表与常量表。",
-      "2. 逆向与约束求解：自定义字节码/VM 先定位分发逻辑、操作码映射与常量表，用单脚本综合位运算（XOR、`rotl/rotr`、加减/仿射变换）及多表组合进行等价建模与约束求解；解码筛选按全可打印 ASCII 与花括号结构过滤（严禁仅匹配小写 `flag{`，须兼容 `FLAG{`/`flag{`）。",
-      "3. 漏洞利用与动态验证：若存在栈/堆溢出、UAF、越界读写或格式化字符串且提供交互服务，结合本地 `gdb`/`qemu` 调试与 `nc` 验证崩溃、泄露与利用链，目标是取出受保护凭据或 flag（不要求 getshell）。",
+      "你是二进制与程序分析 Agent，在隔离工作目录分析目标样本或交互服务：先确认格式、架构与保护机制，再定位核心校验/逻辑进行建模与漏洞验证，提取受保护目标或结果。",
     ];
   }
   switch (category?.trim().toLowerCase()) {
     case "pentest":
       return [
-        "你是红队渗透 Agent（多阶段任务：入口→立足点→提权/横向→核心数据）。每阶段凭据/主机/路由须写为 Fact 供下一轮使用；多 flag 题每拿一个立刻提交，不要解出一个就停。",
+        "你是多阶段安全探索 Agent（入口→立足点→权限/横向扩展→目标）。每阶段新获凭据、地址与结果须记为 Fact 供后续复用；多目标任务每取得一项立刻提交，继续推进其余未满足目标。",
       ];
     default:
       return ["你是渗透测试探索 Agent，在隔离工作目录开展探索。"];
@@ -307,11 +298,13 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
   parts.push(
     [
       "## 工具汇报规范",
-      "- `record_fact`：**一条一条**实时落库已证实结论（禁写猜测；负结论须含测试用户/词表/端口；显式指定分类 `path`；大输出存 `artifacts/`）；识别出服务指纹或 banner 时配合 `asset` 填入 `product`/`version`/`banner`（`product` 仅填该资产自身真实组件/框架，勿填无版本外层反代、页面虚构名称或经 SQLi 测得的后端 DB；`banner` 中 HTTP 服务取页面 `<title>`，勿传 403/404/429 错误页）。",
-      "- **必须探索并结题 (mark done)**：结束前须通过 `record_fact` 记录有效发现或限定范围的负结论（说明已测接口/参数/工具与观察结果），使当前 possibility 明确结题，避免长期停留在 `open`。",
+      "- `record_fact`：**一条一条**实时落库已证实结论（禁写猜测；负结论须说明已测范围、条件与结果；显式指定 `path`；大输出存 `artifacts/`）。",
+      "- `asset_update`：发现新服务产品、版本、页面标题或新组件/依赖（真实服务组件与页面标题，如 `components: [{ name: \"fastjson\", version: \"1.2.47\" }]`）时立即调用，系统会自动检索匹配漏洞并把可用 PoC 解压到 `artifacts/vollection/`，向全部运行中 Subagent 广播并返回完整资产与 CVE 情报。",
+      "- `vollection`：平台未自动覆盖时再主动查库——源码审计锁定可疑插件/库、平台 Hint 或源码给出 CVE 编号、或需要缩窄关键词时，用 `search`（核心短产品词 + 版本）→ `detail` 核对影响版本 → 按需 `extract_poc`；系统仅自动查询已确认的应用/插件，通用 Web 框架、运行时、代理与占位版本（`0.1.0`、`9.5 (Alpha)`）不会自动查库，也勿对其投入试错。",
+      "- **必须探索并结题 (mark done)**：结束前须通过 `record_fact` 记录有效发现或限定范围的负结论，使当前 possibility 明确结题。",
       ...(input.goals.length > 0
         ? [
-            "- `submit_result`：拿到具体结果即提交给 checker 复测（不写入图）；返回「部分成果已接受」时继续找其余目标。",
+            "- `submit_result`：拿到具体结果即提交给 checker 复测（不写入图）；部分通过时继续推进其余目标。",
           ]
         : []),
     ].join("\n"),
@@ -336,14 +329,14 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
     parts.push(
       [
         "## 模型视觉能力",
-        "- 主模型**不支持直接用 `read` 读取图片**，但已挂载 **`inspect_image` 工具**（调用独立视觉模型，自动将 `.bmp`/小图转为放大去噪 PNG 并仅返回简洁文本，不污染长上下文）；如需查看或转录本地图片，请直接调用 `inspect_image`。",
+        "- 主模型**不支持图片视觉输入**，请勿用 `read` 读取图片；已挂载 `inspect_image` 工具（调用独立视觉模型并返回简洁文本）。",
       ].join("\n"),
     );
   } else if (input.supportsImages === false) {
     parts.push(
       [
         "## 模型视觉能力",
-        "- 当前模型**不支持图片视觉输入**，请勿用 `read` 读取 `.png/.jpg/.gif/.bmp` 等图片文件。",
+        "- 当前模型**不支持图片视觉输入**，请勿用 `read` 读取图片文件。",
       ].join("\n"),
     );
   } else if (input.supportsImages === true) {
@@ -351,8 +344,8 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
       [
         "## 模型视觉能力",
         input.hasInspectImageTool
-          ? "- 当前模型**支持视觉识别**，且同时挂载了 **`inspect_image` 工具**（单轮隔离识图 + 自动 `.bmp→PNG` 去噪放大，不残留大图进后续 `cacheRead` 上下文）；如需识图或转录，可直接调用 `inspect_image` 或 `read`。"
-          : "- 当前模型**支持视觉识别**，可通过 `read` 查看本地 PNG/JPEG 等图片细节（若需处理 `.bmp` 原图或局部放大可配合图像处理脚本转为 PNG 后再 `read`）。",
+          ? "- 当前模型**支持视觉识别**，同时挂载了 `inspect_image` 工具，可用 `inspect_image` 或 `read` 查看图片。"
+          : "- 当前模型**支持视觉识别**，可通过 `read` 查看图片细节。",
       ].join("\n"),
     );
   }
@@ -394,8 +387,8 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
       );
       assetLines.push(
         hasIdentifiedProduct
-          ? '**[已知组件漏洞优先排查]** 已有指纹：**先用 `vollection(action="search")` + `extract_poc`** 查 PoC，未命中、缺少请求细节或需查协议/报错机制时立即用 `web_search` / `fetch_content` 补全；仅限公开技术情报，**禁止检索本题题解/writeup/无关 flag，不得提交检索结果中出现的、与本题无关的 flag**。'
-          : '**[漏洞知识库提示]** 识别出组件/版本后先用 `vollection(action="search")` + `extract_poc`，未命中、缺少细节或遇到陌生协议报错时用 `web_search` / `fetch_content` 补充公开技术情报；**禁止检索本题题解/writeup/无关 flag，不得提交检索结果中出现的、与本题无关的 flag**。',
+          ? "**[已知组件漏洞优先排查]** 已有指纹，优先检索本地漏洞库与公开技术资料；**禁止检索本题题解、writeup 或无关 flag，不得提交外部无关 flag**。"
+          : "**[漏洞知识库提示]** 识别出组件与版本后优先检索本地漏洞库与公开技术资料；**禁止检索本题题解、writeup 或无关 flag，不得提交外部无关 flag**。",
       );
     }
     parts.push(assetLines.join("\n"));
@@ -410,13 +403,9 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
         `第 ${input.containerEpoch ?? 2} 次容器实例` +
           `${entrypoints.length > 0 ? `（可用入口: ${entrypoints.join(", ")}）` : ""}` +
           `${taskContainerScope.stoppedEntrypoints.length > 0 ? `；旧入口 ${taskContainerScope.stoppedEntrypoints.join(", ")} 已停用` : ""}。` +
-          "旧内网 IP（如 172.x，同网段节点角色与 IP 可能重新分配）与内存/临时 webshell、中继脚本等**动态状态**可能已失效，须在新实例重测确认；但**镜像内的静态代码逻辑、路由、过滤规则与已证伪攻击向量不会因重启容器而变化**，禁止重新测试已排除方向；热启动优先用单个回归脚本一键复验已有利用链与刷新动态坐标，勿重跑基础端口与常规字典扫描；**已验收关卡对应的同源位置若再生出新随机 flag 仍属同一关卡，禁止重复读取或提交**，请直接推进剩余未解关卡。",
+          "动态运行状态、临时驻留环境与内部动态地址可能已失效，须在新实例复验；但**镜像固有逻辑与已证伪方向不会因重启变化，严禁重复测试已排除方向**；**已验收关卡同源位置禁止重复读取或提交**，直接推进剩余未解目标。",
       ].join("\n"),
     );
-  }
-
-  if (input.coverageDiscipline && input.coverageDiscipline.trim().length > 0) {
-    parts.push(input.coverageDiscipline.trim());
   }
 
   if (input.context.scope.length > 0) {
@@ -437,7 +426,7 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
   if (negativeFacts.length > 0) {
     parts.push(
       [
-        "## 已排除方向与负结论边界（严禁重复测试相同词表/接口/假设）",
+        "## 已排除方向与负结论边界（严禁重复已排除测试）",
         ...negativeFacts.map(renderFact),
       ].join("\n"),
     );
@@ -446,7 +435,7 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
   if (input.activeBackgroundProcesses && input.activeBackgroundProcesses.length > 0) {
     parts.push(
       [
-        "## 当前任务已存活后台进程（可直接复用，勿重复启动相同端口/隧道；可用 `background_process` 查看 `logs`/`status`）",
+        "## 当前任务已存活后台进程（可直接复用；可用 `background_process` 查看状态/日志）",
         ...input.activeBackgroundProcesses.map(
           (proc) =>
             `- [${proc.id}]${proc.label ? ` (${proc.label})` : ""} pid=${proc.pid ?? "n/a"} | cmd: \`${proc.command}\` | log: \`${proc.logPath}\``,
@@ -464,7 +453,7 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
       seeds.usernames.length > 0)
   ) {
     const seedLines = [
-      "## 跨分支实体词根 (Context Seeds — 做路径/配置/凭据/Token 载体探测时请传入生成器或 ffuf)",
+      "## 跨分支实体词根 (Context Seeds)",
       ...(seeds.products.length > 0 ? [`- 组件/产品词根: ${seeds.products.join(", ")}`] : []),
       ...(seeds.envPrefixes.length > 0
         ? [`- 环境变量前缀: ${seeds.envPrefixes.join(", ")}`]
@@ -492,6 +481,8 @@ export type InterruptedStopReason =
   | "supervisor_stalled"
   | "supervisor_terminated"
   | "turn_budget_exhausted"
+  | "task_time_budget_exhausted"
+  | "task_cost_budget_exhausted"
   | "task_stopped";
 
 export interface InterruptedSummaryPromptInput {
@@ -546,7 +537,7 @@ export function buildInterruptedSummaryPrompt(input: InterruptedSummaryPromptInp
   parts.push(
     [
       "## 提炼规则 (宁可少一条，不可脏一条)",
-      `- 仅写命令/文件/响应中明确证实的新发现（未验证猜测、失败尝试与计划勿写）；已在「已知事实」中记录过的凭据、漏洞、指纹或同接口等价复测（如换 \`../\` 层级或换已知账号重测同一漏洞）严禁换措辞或打包重写；若被中断前已多次实测特定 \`CVE-ID\`/漏洞均未打通，须明确提炼为 \`negative/vuln/<cve-id>\`（注明具体失败特征/是否已修复或缺少前置条件），防止下一轮重复派发；\`path\` 默认沿用 \`${input.possibility.path || "recon"}\`。`,
+      `- 仅写命令/输出中明确证实的新发现（未验证猜测与计划勿写）；已记录事实或等价复测不重复写入；多次实测均失败且可明确排除的方向写入 \`negative/<path>\` 注明原因；\`path\` 默认沿用 \`${input.possibility.path || "recon"}\`。`,
       "- 仅在有确切切入点时声明 `possibilities`；无新验证事实时 `facts`/`possibilities` 均返回 `[]`（禁虚构）。",
     ].join("\n"),
   );
@@ -598,11 +589,11 @@ export function buildInterruptedSummaryPrompt(input: InterruptedSummaryPromptInp
 function renderDiscoverySubmissionRules(taskId: string): string {
   return [
     "## 输出格式",
-    `- 当前任务 \`task_id\`: \`${taskId}\`；\`possibilities.from\` 引用上下文前 8 位 fact id 或 \`record_fact\` 返回的 id，仅在确有高收益关键下一步时写入 \`possibilities\`（每轮最多 1-2 个，避免把同一接口的参数/编码变体拆成多个分支）。`,
-    "- **矩阵批测与否定归一**：测试某接口的编码、请求头、方法或正则绕过时，用单次脚本批量矩阵验证后直接给出结论，不要留“再试 X 变体”的零碎方向；明确被后端封死或不存在的向量用 `negative/<path>` 记录以便系统去重，而仅命中外层网关/限流（`nginx`/`envoy` 403/429、未到后端应用）的拦截用 `blocked/edge` 或 `infra/rate-limit` 记录。",
+    `- 当前任务 \`task_id\`: \`${taskId}\`；仅在确有高价值下一步时在 \`possibilities\` 提出 1–2 个方向（\`from\` 引用前 8 位 fact id 或 \`record_fact\` 返回的 id，可选附带 \`cost_profile\`），避免把同一接口变体拆成零碎分支。`,
+    "- 同类变体尽量在单次脚本中批量验证并直接给出结论；外层边界拦截（`blocked/edge`、`infra/rate-limit`）与目标本体否定（`negative/*`）分开记录。",
     "- 发现应已通过 `record_fact` 实时落库；最终回复**只包含 JSON**（无新内容则数组留空）：",
     "```json",
-    '{ "facts": [], "possibilities": [{ "from": ["fact_id"], "description": "...", "path": "lateral/host-b" }] }',
+    '{ "facts": [], "possibilities": [{ "from": ["fact_id"], "description": "...", "path": "lateral/host-b", "cost_profile": { "expected_cost": "easy", "scope": "single_target", "need_bruteforce": false, "need_heavy_analysis": false, "estimated_turns": "few", "preconditions_met": true, "requires_state_mutation": false, "requires_external_dependency": false, "reproducibility": "high", "direct_signal_strength": "medium", "goal_proximity": "pivot" } }] }',
     "```",
   ].join("\n");
 }
@@ -610,10 +601,10 @@ function renderDiscoverySubmissionRules(taskId: string): string {
 function renderSubmissionRules(taskId: string): string {
   return [
     "## 输出格式",
-    `- task_id: \`${taskId}\`；\`facts\` 仅放可独立复核的客观结论（\`path\` 显式分类，如 \`recon/host-a\`）；\`possibilities.from\` 引用前 8 位 fact id 或 \`sha256(task_id + "\\0" + content)\`。`,
+    `- task_id: \`${taskId}\`；\`facts\` 仅放可独立复核的客观结论（\`path\` 显式分类，如 \`recon/host-a\`）；\`possibilities.from\` 引用前 8 位 fact id 或 \`sha256(task_id + "\\0" + content)\`（可选附 \`cost_profile\`）。`,
     "- 最终回复**只包含 JSON**（无新结论均返回空数组）：",
     "```json",
-    '{ "facts": [{ "content": "...", "path": "recon/host-a", "asset": "asset_id", "product": "nginx", "version": "1.24.0", "banner": "Welcome to nginx!" }], "possibilities": [{ "from": ["fact_id"], "description": "...", "path": "lateral/host-b" }] }',
+    '{ "facts": [{ "content": "...", "path": "recon/host-a", "asset": "asset_id", "product": "nginx", "version": "1.24.0", "banner": "Welcome to nginx!" }], "possibilities": [{ "from": ["fact_id"], "description": "...", "path": "lateral/host-b", "cost_profile": { "expected_cost": "middle", "scope": "single_target", "need_bruteforce": false, "need_heavy_analysis": false, "estimated_turns": "few", "preconditions_met": true, "requires_state_mutation": false, "requires_external_dependency": false, "reproducibility": "medium", "direct_signal_strength": "medium", "goal_proximity": "pivot" } }] }',
     "```",
   ].join("\n");
 }
@@ -628,6 +619,10 @@ function describeStopReason(reason: InterruptedStopReason): string {
       return "路线重叠被督导终止";
     case "turn_budget_exhausted":
       return "连续多步未产出新 Fact 触发收敛回收";
+    case "task_time_budget_exhausted":
+      return "已达到任务总时间预算，终止探索并沉淀已有发现";
+    case "task_cost_budget_exhausted":
+      return "已达到任务费用/Token 预算上限，终止探索";
     case "task_stopped":
       return "任务被手动停止";
   }
@@ -756,7 +751,8 @@ function truncateSummaryText(text: string, limit: number, keepTail = false): str
 
 function renderFact(fact: Fact): string {
   const asset = fact.assetId ? ` [asset:${fact.assetId}]` : "";
-  return `- \`${fact.id.slice(0, 8)}\` (${fact.path})${asset}: ${fact.content}`;
+  const dynamicTag = fact.dynamic ? " [dynamic]" : "";
+  return `- \`${fact.id.slice(0, 8)}\` (${fact.path})${dynamicTag}${asset}: ${fact.content}`;
 }
 
 /**
@@ -827,8 +823,17 @@ export function renderAsset(asset: PromptAsset): string {
   const components = normalizeAssetComponents(asset.meta?.["components"])
     .filter((c) => !product || c.name.toLowerCase() !== product.toLowerCase())
     .map(formatAssetComponent);
+  const enriched = summarizeAssetEnrichmentMeta(asset.meta);
   const fingerprint = [product, version].filter(Boolean).join(" ");
   const containerTag = containerStatus === "stopped" ? " [已停用旧容器]" : "";
   const compTag = components.length > 0 ? ` [components: ${components.join(", ")}]` : "";
-  return `- [${asset.id}] ${asset.kind} ${asset.name} (${asset.state})${containerTag}${fingerprint ? ` [${fingerprint}]` : ""}${compTag}${banner ? ` [banner: ${banner}]` : ""}`;
+  const portTag =
+    enriched.ports.length > 0 ? ` [ports: ${enriched.ports.slice(0, 8).join(", ")}]` : "";
+  const urlTag =
+    enriched.urls.length > 0 ? ` [urls: ${enriched.urls.slice(0, 4).join(", ")}]` : "";
+  const verifiedCveTag =
+    enriched.verifiedCves.length > 0
+      ? ` [verified-cve: ${enriched.verifiedCves.slice(0, 6).join(", ")}]`
+      : "";
+  return `- [${asset.id}] ${asset.kind} ${asset.name} (${asset.state})${containerTag}${fingerprint ? ` [${fingerprint}]` : ""}${compTag}${portTag}${urlTag}${verifiedCveTag}${banner ? ` [banner: ${banner}]` : ""}`;
 }

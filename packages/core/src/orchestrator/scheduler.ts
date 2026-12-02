@@ -4,6 +4,7 @@ import { isPlatformRunFinishedError } from "../plugins/sync.ts";
 import { tripTargetCircuitBreaker } from "../plugins/target-circuit-breaker.ts";
 import type { PlatformProvider } from "../plugins/types.ts";
 import type { Repositories, StoredQueueEntry } from "../repositories/interfaces.ts";
+import { parseDifficultyLabelRank } from "./dynamic-budget.ts";
 import type {
   Asset,
   RuntimeSettings,
@@ -23,7 +24,9 @@ export interface TaskSchedulerOptions {
   canDispatch?: () => boolean;
   isTaskRunning: (taskId: string) => boolean;
   listRunningTaskIds: () => string[];
-  prepareTask?: (taskId: string, requiresRemote: boolean) => Promise<void>;
+  prepareTask?: (taskId: string, requiresRemote: boolean, signal?: AbortSignal) => Promise<void>;
+  /** Called after a remote `prepareTask` attempt fails transiently to reclaim any half-started container. */
+  onFailedRemotePrepare?: (taskId: string) => void | Promise<void>;
   /** Called if a task finished `prepareTask` after the scheduler was disposed. */
   onDisposedLaunch?: (taskId: string) => void | Promise<void>;
   startTask: (taskId: string) => void;
@@ -35,11 +38,19 @@ export interface TaskSchedulerOptions {
   ) => void;
   /** Backoff before retrying remote launch after platform capacity saturation (default 30s). */
   remoteCapacityRetryMs?: number;
+  /**
+   * Called when remote capacity is saturated, to close challenge instances that
+   * the platform still holds open for Tasks that are already terminal locally.
+   * Returns the number of instances actually closed (0 = nothing to reclaim).
+   */
+  reconcileRemoteContainers?: () => Promise<number>;
+  /** Brief global cooldown before launching another remote task after a transient prepare error (default 10s). */
+  remotePrepareCooldownMs?: number;
   /** Cooldown (ms) before re-dispatching a task deferred due to LLM retry exhaustion (default 30s). */
   llmRetryBackoffMs?: number;
-  /** Maximum cooldown (ms) for exponential LLM retry backoff on a single task (default 5m). */
+  /** Maximum cooldown (ms) for exponential LLM retry backoff on a single task (default 60s). */
   llmMaxRetryBackoffMs?: number;
-  /** Global scheduler cooldown (ms) when provider quota/billing limit is exhausted (default 5m). */
+  /** Global scheduler cooldown (ms) when provider quota/billing limit is exhausted (default 60s). */
   llmQuotaCooldownMs?: number;
 }
 
@@ -53,26 +64,6 @@ export interface RemoveTasksResult {
   removedCount: number;
   state: SchedulerState;
 }
-
-const DIFFICULTY_RANK: Record<string, number> = {
-  trivial: 0,
-  beginner: 1,
-  easy: 1,
-  简单: 1,
-  初级: 1,
-  入门: 1,
-  normal: 2,
-  medium: 2,
-  中等: 2,
-  中级: 2,
-  hard: 3,
-  困难: 3,
-  高级: 3,
-  expert: 4,
-  insane: 4,
-  extreme: 4,
-  地狱: 4,
-};
 
 function isRemoteAsset(asset: Asset): boolean {
   if (typeof asset.meta["container_status"] === "string") {
@@ -132,13 +123,7 @@ function difficultyValue(meta: TaskMeta | undefined, unknownRank: number): numbe
   if (typeof meta?.level === "number" && Number.isFinite(meta.level)) {
     return meta.level;
   }
-  const raw = meta?.difficulty?.trim().toLowerCase();
-  if (!raw) return unknownRank;
-  if (raw in DIFFICULTY_RANK) {
-    return DIFFICULTY_RANK[raw] ?? unknownRank;
-  }
-  const numeric = Number(raw);
-  return Number.isFinite(numeric) ? numeric : unknownRank;
+  return parseDifficultyLabelRank(meta?.difficulty) ?? unknownRank;
 }
 
 /**
@@ -146,12 +131,16 @@ function difficultyValue(meta: TaskMeta | undefined, unknownRank: number): numbe
  * Defaults to strict FIFO (`position` ascending) while honoring solve-count
  * and difficulty comparators when selected.
  */
-export function sortQueuedEntries<T extends { position: number; meta?: TaskMeta }>(
-  items: readonly T[],
-  policy: SchedulePolicy,
-): T[] {
+export function sortQueuedEntries<
+  T extends { position: number; meta?: TaskMeta; requeueCount?: number },
+>(items: readonly T[], policy: SchedulePolicy): T[] {
   const copy = [...items];
   copy.sort((a, b) => {
+    if (policy !== "fifo") {
+      const ra = a.requeueCount ?? 0;
+      const rb = b.requeueCount ?? 0;
+      if (ra !== rb) return ra - rb;
+    }
     if (policy === "solves_desc") {
       const sa = typeof a.meta?.solveCount === "number" ? a.meta.solveCount : -1;
       const sb = typeof b.meta?.solveCount === "number" ? b.meta.solveCount : -1;
@@ -198,9 +187,42 @@ export function isContainerCapacityError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return (
     /max\s+(?:active\s+)?(?:challenge\s+)?(?:instances|containers?)\s+reached/i.test(message) ||
+    /(?:active|concurrent)\s+(?:challenge|container|instance)s?\s+(?:limit|reached)/i.test(
+      message,
+    ) ||
     /(?:too\s+many|limit\s+exceeded|capacity|quota).{0,40}(?:container|instance)/i.test(message) ||
-    /请先关闭.*(?:容器|实例|题目)|(?:容器|实例).*(?:上限|已满|最多)/.test(message) ||
+    /请先关闭.*(?:容器|实例|题目)|(?:容器|实例).*(?:上限|已满|最多|关闭中|正在关闭)|最多同时|同时只能|stop_pending/i.test(
+      message,
+    ) ||
     /\b429\b|too many requests|rate\s*limit/i.test(message)
+  );
+}
+
+/**
+ * Detect temporary platform/network errors during `prepareTask` (e.g. 5xx,
+ * request timeouts, socket drops, or transient `resource_unavailable` errors)
+ * so the task is deferred to the queue tail for retry rather than dropped.
+ */
+export function isRetryablePrepareError(error: unknown): boolean {
+  if (!error) return false;
+  const message = error instanceof Error ? error.message : String(error);
+  if (
+    /not\s+found|challenge_not_found|task_not_found|does\s+not\s+exist|missing\s+permanently|\b404\b/i.test(
+      message,
+    )
+  ) {
+    return false;
+  }
+  const obj = typeof error === "object" ? (error as { retryable?: unknown; status?: unknown; name?: unknown }) : undefined;
+  if (obj?.retryable === true) return true;
+  if (typeof obj?.status === "number" && (obj.status >= 500 || obj.status === 429 || obj.status === 408)) {
+    return true;
+  }
+  if (obj?.name === "TimeoutError" || obj?.name === "AbortError") {
+    return true;
+  }
+  return /timed?\s*out|请求超时|fetch failed|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|socket hang up|resource_unavailable|temporar|unavailable|\b(?:500|502|503|504)\b/i.test(
+    message,
   );
 }
 
@@ -211,15 +233,22 @@ export function isContainerCapacityError(error: unknown): boolean {
 export class TaskScheduler {
   private readonly options: TaskSchedulerOptions;
   private readonly preparing = new Map<string, { projectId: string; requiresRemote: boolean }>();
+  private readonly preparingControllers = new Map<string, AbortController>();
   private readonly closingRemote = new Map<string, { projectId: string }>();
   private readonly inFlightLaunches = new Set<Promise<void>>();
+  private readonly inFlightByTask = new Map<string, { projectId: string; promise: Promise<void> }>();
   private readonly llmDeferredUntil = new Map<string, number>();
   private readonly llmDeferredTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly llmDeferralCounts = new Map<string, number>();
+  private readonly requeueCounts = new Map<string, number>();
   private llmQuotaPausedUntil: number | null = null;
   private llmQuotaTimer: ReturnType<typeof setTimeout> | null = null;
   private remoteCapacityPaused = false;
+  private remoteCapacityPauses = 0;
   private remoteRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private remotePreparePaused = false;
+  private reconciling = false;
+  private remotePrepareTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
   private inPump = false;
   private pumpRequested = false;
@@ -231,7 +260,13 @@ export class TaskScheduler {
   /** Stop any pending background backoff timers and prevent further dispatches. */
   dispose(): void {
     this.disposed = true;
+    for (const controller of this.preparingControllers.values()) {
+      if (!controller.signal.aborted) {
+        controller.abort("scheduler_disposed");
+      }
+    }
     this.clearRemoteRetryTimer();
+    this.clearRemotePreparePause();
     this.clearAllLlmDeferrals();
     this.clearLlmQuotaPause();
   }
@@ -240,6 +275,59 @@ export class TaskScheduler {
   async waitForIdle(): Promise<void> {
     if (this.inFlightLaunches.size === 0) return;
     await Promise.allSettled(Array.from(this.inFlightLaunches));
+  }
+
+  /** Whether `taskId` is currently inside `prepareTask` pre-launch initialization. */
+  isPreparingTask(taskId: string): boolean {
+    return this.preparing.has(taskId);
+  }
+
+  /** List task IDs currently in `prepareTask` (optionally scoped to `projectId`). */
+  listPreparingTaskIds(projectId?: string): string[] {
+    if (!projectId) return Array.from(this.preparing.keys());
+    const ids: string[] = [];
+    for (const [taskId, info] of this.preparing) {
+      if (info.projectId === projectId) ids.push(taskId);
+    }
+    return ids;
+  }
+
+  /** Signal in-flight `prepareTask` calls to abort without waiting on remote API timeouts. */
+  abortPreparing(taskIds: readonly string[], reason = "task_stopped"): void {
+    for (const taskId of taskIds) {
+      const controller = this.preparingControllers.get(taskId);
+      if (controller && !controller.signal.aborted) {
+        controller.abort(reason);
+      }
+    }
+  }
+
+  /** Abort all in-flight `prepareTask` calls owned by `projectId`. */
+  abortPreparingForProject(projectId: string, reason = "project_stopped"): string[] {
+    const ids = this.listPreparingTaskIds(projectId);
+    this.abortPreparing(ids, reason);
+    return ids;
+  }
+
+  /** Wait briefly for any in-flight `launchTask` promises of `projectId` to settle. */
+  async waitForProjectIdle(projectId: string, timeoutMs = 5_000): Promise<void> {
+    const pending: Promise<void>[] = [];
+    for (const entry of this.inFlightByTask.values()) {
+      if (entry.projectId === projectId) pending.push(entry.promise);
+    }
+    if (pending.length === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, Math.max(0, timeoutMs));
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   /** Record that a task's remote container is currently closing so pump waits for release. */
@@ -272,16 +360,86 @@ export class TaskScheduler {
 
   private pauseRemoteForCapacity(): void {
     this.remoteCapacityPaused = true;
+    this.remoteCapacityPauses += 1;
     if (this.disposed || this.remoteRetryTimer !== null) return;
-    const delayMs = this.options.remoteCapacityRetryMs ?? 30_000;
+    // Escalate the retry interval: a saturated platform is usually a leaked
+    // orphan instance, not a short burst. Retrying every 30s forever only floods
+    // the log without making progress.
+    const baseDelayMs = this.options.remoteCapacityRetryMs ?? 30_000;
+    const delayMs = Math.min(baseDelayMs * this.remoteCapacityPauses, 300_000);
     const timer = setTimeout(() => {
       this.remoteRetryTimer = null;
       if (this.disposed) return;
       this.remoteCapacityPaused = false;
+      this.reclaimOrphanedRemoteContainers();
       this.pump();
+      this.emitState();
     }, delayMs);
     timer.unref?.();
     this.remoteRetryTimer = timer;
+  }
+
+  /**
+   * Ask the runtime to close platform instances still held open for Tasks that
+   * are already terminal locally. Without this the remote queue deadlocks: the
+   * platform reports `max active challenge instances reached` while every
+   * locally-visible Task looks finished.
+   */
+  private reclaimOrphanedRemoteContainers(): void {
+    const reconcile = this.options.reconcileRemoteContainers;
+    if (!reconcile || this.disposed || this.reconciling) return;
+    this.reconciling = true;
+    void reconcile()
+      .then((closed) => {
+        if (closed > 0) {
+          this.remoteCapacityPauses = 0;
+          this.options.onLog?.(
+            "info",
+            `已回收 ${closed} 个平台残留容器实例（本地任务均已终结），恢复远程派发`,
+          );
+        }
+      })
+      .catch((err) => {
+        this.options.onLog?.(
+          "warn",
+          `回收平台残留容器实例失败: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      })
+      .finally(() => {
+        this.reconciling = false;
+        if (!this.disposed) {
+          this.pump();
+          this.emitState();
+        }
+      });
+  }
+
+  private clearRemotePrepareTimer(): void {
+    if (this.remotePrepareTimer !== null) {
+      clearTimeout(this.remotePrepareTimer);
+      this.remotePrepareTimer = null;
+    }
+  }
+
+  private clearRemotePreparePause(): void {
+    this.remotePreparePaused = false;
+    this.clearRemotePrepareTimer();
+  }
+
+  private pauseRemoteForPrepareFailure(): void {
+    const delayMs = Math.max(0, this.options.remotePrepareCooldownMs ?? 10_000);
+    if (this.disposed || delayMs <= 0) return;
+    this.remotePreparePaused = true;
+    this.clearRemotePrepareTimer();
+    const timer = setTimeout(() => {
+      this.remotePrepareTimer = null;
+      if (this.disposed) return;
+      this.remotePreparePaused = false;
+      this.pump();
+      this.emitState();
+    }, delayMs);
+    timer.unref?.();
+    this.remotePrepareTimer = timer;
   }
 
   private clearLlmDeferral(taskId: string): void {
@@ -316,7 +474,7 @@ export class TaskScheduler {
     if (baseMs <= 0) {
       return { backoffMs: 0, attempt };
     }
-    const maxMs = Math.max(baseMs, this.options.llmMaxRetryBackoffMs ?? 5 * 60_000);
+    const maxMs = Math.max(baseMs, this.options.llmMaxRetryBackoffMs ?? 60_000);
     const scaled = baseMs * Math.pow(2, Math.min(attempt - 1, 6));
     return { backoffMs: Math.min(maxMs, scaled), attempt };
   }
@@ -345,7 +503,7 @@ export class TaskScheduler {
 
   private pauseLlmForQuota(reason?: string): number {
     this.clearLlmQuotaPause();
-    const cooldownMs = Math.max(0, this.options.llmQuotaCooldownMs ?? 5 * 60_000);
+    const cooldownMs = Math.max(0, this.options.llmQuotaCooldownMs ?? 60_000);
     if (this.disposed || cooldownMs <= 0) return 0;
     this.llmQuotaPausedUntil = Date.now() + cooldownMs;
     const timer = setTimeout(() => {
@@ -353,6 +511,7 @@ export class TaskScheduler {
       this.llmQuotaPausedUntil = null;
       if (!this.disposed) {
         this.pump();
+        this.emitState();
       }
     }, cooldownMs);
     timer.unref?.();
@@ -429,9 +588,25 @@ export class TaskScheduler {
       };
     });
 
+    const nowMs = Date.now();
+    const quotaActive = this.llmQuotaPausedUntil !== null && this.llmQuotaPausedUntil > nowMs;
+    const pausedReason: SchedulerState["pausedReason"] = !settings.autoScheduleEnabled
+      ? "disabled"
+      : quotaActive
+        ? "llm_quota"
+        : this.remoteCapacityPaused
+          ? "remote_capacity"
+          : this.remotePreparePaused
+            ? "remote_prepare"
+            : null;
+
     return {
       enabled: settings.autoScheduleEnabled,
       policy: settings.schedulePolicy,
+      pausedReason,
+      llmQuotaPausedUntil: quotaActive ? new Date(this.llmQuotaPausedUntil!).toISOString() : null,
+      preparingTaskIds: Array.from(this.preparing.keys()),
+      closingRemoteTaskIds: Array.from(this.closingRemote.keys()),
       limits: {
         platformMaxContainers: settings.platformMaxContainers,
         total: settings.maxConcurrentTasks,
@@ -482,12 +657,14 @@ export class TaskScheduler {
         if (!this.options.isTaskRunning(taskId) && !this.preparing.has(taskId)) {
           this.resetLlmDeferralCount(taskId);
           this.clearLlmDeferral(taskId);
+          this.requeueCounts.delete(taskId);
         }
       }
     }
 
     if (added.length > 0) {
       this.clearRemoteCapacityPause();
+      this.clearRemotePreparePause();
       this.pump();
       this.emitState();
     }
@@ -501,9 +678,11 @@ export class TaskScheduler {
 
   remove(taskIds: string[]): RemoveTasksResult {
     const unique = Array.from(new Set(taskIds.filter(Boolean)));
+    this.abortPreparing(unique, "removed_from_queue");
     for (const id of unique) {
       this.resetLlmDeferralCount(id);
       this.clearLlmDeferral(id);
+      this.requeueCounts.delete(id);
     }
     const removedCount = unique.length > 0 ? this.options.repos.schedulerQueue.remove(unique) : 0;
     if (removedCount > 0) {
@@ -520,10 +699,12 @@ export class TaskScheduler {
       for (const entry of this.options.repos.schedulerQueue.listByProject(projectId)) {
         this.resetLlmDeferralCount(entry.taskId);
         this.clearLlmDeferral(entry.taskId);
+        this.requeueCounts.delete(entry.taskId);
       }
     } else {
       this.resetLlmDeferralCount();
       this.clearAllLlmDeferrals();
+      this.requeueCounts.clear();
     }
     this.options.repos.schedulerQueue.reorder(orderedTaskIds, projectId);
     this.clearRemoteCapacityPause();
@@ -536,15 +717,19 @@ export class TaskScheduler {
 
   clear(projectId?: string): RemoveTasksResult {
     if (projectId) {
+      this.abortPreparingForProject(projectId, "queue_cleared");
       for (const entry of this.options.repos.schedulerQueue.listByProject(projectId)) {
         if (entry.status === "queued") {
           this.resetLlmDeferralCount(entry.taskId);
           this.clearLlmDeferral(entry.taskId);
+          this.requeueCounts.delete(entry.taskId);
         }
       }
     } else {
+      this.abortPreparing(Array.from(this.preparingControllers.keys()), "queue_cleared");
       this.resetLlmDeferralCount();
       this.clearAllLlmDeferrals();
+      this.requeueCounts.clear();
     }
     const removedCount = this.options.repos.schedulerQueue.clear(projectId);
     if (!projectId) {
@@ -564,8 +749,10 @@ export class TaskScheduler {
     if (!isTerminalTaskStatus(status)) {
       return;
     }
+    this.abortPreparing([taskId], `task_${status}`);
     this.resetLlmDeferralCount(taskId);
     this.clearLlmDeferral(taskId);
+    this.requeueCounts.delete(taskId);
     const removed = this.options.repos.schedulerQueue.remove([taskId]);
     if (removed > 0) {
       this.emitState();
@@ -573,11 +760,58 @@ export class TaskScheduler {
     this.pump();
   }
 
+  private resetTaskTimeBudgetWindow(taskId: string, timestamp = now()): void {
+    try {
+      if (typeof this.options.graph.updateTaskMeta === "function") {
+        this.options.graph.updateTaskMeta(taskId, { timeBudgetResetAt: timestamp });
+      }
+    } catch {
+      /* ignore deleted task */
+    }
+  }
+
+  private rotateTaskToQueueBack(
+    taskId: string,
+    message: (title: string) => string,
+    requireMaxRoundsToggle: boolean,
+  ): boolean {
+    if (this.disposed) return false;
+    const task = this.options.graph.getTask(taskId);
+    const existing = this.options.repos.schedulerQueue.get(taskId);
+    const settings = this.options.getSettings();
+    if (
+      (requireMaxRoundsToggle && !(settings.requeueOnMaxRounds ?? false)) ||
+      !task ||
+      !isRunnableTaskStatus(task.status) ||
+      (!existing && !settings.autoScheduleEnabled)
+    ) {
+      return false;
+    }
+    const timestamp = now();
+    this.options.repos.schedulerQueue.requeueToBack({
+      taskId: task.id,
+      projectId: task.projectId,
+      addedAt: timestamp,
+    });
+    this.requeueCounts.set(task.id, (this.requeueCounts.get(task.id) ?? 0) + 1);
+    this.resetLlmDeferralCount(task.id);
+    this.clearLlmDeferral(task.id);
+    this.resetTaskTimeBudgetWindow(task.id, timestamp);
+    this.options.onLog?.("info", message(task.title), {
+      taskId: task.id,
+      projectId: task.projectId,
+    });
+    this.emitState();
+    this.pump();
+    return true;
+  }
+
   onTaskRunFinished(
     taskId: string,
     options?: {
       deferToBack?: boolean;
       requeueOnMaxRounds?: boolean;
+      requeueOnTimeBudget?: boolean;
       llmQuotaExhausted?: boolean;
       preserveOnShutdown?: boolean;
       hadProgress?: boolean;
@@ -599,11 +833,14 @@ export class TaskScheduler {
       const existing = this.options.repos.schedulerQueue.get(taskId);
       const settings = this.options.getSettings();
       if (task && isRunnableTaskStatus(task.status) && (existing || settings.autoScheduleEnabled)) {
+        const timestamp = now();
         this.options.repos.schedulerQueue.requeueToBack({
           taskId: task.id,
           projectId: task.projectId,
-          addedAt: now(),
+          addedAt: timestamp,
         });
+        this.requeueCounts.set(task.id, (this.requeueCounts.get(task.id) ?? 0) + 1);
+        this.resetTaskTimeBudgetWindow(task.id, timestamp);
         if (options.hadProgress) {
           this.resetLlmDeferralCount(task.id);
         }
@@ -634,36 +871,31 @@ export class TaskScheduler {
       }
     }
 
-    if (options?.requeueOnMaxRounds && !this.disposed) {
-      const task = this.options.graph.getTask(taskId);
-      const existing = this.options.repos.schedulerQueue.get(taskId);
-      const settings = this.options.getSettings();
-      if (
-        (settings.requeueOnMaxRounds ?? false) &&
-        task &&
-        isRunnableTaskStatus(task.status) &&
-        (existing || settings.autoScheduleEnabled)
-      ) {
-        this.options.repos.schedulerQueue.requeueToBack({
-          taskId: task.id,
-          projectId: task.projectId,
-          addedAt: now(),
-        });
-        this.resetLlmDeferralCount(task.id);
-        this.clearLlmDeferral(task.id);
-        this.options.onLog?.(
-          "info",
-          `任务 "${task.title}" 已达最大轮数上限，已按配置重新移至调度队列末尾等待继续运行`,
-          { taskId: task.id, projectId: task.projectId },
-        );
-        this.emitState();
-        this.pump();
-        return;
-      }
+    if (
+      options?.requeueOnTimeBudget &&
+      this.rotateTaskToQueueBack(
+        taskId,
+        (title) => `任务 "${title}" 已达单任务总时间预算，已移至调度队列末尾等待继续运行`,
+        false,
+      )
+    ) {
+      return;
+    }
+
+    if (
+      options?.requeueOnMaxRounds &&
+      this.rotateTaskToQueueBack(
+        taskId,
+        (title) => `任务 "${title}" 已达最大轮数上限，已按配置重新移至调度队列末尾等待继续运行`,
+        true,
+      )
+    ) {
+      return;
     }
 
     this.resetLlmDeferralCount(taskId);
     this.clearLlmDeferral(taskId);
+    this.requeueCounts.delete(taskId);
     this.options.repos.schedulerQueue.remove([taskId]);
     this.emitState();
     this.pump();
@@ -671,9 +903,13 @@ export class TaskScheduler {
 
   notifyConfigChanged(): void {
     this.clearRemoteCapacityPause();
+    this.clearRemotePreparePause();
     this.clearLlmQuotaPause();
     this.resetLlmDeferralCount();
     this.clearAllLlmDeferrals();
+    // A stale instance from a previous process lifetime can still be holding a
+    // platform slot; reclaim it before the first dispatch attempt deadlocks.
+    this.reclaimOrphanedRemoteContainers();
     this.pump();
     this.emitState();
   }
@@ -736,6 +972,7 @@ export class TaskScheduler {
     const candidates: Array<{
       entry: StoredQueueEntry;
       position: number;
+      requeueCount: number;
       task: Task;
       meta?: TaskMeta;
     }> = [];
@@ -762,6 +999,7 @@ export class TaskScheduler {
       candidates.push({
         entry,
         position: entry.position,
+        requeueCount: this.requeueCounts.get(task.id) ?? 0,
         task,
         ...(task.meta ? { meta: task.meta } : {}),
       });
@@ -794,7 +1032,7 @@ export class TaskScheduler {
       );
 
       if (requiresRemote) {
-        if (this.remoteCapacityPaused || runningRemote >= remoteLimit) {
+        if (this.remoteCapacityPaused || this.remotePreparePaused || runningRemote >= remoteLimit) {
           continue;
         }
         const project = this.options.graph.getProject(task.projectId);
@@ -833,8 +1071,12 @@ export class TaskScheduler {
     for (const item of toLaunch) {
       const promise = this.launchTask(item.task, item.requiresRemote);
       this.inFlightLaunches.add(promise);
+      this.inFlightByTask.set(item.task.id, { projectId: item.task.projectId, promise });
       void promise.finally(() => {
         this.inFlightLaunches.delete(promise);
+        if (this.inFlightByTask.get(item.task.id)?.promise === promise) {
+          this.inFlightByTask.delete(item.task.id);
+        }
       });
     }
 
@@ -842,9 +1084,11 @@ export class TaskScheduler {
   }
 
   private async launchTask(task: Task, requiresRemote: boolean): Promise<void> {
+    const prepController = new AbortController();
+    this.preparingControllers.set(task.id, prepController);
     try {
-      if (this.options.prepareTask && !this.disposed) {
-        await this.options.prepareTask(task.id, requiresRemote);
+      if (this.options.prepareTask && !this.disposed && !prepController.signal.aborted) {
+        await this.options.prepareTask(task.id, requiresRemote, prepController.signal);
       }
       if (this.disposed) {
         const pendingEntry = this.options.repos.schedulerQueue.get(task.id);
@@ -857,12 +1101,19 @@ export class TaskScheduler {
       const latestTask = this.options.graph.getTask(task.id);
       const entry = this.options.repos.schedulerQueue.get(task.id);
       if (
+        prepController.signal.aborted ||
         !latestTask ||
         !isRunnableTaskStatus(latestTask.status) ||
         !entry ||
         entry.status !== "dispatched"
       ) {
+        if ((prepController.signal.aborted || !latestTask) && requiresRemote && this.options.onFailedRemotePrepare) {
+          await Promise.resolve(this.options.onFailedRemotePrepare(task.id)).catch(() => undefined);
+        }
         return;
+      }
+      if ((this.requeueCounts.get(task.id) ?? 0) > 0) {
+        this.resetTaskTimeBudgetWindow(task.id);
       }
       this.options.startTask(task.id);
     } catch (err) {
@@ -870,6 +1121,12 @@ export class TaskScheduler {
         const pendingEntry = this.options.repos.schedulerQueue.get(task.id);
         if (pendingEntry?.status === "dispatched") {
           this.options.repos.schedulerQueue.markQueued(task.id);
+        }
+        return;
+      }
+      if (prepController.signal.aborted || !this.options.graph.getTask(task.id)) {
+        if (requiresRemote && this.options.onFailedRemotePrepare) {
+          await Promise.resolve(this.options.onFailedRemotePrepare(task.id)).catch(() => undefined);
         }
         return;
       }
@@ -892,6 +1149,36 @@ export class TaskScheduler {
             this.options.onLog?.(level, message, { taskId: task.id, projectId: task.projectId }),
         });
         this.options.repos.schedulerQueue.remove([task.id]);
+      } else if (isRetryablePrepareError(err)) {
+        const timestamp = now();
+        this.options.repos.schedulerQueue.requeueToBack({
+          taskId: task.id,
+          projectId: task.projectId,
+          addedAt: timestamp,
+        });
+        const { backoffMs, attempt } = this.nextLlmDeferralMs(task.id);
+        if (backoffMs > 0) {
+          this.scheduleLlmDeferral(task.id, backoffMs);
+        } else {
+          this.clearLlmDeferral(task.id);
+        }
+        if (requiresRemote) {
+          this.pauseRemoteForPrepareFailure();
+        }
+        this.options.onLog?.(
+          "warn",
+          `自动调度准备任务 "${task.title}" 遇到临时异常，已移至队列末尾（第 ${attempt} 次，冷却 ${Math.round(
+            backoffMs / 1000,
+          )}s 后重试）: ${msg}`,
+          { taskId: task.id, projectId: task.projectId },
+        );
+        if (requiresRemote && this.options.onFailedRemotePrepare) {
+          try {
+            await this.options.onFailedRemotePrepare(task.id);
+          } catch {
+            // Best-effort cleanup of any half-started remote container.
+          }
+        }
       } else {
         this.options.onLog?.("error", `自动调度准备任务 "${task.title}" 失败，已移出队列: ${msg}`, {
           taskId: task.id,
@@ -901,6 +1188,7 @@ export class TaskScheduler {
       }
     } finally {
       this.preparing.delete(task.id);
+      this.preparingControllers.delete(task.id);
       this.emitState();
       if (!this.disposed) {
         this.pump();

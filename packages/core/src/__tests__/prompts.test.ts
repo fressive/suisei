@@ -217,31 +217,16 @@ describe("discovery prompt", () => {
       toolReference: toolRef!,
     });
     expect(sysPrompt).toContain("10.0.165.2:80");
-    expect(sysPrompt).toContain("严禁从攻击机侧扫描入口所在 /24");
-    expect(sysPrompt).toContain("/usr/share/wordlists/passwords/");
-    expect(sysPrompt).toContain("chinese-top10k.txt");
-    expect(sysPrompt).toContain("ncsc-100k.txt");
-    expect(sysPrompt).toContain("覆盖全量已枚举用户名");
-    expect(sysPrompt).toContain("反代隔跳");
-    expect(sysPrompt).not.toContain("禁止在无明显提示下进行爆破");
-    expect(sysPrompt).not.toContain("-t 4 -W 3");
+    expect(sysPrompt).toContain("严禁从攻击机侧扫描同网段其他地址");
     expect(sysPrompt).toContain("background_process");
-    expect(sysPrompt).toContain("172.x.0.1");
-    expect(sysPrompt).toContain("access.log");
     expect(sysPrompt).toContain("/tmp/artifacts");
-    expect(sysPrompt).toContain("控制单步思考长度");
-    expect(sysPrompt).toContain("脚本落盘防截断");
-    expect(sysPrompt).toContain("禁止复测同接口或与前情打包重写");
-    expect(sysPrompt).toContain("LFI 收获与枚举收敛");
-    expect(sysPrompt).toContain("/proc/self/mountinfo");
-    expect(sysPrompt).toContain("严禁在本地脚本自建黑名单剔除候选输入");
-    expect(sysPrompt).toContain("trust_env=False");
     expect(sysPrompt).toContain("blocked/edge");
-    expect(sysPrompt).toContain("X-<Service>-Token");
-    expect(sysPrompt).toContain("题面及服务专有词根");
-    expect(sysPrompt).toContain("跑完 `common-1k.txt` 与上下文派生即止损");
+    expect(sysPrompt).toContain("negative/*");
     expect(sysPrompt).toContain("可用环境与工具参考");
     expect(sysPrompt).toContain("SUISEI AGENT TOOL REFERENCE");
+    expect(sysPrompt).not.toContain("php://filter");
+    expect(sysPrompt).not.toContain("gunicorn");
+    expect(sysPrompt).not.toContain("trust_env=False");
 
     const revPrompt = buildDiscoveryPrompt({
       possibility,
@@ -252,7 +237,8 @@ describe("discovery prompt", () => {
       workspace: "/tmp/ws",
       category: "reverse",
     });
-    expect(revPrompt).toContain("rotl/rotr");
+    expect(revPrompt).toContain("二进制与程序分析 Agent");
+    expect(revPrompt).not.toContain("rotl/rotr");
   });
 
   it("constrains web intelligence to the target's public tech, never the challenge's own writeup", () => {
@@ -263,8 +249,8 @@ describe("discovery prompt", () => {
     });
 
     // The search recipe that actually produced usable exploit details in a
-    // real run: component + version + vulnerability trait, not a bare CVE hunt.
-    expect(withWeb).toContain("检索式要带特征");
+    // real run: component + version + feature, not bare guessing.
+    expect(withWeb).toContain("公网情报检索");
     expect(withWeb).toContain("组件名 + 版本号");
 
     // The ban on looking up this challenge's own solution or someone else's flag.
@@ -390,10 +376,9 @@ describe("interrupted summary prompt", () => {
       intelHints: [intelHint],
     });
     const volIdx = sysPrompt.indexOf("vollection");
-    const webIdx = sysPrompt.indexOf("公网情报检索（`pi-web-access`）");
+    const webIdx = sysPrompt.indexOf("公网情报检索");
     expect(volIdx).toBeGreaterThan(-1);
     expect(webIdx).toBeGreaterThan(volIdx);
-    expect(sysPrompt).toContain("先查 `vollection`");
     // The nuclei tool was removed: it was never installed in the runtime image,
     // so every call it received failed.
     expect(sysPrompt).not.toContain("nuclei");
@@ -417,11 +402,11 @@ describe("interrupted summary prompt", () => {
     });
     expect(webAssetPrompt).toContain("[已知组件漏洞优先排查]");
     expect(webAssetPrompt).toContain("Apache OFBiz 18.12");
-    expect(webAssetPrompt).toContain('vollection(action="search")');
+    expect(webAssetPrompt).toContain("优先检索本地漏洞库与公开技术资料");
     // The asset hint is where an agent with a fingerprinted product is most
     // likely to search, so the writeup/flag ban must be restated here.
     expect(webAssetPrompt).toContain("禁止检索本题题解");
-    expect(webAssetPrompt).toContain("不得提交检索结果中出现的、与本题无关的 flag");
+    expect(webAssetPrompt).toContain("无关 flag");
 
     const reverseAssetPrompt = buildDiscoveryPrompt({
       possibility,
@@ -444,21 +429,41 @@ describe("interrupted summary prompt", () => {
     expect(reverseAssetPrompt).not.toContain("[已知组件漏洞优先排查]");
   });
 
-  it("includes Docker bridge gateway disambiguation, wordlist paths, and pre-scan progress reminders", () => {
+  it("keeps discovery system prompt minimal and free of tech-specific boilerplate", () => {
     const sysPrompt = buildDiscoverySystemPrompt({
       taskId: "task_gw",
       containerEntrypoints: ["10.0.10.2:8080"],
     });
 
-    expect(sysPrompt).toContain("172.x.0.1");
+    expect(sysPrompt).toContain("基础设施/网关节点");
     expect(sysPrompt).not.toContain("严谨限定负结论边界");
-    expect(sysPrompt).toContain("并发与长驻进程控制");
+    expect(sysPrompt).toContain("background_process");
     expect(sysPrompt).not.toContain("record_progress");
-    expect(sysPrompt).toContain("onelistforall*.txt");
-    expect(sysPrompt).toContain("/usr/share/wordlists/passwords/");
-    expect(sysPrompt).toContain("/usr/share/wordlists/usernames/");
-    expect(sysPrompt).toContain("/usr/share/wordlists/default-creds/all.txt");
-    expect(sysPrompt).toContain("/usr/share/wordlists/ctf-micro/");
+    expect(sysPrompt).not.toContain("chinese-top10k.txt");
+    expect(sysPrompt).not.toContain("access.log");
+    expect(sysPrompt).not.toContain("/proc/self/mountinfo");
+
+    const planMinimal = buildPlanPrompt({
+      taskId: "task_gw",
+      taskTitle: "Minimal",
+      goals: [goal],
+      facts: [],
+      possibilities: [],
+      coverageSection: "## 攻击面覆盖\nSQLi",
+    });
+    expect(planMinimal).not.toContain("## 攻击面覆盖");
+
+    const discMinimal = buildDiscoveryPrompt({
+      possibility,
+      taskId: "task_gw",
+      context: { scope: [knownFact], delta: [], summary: [] },
+      goals: [goal],
+      assets: [],
+      workspace: "/tmp/ws",
+      coverageDiscipline: "## 推进纪律\n尚未尝试的攻击面族",
+    });
+    expect(discMinimal).not.toContain("## 推进纪律");
+    expect(discMinimal).not.toContain("尚未尝试的攻击面族");
   });
 
   it("preserves stable KV-cache prefixes across tasks, sibling subagents, stepped fact windows, and supervisor ticks", () => {
@@ -657,7 +662,7 @@ describe("interrupted summary prompt", () => {
     expect(resolveRoleThinkingLevel("", "subagent", { round: 1 })).toBeUndefined();
 
     const sys = buildDiscoverySystemPrompt({ taskId: "t1" });
-    expect(sys).toContain("双指纹查库与按需切片读源码");
+    expect(sys).toContain("record_fact");
   });
 
   it("renders asset banner alongside fingerprint and instructs HTTP title extraction", () => {
@@ -723,7 +728,7 @@ describe("interrupted summary prompt", () => {
       workspace: "/tmp/ws/agent_1",
     });
     expect(prompt).toContain("[banner: Admin Portal]");
-    expect(prompt).toContain("HTTP 服务取页面 `<title>`");
+    expect(prompt).toContain("真实服务组件与页面标题");
   });
 
   it("preserves accepted flag slot and source location across discovery and planner prompts", () => {
@@ -769,7 +774,7 @@ describe("interrupted summary prompt", () => {
     expect(planPrompt).toContain("避免重复派发这些位置");
     expect(planPrompt).not.toContain("过滤宿主网桥网关噪音");
     expect(planPrompt).not.toContain("反代版本防错配");
-    expect(planPrompt).toContain("规划优先与防打崩/前置校验");
+    expect(planPrompt).toContain("已知漏洞规划原则");
     expect(planPrompt).toContain("容器实例状态");
     expect(planPrompt).toContain("第 2 个容器实例");
     expect(planPrompt).toContain(
@@ -839,8 +844,7 @@ describe("interrupted summary prompt", () => {
     expect(prompt).toContain("chisel client 10.0.0.1:9000 R:1080:socks");
 
     const sysPrompt = buildDiscoverySystemPrompt({ taskId: "task_1" });
-    expect(sysPrompt).toContain("单 CVE 最多做 2–3 次实质性适配");
-    expect(sysPrompt).toContain("negative/vuln/<cve-id>");
+    expect(sysPrompt).toContain("negative/*");
     expect(sysPrompt).not.toContain("Bottle");
     expect(sysPrompt).not.toContain("%import");
     expect(sysPrompt).not.toContain("vault/ledger/sentinel");
@@ -869,7 +873,7 @@ describe("interrupted summary prompt", () => {
       messages: [],
       progressEntries: [],
     });
-    expect(interruptedPrompt).toContain("negative/vuln/<cve-id>");
+    expect(interruptedPrompt).toContain("negative/<path>");
 
     const seededPrompt = buildDiscoveryPrompt({
       possibility,

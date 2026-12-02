@@ -59,6 +59,8 @@ describe("fact semantic deduplication", () => {
     expect(isReservedFactPath("__goal__", "agent")).toBe(true);
     expect(isReservedFactPath("__custom__", "user")).toBe(true);
     expect(isReservedFactPath("validation/goal_1", "agent")).toBe(true);
+    expect(isReservedFactPath("hint/chal-1", "external")).toBe(true);
+    expect(isReservedFactPath("intel/vollection/app", "external")).toBe(true);
     expect(isReservedFactPath("recon/http", "system")).toBe(true);
 
     expect(isReservedFactPath("recon/http", "agent")).toBe(false);
@@ -599,14 +601,15 @@ describe("fact semantic deduplication", () => {
       expect(llmCalls).toBe(1);
       expect(app.graph.getGraph(taskId).possibilities).toHaveLength(possAfterFirst);
 
-      // POST /platform/hint also goes through semantic dedup ("Visit /robots.txt for clues")
+      // POST /platform/hint writes a reserved hint/ Fact directly without being blocked by semantic dedup
       const hintRes = await fetch(`${base}/api/tasks/${taskId}/platform/hint`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({}),
       });
       expect(hintRes.status).toBe(200);
-      expect(llmCalls).toBe(2);
+      expect(llmCalls).toBe(1);
+      expect(app.graph.listFacts(taskId).some((f) => f.path.startsWith("hint/"))).toBe(true);
       expect(
         app.graph.listFacts(taskId).filter((f) => !isReservedFactPath(f.path, f.origin)),
       ).toHaveLength(1);

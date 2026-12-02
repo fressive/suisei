@@ -8,6 +8,7 @@ import { createSubagentSession } from "../agent/pi-runtime.ts";
 import { assertSandboxPathAllowed } from "../agent/sandbox-tools.ts";
 import { buildDiscoverySystemPrompt } from "../agent/prompts.ts";
 import {
+  createNekozukiPlugin,
   NekozukiService,
   parseNekozukiMarkdownFile,
 } from "../plugins/nekozuki.ts";
@@ -553,6 +554,100 @@ describe("Nekozuki plugin integration", () => {
       }
     } finally {
       await app.close();
+      await mock.close();
+    }
+  });
+
+  it("falls back to read-only bundledDir offline corpus and lets user sync override it", async () => {
+    const tmp = makeTmp("suisei-neko-bundled-");
+    const mock = await startMockNekozukiServer();
+    try {
+      // Prebuild a bundled corpus in an independent root (simulating /opt/suisei-nekozuki in image).
+      const seedDataRoot = join(tmp, "seed-data");
+      const seedSvc = new NekozukiService({
+        dataRoot: seedDataRoot,
+        getConfig: () => ({ baseUrl: mock.baseUrl, mode: "auto" }),
+      });
+      await seedSvc.downloadOfflineBundle();
+      const bundledDir = seedSvc.rootDir;
+
+      const userDataRoot = join(tmp, "user-data");
+      const taskRoot = join(userDataRoot, "tasks", "t1");
+      const sharedArtifactsDir = join(taskRoot, "artifacts");
+      const workspace = join(taskRoot, "workspace", "a1");
+      mkdirSync(sharedArtifactsDir, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+
+      const svc = new NekozukiService({
+        dataRoot: userDataRoot,
+        bundledDir,
+        getConfig: () => ({ baseUrl: "", mode: "auto" }),
+      });
+      expect(svc.isEffectiveActive()).toBe(true);
+      const bundledStatus = svc.getBundleStatus();
+      expect(bundledStatus.installed).toBe(true);
+      expect(bundledStatus.dir).toBe(join(bundledDir, "corpus"));
+      expect(bundledStatus.totalTricks).toBe(2);
+
+      const searchRes = await svc.search({ query: "RELRO", mode: "offline" });
+      expect(searchRes.modeUsed).toBe("offline");
+      expect(searchRes.items.length).toBeGreaterThan(0);
+
+      const tech = await svc.getTechnique({ name: "cache-normalization", mode: "offline" });
+      expect(tech.source).toBe("offline");
+      expect(tech.content).toContain("X-Forwarded-Prefix");
+
+      const plugin = createNekozukiPlugin(svc);
+      const readOnlyPaths = plugin.getReadOnlyPaths?.() ?? [];
+      expect(readOnlyPaths).toContain(svc.rootDir);
+      expect(readOnlyPaths).toContain(bundledDir);
+      expect(() =>
+        assertSandboxPathAllowed(join(bundledDir, "corpus", "tricks.db"), "read", workspace, {
+          dataRoot: userDataRoot,
+          taskRoot,
+          sharedArtifactsDir,
+          databasePath: join(userDataRoot, "suisei.db"),
+          extraReadOnlyPaths: readOnlyPaths,
+        }),
+      ).not.toThrow();
+
+      // Explicit user sync writes into userDataRoot and takes precedence over bundledDir.
+      await svc.downloadOfflineBundle({ baseUrl: mock.baseUrl });
+      expect(svc.getBundleStatus().dir).toBe(svc.corpusDir);
+      expect(plugin.getReadOnlyPaths?.()).toEqual([svc.rootDir]);
+
+      // Setting NEKOZUKI_DISABLE=true disables Nekozuki completely even with offline corpus and baseUrl.
+      const prevDisable = process.env["NEKOZUKI_DISABLE"];
+      process.env["NEKOZUKI_DISABLE"] = "true";
+      try {
+        const envControlledSvc = new NekozukiService({
+          dataRoot: userDataRoot,
+          bundledDir,
+          getConfig: () => ({ baseUrl: mock.baseUrl, mode: "offline" }),
+        });
+        const envControlledPlugin = createNekozukiPlugin(envControlledSvc);
+        expect(envControlledSvc.isDisabled()).toBe(true);
+        expect(envControlledSvc.isEffectiveActive()).toBe(false);
+        expect(envControlledSvc.getStatus()).toMatchObject({
+          effectiveActive: false,
+          disabledByEnv: true,
+        });
+        expect(envControlledPlugin.isActive()).toBe(false);
+        expect(envControlledPlugin.getSkillPaths?.()).toEqual([]);
+        expect(envControlledPlugin.getReadOnlyPaths?.()).toEqual([]);
+        expect(envControlledPlugin.getPromptSummary?.({ taskId: "t1", agentType: "subagent" } as never)).toBeUndefined();
+        expect(envControlledPlugin.createAgentTool?.({ taskId: "t1" } as never)).toBeUndefined();
+        await expect(envControlledSvc.search({ query: "RELRO" })).rejects.toThrow(
+          /NEKOZUKI_DISABLE/,
+        );
+      } finally {
+        if (prevDisable === undefined) {
+          delete process.env["NEKOZUKI_DISABLE"];
+        } else {
+          process.env["NEKOZUKI_DISABLE"] = prevDisable;
+        }
+      }
+    } finally {
       await mock.close();
     }
   });

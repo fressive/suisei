@@ -125,29 +125,28 @@ describe("category playbooks", () => {
   it("gives binary, reverse, and pwn tasks the unified binary-analysis & exploitation workflow", () => {
     for (const category of ["binary", "reverse", "pwn"]) {
       const prompt = build(category);
-      expect(prompt).toContain("二进制安全分析 Agent");
-      expect(prompt).toContain("strings");
-      expect(prompt).toContain("readelf");
-      expect(prompt).toContain("objdump");
-      expect(prompt).toContain("checksec");
+      expect(prompt).toContain("二进制与程序分析 Agent");
+      expect(prompt).toContain("核心校验/逻辑");
+      expect(prompt).not.toContain("readelf");
+      expect(prompt).not.toContain("checksec");
       // The web vocabulary is what sends the agent at a nonexistent endpoint.
-      expect(prompt).toContain("不要去扫端口、发 HTTP 请求");
+      expect(prompt).not.toContain("HTTP");
     }
   });
 
   it("gives a pentest task multi-stage discipline", () => {
     const prompt = build("pentest");
-    expect(prompt).toContain("红队渗透 Agent");
+    expect(prompt).toContain("多阶段安全探索 Agent");
     expect(prompt).toContain("多阶段");
     // Multi-flag tasks must not stop at the first flag.
-    expect(prompt).toContain("不要解出一个就停");
+    expect(prompt).toContain("继续推进其余未满足目标");
   });
 
   it("keeps the web default when no category is known or for removed cloud category", () => {
     for (const category of [undefined, "cloud"]) {
       const prompt = build(category);
       expect(prompt).toContain("渗透测试探索 Agent");
-      expect(prompt).not.toContain("二进制安全分析 Agent");
+      expect(prompt).not.toContain("二进制与程序分析 Agent");
     }
   });
 

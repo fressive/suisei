@@ -175,7 +175,7 @@ describe("solving-path optimizations", () => {
     expect(triedIds.has("waf")).toBe(true);
 
     const rendered = renderCoverageSection(report).join("\n");
-    expect(rendered).toContain("切忌为了填满 `untried` 边缘面");
+    expect(rendered).toContain("避免为了填满边缘面");
   });
 
   it("4. caps commitCandidates possibilities at 2 per turn and filters historical falsified duplicates", async () => {
@@ -278,7 +278,7 @@ describe("solving-path optimizations", () => {
     })!;
     const derivedExec = applyChainRules({ graph, repos, taskId, facts: [execFact] });
     expect(derivedExec).toHaveLength(1);
-    expect(derivedExec[0]!.description).toContain("优先直接审计核心路由、鉴权与配置");
+    expect(derivedExec[0]!.description).toContain("审计当前环境中的本地应用代码、配置");
   });
 
   it("6. warns prompts/planner that container restart resets dynamic state but not static negative conclusions", () => {
@@ -301,11 +301,9 @@ describe("solving-path optimizations", () => {
       },
       80,
     );
-    expect(planPrompt).toContain("仅动态状态失效");
+    expect(planPrompt).toContain("仅动态运行状态与内部地址需一键复验刷新");
     expect(planPrompt).toContain("已证伪向量");
-    expect(planPrompt).toContain("合并批量探测与源码优先");
-    expect(planPrompt).toContain("高开销分支止损与主线收敛");
-    expect(planPrompt).toContain("一次性复验既有利用链并刷新内网坐标");
+    expect(planPrompt).toContain("批量收敛与前置门禁");
 
     const poss: PossibilityWithSources = {
       id: "p_1",
@@ -330,9 +328,9 @@ describe("solving-path optimizations", () => {
       workspace: "/tmp/ws",
       containerEpoch: 2,
     });
-    expect(subPrompt).toContain("镜像内的静态代码逻辑、路由、过滤规则与已证伪攻击向量");
-    expect(subPrompt).toContain("热启动优先用单个回归脚本一键复验已有利用链");
-    expect(subPrompt).toContain("矩阵批测与否定归一");
+    expect(subPrompt).toContain("镜像固有逻辑与已证伪方向不会因重启变化");
+    expect(subPrompt).toContain("须在新实例复验");
+    expect(subPrompt).toContain("同类变体尽量在单次脚本中批量验证");
     expect(subPrompt).toContain("blocked/edge");
   });
 

@@ -2,17 +2,30 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { ModelRuntime, resolveCliModel } from "@earendil-works/pi-coding-agent";
 import {
+  applyKnownModelCompatOverrides,
   isAdaptiveThinkingRequiredError,
+  isDeveloperRoleKnownUnsupported,
+  isDeveloperRoleUnsupportedError,
+  markDeveloperRoleUnsupported,
   withAdaptiveThinkingSupport,
+  withoutDeveloperRoleSupport,
 } from "../agent/llm-errors.ts";
+import { resolveRoleThinkingLevel, type AgentThinkingRole } from "../agent/thinking-policy.ts";
 import { now } from "../ids.ts";
 import type { SettingsRepository } from "../repositories/interfaces.ts";
-import type { ThinkingLevel } from "../types.ts";
+import { unwrapConfigPayload } from "../settings.ts";
+import type { RuntimeSettings, ThinkingLevel } from "../types.ts";
 import {
   FileCredentialStore,
   defaultCredentialPath,
   migrateDatabaseCredentials,
 } from "./credential-store.ts";
+import {
+  isTsecBenchEnvEnabled,
+  resolveLlmBaseUrl,
+  toTsecBenchLlmUrl,
+  withTsecBenchLlmModelUrl,
+} from "./tsec-bench-url.ts";
 
 /**
  * Model & provider management backed by Pi's `ModelRuntime`.
@@ -155,6 +168,84 @@ export interface ModelTestResult {
   error?: string;
 }
 
+export interface ExportedModelEntry {
+  ref: string;
+  id: string;
+  name: string;
+  api: string;
+  baseUrl: string;
+  thinking: boolean;
+  reasoning: boolean;
+  vision: boolean;
+  input: Array<"text" | "image">;
+  contextWindow: number;
+  maxTokens: number;
+  cost: CustomModelCost;
+  headers?: Record<string, string>;
+}
+
+export interface ExportedEnabledProviderEntry {
+  id: string;
+  name: string;
+  api?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  authSource?: string;
+  authLabel?: string;
+  authHeader?: boolean;
+  headers?: Record<string, string>;
+  isCustom: boolean;
+  isBuiltIn: boolean;
+  models: ExportedModelEntry[];
+}
+
+export interface ExportedRoleModelEntry {
+  modelRef: string;
+  effectiveModelRef: string;
+  provider?: string;
+  modelId?: string;
+  api?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  authHeader?: boolean;
+  headers?: Record<string, string>;
+  thinkingLevel?: ThinkingLevel;
+  thinking?: boolean;
+  reasoning?: boolean;
+  vision?: boolean;
+  input?: Array<"text" | "image">;
+  contextWindow?: number;
+  maxTokens?: number;
+  cost?: CustomModelCost;
+  hasAuth?: boolean;
+  authSource?: string;
+  isCustom?: boolean;
+  resolved: boolean;
+}
+
+export interface ModelConfigExport {
+  format: "suisei-model-config/v1";
+  exportedAt: string;
+  includeSecrets: boolean;
+  thinkingLevel: ThinkingLevel | "";
+  providerGroup: string;
+  roles: {
+    agent: ExportedRoleModelEntry;
+    planner: ExportedRoleModelEntry;
+    supervisor: ExportedRoleModelEntry;
+    judge: ExportedRoleModelEntry;
+    vision: ExportedRoleModelEntry;
+  };
+  providers: ExportedEnabledProviderEntry[];
+}
+
+export interface ModelConfigImportResult {
+  importedProviders: string[];
+  updatedCredentials: string[];
+  skippedMaskedKeys: string[];
+  runtimePatch: Partial<RuntimeSettings>;
+}
+
 export interface ModelServiceOptions {
   settings: SettingsRepository;
   /**
@@ -270,6 +361,17 @@ function normalizeCustomModel(raw: CustomModelConfig, providerApi: string): Cust
   };
 }
 
+function sanitizeStringHeaders(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value === "string") {
+      out[key] = value;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function pickMinimalReasoningLevel(model: PiModel): PiReasoningLevel | undefined {
   if (!model.reasoning) return undefined;
   const candidates: PiReasoningLevel[] = ["low", "minimal", "medium", "high", "xhigh", "max"];
@@ -329,6 +431,7 @@ export class ModelService {
   private readonly options: ModelServiceOptions;
   private runtimePromise: Promise<ModelRuntime> | null = null;
   private builtinProviderIds = new Set<string>();
+  private builtinProvidersById = new Map<string, ReturnType<ModelRuntime["getProviders"]>[number]>();
   private builtinModelsByProvider = new Map<string, readonly PiModel[]>();
   private credentialStore: FileCredentialStore | undefined;
 
@@ -371,13 +474,25 @@ export class ModelService {
       allowModelNetwork: false,
     });
 
-    this.builtinProviderIds = new Set(runtime.getProviders().map((p) => p.id));
+    const runtimeProviders = runtime.getProviders();
+    this.builtinProviderIds = new Set(runtimeProviders.map((p) => p.id));
+    this.builtinProvidersById.clear();
     this.builtinModelsByProvider.clear();
-    for (const providerId of this.builtinProviderIds) {
-      this.builtinModelsByProvider.set(providerId, [...runtime.getModels(providerId)]);
+    for (const providerInfo of runtimeProviders) {
+      this.builtinProvidersById.set(providerInfo.id, providerInfo);
+      this.builtinModelsByProvider.set(providerInfo.id, [...runtime.getModels(providerInfo.id)]);
     }
 
-    for (const provider of this.readStoredProviders()) {
+    const storedProviders = this.readStoredProviders();
+    const customProviderIds = new Set(storedProviders.map((p) => p.id));
+    if (isTsecBenchEnvEnabled()) {
+      for (const providerId of this.builtinProviderIds) {
+        if (customProviderIds.has(providerId)) continue;
+        this.applyBuiltinTsecBenchWhitelist(runtime, providerId);
+      }
+    }
+
+    for (const provider of storedProviders) {
       this.applyProviderToRuntime(runtime, provider);
     }
 
@@ -441,7 +556,28 @@ export class ModelService {
     return undefined;
   }
 
+  private applyBuiltinTsecBenchWhitelist(runtime: ModelRuntime, providerId: string): void {
+    const providerMeta = this.builtinProvidersById.get(providerId);
+    const builtinModels = this.builtinModelsByProvider.get(providerId) ?? [];
+    if (builtinModels.length === 0) return;
+
+    const rawProviderBaseUrl = providerMeta?.baseUrl ?? builtinModels[0]!.baseUrl;
+    const rewrittenProviderBaseUrl = toTsecBenchLlmUrl(rawProviderBaseUrl);
+    const changed =
+      rewrittenProviderBaseUrl !== rawProviderBaseUrl ||
+      builtinModels.some((m) => toTsecBenchLlmUrl(m.baseUrl) !== m.baseUrl);
+    if (!changed) return;
+
+    runtime.registerProvider(providerId, {
+      name: providerMeta?.name || providerId,
+      baseUrl: rewrittenProviderBaseUrl,
+      api: builtinModels[0]!.api as PiProviderConfigInput["api"],
+      models: builtinModels.map((m) => toProviderChatModelConfig(m, toTsecBenchLlmUrl(m.baseUrl))),
+    });
+  }
+
   private applyProviderToRuntime(runtime: ModelRuntime, provider: CustomProviderConfig): void {
+    const effectiveBaseUrl = resolveLlmBaseUrl(provider.baseUrl);
     const builtinModels = this.builtinModelsByProvider.get(provider.id) ?? [];
     const customModelConfigs: PiProviderChatModelConfig[] = provider.models.map((m) => {
       const rawApi = m.api || provider.api;
@@ -454,12 +590,29 @@ export class ModelService {
         template && (Boolean(m.reasoning) || template.provider === provider.id)
           ? template
           : undefined;
+      // Non-OpenAI `openai-completions` gateways commonly reject `role: "developer"`
+      // on reasoning models and only allow `['system', 'assistant', 'user', ...]`.
+      const isOpenAiEndpointOrModel =
+        provider.id === "openai" ||
+        provider.baseUrl.toLowerCase().includes("api.openai.com") ||
+        /^(?:openai\/)?(?:gpt-|o[134](?:$|[-/])|codex)/i.test(m.id.trim());
+      const inheritedCompat = inheritCapabilities?.compat;
+      const forceDisableDeveloperRole =
+        isDeveloperRoleKnownUnsupported({ provider: provider.id, id: m.id, baseUrl: provider.baseUrl }) ||
+        isDeveloperRoleKnownUnsupported({ provider: provider.id, id: m.id, baseUrl: effectiveBaseUrl }) ||
+        (rawApi === "openai-completions" &&
+          (inheritedCompat as { supportsDeveloperRole?: unknown } | undefined)
+            ?.supportsDeveloperRole === undefined &&
+          !isOpenAiEndpointOrModel);
+      const compat = forceDisableDeveloperRole
+        ? { ...inheritedCompat, supportsDeveloperRole: false }
+        : inheritedCompat;
       return {
         type: "chat",
         id: m.id,
         name: m.name ?? m.id,
         api,
-        baseUrl: provider.baseUrl,
+        baseUrl: effectiveBaseUrl,
         reasoning: Boolean(m.reasoning),
         ...(inheritCapabilities?.thinkingLevelMap
           ? { thinkingLevelMap: inheritCapabilities.thinkingLevelMap }
@@ -480,7 +633,7 @@ export class ModelService {
         ...(inheritCapabilities?.samplingParamsByThinkingLevel
           ? { samplingParamsByThinkingLevel: inheritCapabilities.samplingParamsByThinkingLevel }
           : {}),
-        ...(inheritCapabilities?.compat ? { compat: inheritCapabilities.compat } : {}),
+        ...(compat ? { compat } : {}),
         ...(m.headers ? { headers: m.headers } : {}),
       };
     });
@@ -492,7 +645,7 @@ export class ModelService {
         const customIds = new Set(customModelConfigs.map((m) => m.id));
         const inherited = builtinModels
           .filter((m) => !customIds.has(m.id))
-          .map((m) => toProviderChatModelConfig(m, provider.baseUrl));
+          .map((m) => toProviderChatModelConfig(m, effectiveBaseUrl));
         mergedModels = [...inherited, ...customModelConfigs];
       }
     } else {
@@ -501,7 +654,7 @@ export class ModelService {
 
     runtime.registerProvider(provider.id, {
       name: provider.name,
-      baseUrl: provider.baseUrl,
+      baseUrl: effectiveBaseUrl,
       api: provider.api as PiProviderConfigInput["api"],
       ...(provider.authHeader !== undefined ? { authHeader: provider.authHeader } : {}),
       ...(provider.headers && Object.keys(provider.headers).length > 0
@@ -699,6 +852,9 @@ export class ModelService {
 
     this.writeStoredProviders(next);
     runtime.unregisterProvider(id);
+    if (this.builtinProviderIds.has(id) && isTsecBenchEnvEnabled()) {
+      this.applyBuiltinTsecBenchWhitelist(runtime, id);
+    }
 
     let clearedKey = false;
     if (!this.builtinProviderIds.has(id)) {
@@ -816,8 +972,9 @@ export class ModelService {
         ? "low"
         : res.thinkingLevel
       : undefined;
+    const resolvedModel = res.model ? withTsecBenchLlmModelUrl(res.model) : undefined;
     return {
-      ...(res.model ? { model: res.model } : {}),
+      ...(resolvedModel ? { model: resolvedModel } : {}),
       ...(mappedThinking ? { thinkingLevel: mappedThinking } : {}),
       ...(res.warning ? { warning: res.warning } : {}),
       ...(res.error ? { error: res.error } : {}),
@@ -877,24 +1034,45 @@ export class ModelService {
     const initialReasoning = options.disableReasoning
       ? undefined
       : pickMinimalReasoningLevel(model);
-    let activeModel = model;
+    let activeModel = applyKnownModelCompatOverrides(model) as PiModel;
     let activeReasoning = initialReasoning;
     let response = await runAttempt(activeModel, activeReasoning);
 
-    // Some endpoints (e.g. MiniMax-M3.1-Flash or misconfigured custom models)
-    // reject thinking.type="disabled" unless adaptive thinking is explicitly sent.
-    if (
-      (response.stopReason === "error" || response.stopReason === "aborted") &&
-      response.errorMessage &&
-      isAdaptiveThinkingRequiredError(response.errorMessage) &&
-      (!initialReasoning ||
-        (model.api === "anthropic-messages" &&
-          (model.compat as { forceAdaptiveThinking?: boolean } | undefined)
-            ?.forceAdaptiveThinking !== true))
-    ) {
-      activeModel = withAdaptiveThinkingSupport(model) as PiModel;
-      activeReasoning = initialReasoning ?? "low";
-      response = await runAttempt(activeModel, activeReasoning);
+    const appliedCompatPatches = new Set<"adaptive_thinking" | "developer_role">();
+    for (let i = 0; i < 2; i++) {
+      if (
+        (response.stopReason !== "error" && response.stopReason !== "aborted") ||
+        !response.errorMessage
+      ) {
+        break;
+      }
+      // Some endpoints (e.g. MiniMax-M3.1-Flash or misconfigured custom models)
+      // reject thinking.type="disabled" unless adaptive thinking is explicitly sent.
+      if (
+        !appliedCompatPatches.has("adaptive_thinking") &&
+        isAdaptiveThinkingRequiredError(response.errorMessage) &&
+        (!activeReasoning ||
+          (activeModel.api === "anthropic-messages" &&
+            (activeModel.compat as { forceAdaptiveThinking?: boolean } | undefined)
+              ?.forceAdaptiveThinking !== true))
+      ) {
+        appliedCompatPatches.add("adaptive_thinking");
+        activeModel = withAdaptiveThinkingSupport(activeModel) as PiModel;
+        activeReasoning = activeReasoning ?? "low";
+        response = await runAttempt(activeModel, activeReasoning);
+        continue;
+      }
+      if (
+        !appliedCompatPatches.has("developer_role") &&
+        isDeveloperRoleUnsupportedError(response.errorMessage)
+      ) {
+        appliedCompatPatches.add("developer_role");
+        markDeveloperRoleUnsupported(activeModel);
+        activeModel = withoutDeveloperRoleSupport(activeModel) as PiModel;
+        response = await runAttempt(activeModel, activeReasoning);
+        continue;
+      }
+      break;
     }
 
     // Reasoning-enabled models may exhaust a tight max_tokens budget on thinking
@@ -1187,5 +1365,444 @@ export class ModelService {
         error: error instanceof Error ? error.message : String(error),
       };
     }
+  }
+
+  private async resolveExportedProviderApiKey(
+    runtime: ModelRuntime,
+    providerId: string,
+    includeSecrets: boolean,
+  ): Promise<string | undefined> {
+    const store = this.getCredentials();
+    const savedKey = await store.apiKey(providerId);
+    const runtimeKey = savedKey
+      ? savedKey
+      : (await runtime.getAuth(providerId).catch(() => undefined))?.auth.apiKey?.trim();
+    if (!runtimeKey) return undefined;
+    return includeSecrets ? runtimeKey : maskApiKey(runtimeKey);
+  }
+
+  /**
+   * Export currently enabled providers/models (with API keys, base URLs,
+   * thinking/vision capabilities) alongside the resolved role assignments
+   * (`agent`, `planner`, `supervisor`, `judge`, `vision`).
+   */
+  async exportConfig(
+    runtimeSettings: Pick<
+      RuntimeSettings,
+      | "agentModel"
+      | "plannerModel"
+      | "supervisorModel"
+      | "judgeModel"
+      | "visionModel"
+      | "thinkingLevel"
+      | "provider"
+    >,
+    options: { includeSecrets?: boolean } = {},
+  ): Promise<ModelConfigExport> {
+    const includeSecrets = options.includeSecrets !== false;
+    const runtime = await this.getRuntime();
+    const catalog = await this.listCatalog();
+    const providerCatalogById = new Map(catalog.providers.map((p) => [p.id, p]));
+    const runtimeModels = runtime.getModels();
+    const runtimeModelByRef = new Map(runtimeModels.map((m) => [`${m.provider}/${m.id}`, m]));
+
+    const providerKeyCache = new Map<string, string | undefined>();
+    const getProviderKey = async (providerId: string): Promise<string | undefined> => {
+      if (providerKeyCache.has(providerId)) return providerKeyCache.get(providerId);
+      const key = await this.resolveExportedProviderApiKey(runtime, providerId, includeSecrets);
+      providerKeyCache.set(providerId, key);
+      return key;
+    };
+
+    const resolveRole = async (
+      configuredRef: string,
+      effectiveRef: string,
+      roleThinking?: ThinkingLevel,
+    ): Promise<ExportedRoleModelEntry> => {
+      const trimmedEffective = effectiveRef.trim();
+      const entry: ExportedRoleModelEntry = {
+        modelRef: configuredRef.trim(),
+        effectiveModelRef: trimmedEffective,
+        ...(roleThinking ? { thinkingLevel: roleThinking } : {}),
+        resolved: false,
+      };
+      if (!trimmedEffective) return entry;
+
+      const resolved = await this.resolveModel(trimmedEffective, {
+        ...(roleThinking ? { thinkingLevel: roleThinking } : {}),
+      });
+      const model = resolved.model;
+      if (!model) return entry;
+
+      const ref = `${model.provider}/${model.id}`;
+      const providerEntry = providerCatalogById.get(model.provider);
+      const apiKey = await getProviderKey(model.provider);
+      const authRes = await runtime.getAuth(model).catch(() => undefined);
+      const authHeaders = sanitizeStringHeaders(authRes?.auth.headers);
+      const modelHeaders = sanitizeStringHeaders(model.headers);
+      const mergedHeaders =
+        providerEntry?.customConfig?.headers || modelHeaders || authHeaders
+          ? {
+              ...(authHeaders ?? {}),
+              ...(providerEntry?.customConfig?.headers ?? {}),
+              ...(modelHeaders ?? {}),
+            }
+          : undefined;
+      const customMatch = providerEntry?.customConfig?.models.find((m) => m.id === model.id);
+
+      return {
+        modelRef: configuredRef.trim(),
+        effectiveModelRef: ref,
+        provider: model.provider,
+        modelId: model.id,
+        api: model.api,
+        baseUrl: model.baseUrl,
+        ...(apiKey !== undefined ? { apiKey } : {}),
+        ...(providerEntry?.customConfig?.authHeader !== undefined
+          ? { authHeader: providerEntry.customConfig.authHeader }
+          : {}),
+        ...(mergedHeaders && Object.keys(mergedHeaders).length > 0
+          ? { headers: mergedHeaders }
+          : {}),
+        ...(roleThinking ? { thinkingLevel: roleThinking } : {}),
+        thinking: Boolean(model.reasoning),
+        reasoning: Boolean(model.reasoning),
+        vision: model.input.includes("image"),
+        input: [...model.input],
+        contextWindow: model.contextWindow,
+        maxTokens: model.maxTokens,
+        cost: customMatch?.cost
+          ? { ...customMatch.cost }
+          : {
+              input: model.cost.input,
+              output: model.cost.output,
+              cacheRead: model.cost.cacheRead,
+              cacheWrite: model.cost.cacheWrite,
+            },
+        hasAuth: providerEntry?.hasAuth ?? false,
+        ...(providerEntry?.authSource ? { authSource: providerEntry.authSource } : {}),
+        isCustom: providerEntry?.isCustom ?? false,
+        resolved: true,
+      };
+    };
+
+    const resolveThinking = (role: AgentThinkingRole): ThinkingLevel | undefined =>
+      resolveRoleThinkingLevel(runtimeSettings.thinkingLevel, role);
+
+    const agentRole = await resolveRole(
+      runtimeSettings.agentModel,
+      runtimeSettings.agentModel,
+      resolveThinking("subagent"),
+    );
+    const plannerEffective =
+      runtimeSettings.plannerModel.trim() || runtimeSettings.agentModel.trim();
+    const plannerRole = await resolveRole(
+      runtimeSettings.plannerModel,
+      plannerEffective,
+      resolveThinking("planner"),
+    );
+    const supervisorEffective =
+      runtimeSettings.supervisorModel.trim() || plannerEffective;
+    const supervisorRole = await resolveRole(
+      runtimeSettings.supervisorModel,
+      supervisorEffective,
+      resolveThinking("supervisor"),
+    );
+    const judgeRole = await resolveRole(
+      runtimeSettings.judgeModel,
+      runtimeSettings.judgeModel,
+      resolveThinking("judge"),
+    );
+    const visionEffective =
+      runtimeSettings.visionModel.trim() ||
+      (agentRole.vision ? agentRole.effectiveModelRef : "");
+    const visionRole = await resolveRole(runtimeSettings.visionModel, visionEffective, "off");
+
+    const roleEntries = [agentRole, plannerRole, supervisorRole, judgeRole, visionRole];
+    const roleRefsByProvider = new Map<string, Set<string>>();
+    for (const r of roleEntries) {
+      if (r.provider && r.effectiveModelRef) {
+        const set = roleRefsByProvider.get(r.provider) ?? new Set<string>();
+        set.add(r.effectiveModelRef);
+        roleRefsByProvider.set(r.provider, set);
+      }
+    }
+
+    const enabledProviders: ExportedEnabledProviderEntry[] = [];
+    for (const p of catalog.providers) {
+      const referencedRefs = roleRefsByProvider.get(p.id);
+      if (!referencedRefs || referencedRefs.size === 0) continue;
+
+      const selectedCatalogModels = catalog.models.filter(
+        (m) => m.provider === p.id && referencedRefs.has(m.ref),
+      );
+      if (selectedCatalogModels.length === 0) continue;
+
+      const apiKey = await getProviderKey(p.id);
+      const customConfig = p.customConfig;
+
+      const exportedModels: ExportedModelEntry[] = selectedCatalogModels.map((m) => {
+        const runtimeModel = runtimeModelByRef.get(m.ref);
+        const customModel = customConfig?.models.find((cm) => cm.id === m.id);
+        const modelHeaders =
+          sanitizeStringHeaders(runtimeModel?.headers) ?? customModel?.headers;
+        return {
+          ref: m.ref,
+          id: m.id,
+          name: m.name,
+          api: m.api,
+          baseUrl: m.baseUrl,
+          thinking: m.reasoning,
+          reasoning: m.reasoning,
+          vision: m.input.includes("image"),
+          input: [...m.input],
+          contextWindow: m.contextWindow,
+          maxTokens: m.maxTokens,
+          cost: { ...m.cost },
+          ...(modelHeaders ? { headers: modelHeaders } : {}),
+        };
+      });
+
+      const fallbackBaseUrl = p.baseUrl ?? customConfig?.baseUrl ?? exportedModels[0]?.baseUrl;
+      const fallbackApi = customConfig?.api ?? exportedModels[0]?.api;
+      const providerHeaders = customConfig?.headers
+        ? sanitizeStringHeaders(customConfig.headers)
+        : undefined;
+
+      enabledProviders.push({
+        id: p.id,
+        name: p.name,
+        ...(fallbackApi ? { api: fallbackApi } : {}),
+        ...(fallbackBaseUrl ? { baseUrl: fallbackBaseUrl } : {}),
+        ...(apiKey !== undefined ? { apiKey } : {}),
+        ...(p.authSource ? { authSource: p.authSource } : {}),
+        ...(p.authLabel ? { authLabel: p.authLabel } : {}),
+        ...(customConfig?.authHeader !== undefined ? { authHeader: customConfig.authHeader } : {}),
+        ...(providerHeaders ? { headers: providerHeaders } : {}),
+        isCustom: p.isCustom,
+        isBuiltIn: p.isBuiltIn,
+        models: exportedModels,
+      });
+    }
+
+    return {
+      format: "suisei-model-config/v1",
+      exportedAt: now(),
+      includeSecrets,
+      thinkingLevel: runtimeSettings.thinkingLevel,
+      providerGroup: runtimeSettings.provider,
+      roles: {
+        agent: agentRole,
+        planner: plannerRole,
+        supervisor: supervisorRole,
+        judge: judgeRole,
+        vision: visionRole,
+      },
+      providers: enabledProviders,
+    };
+  }
+
+  /**
+   * Import providers, models, unmasked API keys, and role assignments from a
+   * Base64 or decoded `suisei-model-config/v1` payload.
+   */
+  async importConfig(payload: unknown): Promise<ModelConfigImportResult> {
+    const unwrapped = unwrapConfigPayload(payload);
+    if (!unwrapped || typeof unwrapped !== "object" || Array.isArray(unwrapped)) {
+      throw new Error("模型配置必须解码为 JSON 对象");
+    }
+    const obj = unwrapped as Record<string, unknown>;
+    if (obj["format"] !== undefined && obj["format"] !== "suisei-model-config/v1") {
+      throw new Error(`不支持的模型配置格式: ${String(obj["format"])}`);
+    }
+
+    const rawProviders = obj["providers"];
+    const rawRoles = obj["roles"];
+    if (
+      rawProviders === undefined &&
+      rawRoles === undefined &&
+      obj["thinkingLevel"] === undefined &&
+      obj["providerGroup"] === undefined
+    ) {
+      throw new Error("模型配置中缺少 providers 或 roles 字段");
+    }
+    if (rawProviders !== undefined && !Array.isArray(rawProviders)) {
+      throw new Error("providers 必须是数组");
+    }
+    if (
+      rawRoles !== undefined &&
+      (rawRoles === null || typeof rawRoles !== "object" || Array.isArray(rawRoles))
+    ) {
+      throw new Error("roles 必须是对象");
+    }
+
+    const validThinkingLevels = new Set(["", "off", "low", "medium", "high", "xhigh", "max"]);
+    const runtimePatch: Partial<RuntimeSettings> = {};
+    if (obj["thinkingLevel"] !== undefined) {
+      if (
+        typeof obj["thinkingLevel"] !== "string" ||
+        !validThinkingLevels.has(obj["thinkingLevel"])
+      ) {
+        throw new Error(`无效的 thinkingLevel: ${String(obj["thinkingLevel"])}`);
+      }
+      runtimePatch.thinkingLevel = obj["thinkingLevel"] as ThinkingLevel | "";
+    }
+    const rawProviderGroup =
+      obj["providerGroup"] !== undefined ? obj["providerGroup"] : obj["provider"];
+    if (rawProviderGroup !== undefined) {
+      if (typeof rawProviderGroup !== "string") {
+        throw new Error("providerGroup 必须是字符串");
+      }
+      runtimePatch.provider = rawProviderGroup.trim();
+    }
+
+    if (rawRoles && typeof rawRoles === "object") {
+      const rolesObj = rawRoles as Record<string, unknown>;
+      const roleMapping = [
+        ["agent", "agentModel"],
+        ["planner", "plannerModel"],
+        ["supervisor", "supervisorModel"],
+        ["judge", "judgeModel"],
+        ["vision", "visionModel"],
+      ] as const;
+      for (const [roleKey, settingKey] of roleMapping) {
+        const entry = rolesObj[roleKey];
+        if (entry === undefined) continue;
+        if (typeof entry === "string") {
+          runtimePatch[settingKey] = entry.trim();
+          continue;
+        }
+        if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+          const entryObj = entry as Record<string, unknown>;
+          const ref =
+            typeof entryObj["modelRef"] === "string"
+              ? entryObj["modelRef"]
+              : typeof entryObj["effectiveModelRef"] === "string"
+                ? entryObj["effectiveModelRef"]
+                : undefined;
+          if (ref !== undefined) {
+            runtimePatch[settingKey] = ref.trim();
+          }
+          continue;
+        }
+        throw new Error(`roles.${roleKey} 格式无效`);
+      }
+    }
+
+    const importedProviders: string[] = [];
+    const updatedCredentials: string[] = [];
+    const skippedMaskedKeys: string[] = [];
+
+    for (const item of rawProviders ?? []) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        throw new Error("providers 数组项必须是对象");
+      }
+      const entry = item as Record<string, unknown>;
+      const rawId = typeof entry["id"] === "string" ? entry["id"].trim().toLowerCase() : "";
+      if (!rawId) {
+        throw new Error("Provider 配置缺少 id");
+      }
+
+      const rawApiKey = typeof entry["apiKey"] === "string" ? entry["apiKey"].trim() : "";
+      const isMaskedKey = rawApiKey.includes("••••");
+      if (isMaskedKey) {
+        skippedMaskedKeys.push(rawId);
+      }
+      const usableApiKey = rawApiKey && !isMaskedKey ? rawApiKey : undefined;
+
+      const isBuiltIn = this.builtinProviderIds.has(rawId);
+      const isCustom = entry["isCustom"] === true || !isBuiltIn;
+
+      if (isCustom) {
+        const rawModels = Array.isArray(entry["models"]) ? entry["models"] : [];
+        const normalizedModels: CustomModelConfig[] = rawModels.map((rawModel) => {
+          if (!rawModel || typeof rawModel !== "object" || Array.isArray(rawModel)) {
+            throw new Error(`Provider "${rawId}" 中存在无效模型项`);
+          }
+          const m = rawModel as Record<string, unknown>;
+          const modelId = typeof m["id"] === "string" ? m["id"].trim() : "";
+          if (!modelId) {
+            throw new Error(`Provider "${rawId}" 中存在缺少 id 的模型`);
+          }
+          const parsedInput = Array.isArray(m["input"])
+            ? (m["input"].filter((v): v is "text" | "image" => v === "text" || v === "image") as
+                | Array<"text" | "image">)
+            : undefined;
+          const modelInput: Array<"text" | "image"> =
+            parsedInput && parsedInput.length > 0
+              ? parsedInput
+              : m["vision"] === true
+                ? ["text", "image"]
+                : ["text"];
+          const reasoning =
+            typeof m["thinking"] === "boolean"
+              ? m["thinking"]
+              : typeof m["reasoning"] === "boolean"
+                ? m["reasoning"]
+                : false;
+          const headers = sanitizeStringHeaders(m["headers"]);
+          const cost =
+            m["cost"] && typeof m["cost"] === "object" && !Array.isArray(m["cost"])
+              ? (m["cost"] as CustomModelCost)
+              : undefined;
+          return {
+            id: modelId,
+            ...(typeof m["name"] === "string" && m["name"].trim() ? { name: m["name"].trim() } : {}),
+            ...(typeof m["api"] === "string" && m["api"].trim() ? { api: m["api"].trim() } : {}),
+            reasoning,
+            input: modelInput,
+            ...(typeof m["contextWindow"] === "number" ? { contextWindow: m["contextWindow"] } : {}),
+            ...(typeof m["maxTokens"] === "number" ? { maxTokens: m["maxTokens"] } : {}),
+            ...(cost ? { cost } : {}),
+            ...(headers ? { headers } : {}),
+          };
+        });
+
+        const firstRawModel = rawModels[0] as Record<string, unknown> | undefined;
+        const baseUrl =
+          (typeof entry["baseUrl"] === "string" ? entry["baseUrl"].trim() : "") ||
+          (firstRawModel && typeof firstRawModel["baseUrl"] === "string"
+            ? firstRawModel["baseUrl"].trim()
+            : "");
+        if (!baseUrl) {
+          throw new Error(`自定义 Provider "${rawId}" 缺少 baseUrl`);
+        }
+        const api =
+          (typeof entry["api"] === "string" ? entry["api"].trim() : "") ||
+          (firstRawModel && typeof firstRawModel["api"] === "string"
+            ? firstRawModel["api"].trim()
+            : "") ||
+          "openai-completions";
+        const headers = sanitizeStringHeaders(entry["headers"]);
+
+        await this.saveCustomProvider({
+          id: rawId,
+          ...(typeof entry["name"] === "string" && entry["name"].trim()
+            ? { name: entry["name"].trim() }
+            : {}),
+          baseUrl,
+          api,
+          ...(typeof entry["authHeader"] === "boolean" ? { authHeader: entry["authHeader"] } : {}),
+          ...(headers ? { headers } : {}),
+          models: normalizedModels,
+          ...(usableApiKey ? { apiKey: usableApiKey } : {}),
+        });
+        importedProviders.push(rawId);
+        if (usableApiKey) {
+          updatedCredentials.push(rawId);
+        }
+      } else if (usableApiKey) {
+        await this.setProviderApiKey(rawId, usableApiKey);
+        importedProviders.push(rawId);
+        updatedCredentials.push(rawId);
+      }
+    }
+
+    return {
+      importedProviders,
+      updatedCredentials,
+      skippedMaskedKeys,
+      runtimePatch,
+    };
   }
 }

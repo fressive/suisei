@@ -16,9 +16,14 @@ import { pipeline } from "node:stream/promises";
 import { DatabaseSync } from "node:sqlite";
 import { newId, now } from "../ids.ts";
 import { isBinaryCategory } from "../orchestrator/category.ts";
-import type { VollectionLookupMode } from "../types.ts";
+import { isWeakOrPlaceholderVersion } from "../orchestrator/asset-intel-sync.ts";
 import { createVollectionTool } from "./vollection-tool.ts";
-import type { VulnerabilityIntelPlugin } from "./types.ts";
+import type { VollectionLookupMode } from "../types.ts";
+import type {
+  IntelAssetLookupResult,
+  IntelVulnerabilityHit,
+  VulnerabilityIntelPlugin,
+} from "./types.ts";
 
 export interface VollectionVersionRange {
   version?: string | null;
@@ -133,6 +138,8 @@ export interface VollectionStatus {
 export interface VollectionServiceOptions {
   dataRoot: string;
   getConfig: () => { baseUrl: string; mode: VollectionLookupMode };
+  /** Optional read-only prebuilt offline bundle root (e.g. baked into container image). */
+  bundledDir?: string;
   /** Override HTTP fetch (used in tests). */
   fetchFn?: typeof fetch;
   /** Override Python binary (defaults to python3). */
@@ -160,19 +167,31 @@ const OSV_PACKAGE_ALIASES: Record<string, string> = {
   "react-server-dom": "react-server-dom-webpack",
 };
 
+/**
+ * Package-registry slugs that are safe to query on OSV by name alone. Anything
+ * else (WordPress plugin display names, distro packages, multi-word products)
+ * must NOT be sent to OSV: its full-text search happily returns unrelated
+ * distro advisories (`HT Mega for Elementor` -> `HT` -> `UBUNTU-CVE-2016-4488`
+ * / libiberty). Only compact, registry-shaped single tokens are accepted.
+ */
 function resolveOsvPackageCandidates(query: string): string[] {
   const trimmed = query.trim().toLowerCase();
   if (!trimmed) return [];
   const candidates: string[] = [];
   const alias = OSV_PACKAGE_ALIASES[trimmed];
-  if (alias) candidates.push(alias);
-  if (/^[a-z0-9._-]+$/.test(trimmed)) {
-    candidates.push(trimmed);
+  if (alias) {
+    candidates.push(alias);
   }
-  for (const token of extractQueryTokens(trimmed)) {
-    if (GENERIC_QUERY_STOP_TOKENS.has(token) || VERSION_LIKE_TOKEN_RE.test(token)) continue;
-    const tokAlias = OSV_PACKAGE_ALIASES[token] ?? token;
-    if (tokAlias.length >= 2) candidates.push(tokAlias);
+  const isRegistrySlug =
+    /^@[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*$/.test(trimmed) ||
+    /^[a-z0-9][a-z0-9._-]{2,}$/.test(trimmed);
+  if (
+    isRegistrySlug &&
+    !GENERIC_QUERY_STOP_TOKENS.has(trimmed) &&
+    !VERSION_LIKE_TOKEN_RE.test(trimmed) &&
+    !CVE_ID_RE.test(trimmed)
+  ) {
+    candidates.push(trimmed);
   }
   return [...new Set(candidates)].slice(0, 2);
 }
@@ -593,6 +612,141 @@ export function rankAndFilterByQuery(
   return scored.map((entry) => entry.item);
 }
 
+const GENERIC_NON_SPECIFIC_ASSET_TOKENS = new Set([
+  ...GENERIC_QUERY_STOP_TOKENS,
+  "bridge",
+  "verifier",
+  "flag",
+  "app",
+  "web",
+  "portal",
+  "system",
+  "plugin",
+  "module",
+  "theme",
+  "extension",
+  "hub",
+  "api",
+]);
+
+function isMeaningfulProductRecord(p: VollectionProductInfo): boolean {
+  const prod = p.product.trim().toLowerCase();
+  return Boolean(prod && prod !== "n/a" && prod !== "unspecified" && prod !== "unknown");
+}
+
+function productRecordMatchesQuery(
+  p: VollectionProductInfo,
+  productQuery: string,
+  specificTokens: readonly string[],
+  fullQueryNorm: string,
+): boolean {
+  const rawProd = p.product.trim().toLowerCase();
+  const normProd = normalizeProductKey(rawProd);
+  const normCombined = normalizeProductKey(`${p.vendor} ${p.product}`);
+  const normQuery = normalizeProductKey(productQuery);
+
+  if (
+    (normProd.length >= 2 && (normProd === fullQueryNorm || normProd === normQuery)) ||
+    (normCombined.length >= 2 && (normCombined === fullQueryNorm || normCombined === normQuery))
+  ) {
+    return true;
+  }
+
+  // Reject third-party ecosystem plugins formatted like `something-for-<query>` or `wp-<other>`
+  // when searching for the base platform (`wordpress`, `woocommerce`, etc.).
+  const forPluginRe = new RegExp(`(?:-|^)for[-_]${escapeRegExp(normQuery)}$`, "i");
+  if (forPluginRe.test(rawProd) && normProd !== normQuery) {
+    return false;
+  }
+
+  if (specificTokens.length >= 2) {
+    const prodAndVendor = `${p.vendor} ${p.product}`.toLowerCase();
+    return specificTokens.every((tok) => {
+      const re = new RegExp(`(?<![a-z0-9])${escapeRegExp(tok)}(?![a-z0-9])`, "i");
+      return re.test(prodAndVendor);
+    });
+  }
+
+  if (specificTokens.length === 1) {
+    const tok = specificTokens[0]!;
+    const tokNorm = normalizeProductKey(tok);
+    if (normProd === tokNorm) return true;
+    // Allow minor suffix/prefix variants like `lollms-webui` vs `lollms` or `apache-ofbiz` vs `ofbiz`,
+    // while disallowing unrelated third-party plugins like `the-events-calendar` or `orderconvo`.
+    const tokRe = new RegExp(`(?<![a-z0-9])${escapeRegExp(tok)}(?![a-z0-9])`, "i");
+    return tokRe.test(rawProd) && !/\bfor\b|[-_]for[-_]/i.test(rawProd);
+  }
+
+  return false;
+}
+
+/**
+ * Strict product-ownership check used by programmatic asset-driven CVE lookups
+ * so third-party ecosystem plugins (`"X for WordPress"`), description mentions
+ * (`"FastAPI"` -> unrelated app), and generic token splits (`"bridge"` -> NFSv4)
+ * do not pollute the Fact graph.
+ */
+export function matchesStrictComponentProduct(
+  item: VollectionVulnerabilityItem,
+  productQuery: string,
+  version?: string,
+): boolean {
+  const cleanQuery = productQuery.trim();
+  if (!cleanQuery) return false;
+  if (item.cveId.trim().toLowerCase() === cleanQuery.toLowerCase()) return true;
+
+  const tokens = extractQueryTokens(cleanQuery).filter(
+    (t) =>
+      !GENERIC_NON_SPECIFIC_ASSET_TOKENS.has(t) &&
+      !VERSION_LIKE_TOKEN_RE.test(t) &&
+      !/^\d+$/.test(t),
+  );
+  if (tokens.length === 0) return false;
+
+  const fullQueryNorm = normalizeProductKey(cleanQuery);
+  const meaningfulProducts = item.products.filter(isMeaningfulProductRecord);
+  const verTrimmed = version?.trim() || "";
+
+  if (meaningfulProducts.length > 0) {
+    return meaningfulProducts.some((prod) => {
+      if (!productRecordMatchesQuery(prod, cleanQuery, tokens, fullQueryNorm)) {
+        return false;
+      }
+      if (!verTrimmed) return true;
+      if (prod.versions && prod.versions.length > 0) {
+        return prod.versions.some((entry) => versionRangeMatches(verTrimmed, entry));
+      }
+      return matchesProductVersion(verTrimmed, [], item.title, item.description);
+    });
+  }
+
+  // Fallback when upstream advisory has empty `products` array: require title
+  // match as primary subject (not trailing `"for <product>"` plugin mentions).
+  const titleLower = item.title.toLowerCase();
+  if (!titleLower) return false;
+
+  const allTokensInTitle = tokens.every((tok) => {
+    const re = new RegExp(`(?<![a-z0-9])${escapeRegExp(tok)}(?![a-z0-9])`, "i");
+    return re.test(titleLower);
+  });
+  if (!allTokensInTitle) return false;
+
+  const forClauseIdx = titleLower.search(/\s+for\s+/);
+  if (forClauseIdx > 0) {
+    const beforeFor = titleLower.slice(0, forClauseIdx);
+    const inSubject = tokens.every((tok) => {
+      const re = new RegExp(`(?<![a-z0-9])${escapeRegExp(tok)}(?![a-z0-9])`, "i");
+      return re.test(beforeFor);
+    });
+    if (!inSubject) return false;
+  }
+
+  if (verTrimmed) {
+    return matchesProductVersion(verTrimmed, [], item.title, item.description);
+  }
+  return true;
+}
+
 function normalizeProducts(raw: unknown): VollectionProductInfo[] {
   if (!Array.isArray(raw)) return [];
   const out: VollectionProductInfo[] = [];
@@ -699,6 +853,7 @@ export class VollectionService {
   readonly skillFilePath: string;
   readonly tmpDir: string;
   readonly metaPath: string;
+  readonly bundledDir: string | undefined;
 
   private readonly getConfig: () => { baseUrl: string; mode: VollectionLookupMode };
   private readonly fetchFn: typeof fetch;
@@ -727,6 +882,11 @@ export class VollectionService {
     this.skillFilePath = join(this.skillDir, "SKILL.md");
     this.tmpDir = join(this.rootDir, "tmp");
     this.metaPath = join(this.rootDir, "bundle-meta.json");
+    const bundled =
+      options.bundledDir !== undefined
+        ? options.bundledDir.trim()
+        : (process.env.SUISEI_VOLLECTION_BUNDLE_DIR ?? "").trim();
+    this.bundledDir = bundled || undefined;
     this.getConfig = options.getConfig;
     this.fetchFn = options.fetchFn ?? fetch;
     this.pythonBin = options.pythonBin ?? "python3";
@@ -748,11 +908,50 @@ export class VollectionService {
     return this.getConfig().mode;
   }
 
-  isOfflineBundleInstalled(): boolean {
+  private hasBundleIndex(dir: string): boolean {
     return (
-      existsSync(join(this.bundleDir, "collected_vulnerabilities.db")) ||
-      existsSync(join(this.bundleDir, "collected_vulnerabilities.json"))
+      existsSync(join(dir, "collected_vulnerabilities.db")) ||
+      existsSync(join(dir, "collected_vulnerabilities.json"))
     );
+  }
+
+  private resolveActiveBundle(): {
+    bundleDir: string;
+    metaPath: string;
+    isBundled: boolean;
+  } {
+    if (this.hasBundleIndex(this.bundleDir)) {
+      return { bundleDir: this.bundleDir, metaPath: this.metaPath, isBundled: false };
+    }
+    if (this.bundledDir) {
+      const nestedBundleDir = join(this.bundledDir, "bundle");
+      if (this.hasBundleIndex(nestedBundleDir)) {
+        return {
+          bundleDir: nestedBundleDir,
+          metaPath: join(this.bundledDir, "bundle-meta.json"),
+          isBundled: true,
+        };
+      }
+      if (this.hasBundleIndex(this.bundledDir)) {
+        return {
+          bundleDir: this.bundledDir,
+          metaPath: join(this.bundledDir, "bundle-meta.json"),
+          isBundled: true,
+        };
+      }
+    }
+    return { bundleDir: this.bundleDir, metaPath: this.metaPath, isBundled: false };
+  }
+
+  getReadOnlyPaths(): string[] {
+    const active = this.resolveActiveBundle();
+    return active.isBundled && this.bundledDir
+      ? [this.rootDir, this.bundledDir]
+      : [this.rootDir];
+  }
+
+  isOfflineBundleInstalled(): boolean {
+    return this.hasBundleIndex(this.resolveActiveBundle().bundleDir);
   }
 
   isEffectiveActive(): boolean {
@@ -763,16 +962,18 @@ export class VollectionService {
   }
 
   private readMeta(): VollectionBundleMeta | undefined {
-    if (!existsSync(this.metaPath)) return undefined;
+    const metaPath = this.resolveActiveBundle().metaPath;
+    if (!existsSync(metaPath)) return undefined;
     try {
-      return JSON.parse(readFileSync(this.metaPath, "utf-8")) as VollectionBundleMeta;
+      return JSON.parse(readFileSync(metaPath, "utf-8")) as VollectionBundleMeta;
     } catch {
       return undefined;
     }
   }
 
   private inspectBundleStats(): { totalVulnerabilities: number | null; years: number[] } {
-    const dbPath = join(this.bundleDir, "collected_vulnerabilities.db");
+    const activeDir = this.resolveActiveBundle().bundleDir;
+    const dbPath = join(activeDir, "collected_vulnerabilities.db");
     if (existsSync(dbPath)) {
       const db = new DatabaseSync(dbPath, { readOnly: true });
       try {
@@ -797,7 +998,7 @@ export class VollectionService {
       }
     }
 
-    const jsonPath = join(this.bundleDir, "collected_vulnerabilities.json");
+    const jsonPath = join(activeDir, "collected_vulnerabilities.json");
     if (existsSync(jsonPath)) {
       try {
         const parsed = JSON.parse(readFileSync(jsonPath, "utf-8")) as Array<
@@ -821,17 +1022,18 @@ export class VollectionService {
   }
 
   getBundleStatus(): VollectionOfflineBundleStatus {
-    const hasDb = existsSync(join(this.bundleDir, "collected_vulnerabilities.db"));
-    const hasJson = existsSync(join(this.bundleDir, "collected_vulnerabilities.json"));
-    const hasSearchScript = existsSync(join(this.bundleDir, "search_vulns.py"));
-    const hasUpstreamSkill = existsSync(join(this.bundleDir, "SKILL.md"));
+    const activeDir = this.resolveActiveBundle().bundleDir;
+    const hasDb = existsSync(join(activeDir, "collected_vulnerabilities.db"));
+    const hasJson = existsSync(join(activeDir, "collected_vulnerabilities.json"));
+    const hasSearchScript = existsSync(join(activeDir, "search_vulns.py"));
+    const hasUpstreamSkill = existsSync(join(activeDir, "SKILL.md"));
     const installed = hasDb || hasJson;
     const meta = installed ? this.readMeta() : undefined;
     const inspected = installed && !meta ? this.inspectBundleStats() : undefined;
 
     return {
       installed,
-      dir: this.bundleDir,
+      dir: activeDir,
       hasDb,
       hasJson,
       hasSearchScript,
@@ -853,9 +1055,10 @@ export class VollectionService {
   ensureSkillFile(): string {
     mkdirSync(this.skillDir, { recursive: true });
     const bundle = this.getBundleStatus();
+    const activeDir = bundle.dir;
     const baseUrl = this.baseUrl;
     const mode = this.mode;
-    const upstreamPath = join(this.bundleDir, "SKILL.md");
+    const upstreamPath = join(activeDir, "SKILL.md");
     const upstreamBody = existsSync(upstreamPath)
       ? readFileSync(upstreamPath, "utf-8")
           .replace(/^---[\s\S]*?---\s*/, "")
@@ -875,7 +1078,7 @@ export class VollectionService {
         ? `Configured Vollection API: \`${baseUrl}\``
         : "Configured Vollection API: (not set)",
       bundle.installed
-        ? `Offline bundle directory (read-only inside sandbox): \`${this.bundleDir}\` (${bundle.totalVulnerabilities ?? "?"} collected CVEs)`
+        ? `Offline bundle directory (read-only inside sandbox): \`${activeDir}\` (${bundle.totalVulnerabilities ?? "?"} collected CVEs)`
         : "Offline bundle status: not downloaded yet",
       "",
       "## Preferred Structured Tool (`vollection`)",
@@ -892,14 +1095,14 @@ export class VollectionService {
       lines.push(
         "## Offline Bundle CLI / SQLite Workflow (Exact Bundle Paths)",
         "",
-        `The extracted Vollection offline bundle is mounted read-only at \`${this.bundleDir}\`.`,
+        `The extracted Vollection offline bundle is mounted read-only at \`${activeDir}\`.`,
         "",
       );
       if (bundle.hasSearchScript) {
         lines.push(
           "1. **Search by keyword and optional version** using `search_vulns.py` (pass `--dir` because your `cwd` is isolated):",
           "   ```bash",
-          `   python3 "${this.bundleDir}/search_vulns.py" "<product_or_keyword>" --version "<target_version>" --dir "${this.bundleDir}" --json`,
+          `   python3 "${activeDir}/search_vulns.py" "<product_or_keyword>" --version "<target_version>" --dir "${activeDir}" --json`,
           "   ```",
           "   Optional filters: `--min-cvss 8.5`, `--year 2026`, `--limit 20`.",
           "",
@@ -909,7 +1112,7 @@ export class VollectionService {
         lines.push(
           "2. **Direct SQLite FTS5 / version query** (read-only):",
           "   ```bash",
-          `   sqlite3 -readonly "${this.bundleDir}/collected_vulnerabilities.db" "SELECT cve_id, title, cvss_score, package_path FROM vulnerabilities WHERE cve_id IN (SELECT cve_id FROM vulnerabilities_fts WHERE vulnerabilities_fts MATCH '<keyword>') LIMIT 20;"`,
+          `   sqlite3 -readonly "${activeDir}/collected_vulnerabilities.db" "SELECT cve_id, title, cvss_score, package_path FROM vulnerabilities WHERE cve_id IN (SELECT cve_id FROM vulnerabilities_fts WHERE vulnerabilities_fts MATCH '<keyword>') LIMIT 20;"`,
           "   ```",
           "",
         );
@@ -917,8 +1120,8 @@ export class VollectionService {
       lines.push(
         "3. **Extract a matched PoC zip into your current workspace**:",
         "   ```bash",
-        `   unzip -l "${this.bundleDir}/<package_path>"`,
-        `   unzip -oq -d "./vollection/<cve_id>" "${this.bundleDir}/<package_path>"`,
+        `   unzip -l "${activeDir}/<package_path>"`,
+        `   unzip -oq -d "./vollection/<cve_id>" "${activeDir}/<package_path>"`,
         "   ```",
         "",
       );
@@ -1396,6 +1599,7 @@ export class VollectionService {
 
   private async runOfflineScriptSearch(
     scriptPath: string,
+    bundleDir: string,
     query: string,
     input: VollectionSearchInput & { limit: number },
     fetchLimit: number,
@@ -1404,7 +1608,7 @@ export class VollectionService {
       scriptPath,
       query,
       "--dir",
-      this.bundleDir,
+      bundleDir,
       "--json",
       "--limit",
       String(fetchLimit),
@@ -1426,11 +1630,13 @@ export class VollectionService {
   private async searchOffline(
     input: VollectionSearchInput & { limit: number },
   ): Promise<VollectionVulnerabilityItem[]> {
+    const activeDir = this.resolveActiveBundle().bundleDir;
     const fetchLimit = Math.min(200, Math.max(60, input.limit * 5));
-    const scriptPath = join(this.bundleDir, "search_vulns.py");
+    const scriptPath = join(activeDir, "search_vulns.py");
     if (existsSync(scriptPath)) {
       let candidates = await this.runOfflineScriptSearch(
         scriptPath,
+        activeDir,
         input.query,
         input,
         fetchLimit,
@@ -1438,7 +1644,13 @@ export class VollectionService {
       let ranked = rankAndFilterByQuery(candidates, input.query);
       if (ranked.length === 0) {
         for (const fallbackQ of pickFallbackSearchQueries(input.query)) {
-          const extra = await this.runOfflineScriptSearch(scriptPath, fallbackQ, input, fetchLimit);
+          const extra = await this.runOfflineScriptSearch(
+            scriptPath,
+            activeDir,
+            fallbackQ,
+            input,
+            fetchLimit,
+          );
           candidates = mergeCandidatesByCve(candidates, extra);
           ranked = rankAndFilterByQuery(candidates, input.query);
           if (ranked.length > 0) break;
@@ -1448,7 +1660,7 @@ export class VollectionService {
     }
 
     // Native SQLite FTS5 fallback when `search_vulns.py` is absent.
-    const dbPath = join(this.bundleDir, "collected_vulnerabilities.db");
+    const dbPath = join(activeDir, "collected_vulnerabilities.db");
     if (existsSync(dbPath)) {
       const db = new DatabaseSync(dbPath, { readOnly: true });
       try {
@@ -1721,7 +1933,8 @@ export class VollectionService {
   }
 
   private getDetailOffline(cveId: string): VollectionVulnerabilityItem | undefined {
-    const dbPath = join(this.bundleDir, "collected_vulnerabilities.db");
+    const activeDir = this.resolveActiveBundle().bundleDir;
+    const dbPath = join(activeDir, "collected_vulnerabilities.db");
     if (existsSync(dbPath)) {
       const db = new DatabaseSync(dbPath, { readOnly: true });
       try {
@@ -1741,7 +1954,7 @@ export class VollectionService {
         db.close();
       }
     }
-    const jsonPath = join(this.bundleDir, "collected_vulnerabilities.json");
+    const jsonPath = join(activeDir, "collected_vulnerabilities.json");
     if (existsSync(jsonPath)) {
       try {
         const arr = JSON.parse(readFileSync(jsonPath, "utf-8")) as Array<Record<string, unknown>>;
@@ -1788,11 +2001,12 @@ export class VollectionService {
     let source: "offline" | "online" = "offline";
 
     if (mode !== "online" && hasOffline) {
+      const activeDir = this.resolveActiveBundle().bundleDir;
       const detail = this.getDetailOffline(cveId);
       const yearGuess = cveId.split("-")[1];
       const candidates = [
-        ...(detail?.packagePath ? [join(this.bundleDir, detail.packagePath)] : []),
-        ...(yearGuess ? [join(this.bundleDir, yearGuess, `${cveId}.zip`)] : []),
+        ...(detail?.packagePath ? [join(activeDir, detail.packagePath)] : []),
+        ...(yearGuess ? [join(activeDir, yearGuess, `${cveId}.zip`)] : []),
       ];
       zipToExtract = candidates.find((p) => existsSync(p));
       if (!zipToExtract && mode === "offline") {
@@ -1862,26 +2076,25 @@ export class VollectionService {
 }
 
 /**
- * Wrap `VollectionService` as a registered Suisei `VulnerabilityIntelPlugin` so
- * Orchestrator automatically mounts the `vollection` tool, `vollection-vuln-search`
- * Pi Skill, read-only offline bundle sandbox access, and prompt hints.
+ * Wrap `VollectionService` as a `VulnerabilityIntelPlugin` supporting both
+ * Asset-bound programmatic CVE/PoC enrichment (`lookupComponent`) and direct
+ * scoped `vollection` tool queries (`search` / `detail` / `extract_poc`), while
+ * keeping raw offline bundle files isolated from Subagent shell access.
  */
 export function createVollectionPlugin(service: VollectionService): VulnerabilityIntelPlugin {
   return {
     name: "vollection",
     label: "Vollection 漏洞与 PoC 库",
-    description: "按组件名、版本与 CVE 编号检索已知漏洞并提取可复现 PoC（支持在线 API 与离线包）。",
+    description:
+      "按资产组件或主动短词/CVE 编号检索已知漏洞并提取 PoC 到工作区/artifacts/（不直接暴露底层语料目录）。",
+    getSkillPaths: () => [],
+    getReadOnlyPaths: () => [],
     isActive: () => service.isEffectiveActive(),
     supportsCategory: (category) => !isBinaryCategory(category),
-    getSkillPaths: () => {
-      if (!service.isEffectiveActive()) return [];
-      return [service.ensureSkillFile()];
-    },
-    getReadOnlyPaths: () => {
-      if (!service.isEffectiveActive()) return [];
-      service.ensureSkillFile();
-      return [service.rootDir];
-    },
+    // A scoped agent tool (`search` / `detail` / `extract_poc`) is exposed again, but the
+    // raw offline corpus path stays sandboxed: LLM-driven narrowing (short tokens, CVE-ID
+    // lookups, selective PoC extraction) is far more precise than the programmatic sync.
+    createAgentTool: ({ workspace }) => createVollectionTool({ service, workspace }),
     getPromptSummary: () => {
       if (!service.isEffectiveActive()) return undefined;
       const status = service.getStatus();
@@ -1892,13 +2105,192 @@ export function createVollectionPlugin(service: VollectionService): Vulnerabilit
             ? "离线包"
             : "在线 API";
       return (
-        `- **首选漏洞库（\`vollection\` · ${modeDesc}）**：识别组件/版本/CVE 后先调 \`vollection\`（\`search\`->\`detail\`->\`extract_poc\`，可查 \`vollection-vuln-search\` Skill），` +
-        "`query` 传短名（如 `ofbiz`、`dify`），实测复现后调用 `record_fact`。"
+        `- **漏洞情报库（\`vollection\` · ${modeDesc}）**：发现新组件/版本时调用 \`asset_update\`（或 \`record_fact\` 附带指纹），` +
+        "系统会自动检索并解压匹配 PoC 至 `artifacts/vollection/<CVE-ID>/` 且全员广播；" +
+        "同时保留 \`vollection\` 工具供主动核查：源码审计锁定可疑组件、平台/源码给出 CVE 编号、或需缩窄关键词时，" +
+        "用 \`search\`（传核心短产品词而非带斜杠复合串）→ \`detail\` 核对影响版本 → \`extract_poc\` 按需解包；" +
+        "系统只自动查询已确认的应用/插件组件，通用 Web 框架、运行时、代理与占位版本（如 0.1.0、9.5 (Alpha)）不会自动查库。"
       );
     },
-    createAgentTool: ({ workspace }) => {
-      if (!service.isEffectiveActive()) return undefined;
-      return createVollectionTool({ service, workspace });
+    lookupComponent: async ({
+      product,
+      version,
+      limit = 8,
+      pocTargetDir,
+    }): Promise<IntelAssetLookupResult | null> => {
+      if (!service.isEffectiveActive()) return null;
+      const cleanProduct = product.trim();
+      if (!cleanProduct) return null;
+      // A placeholder/derived version (`0.1.0`, `9.5 (Alpha)`) is not a reliable
+      // range filter, but it must NOT cancel the lookup: LoLLMS really reports
+      // `0.1.0` for its core lib. Query by product name instead of returning null,
+      // otherwise the caller gets no intel at all for a known-CVE application.
+      const rawVersion = version?.trim() || undefined;
+      const cleanVersion = isWeakOrPlaceholderVersion(rawVersion) ? undefined : rawVersion;
+      const cappedLimit = Math.max(1, Math.min(20, Math.floor(limit)));
+      const fetchLimit = Math.max(20, cappedLimit * 3);
+      const spacedVariant = /[-_]/.test(cleanProduct)
+        ? cleanProduct.replace(/[-_]+/g, " ").replace(/\s+/g, " ").trim()
+        : undefined;
+      const queryVariants =
+        spacedVariant && spacedVariant.toLowerCase() !== cleanProduct.toLowerCase()
+          ? [cleanProduct, spacedVariant]
+          : [cleanProduct];
+
+      let bestModeUsed: string | undefined;
+      let bestQueryUsed = cleanProduct;
+      let strictItems: VollectionVulnerabilityItem[] = [];
+
+      for (const queryVariant of queryVariants) {
+        const res = await service.search({
+          query: queryVariant,
+          ...(cleanVersion ? { version: cleanVersion } : {}),
+          limit: fetchLimit,
+        });
+        bestModeUsed = res.modeUsed;
+        bestQueryUsed = res.query;
+        strictItems = res.items.filter((item) =>
+          matchesStrictComponentProduct(item, cleanProduct, cleanVersion),
+        );
+        if (strictItems.length > 0) break;
+      }
+
+      const status = service.getStatus();
+      if (strictItems.length === 0 && status.mode !== "offline" && Boolean(status.baseUrl)) {
+        for (const queryVariant of queryVariants) {
+          try {
+            const fullOnline = await service.search({
+              query: queryVariant,
+              ...(cleanVersion ? { version: cleanVersion } : {}),
+              onlyCollected: false,
+              mode: "online",
+              limit: fetchLimit,
+            });
+            const filtered = fullOnline.items.filter((item) =>
+              matchesStrictComponentProduct(item, cleanProduct, cleanVersion),
+            );
+            if (filtered.length > 0) {
+              bestModeUsed = fullOnline.modeUsed;
+              bestQueryUsed = fullOnline.query;
+              strictItems = filtered;
+              break;
+            }
+          } catch {
+            // Fall through to OSV / empty return cleanly.
+          }
+        }
+      }
+
+      const hits: IntelVulnerabilityHit[] = strictItems.map((item) => {
+        const pocSource = item.packagePath ?? item.pocRepo ?? undefined;
+        return {
+          cveId: item.cveId,
+          ...(item.title ? { title: item.title } : {}),
+          ...(item.description ? { description: item.description } : {}),
+          ...(item.cvssScore !== null ? { cvssScore: item.cvssScore } : {}),
+          ...(item.severity ? { severity: item.severity } : {}),
+          hasPoc: Boolean(item.packagePath || item.pocRepo),
+          ...(pocSource ? { pocSource } : {}),
+          ...(item.packagePath ? { packagePath: item.packagePath } : {}),
+          relevance: "strict" as const,
+        };
+      });
+
+      if (cleanVersion && hits.length <= 2 && status.mode !== "offline" && !/\s/.test(cleanProduct) && cleanProduct.length >= 3) {
+        const seenCves = new Set(hits.map((h) => h.cveId.toUpperCase()));
+        const productRe = new RegExp(`(?<![a-z0-9])${escapeRegExp(cleanProduct)}(?![a-z0-9])`, "i");
+        for (const queryVariant of queryVariants) {
+          if (/\s/.test(queryVariant)) continue;
+          try {
+            const osvItems = await service.searchOsvAdvisories({
+              query: queryVariant,
+              version: cleanVersion,
+              limit: 4,
+            });
+            let addedOsv = 0;
+            for (const adv of osvItems) {
+              if (!adv.cveId || !productRe.test(adv.summary)) continue;
+              const idKey = adv.cveId.toUpperCase();
+              if (seenCves.has(idKey)) continue;
+              seenCves.add(idKey);
+              hits.push({
+                cveId: adv.cveId,
+                ...(adv.summary ? { title: adv.summary } : {}),
+                ...(adv.severity ? { severity: adv.severity } : {}),
+                hasPoc: false,
+                // OSV fallback keeps the CVE ID against an already strict-matched
+                // package, but it never carries PoC/version proof of its own.
+                relevance: "loose" as const,
+              });
+              addedOsv += 1;
+            }
+            if (addedOsv > 0) break;
+          } catch {
+            // Ignore OSV lookup failure cleanly.
+          }
+        }
+      }
+
+      if (hits.length === 0) {
+        return null;
+      }
+
+      const sortedHits = [...hits]
+        .sort((a, b) => {
+          const strictDiff =
+            Number(b.relevance === "strict") - Number(a.relevance === "strict");
+          if (strictDiff !== 0) return strictDiff;
+          const pocDiff = Number(Boolean(b.hasPoc)) - Number(Boolean(a.hasPoc));
+          if (pocDiff !== 0) return pocDiff;
+          const cvssA = typeof a.cvssScore === "number" ? a.cvssScore : -1;
+          const cvssB = typeof b.cvssScore === "number" ? b.cvssScore : -1;
+          if (cvssA !== cvssB) return cvssB - cvssA;
+          return b.cveId.localeCompare(a.cveId);
+        })
+        .slice(0, cappedLimit);
+
+      if (pocTargetDir?.trim()) {
+        let extractedCount = 0;
+        for (const hit of sortedHits) {
+          // Auto-extraction is a system action: only strict, version-backed hits
+          // may write PoC archives into the shared workspace.
+          if (hit.relevance !== "strict" || !hit.hasPoc || extractedCount >= 3) continue;
+          const cveUpper = hit.cveId.trim().toUpperCase();
+          if (!CVE_ID_RE.test(cveUpper)) continue;
+          const existingDir = join(pocTargetDir, cveUpper);
+          if (existsSync(existingDir)) {
+            const existingFiles = listFilesRecursive(existingDir);
+            if (existingFiles.length > 0) {
+              hit.extractedDir = existingDir;
+              hit.extractedFiles = existingFiles.filter((f) => f !== "vuln_info.json").slice(0, 6);
+              extractedCount += 1;
+              continue;
+            }
+          }
+          try {
+            const extracted = await service.extractPoc({
+              cveId: cveUpper,
+              workspace: pocTargetDir,
+              outputDir: cveUpper,
+            });
+            hit.extractedDir = extracted.destDir;
+            hit.extractedFiles = extracted.files.filter((f) => f !== "vuln_info.json").slice(0, 6);
+            if (extracted.readmePreview) {
+              hit.pocPreview = extracted.readmePreview.slice(0, 240);
+            }
+            extractedCount += 1;
+          } catch {
+            // Keep metadata (`hasPoc`) intact if PoC archive extraction fails or is unavailable.
+          }
+        }
+      }
+
+      return {
+        query: bestQueryUsed,
+        ...(cleanVersion ? { version: cleanVersion } : {}),
+        ...(bestModeUsed ? { modeUsed: bestModeUsed } : {}),
+        items: sortedHits,
+      };
     },
   };
 }

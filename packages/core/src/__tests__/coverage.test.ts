@@ -172,7 +172,7 @@ describe("coverage rendering", () => {
     expect(text).toContain("尚未尝试");
     expect(text).toContain("侦察与指纹");
     // The probes are what make the family actionable.
-    expect(text).toContain("目录与备份文件枚举");
+    expect(text).toContain("基础服务与入口枚举");
   });
 
   it("warns against re-running a tried family without new evidence", () => {

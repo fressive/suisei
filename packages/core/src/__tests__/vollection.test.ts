@@ -17,6 +17,7 @@ import { createSubagentSession } from "../agent/pi-runtime.ts";
 import { assertSandboxPathAllowed } from "../agent/sandbox-tools.ts";
 import { buildDiscoverySystemPrompt } from "../agent/prompts.ts";
 import {
+  createVollectionPlugin,
   VollectionService,
   rankAndFilterByQuery,
   versionRangeMatches,
@@ -576,7 +577,7 @@ describe("Vollection plugin (online API + offline bundle + Pi Skill + sandbox)",
     }
   });
 
-  it("mounts vollection-vuln-search Skill + read-only sandbox paths only on DiscoverAgent sessions while keeping suisei.db isolated", async () => {
+  it("exposes a scoped vollection tool while keeping raw corpus sandboxed and auto-extracting PoCs to artifacts", async () => {
     const tmp = makeTmp("suisei-vol-skill-sbx-");
     const bundleZipPath = join(tmp, "bundle.zip");
     buildOfflineBundleZip(bundleZipPath);
@@ -603,33 +604,30 @@ describe("Vollection plugin (online API + offline bundle + Pi Skill + sandbox)",
       expect(plugin).toBeDefined();
       expect(plugin!.isActive()).toBe(true);
 
-      const skillPaths = plugin!.getSkillPaths?.() ?? [];
-      const readOnlyPaths = plugin!.getReadOnlyPaths?.() ?? [];
+      // The scoped `vollection` tool is mounted again (LLM-driven narrowing beats a single
+      // programmatic query), but skill paths and the raw corpus directory stay hidden.
+      expect(plugin!.getSkillPaths?.() ?? []).toEqual([]);
+      expect(plugin!.getReadOnlyPaths?.() ?? []).toEqual([]);
+      expect(typeof plugin!.createAgentTool).toBe("function");
+
       const promptHint = plugin!.getPromptSummary?.();
-      expect(skillPaths).toHaveLength(1);
-      expect(existsSync(skillPaths[0]!)).toBe(true);
-      expect(readOnlyPaths).toContain(app.vollection.rootDir);
-      expect(promptHint).toContain("vollection-vuln-search");
+      expect(promptHint).toContain("asset_update");
+      expect(promptHint).toContain("artifacts/vollection/");
 
       const systemPrompt = buildDiscoverySystemPrompt({
         taskId: "t1",
         sharedArtifactsDir,
         ...(promptHint ? { intelHints: [promptHint] } : {}),
       });
-      expect(systemPrompt).toContain("vollection");
-      expect(systemPrompt).toContain("vollection-vuln-search");
+      expect(systemPrompt).toContain("asset_update");
 
-      // Sandbox allows read inside vollection rootDir, denies write inside it, and denies suisei.db.
+      // Sandbox denies reading raw vollection bundle & suisei.db, while allowing extracted PoCs inside sharedArtifactsDir.
       const sandboxOpts = {
         dataRoot,
         taskRoot,
         sharedArtifactsDir,
         databasePath: join(dataRoot, "suisei.db"),
-        extraReadOnlyPaths: readOnlyPaths,
       };
-      expect(() =>
-        assertSandboxPathAllowed(skillPaths[0]!, "read", workspace, sandboxOpts),
-      ).not.toThrow();
       expect(() =>
         assertSandboxPathAllowed(
           join(app.vollection.bundleDir, "search_vulns.py"),
@@ -637,44 +635,44 @@ describe("Vollection plugin (online API + offline bundle + Pi Skill + sandbox)",
           workspace,
           sandboxOpts,
         ),
-      ).not.toThrow();
-      expect(() =>
-        assertSandboxPathAllowed(skillPaths[0]!, "write", workspace, sandboxOpts),
       ).toThrow();
       expect(() =>
         assertSandboxPathAllowed(join(dataRoot, "suisei.db"), "read", workspace, sandboxOpts),
       ).toThrow();
 
-      // Pi session mounts the skill + vollection tool on DiscoverAgent sessions only.
+      // Programmatic lookup auto-extracts matched PoCs into `sharedArtifactsDir/vollection/<CVE-ID>/`.
+      const pocTargetDir = join(sharedArtifactsDir, "vollection");
+      const lookup = await plugin!.lookupComponent?.({
+        product: "ofbiz",
+        version: "18.12.10",
+        pocTargetDir,
+      });
+      expect(lookup?.items[0]?.cveId).toBe("CVE-2025-11111");
+      expect(lookup?.items[0]?.extractedDir).toBe(join(pocTargetDir, "CVE-2025-11111"));
+      expect(lookup?.items[0]?.extractedFiles).toContain("poc/exploit.py");
+      expect(() =>
+        assertSandboxPathAllowed(
+          join(pocTargetDir, "CVE-2025-11111", "poc", "exploit.py"),
+          "read",
+          workspace,
+          sandboxOpts,
+        ),
+      ).not.toThrow();
+
+      // Subagent session receives the scoped `vollection` tool but never the upstream skill.
       const agentHandle = await createSubagentSession({
         cwd: workspace,
         systemPrompt,
         enableWebAccess: false,
-        additionalSkillPaths: skillPaths,
         sandbox: sandboxOpts,
         customTools: [plugin!.createAgentTool!({ taskId: "t1", workspace })!],
       });
       try {
         expect(agentHandle.session.getActiveToolNames()).toContain("vollection");
         const loadedSkills = agentHandle.session.resourceLoader.getSkills().skills;
-        expect(loadedSkills.some((s) => s.name === "vollection-vuln-search")).toBe(true);
+        expect(loadedSkills.some((s) => s.name === "vollection-vuln-search")).toBe(false);
       } finally {
         agentHandle.dispose();
-      }
-
-      // Structured JSON session (`tools: []`) keeps skills & tools disabled.
-      const jsonHandle = await createSubagentSession({
-        cwd: workspace,
-        tools: [],
-        enableWebAccess: false,
-        additionalSkillPaths: skillPaths,
-      });
-      try {
-        expect(jsonHandle.session.getActiveToolNames()).toEqual([]);
-        const jsonSkills = jsonHandle.session.resourceLoader.getSkills().skills;
-        expect(jsonSkills.some((s) => s.name === "vollection-vuln-search")).toBe(false);
-      } finally {
-        jsonHandle.dispose();
       }
     } finally {
       await app.close();
@@ -1010,5 +1008,115 @@ describe("Vollection plugin (online API + offline bundle + Pi Skill + sandbox)",
     // High-severity arbitrary file read should rank above LOW issue.
     expect(osvText.indexOf("CVE-2024-1561")).toBeLessThan(osvText.indexOf("GHSA-xxxx-low"));
     expect(requests.some((r) => r.url === "https://osv.mock.local/v1/query")).toBe(true);
+  });
+
+  it("never sends multi-word display names to OSV package lookup", async () => {
+    const tmp = makeTmp("suisei-vol-osv-slug-");
+    const osvQueries: string[] = [];
+    const fetchMock: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "https://osv.mock.local/v1/query") {
+        const body = typeof init?.body === "string" ? init.body : "{}";
+        osvQueries.push(body);
+        return new Response(JSON.stringify({ vulns: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ total: 0, items: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const svc = new VollectionService({
+      dataRoot: join(tmp, "vol-data"),
+      getConfig: () => ({ baseUrl: "http://vol.mock.local", mode: "online" }),
+      osvApiUrl: "https://osv.mock.local/v1/query",
+      fetchFn: fetchMock,
+    });
+
+    // Multi-word WordPress plugin display names must not be token-split into
+    // `ht` / `mega` style OSV package lookups (which return libiberty distro noise).
+    expect(await svc.searchOsvAdvisories({ query: "HT Mega for Elementor", version: "2.2.0" })).toEqual([]);
+    expect(await svc.searchOsvAdvisories({ query: "WP Job Manager", version: "2.0.0" })).toEqual([]);
+    expect(osvQueries).toEqual([]);
+
+    // Compact registry-shaped slugs still resolve.
+    await svc.searchOsvAdvisories({ query: "gradio", version: "4.12.0" });
+    expect(osvQueries).toHaveLength(1);
+    expect(osvQueries[0]).toContain('"name":"gradio"');
+  });
+
+  it("falls back to read-only bundledDir offline bundle and lets user sync override it", async () => {
+    const tmp = makeTmp("suisei-vol-bundled-");
+    const bundleZipPath = join(tmp, "bundle.zip");
+    buildOfflineBundleZip(bundleZipPath);
+    const mock = await startMockVollectionServer({ bundleZipPath });
+
+    try {
+      const seedRoot = join(tmp, "seed-data");
+      const seedSvc = new VollectionService({
+        dataRoot: seedRoot,
+        getConfig: () => ({ baseUrl: mock.baseUrl, mode: "auto" }),
+      });
+      await seedSvc.downloadOfflineBundle({ year: 2025 });
+      const bundledDir = seedSvc.bundleDir;
+
+      const userRoot = join(tmp, "user-data");
+      const taskRoot = join(userRoot, "tasks", "t1");
+      const sharedArtifactsDir = join(taskRoot, "artifacts");
+      const workspace = join(taskRoot, "workspace", "a1");
+      mkdirSync(sharedArtifactsDir, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+
+      const svc = new VollectionService({
+        dataRoot: userRoot,
+        bundledDir,
+        getConfig: () => ({ baseUrl: "", mode: "auto" }),
+      });
+      expect(svc.isEffectiveActive()).toBe(true);
+      const status = svc.getBundleStatus();
+      expect(status.installed).toBe(true);
+      expect(status.dir).toBe(bundledDir);
+      expect(status.hasJson || status.hasDb).toBe(true);
+
+      const searchRes = await svc.search({ query: "ofbiz", mode: "offline" });
+      expect(searchRes.modeUsed).toBe("offline");
+      expect(searchRes.items.map((i) => i.cveId)).toContain("CVE-2025-11111");
+
+      const detail = await svc.getDetail({ cveId: "CVE-2025-11111", mode: "offline" });
+      expect(detail.source).toBe("offline");
+
+      const extracted = await svc.extractPoc({
+        cveId: "CVE-2025-11111",
+        workspace,
+        mode: "offline",
+      });
+      expect(extracted.source).toBe("offline");
+      expect(extracted.files.some((f) => f.includes("exploit.py"))).toBe(true);
+
+      const plugin = createVollectionPlugin(svc);
+      expect(plugin.getReadOnlyPaths?.() ?? []).toEqual([]);
+      const serviceReadOnlyPaths = svc.getReadOnlyPaths();
+      expect(serviceReadOnlyPaths).toContain(svc.rootDir);
+      expect(serviceReadOnlyPaths).toContain(bundledDir);
+      expect(() =>
+        assertSandboxPathAllowed(join(bundledDir, "search_vulns.py"), "read", workspace, {
+          dataRoot: userRoot,
+          taskRoot,
+          sharedArtifactsDir,
+          databasePath: join(userRoot, "suisei.db"),
+          extraReadOnlyPaths: serviceReadOnlyPaths,
+        }),
+      ).not.toThrow();
+
+      // Explicit user download writes into userRoot and overrides bundledDir.
+      await svc.downloadOfflineBundle({ baseUrl: mock.baseUrl, year: 2025 });
+      expect(svc.getBundleStatus().dir).toBe(svc.bundleDir);
+      expect(svc.getReadOnlyPaths()).toEqual([svc.rootDir]);
+    } finally {
+      await mock.close();
+    }
   });
 });

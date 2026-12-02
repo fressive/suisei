@@ -1,3 +1,5 @@
+import { serializeEdgeOperations } from "../../graph/edge-operations.ts";
+import { serializePossibilityCostProfile } from "../../graph/possibility-cost.ts";
 import { mergeTokenUsageSummaries, summarizeMessagesTokenUsage } from "../../agent/usage.ts";
 import type { Database } from "../../db/database.ts";
 import type {
@@ -9,7 +11,9 @@ import type {
   AssetState,
   Branch,
   CheckerKind,
+  EdgeOperation,
   Fact,
+  FactRetraction,
   Goal,
   Possibility,
   PossibilityWithSources,
@@ -49,6 +53,7 @@ import {
   toAsset,
   toBranch,
   toFact,
+  toFactRetraction,
   toGoal,
   toPossibility,
   toProject,
@@ -70,6 +75,7 @@ function deleteTaskRows(db: Database, taskId: string): number {
   db.run("DELETE FROM scheduler_queue WHERE task_id = ?", taskId);
   db.run("DELETE FROM agent_runs WHERE task_id = ?", taskId);
   db.run("DELETE FROM reflog WHERE task_id = ?", taskId);
+  db.run("DELETE FROM fact_retractions WHERE task_id = ?", taskId);
   db.run(
     "DELETE FROM agent_seen_facts WHERE fact_id IN (SELECT id FROM facts WHERE task_id = ?)",
     taskId,
@@ -406,8 +412,8 @@ class SqliteFactRepository implements FactRepository {
   /** Insert. Returns false when the id already exists (content-addressed dedup). */
   insert(fact: Fact): boolean {
     const result = this.db.run(
-      `INSERT INTO facts (id, task_id, content, path, asset_id, origin, discovered_by, created_at, seq)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO facts (id, task_id, content, path, asset_id, origin, discovered_by, created_at, dynamic, container_epoch, seq)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(id) DO NOTHING`,
       fact.id,
       fact.taskId,
@@ -417,6 +423,8 @@ class SqliteFactRepository implements FactRepository {
       fact.origin,
       fact.discoveredBy,
       fact.createdAt,
+      fact.dynamic ? 1 : 0,
+      fact.containerEpoch ?? null,
       fact.seq,
     );
     return result > 0;
@@ -464,6 +472,51 @@ class SqliteFactRepository implements FactRepository {
   listAllSeq(): number[] {
     return this.db.all("SELECT seq FROM facts").map((row) => Number(row["seq"]));
   }
+
+  retract(entries: FactRetraction[]): number {
+    if (entries.length === 0) return 0;
+    let changed = 0;
+    for (const entry of entries) {
+      changed += this.db.run(
+        `INSERT INTO fact_retractions (fact_id, task_id, retracted_by_possibility_id, reason, container_epoch, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(task_id, fact_id) DO UPDATE SET
+           retracted_by_possibility_id = COALESCE(excluded.retracted_by_possibility_id, fact_retractions.retracted_by_possibility_id),
+           reason = excluded.reason,
+           container_epoch = COALESCE(excluded.container_epoch, fact_retractions.container_epoch),
+           created_at = excluded.created_at`,
+        entry.factId,
+        entry.taskId,
+        entry.retractedByPossibilityId,
+        entry.reason,
+        entry.containerEpoch,
+        entry.createdAt,
+      );
+    }
+    return changed;
+  }
+
+  listRetractedIds(taskId: string): string[] {
+    return this.db
+      .all("SELECT fact_id FROM fact_retractions WHERE task_id = ? ORDER BY created_at ASC", taskId)
+      .map((row) => String(row["fact_id"]));
+  }
+
+  listRetractions(taskId: string): FactRetraction[] {
+    return this.db
+      .all("SELECT * FROM fact_retractions WHERE task_id = ? ORDER BY created_at ASC", taskId)
+      .map(toFactRetraction);
+  }
+
+  unretract(taskId: string, factIds: string[]): number {
+    if (factIds.length === 0) return 0;
+    const placeholders = factIds.map(() => "?").join(",");
+    return this.db.run(
+      `DELETE FROM fact_retractions WHERE task_id = ? AND fact_id IN (${placeholders})`,
+      taskId,
+      ...factIds,
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -479,8 +532,8 @@ class SqlitePossibilityRepository implements PossibilityRepository {
 
   insert(possibility: Possibility): void {
     this.db.run(
-      `INSERT INTO possibilities (id, task_id, description, creator, owner, claimed_at, last_seen_at, to_fact_id, to_goal_id, path, created_at, concluded_at, superseded_at, seq)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO possibilities (id, task_id, description, creator, owner, claimed_at, last_seen_at, to_fact_id, to_goal_id, path, created_at, concluded_at, superseded_at, seq, operations_json, cost_profile_json)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       possibility.id,
       possibility.taskId,
       possibility.description,
@@ -495,6 +548,8 @@ class SqlitePossibilityRepository implements PossibilityRepository {
       possibility.concludedAt,
       possibility.supersededAt,
       possibility.seq,
+      serializeEdgeOperations(possibility.operations),
+      serializePossibilityCostProfile(possibility.costProfile),
     );
   }
 
@@ -634,6 +689,7 @@ class SqlitePossibilityRepository implements PossibilityRepository {
     id: string,
     to: { factId: string; factIds?: string[] } | { factIds: string[] } | { goalId: string },
     at: string,
+    operations?: EdgeOperation[],
   ): void {
     const isGoal = "goalId" in to;
     const targetFactIds = isGoal
@@ -650,20 +706,37 @@ class SqlitePossibilityRepository implements PossibilityRepository {
     }
 
     const existing = this.get(id);
-    const result = this.db.run(
-      `UPDATE possibilities
+    const serializedOps = operations ? serializeEdgeOperations(operations) : null;
+    const result = serializedOps
+      ? this.db.run(
+          `UPDATE possibilities
+			 SET to_fact_id = ?, to_goal_id = ?, concluded_at = ?, operations_json = ?
+			 WHERE id = ? AND to_fact_id IS NULL AND to_goal_id IS NULL`,
+          isGoal ? null : (targetFactIds[0] ?? null),
+          isGoal ? to.goalId : null,
+          at,
+          serializedOps,
+          id,
+        )
+      : this.db.run(
+          `UPDATE possibilities
 			 SET to_fact_id = ?, to_goal_id = ?, concluded_at = ?
 			 WHERE id = ? AND to_fact_id IS NULL AND to_goal_id IS NULL`,
-      isGoal ? null : (targetFactIds[0] ?? null),
-      isGoal ? to.goalId : null,
-      at,
-      id,
-    );
+          isGoal ? null : (targetFactIds[0] ?? null),
+          isGoal ? to.goalId : null,
+          at,
+          id,
+        );
     if (result === 0 || !existing) {
       throw new Error(`possibility ${id} is already concluded or does not exist`);
     }
 
     this.addTargets(id, targetFactIds, existing.taskId);
+  }
+
+  setOperations(id: string, operations: EdgeOperation[]): void {
+    const serializedOps = serializeEdgeOperations(operations);
+    this.db.run("UPDATE possibilities SET operations_json = ? WHERE id = ?", serializedOps, id);
   }
 
   private addEdgeFacts(
@@ -1494,8 +1567,8 @@ class SqliteTaskReportRepository implements TaskReportRepository {
   }
 
   delete(taskId: string): boolean {
-    const info = this.db.run("DELETE FROM task_reports WHERE task_id = ?", taskId);
-    return info.changes > 0;
+    const changes = this.db.run("DELETE FROM task_reports WHERE task_id = ?", taskId);
+    return changes > 0;
   }
 }
 

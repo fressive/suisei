@@ -1,7 +1,7 @@
 import type { ThinkingLevel } from "../types.ts";
 
 /** Logical agent role used to calibrate thinking depth. */
-export type AgentThinkingRole = "planner" | "supervisor" | "judge" | "subagent" | "summary";
+export type AgentThinkingRole = "planner" | "supervisor" | "judge" | "recover" | "subagent" | "summary";
 
 const THINKING_RANK: Record<string, number> = {
   off: 0,
@@ -24,8 +24,8 @@ export function capThinkingLevel(configured: string, cap: ThinkingLevel): Thinki
  * the operator's configured `thinkingLevel` ceiling.
  *
  * `planner` and `subagent` pass through the operator's configured level
- * directly (including `high`, `xhigh`, `max`), `supervisor` and `judge` stay
- * capped at `low`, and `summary` uses `off`.
+ * directly (including `high`, `xhigh`, `max`), `supervisor`, `judge`, and
+ * `recover` stay capped at `low`, and `summary` uses `off`.
  *
  * Kept in its own module (separate from `pi-runtime.ts`) so tests that mock
  * `pi-runtime.ts` still preserve `resolveRoleThinkingLevel`.
@@ -40,6 +40,7 @@ export function resolveRoleThinkingLevel(
   switch (role) {
     case "supervisor":
     case "judge":
+    case "recover":
       return capThinkingLevel(configured, "low");
     case "planner":
     case "subagent":

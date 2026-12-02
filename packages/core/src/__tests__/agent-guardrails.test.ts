@@ -772,8 +772,9 @@ describe("agent guardrails & lifecycle isolation", () => {
       });
       await runner.run(task.id);
 
-      expect(capturedPrompt).toContain("## 可用知识库插件（Subagent 工具）");
+      expect(capturedPrompt).toContain("## 可用知识库插件与资产漏洞联动");
       expect(capturedPrompt).toContain("`vollection` 插件");
+      expect(capturedPrompt).toContain("asset_update");
       expect(capturedPrompt).toContain("vuln/known-cve");
       expect(capturedPrompt).toContain("[Apache OFBiz 18.12]");
       expect(capturedPrompt).not.toContain("禁止在无明显提示下规划爆破方向");

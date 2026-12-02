@@ -8,7 +8,7 @@
  * Never edit an applied migration in place.
  */
 
-export const SCHEMA_VERSION = 14;
+export const SCHEMA_VERSION = 17;
 
 export const MIGRATIONS: string[] = [
   // --- v1: initial schema -------------------------------------------------
@@ -349,5 +349,29 @@ CREATE INDEX IF NOT EXISTS idx_pt_task ON possibility_targets(task_id);
 
 ALTER TABLE agent_runs ADD COLUMN summary_counts TEXT;
 ALTER TABLE agent_runs ADD COLUMN msg_rev INTEGER NOT NULL DEFAULT 0;
+`,
+  // --- v15: edge operations & logical fact retractions --------------------
+  `
+ALTER TABLE possibilities ADD COLUMN operations_json TEXT;
+
+CREATE TABLE IF NOT EXISTS fact_retractions (
+    fact_id                      TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
+    task_id                      TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    retracted_by_possibility_id  TEXT REFERENCES possibilities(id) ON DELETE SET NULL,
+    reason                       TEXT NOT NULL,
+    container_epoch              INTEGER,
+    created_at                   TEXT NOT NULL,
+    PRIMARY KEY (task_id, fact_id)
+);
+CREATE INDEX IF NOT EXISTS idx_fact_retractions_task ON fact_retractions(task_id);
+`,
+  // --- v16: explicit dynamic lifecycle & epoch tagging on Facts ------------
+  `
+ALTER TABLE facts ADD COLUMN dynamic INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE facts ADD COLUMN container_epoch INTEGER;
+`,
+  // --- v17: structured LLM cost_profile checklist on Possibilities ----------
+  `
+ALTER TABLE possibilities ADD COLUMN cost_profile_json TEXT;
 `,
 ];

@@ -51,83 +51,61 @@ export const SURFACE_FAMILIES: readonly SurfaceFamily[] = [
     id: "recon",
     label: "侦察与指纹",
     namespaces: ["recon"],
-    probes: [
-      "端口/服务扫描",
-      "Web 指纹、版本与 Banner/Title",
-      "目录与备份文件枚举",
-      "robots.txt / sitemap",
-    ],
+    probes: ["基础服务与入口枚举", "组件指纹与版本识别", "公开暴露面盘点"],
   },
   {
     id: "auth",
     label: "认证与凭据",
     namespaces: ["cred", "auth", "login"],
-    probes: ["弱口令/默认凭据", "凭证复用（撞库到其他服务）", "JWT/cookie 伪造"],
+    probes: ["默认或弱凭据验证", "跨服务凭据复用", "会话与令牌校验机制"],
   },
   {
     id: "auth-brute",
     label: "登录爆破",
     namespaces: ["cred", "auth", "login"],
-    probes: [
-      "按词表分级做口令验证（`common-100.txt` → `common-1k.txt` → `common-10k.txt` → `common-100k.txt`）",
-    ],
+    probes: ["分级凭据验证"],
   },
   {
     id: "injection",
     label: "注入类",
     namespaces: ["inject", "sqli", "sql", "template"],
-    probes: ["SQLi（含 orderBy/limit 等冷门位置）", "命令注入", "模板注入 SSTI", "LDAP/XPath 注入"],
+    probes: ["未充分转义的输入解析与注入面"],
   },
   {
     id: "file",
     label: "文件与上传",
     namespaces: ["file", "upload", "lfi", "traversal"],
-    probes: [
-      "任意文件读取 / 目录遍历",
-      "文件上传绕过（后缀/内容/MIME）",
-      "本地文件包含",
-      "备份与源码泄漏",
-    ],
+    probes: ["文件读取与路径访问控制", "文件写入与上传校验边界", "静态资源与泄漏检查"],
   },
   {
     id: "rce",
     label: "代码执行",
     namespaces: ["rce", "exploit", "shell", "exec"],
-    probes: ["已知 CVE 定向利用", "反序列化", "表达式注入（SpEL/OGNL）", "上传到 Shell"],
+    probes: ["已知高危漏洞利用", "动态求值或反序列化触发点"],
   },
   {
     id: "enum",
     label: "认证后枚举",
     namespaces: ["enum", "post", "admin"],
-    probes: ["后台功能点逐一测试", "越权/水平越权（IDOR）", "配置文件与密钥读取", "接口参数篡改"],
+    probes: ["受保护功能逐一核查", "权限隔离与越权检查", "配置与参数边界"],
   },
   {
     id: "harvest",
     label: "目标收割",
     namespaces: ["harvest", "flag", "validation"],
-    probes: [
-      "定位 flag 文件（/flag*、根目录、网站根）",
-      "数据库中的凭据与 flag",
-      "环境变量",
-      "内存/进程信息",
-    ],
+    probes: ["目标数据与关键状态定位", "运行环境与存储提取"],
   },
   {
     id: "lateral",
     label: "横向与提权",
     namespaces: ["lateral", "privesc", "internal", "tunnel"],
-    probes: [
-      "内网网段与主机发现",
-      "代理/隧道搭建",
-      "提权（SUID/内核/服务）",
-      "域内横向（凭据传递）",
-    ],
+    probes: ["可达内网资产探测", "通道转发与代理复用", "本地权限提升与横向扩展"],
   },
   {
     id: "waf",
     label: "边界绕过",
     namespaces: ["bypass", "waf"],
-    probes: ["大小写/编码变形", "分块传输", "重复参数/参数污染", "注释与空白符混淆"],
+    probes: ["输入解析差异与边界拦截绕过"],
   },
 ];
 
@@ -136,19 +114,13 @@ export const BINARY_SURFACE_FAMILIES: readonly SurfaceFamily[] = [
     id: "recon",
     label: "样本与保护定位",
     namespaces: ["recon", "sample", "checksec"],
-    probes: [
-      "文件格式、架构与保护机制（ELF/PE/固件、RELRO/Canary/NX/PIE）",
-      "段表虚拟地址与文件偏移映射、libc/交互入口与字符串/导入符号",
-    ],
+    probes: ["目标格式、架构与基础保护机制识别", "关键节区映射与外部交互入口定位"],
   },
   {
     id: "control",
     label: "解析与控制流",
     namespaces: ["reverse", "control", "auth", "protocol"],
-    probes: [
-      "主控循环、输入解析与菜单分支",
-      "关键分支校验条件、缓冲区/堆块结构体与常量表/跳转表定位",
-    ],
+    probes: ["主控循环与输入解析分支", "关键判断条件与数据结构识别"],
   },
   {
     id: "mechanism",
@@ -166,25 +138,19 @@ export const BINARY_SURFACE_FAMILIES: readonly SurfaceFamily[] = [
       "uaf",
       "fmt",
     ],
-    probes: [
-      "VM/解释器分派表、操作码置换与密文/密钥表跨表组合/旋转/仿射关系",
-      "栈/堆溢出与越界读写、UAF / Double Free、格式化字符串与整数溢出",
-    ],
+    probes: ["核心算法、校验变换与状态机分析", "内存访问、边界校验与逻辑缺陷排查"],
   },
   {
     id: "exploit",
     label: "求解仿真与利用验证",
     namespaces: ["exploit", "solve", "patch", "dynamic", "rop", "shell"],
-    probes: [
-      "Python 静态逆向约束求解与等价变换还原（如位旋转/XOR/多表组合，兼容大小写前缀）",
-      "gdb/qemu 动态断点/补丁仿真、基址/Canary 泄露及 ROP/GOT/堆利用验证",
-    ],
+    probes: ["静态建模与逆向约束求解", "动态调试验证与完整利用链路构造"],
   },
   {
     id: "harvest",
     label: "目标收割",
     namespaces: ["harvest", "flag", "validation"],
-    probes: ["读取目标凭据或 flag 并核对原文/编码及大小写格式", "向平台 checker 提交验证"],
+    probes: ["提取目标数据并校验完整格式", "向平台提交验证"],
   },
 ];
 
@@ -243,6 +209,22 @@ function pathInFamily(path: string, family: SurfaceFamily): boolean {
     }
   }
   return false;
+}
+
+/**
+ * Resolve the normalized attack-surface family identifier for a Fact or Possibility `path`
+ * (e.g. `"vuln/rce"`, `"negative/cred/ssh"`), falling back to the top-level path segment or `"general"`.
+ */
+export function resolveSurfaceFamilyId(path: string, category?: string): string {
+  const catalogue = selectSurfaceCatalogue(category);
+  for (const family of catalogue) {
+    if (pathInFamily(path, family)) {
+      return family.id;
+    }
+  }
+  const normalized = path.trim().toLowerCase().replace(/^negative\//, "");
+  const head = normalized.split("/").filter(Boolean)[0];
+  return head || "general";
 }
 
 const INTERNAL_LATERAL_HINT_RE =
@@ -370,7 +352,7 @@ export function renderCoverageSection(report: CoverageReport): string[] {
   }
 
   lines.push(
-    "规划纪律：已有高置信可利用线索时优先深挖利用；确需拓展视角再把 `untried` 的族开成新 Possibility；`tried` 的族只有拿到**新事实**（新凭据/新接口/新主机）时才重开。切忌为了填满 `untried` 边缘面（如盲扫上传/SSTI/备份）而忽略对已知核心入口（JS bundle、源码、现有接口前置条件）的深入审计。",
+    "规划纪律：已有高置信可利用线索时优先深挖利用；确需拓展视角再将 `untried` 的族开为新方向；`tried` 的族仅在取得**新事实**（新凭据、新接口或新主机）时重开，避免为了填满边缘面而忽略对已知核心入口的深入审计。",
   );
 
   return lines;
@@ -387,7 +369,7 @@ export function renderCoverageSection(report: CoverageReport): string[] {
 export function renderCoverageDiscipline(report: CoverageReport): string[] {
   const lead = isBinaryCategory(report.category)
     ? "- 拿到局部常量/字节码表或测出崩溃/部分泄露 **不是终点**，立即完整还原数据流/变换模型或精确计算偏移并完成求解/利用以读出目标凭据或 flag。"
-    : "- 拿到凭据/会话/RCE **不是终点**，立即用来推进后续枚举或读 flag。";
+    : "- 拿到凭据、会话或执行权限 **不是终点**，立即用来推进后续枚举或获取目标数据。";
 
   const lines: string[] = [
     "## 推进纪律",

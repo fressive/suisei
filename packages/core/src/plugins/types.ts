@@ -153,6 +153,37 @@ export interface PlatformProvider {
 // Vulnerability Intelligence / Knowledge Plugins
 // ---------------------------------------------------------------------------
 
+export interface IntelVulnerabilityHit {
+  cveId: string;
+  title?: string;
+  description?: string;
+  cvssScore?: number;
+  severity?: string;
+  hasPoc?: boolean;
+  pocSource?: string;
+  packagePath?: string;
+  extractedDir?: string;
+  extractedFiles?: string[];
+  pocPreview?: string;
+  /**
+   * How well this hit matches the queried component.
+   *
+   * - `strict`: the advisory is really about the queried product/version.
+   * - `loose`: only token/title overlap (or an unrelated OSV fallback) matched.
+   *
+   * Automatic (system-originated) Fact writing only keeps `strict` hits; the
+   * LLM-facing `vollection` tool may still surface `loose` ones for triage.
+   */
+  relevance?: "strict" | "loose";
+}
+
+export interface IntelAssetLookupResult {
+  query: string;
+  version?: string;
+  modeUsed?: string;
+  items: IntelVulnerabilityHit[];
+}
+
 export interface VulnerabilityIntelPlugin {
   /** Stable plugin identifier (e.g. `"vollection"`). */
   name: string;
@@ -168,6 +199,14 @@ export interface VulnerabilityIntelPlugin {
   getReadOnlyPaths?(): string[];
   /** Optional system-prompt summary line describing how to query this plugin. */
   getPromptSummary?(): string | undefined;
+  /** Programmatically query known CVEs (and optionally extract PoCs) for an asset component. */
+  lookupComponent?(input: {
+    product: string;
+    version?: string;
+    role?: string;
+    limit?: number;
+    pocTargetDir?: string;
+  }): Promise<IntelAssetLookupResult | null | undefined>;
   /** Create an exploration tool mounted on DiscoverAgent sessions. */
   createAgentTool?(context: { taskId: string; workspace: string }): ToolDefinition | undefined;
 }

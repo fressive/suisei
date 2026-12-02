@@ -599,11 +599,15 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
       expect(app.isTaskRunning(runningTask.id)).toBe(true);
       expect(app.isTaskRunning(queuedTask.id)).toBe(false);
 
-      // Closing Suisei pauses all active tasks, settles agents, closes containers, and freezes scheduler.
+      // Closing Suisei pauses all active tasks, settles agents, and freezes the scheduler.
+      // The remote challenge instance is deliberately RETAINED: a graceful pause is a
+      // resumable checkpoint, and releasing the container would hand back a different
+      // instance on restart (epoch bump + progress.log archive + round reset), forcing
+      // the Task to re-explore everything it had already proved.
       await app.close();
 
       expect(promptCalls).toBe(2); // Planner + 1 Subagent only; no summary LLM session & queued task not started.
-      expect(closedExternalIds).toContain("ext_run_1");
+      expect(closedExternalIds).not.toContain("ext_run_1");
 
       // Reopen on the same DB: nothing was left running so crash recovery does not trigger `进程异常中断`.
       const reopened = new Suisei({
@@ -804,7 +808,7 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
         { id: task2.id, status: "queued" },
       ]);
 
-      // Verify non-retryable LlmApiError (retryExhausted=false) does NOT requeue to back.
+      // Verify 401 auth errors retry up to 3 times then requeue to back without stopping the task.
       const task4 = app.graph.createTask({
         projectId: proj.id,
         title: "task-4-auth-fail",
@@ -815,7 +819,7 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
       });
       await app.close();
 
-      // Re-open with a fresh Suisei instance where task4 hits a non-retryable 401 error.
+      // Re-open with a fresh Suisei instance where task4 hits 401 errors 3 times.
       const app2 = new Suisei({
         databasePath: dbPath,
         dataRoot: tempDir,
@@ -823,10 +827,10 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
       });
       app2.registerPlatformProvider(provider);
       try {
-        let task4Done = false;
+        let task4Attempts = 0;
         runPromptHook = async (_tools, prompt) => {
           if (prompt.includes("task-4-auth-fail")) {
-            task4Done = true;
+            task4Attempts += 1;
             throw new LlmApiError("401 Unauthorized", { retryExhausted: false, retryAttempts: 0 });
           }
           return JSON.stringify({ declare: [], dispatch: [], reasoning: "" });
@@ -840,12 +844,13 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
         });
         app2.scheduler.enqueue([task4.id]);
         for (let i = 0; i < 40; i += 1) {
-          if (task4Done && !app2.isTaskRunning(task4.id)) break;
+          if (task4Attempts >= 3 && !app2.isTaskRunning(task4.id)) break;
           await new Promise((resolve) => setTimeout(resolve, 25));
         }
         await new Promise((resolve) => setTimeout(resolve, 25));
-        expect(task4Done).toBe(true);
-        expect(app2.repos.schedulerQueue.get(task4.id)).toBeUndefined();
+        expect(task4Attempts).toBe(3);
+        expect(app2.graph.getTask(task4.id)?.status).toBe("active");
+        expect(app2.repos.schedulerQueue.get(task4.id)?.status).toBe("queued");
       } finally {
         await app2.close().catch(() => undefined);
       }
@@ -961,12 +966,13 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
       expect(quotaSummary.rounds).toBe(1);
       expect(quotaSummary.deferredReason).toContain("2056");
       expect(quotaSummary.deferredErrorKind).toBe("quota_exhausted");
-      expect(quotaPlannerCalls).toBe(1);
+      expect(quotaPlannerCalls).toBe(3);
       expect(quotaSubagentCalls).toBe(0);
       expect(env.graph.getPossibility(pOpen.id)?.owner).toBeNull();
 
-      // Now verify auth_error fails fast in Round 1 when Subagent hits 401 without running round 2.
+      // Now verify auth_error retries up to 3 LLM errors across rounds/dispatches then defers without stopping.
       let authPlannerCalls = 0;
+      let authSubagentCalls = 0;
       const authPlanner: Planner = {
         async plan(): Promise<Plan> {
           authPlannerCalls += 1;
@@ -974,6 +980,7 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
         },
       };
       runPromptHook = async () => {
+        authSubagentCalls += 1;
         throw new LlmApiError("401 Unauthorized: invalid_api_key", {
           retryExhausted: false,
           retryAttempts: 0,
@@ -998,10 +1005,11 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
       });
 
       const authSummary = await authRunner.run(env.task.id);
-      expect(authSummary.rounds).toBe(1);
-      expect(authSummary.deferredReason).toBeUndefined();
-      expect(authSummary.deferredErrorKind).toBeUndefined();
-      expect(authPlannerCalls).toBe(1);
+      expect(authSummary.rounds).toBe(3);
+      expect(authSummary.deferredReason).toContain("401 Unauthorized");
+      expect(authSummary.deferredErrorKind).toBe("retry_exhausted");
+      expect(authPlannerCalls).toBe(3);
+      expect(authSubagentCalls).toBe(3);
 
       // End-to-end Suisei scheduler pause on quota_exhausted + recovery after notifyConfigChanged().
       const dbPath = join(tempDir, "suisei-quota.db");
@@ -1053,13 +1061,13 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
         app.scheduler.enqueue([task1.id, task2.id]);
 
         for (let i = 0; i < 40; i += 1) {
-          if (task1Calls > 0 && !app.isTaskRunning(task1.id)) break;
+          if (task1Calls >= 3 && !app.isTaskRunning(task1.id)) break;
           await new Promise((resolve) => setTimeout(resolve, 20));
         }
         await new Promise((resolve) => setTimeout(resolve, 60));
 
-        // task1 returned to queue bottom behind task2, and scheduler paused globally so task2 has not run yet!
-        expect(task1Calls).toBe(1);
+        // task1 retried 3 times, returned to queue bottom behind task2, and scheduler paused globally so task2 has not run yet!
+        expect(task1Calls).toBe(3);
         expect(task2Calls).toBe(0);
         expect(
           app.repos.schedulerQueue.list().map((e) => ({ id: e.taskId, status: e.status })),
@@ -1079,6 +1087,64 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
       } finally {
         await app.close().catch(() => undefined);
       }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("defers after 3 generic LLM API errors (kind='other') or 3 exhausted transient errors without stopping the task", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-llm-other-defer-"));
+    try {
+      const env = setupEnv(tempDir);
+      const originFact = env.graph.listFacts(env.task.id)[0]!;
+      const p1 = env.graph.declarePossibility({
+        taskId: env.task.id,
+        description: "Test line for generic LLM error deferral",
+        from: [originFact.id],
+        path: "recon/other",
+      });
+
+      let plannerCalls = 0;
+      const planner: Planner = {
+        async plan(): Promise<Plan> {
+          plannerCalls += 1;
+          return { declare: [], dispatch: [p1.id], reasoning: "dispatch p1" };
+        },
+      };
+
+      let subagentCalls = 0;
+      runPromptHook = async () => {
+        subagentCalls += 1;
+        throw new LlmApiError("400 invalid_request_error: bad payload", {
+          retryExhausted: false,
+          retryAttempts: 0,
+        });
+      };
+
+      const runner = new TaskRunner({
+        graph: env.graph,
+        repos: env.repos,
+        checker: env.checker,
+        orchestrator: env.orchestrator,
+        planner,
+        supervisor: new SupervisorRuntime({
+          graph: env.graph,
+          orchestrator: env.orchestrator,
+          repos: env.repos,
+          workspaces: env.workspaces,
+        }),
+        maxRounds: 5,
+        maxDispatchPerRound: 1,
+        watchdogIntervalMs: 0,
+      });
+
+      const summary = await runner.run(env.task.id);
+      expect(plannerCalls).toBe(3);
+      expect(subagentCalls).toBe(3);
+      expect(summary.deferredReason).toContain("400 invalid_request_error");
+      expect(summary.deferredErrorKind).toBe("retry_exhausted");
+      expect(env.graph.getTask(env.task.id)?.status).toBe("active");
+      expect(env.graph.getPossibility(p1.id)?.owner).toBeNull();
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

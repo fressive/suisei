@@ -365,6 +365,27 @@ export function recordContainerAddresses(
         repos.possibilities.supersedeUnclaimed(task.id, keepIds, now());
       }
 
+      // If any concluded Possibility in the outgoing epoch ran a destructive
+      // operation, retract negative/* conclusions recorded during or after it
+      // so the next epoch starts from a clean pre-pollution cognitive frontier.
+      const existingRetracted = new Set(repos.facts.listRetractedIds(task.id));
+      const allPoss = repos.possibilities.listByTaskWithSources(task.id);
+      for (const p of allPoss) {
+        if (!p.operations?.some((op) => op.sideEffect === "destructive")) continue;
+        if (p.toFactId && existingRetracted.has(p.toFactId)) continue;
+        const rollback = graph.rollbackNegativeBranch({
+          taskId: task.id,
+          badPossibilityId: p.id,
+          reason: `容器进入第 ${nextEpoch} 实例，自动回退破坏性边 ${p.id.slice(0, 8)} 之后的污染负结论`,
+          containerEpoch: baseEpoch,
+          retractPollutedNegativesAfterSeq: true,
+          includeTargetAndDescendants: false,
+        });
+        for (const fid of rollback.retractedFactIds) {
+          existingRetracted.add(fid);
+        }
+      }
+
       if (options?.workspaces) {
         archivedProgressPath = new ProgressLog(
           options.workspaces.taskRoot(task.id),
@@ -493,7 +514,6 @@ export async function prepareTaskContainer(
     ...(workspaces ? { workspaces } : {}),
     recordResetFact: true,
   };
-
   if (plugin.getChallengeStatus) {
     try {
       const existing = await plugin.getChallengeStatus(task.externalId);
@@ -513,15 +533,38 @@ export async function prepareTaskContainer(
   if (!plugin.startContainer) {
     return { started: false, addresses: [] };
   }
-  const res = await plugin.startContainer(task.externalId);
-  if (res.addresses.length > 0) {
-    recordContainerAddresses(graph, repos, task, res.addresses, recordOptions);
+  try {
+    const res = await plugin.startContainer(task.externalId);
+    if (res.addresses.length > 0) {
+      recordContainerAddresses(graph, repos, task, res.addresses, recordOptions);
+    }
+    return {
+      started: true,
+      addresses: res.addresses,
+      containerStatus: res.status ?? (res.addresses.length > 0 ? "available" : "pending"),
+    };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    const skipStatusProbe =
+      isPlatformRunFinishedError(error) ||
+      /max\s+(?:active\s+)?(?:challenge\s+)?(?:instances|containers?)\s+reached/i.test(msg);
+    if (plugin.getChallengeStatus && !skipStatusProbe) {
+      try {
+        const current = await plugin.getChallengeStatus(task.externalId);
+        if (current.containerStatus === "available" && current.addresses?.length) {
+          recordContainerAddresses(graph, repos, task, current.addresses, recordOptions);
+          return {
+            started: true,
+            addresses: current.addresses,
+            containerStatus: current.containerStatus,
+          };
+        }
+      } catch {
+        // Ignore probe failure and rethrow the original startContainer error.
+      }
+    }
+    throw error;
   }
-  return {
-    started: true,
-    addresses: res.addresses,
-    containerStatus: res.status ?? (res.addresses.length > 0 ? "available" : "pending"),
-  };
 }
 
 /**
@@ -557,6 +600,70 @@ export function markContainerAssetsStopped(graph: GraphService, task: Task): num
 }
 
 const inFlightContainerCloses = new WeakMap<GraphService, Map<string, Promise<boolean>>>();
+
+/**
+ * Transient failures of the platform close call (504/gateway timeouts, socket
+ * resets, rate limits). These MUST be retried: a single swallowed 504 leaves the
+ * challenge instance alive on the platform while the Task is already terminal,
+ * permanently burning one of the (usually 3) active-container slots and
+ * deadlocking the whole remote scheduler.
+ */
+function isRetryableCloseError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  const status = (error as { status?: unknown })?.status;
+  if (typeof status === "number" && (status === 429 || status === 502 || status === 503 || status === 504)) {
+    return true;
+  }
+  return /\b(?:429|500|502|503|504)\b|timeout|timed out|超时|socket hang up|ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed|gateway|resource_unavailable|rate\s*limit/i.test(
+    message,
+  );
+}
+
+const CLOSE_RETRY_DELAYS_MS = [0, 1_000, 3_000, 8_000];
+
+async function closeWithRetry(
+  close: () => Promise<{ closed: boolean }>,
+): Promise<{ closed: boolean; lastError?: unknown }> {
+  let lastError: unknown;
+  for (const delayMs of CLOSE_RETRY_DELAYS_MS) {
+    if (delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+    try {
+      return { closed: (await close()).closed };
+    } catch (error) {
+      if (isPlatformRunFinishedError(error)) {
+        // The platform already considers the run over — the slot is free.
+        return { closed: true };
+      }
+      lastError = error;
+      if (!isRetryableCloseError(error)) break;
+    }
+  }
+  return { closed: false, ...(lastError ? { lastError } : {}) };
+}
+
+/**
+ * Remember that `task`'s remote container is still alive on the platform so a
+ * later reconciliation pass can close it once the platform API recovers.
+ */
+function markContainerOrphaned(graph: GraphService, task: Task, reason: string): void {
+  const assets = graph.listTaskAssets(task.id).filter(
+    (asset) =>
+      asset.taskId === task.id &&
+      (asset.meta["container_status"] === "available" ||
+        asset.meta["unique_code"] === task.externalId),
+  );
+  for (const asset of assets) {
+    graph.updateAsset(asset.id, {
+      meta: {
+        ...asset.meta,
+        container_close_pending: true,
+        container_close_reason: reason.slice(0, 200),
+      },
+    });
+  }
+}
 
 /**
  * Attempt to close the remote container associated with a finished/completed Task
@@ -604,19 +711,25 @@ export async function closeTaskContainerIfActive(
       }
     }
 
-    try {
-      const closed = await plugin.closeContainer(task.externalId!);
-      if (closed.closed || options?.force) {
-        markContainerAssetsStopped(graph, task);
-      }
-      return closed.closed;
-    } catch (error) {
-      if (isPlatformRunFinishedError(error)) {
-        markContainerAssetsStopped(graph, task);
-        return true;
-      }
-      throw error;
+    const outcome = await closeWithRetry(() => plugin.closeContainer!(task.externalId!));
+    if (outcome.closed) {
+      markContainerAssetsStopped(graph, task);
+      return true;
     }
+    // Could not confirm the platform released the instance: flag the asset so a
+    // later reconciliation pass closes it instead of leaking the quota slot.
+    markContainerOrphaned(
+      graph,
+      task,
+      outcome.lastError instanceof Error ? outcome.lastError.message : String(outcome.lastError ?? "unknown"),
+    );
+    if (options?.force) {
+      // The task is terminal regardless; do not keep claiming a close we failed.
+      return false;
+    }
+    throw outcome.lastError instanceof Error
+      ? outcome.lastError
+      : new Error(`关闭远程容器失败: ${String(outcome.lastError ?? "unknown")}`);
   })().finally(() => {
     if (byTask.get(task.id) === run) {
       byTask.delete(task.id);

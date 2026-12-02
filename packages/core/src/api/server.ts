@@ -52,7 +52,13 @@ import {
   shouldAutoGenerateReport,
   type TaskReportExportItem,
 } from "../reporting/index.ts";
-import { loadRuntimeSettings, saveRuntimeSettings } from "../settings.ts";
+import {
+  encodeConfigBase64,
+  exportConcurrencyConfig,
+  loadRuntimeSettings,
+  parseConcurrencyConfigImport,
+  saveRuntimeSettings,
+} from "../settings.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import { summarizeAgentRun } from "../repositories/sqlite/mappers.ts";
 import {
@@ -72,6 +78,7 @@ import {
   type WebAccessConfigUpdateInput,
 } from "../agent/web-access-config.ts";
 import type {
+  Asset,
   AssetComponent,
   AssetKind,
   AssetState,
@@ -140,6 +147,9 @@ export interface ApiRuntimeHooks {
   notifySchedulerConfigChanged?: () => void;
   closeTaskContainer?: (taskId: string, options?: { force?: boolean }) => Promise<boolean>;
   notifyContainerReleased?: (taskId?: string, released?: boolean) => void;
+  /** Close platform challenge instances still held open for terminal Tasks. */
+  reconcileRemoteContainers?: () => Promise<number>;
+  onAssetChanged?: (asset: Asset) => void;
   getBroadcastStats?: (taskId: string) => BroadcastStatsSnapshot | undefined;
   stopProjectTasks?: (projectId: string) => {
     projectId: string;
@@ -148,6 +158,7 @@ export interface ApiRuntimeHooks {
     autoScheduleEnabled: boolean;
     state: SchedulerState;
   };
+  deleteProject?: (projectId: string) => Promise<boolean>;
   generateTaskReport?: (
     taskId: string,
     options?: { templateOverride?: string; reason?: "auto_on_finished" | "manual"; wait?: boolean },
@@ -947,10 +958,20 @@ export class ApiServer {
       }
     });
 
-    this.route("DELETE", "/api/projects/:pid", (ctx) => {
+    this.route("DELETE", "/api/projects/:pid", async (ctx) => {
       const projectId = ctx.params["pid"] as string;
+      if (this.options.runtime?.deleteProject) {
+        const deleted = await this.options.runtime.deleteProject(projectId);
+        if (!deleted) throw new HttpError(404, "project not found");
+        return { ok: true, id: projectId };
+      }
+      const hadQueue = (this.options.repos.schedulerQueue.listByProject(projectId).length ?? 0) > 0;
+      this.fallbackScheduler?.clear(projectId);
       const deleted = this.options.graph.deleteProject(projectId);
       if (!deleted) throw new HttpError(404, "project not found");
+      if (hadQueue) {
+        this.emit({ type: "scheduler_updated", state: this.getSchedulerState() });
+      }
       return { ok: true, id: projectId };
     });
 
@@ -1123,7 +1144,7 @@ export class ApiServer {
           body?.version !== undefined ||
           body?.banner !== undefined ||
           body?.components !== undefined;
-        return this.options.graph.updateAsset(existing.id, {
+        const updated = this.options.graph.updateAsset(existing.id, {
           state,
           ...(hasMeta || hasFingerprint
             ? { meta: body?.meta ? { ...existing.meta, ...body.meta } : { ...existing.meta } }
@@ -1135,8 +1156,10 @@ export class ApiServer {
             ? { components: body.components as AssetComponent[] | null }
             : {}),
         });
+        this.options.runtime?.onAssetChanged?.(updated);
+        return updated;
       }
-      return this.options.graph.createAsset({
+      const created = this.options.graph.createAsset({
         projectId,
         taskId,
         kind,
@@ -1150,6 +1173,8 @@ export class ApiServer {
           ? { components: body.components as AssetComponent[] | null }
           : {}),
       });
+      this.options.runtime?.onAssetChanged?.(created);
+      return created;
     });
 
     this.route("PATCH", "/api/assets/:aid", (ctx) => {
@@ -1170,7 +1195,7 @@ export class ApiServer {
         throw new HttpError(400, "invalid asset state");
       }
       assertOptionalAssetFingerprintStrings(body as Record<string, unknown> | undefined);
-      return this.options.graph.updateAsset(assetId, {
+      const updated = this.options.graph.updateAsset(assetId, {
         ...(body?.state !== undefined ? { state: body.state } : {}),
         ...(body?.meta !== undefined ? { meta: { ...existing.meta, ...body.meta } } : {}),
         ...(body?.product !== undefined ? { product: body.product } : {}),
@@ -1178,6 +1203,8 @@ export class ApiServer {
         ...(body?.banner !== undefined ? { banner: body.banner } : {}),
         ...(body?.components !== undefined ? { components: body.components } : {}),
       });
+      this.options.runtime?.onAssetChanged?.(updated);
+      return updated;
     });
 
     // -----------------------------------------------------------------------
@@ -1519,7 +1546,7 @@ export class ApiServer {
       for (const asset of body.assets ?? []) {
         const name = asset.name?.trim();
         if (!name || !VALID_ASSET_KINDS.has(asset.kind)) continue;
-        this.options.graph.createAsset({
+        const created = this.options.graph.createAsset({
           projectId: body.projectId,
           ...(asset.taskScoped ? { taskId: task.id } : {}),
           kind: asset.kind,
@@ -1533,6 +1560,7 @@ export class ApiServer {
             ? { components: (asset as { components?: AssetComponent[] | null }).components }
             : {}),
         });
+        this.options.runtime?.onAssetChanged?.(created);
       }
 
       return task;
@@ -1555,7 +1583,8 @@ export class ApiServer {
 
     this.route("PATCH", "/api/tasks/:tid/status", async (ctx) => {
       const taskId = ctx.params["tid"] as string;
-      if (!this.options.graph.getTask(taskId)) {
+      const prevTask = this.options.graph.getTask(taskId);
+      if (!prevTask) {
         throw new HttpError(404, "task not found");
       }
       const body = ctx.body as { status?: string };
@@ -1571,6 +1600,9 @@ export class ApiServer {
         throw new HttpError(409, "cannot change status of a running task except to stopped");
       }
       this.options.graph.setTaskStatus(taskId, status);
+      if (prevTask.status === "stopped" && (status === "active" || status === "pending")) {
+        this.options.graph.updateTaskMeta(taskId, { timeBudgetResetAt: now() });
+      }
       // Any status other than `running` means the container should go back
       // to the platform.
       if (status !== "running") {
@@ -1583,7 +1615,10 @@ export class ApiServer {
 
     this.route("DELETE", "/api/tasks/:tid", (ctx) => {
       const taskId = ctx.params["tid"] as string;
-      if (this.options.runtime?.isTaskRunning(taskId)) {
+      const isPreparing = Boolean(
+        this.options.runtime?.getSchedulerState?.()?.preparingTaskIds?.includes(taskId),
+      );
+      if (this.options.runtime?.isTaskRunning(taskId) || isPreparing) {
         throw new HttpError(409, "cannot delete a running task");
       }
       const hadQueue = Boolean(this.options.repos.schedulerQueue.get(taskId));
@@ -2065,19 +2100,39 @@ export class ApiServer {
         throw new HttpError(400, "settings payload is required");
       }
       try {
-        const runtime = this.options.runtime
-          ? this.options.runtime.updateSettings(body)
-          : saveRuntimeSettings(this.options.repos.settings, body);
-        if (this.options.runtime?.notifySchedulerConfigChanged) {
-          this.options.runtime.notifySchedulerConfigChanged();
-        } else {
-          this.fallbackScheduler?.notifyConfigChanged();
-        }
-        return { runtime };
+        return { runtime: this.applyRuntimeSettingsPatch(body) };
       } catch (error) {
         throw new HttpError(400, error instanceof Error ? error.message : String(error));
       }
     });
+
+    this.route("GET", "/api/settings/concurrency/export", (ctx) => {
+      const runtime = this.options.runtime
+        ? this.options.runtime.getSettings()
+        : loadRuntimeSettings(this.options.repos.settings);
+      return this.respondConfigExport(ctx, "suisei-concurrency", exportConcurrencyConfig(runtime));
+    });
+
+    this.route(
+      "POST",
+      "/api/settings/concurrency/import",
+      (ctx) => {
+        if (!ctx.rawBody || ctx.rawBody.length === 0) {
+          throw new HttpError(400, "concurrency config payload is required");
+        }
+        try {
+          const patch = parseConcurrencyConfigImport(ctx.rawBody);
+          const runtime = this.applyRuntimeSettingsPatch(patch);
+          return {
+            importedKeys: Object.keys(patch),
+            runtime,
+          };
+        } catch (error) {
+          throw new HttpError(400, error instanceof Error ? error.message : String(error));
+        }
+      },
+      { rawBody: true },
+    );
 
     this.route("GET", "/api/settings/web-access", () => {
       const runtime = this.options.runtime
@@ -2464,6 +2519,18 @@ export class ApiServer {
       if (body.maxConcurrentLocalTasks !== undefined) {
         patch.maxConcurrentLocalTasks = body.maxConcurrentLocalTasks;
       }
+      if (body.taskTimeBudgetMinutes !== undefined) {
+        patch.taskTimeBudgetMinutes = body.taskTimeBudgetMinutes;
+      }
+      if (body.taskCostBudgetUsd !== undefined) {
+        patch.taskCostBudgetUsd = body.taskCostBudgetUsd;
+      }
+      if (body.taskTokenBudgetM !== undefined) {
+        patch.taskTokenBudgetM = body.taskTokenBudgetM;
+      }
+      if (body.possibilitySelectionMode !== undefined) {
+        patch.possibilitySelectionMode = body.possibilitySelectionMode;
+      }
       try {
         const runtime = this.options.runtime
           ? this.options.runtime.updateSettings(patch)
@@ -2561,6 +2628,43 @@ export class ApiServer {
         apis: catalog.apis,
       };
     });
+
+    this.route("GET", "/api/models/export", async (ctx) => {
+      const runtime = this.options.runtime
+        ? this.options.runtime.getSettings()
+        : loadRuntimeSettings(this.options.repos.settings);
+      const includeSecrets = ctx.query.get("includeSecrets") !== "0";
+      const exported = await this.models.exportConfig(runtime, { includeSecrets });
+      return this.respondConfigExport(ctx, "suisei-models", exported);
+    });
+
+    this.route(
+      "POST",
+      "/api/models/import",
+      async (ctx) => {
+        if (!ctx.rawBody || ctx.rawBody.length === 0) {
+          throw new HttpError(400, "model config payload is required");
+        }
+        try {
+          const result = await this.models.importConfig(ctx.rawBody);
+          const runtime =
+            Object.keys(result.runtimePatch).length > 0
+              ? this.applyRuntimeSettingsPatch(result.runtimePatch)
+              : this.options.runtime
+                ? this.options.runtime.getSettings()
+                : loadRuntimeSettings(this.options.repos.settings);
+          return {
+            importedProviders: result.importedProviders,
+            updatedCredentials: result.updatedCredentials,
+            skippedMaskedKeys: result.skippedMaskedKeys,
+            runtime,
+          };
+        } catch (error) {
+          throw new HttpError(400, error instanceof Error ? error.message : String(error));
+        }
+      },
+      { rawBody: true },
+    );
 
     this.route("POST", "/api/models/providers", async (ctx) => {
       const body = ctx.body as CustomProviderInput | undefined;
@@ -3005,6 +3109,74 @@ export class ApiServer {
     }
   }
 
+  private applyRuntimeSettingsPatch(patch: Partial<RuntimeSettings>): RuntimeSettings {
+    const runtime = this.options.runtime
+      ? this.options.runtime.updateSettings(patch)
+      : saveRuntimeSettings(this.options.repos.settings, patch);
+    if (this.options.runtime?.notifySchedulerConfigChanged) {
+      this.options.runtime.notifySchedulerConfigChanged();
+    } else {
+      this.fallbackScheduler?.notifyConfigChanged();
+    }
+    return runtime;
+  }
+
+  private respondConfigExport(
+    ctx: RequestContext,
+    baseFilename: string,
+    exported: { format: string; exportedAt: string; includeSecrets?: boolean },
+  ): unknown {
+    const formatParam = (ctx.query.get("format") ?? "base64").trim().toLowerCase();
+    if (formatParam !== "base64" && formatParam !== "json") {
+      throw new HttpError(400, 'format 仅支持 "base64" 或 "json"');
+    }
+    const download = ctx.query.get("download") === "1";
+    const dateTag = exported.exportedAt.slice(0, 10);
+    if (formatParam === "json") {
+      return download
+        ? this.sendConfigAttachment(
+            ctx.res,
+            `${baseFilename}-${dateTag}.json`,
+            "application/json; charset=utf-8",
+            `${JSON.stringify(exported, null, 2)}\n`,
+          )
+        : exported;
+    }
+    const base64 = encodeConfigBase64(exported);
+    if (download) {
+      return this.sendConfigAttachment(
+        ctx.res,
+        `${baseFilename}-${dateTag}.b64.txt`,
+        "text/plain; charset=utf-8",
+        `${base64}\n`,
+      );
+    }
+    return {
+      format: exported.format,
+      encoding: "base64" as const,
+      exportedAt: exported.exportedAt,
+      ...(exported.includeSecrets !== undefined ? { includeSecrets: exported.includeSecrets } : {}),
+      base64,
+    };
+  }
+
+  private sendConfigAttachment(
+    res: ServerResponse,
+    filename: string,
+    contentType: string,
+    content: string,
+  ): undefined {
+    const payload = Buffer.from(content, "utf8");
+    res.writeHead(200, {
+      "Content-Type": contentType,
+      "Content-Length": payload.length,
+      "Cache-Control": "no-store",
+      "Content-Disposition": `attachment; filename="${filename}"`,
+    });
+    res.end(payload);
+    return undefined;
+  }
+
   private maybeAutoTriggerReportOnFinished(taskId: string): void {
     if (this.options.runtime?.isTaskRunning(taskId)) return;
     const task = this.options.graph.getTask(taskId);
@@ -3173,8 +3345,14 @@ function normalizeProjectSettings(settings: ProjectSettings): ProjectSettings {
   if ("reportTemplate" in next && typeof next.reportTemplate === "string") {
     next.reportTemplate = next.reportTemplate.trim();
   }
-  const normalizeAutoHintNumber = (
-    field: "autoHintAfterMinutes" | "autoHintAfterRounds" | "autoHintAfterTokensM",
+  const normalizeOptionalNumber = (
+    field:
+      | "taskTimeBudgetMinutes"
+      | "taskCostBudgetUsd"
+      | "taskTokenBudgetM"
+      | "autoHintAfterMinutes"
+      | "autoHintAfterRounds"
+      | "autoHintAfterTokensM",
     integerOnly: boolean,
   ): void => {
     if (!(field in next)) return;
@@ -3188,9 +3366,24 @@ function normalizeProjectSettings(settings: ProjectSettings): ProjectSettings {
     }
     next[field] = integerOnly ? Math.floor(raw) : raw;
   };
-  normalizeAutoHintNumber("autoHintAfterMinutes", false);
-  normalizeAutoHintNumber("autoHintAfterRounds", true);
-  normalizeAutoHintNumber("autoHintAfterTokensM", false);
+  normalizeOptionalNumber("taskTimeBudgetMinutes", false);
+  normalizeOptionalNumber("taskCostBudgetUsd", false);
+  normalizeOptionalNumber("taskTokenBudgetM", false);
+  normalizeOptionalNumber("autoHintAfterMinutes", false);
+  normalizeOptionalNumber("autoHintAfterRounds", true);
+  normalizeOptionalNumber("autoHintAfterTokensM", false);
+
+  if ("possibilitySelectionMode" in next) {
+    const rawMode = (next as unknown as Record<string, unknown>)["possibilitySelectionMode"];
+    if (rawMode === undefined || rawMode === null || rawMode === "") {
+      next.possibilitySelectionMode = undefined;
+    } else if (rawMode !== "llm" && rawMode !== "programmatic_cost") {
+      throw new HttpError(
+        400,
+        "possibilitySelectionMode must be 'llm' or 'programmatic_cost'",
+      );
+    }
+  }
 
   const platform = next.platform;
   if (!platform) return next;

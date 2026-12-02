@@ -4,6 +4,7 @@ import type { Repositories } from "../repositories/interfaces.ts";
 import type {
   AgentRunSummary,
   Fact,
+  PossibilitySelectionMode,
   ProjectSettings,
   RuntimeSettings,
 } from "../types.ts";
@@ -40,6 +41,8 @@ export interface MeasureAutoHintUsageOptions {
   currentRunStartedAtMs?: number;
   sessionPlannerIds?: ReadonlySet<string>;
   nowMs?: number;
+  /** Ignore run intervals ending at or before this epoch timestamp (ms), and clamp earlier starts. */
+  sinceMs?: number;
 }
 
 export interface AutoFetchTaskHintOptions {
@@ -85,6 +88,59 @@ function clampNonNegative(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
 }
 
+function pickLayeredThreshold(
+  projVal: number | null | undefined,
+  rtVal: number | undefined,
+  integerOnly = false,
+): number {
+  const raw =
+    projVal !== undefined && projVal !== null ? clampNonNegative(projVal) : clampNonNegative(rtVal);
+  return integerOnly ? Math.floor(raw) : raw;
+}
+
+/**
+ * Resolve effective task time budget (in minutes) by layering per-project overrides
+ * over global runtime settings (`null`/`undefined` on project inherits global;
+ * `0` explicitly disables the budget for the project).
+ */
+export function resolveTaskTimeBudgetMinutes(
+  runtime?: Partial<Pick<RuntimeSettings, "taskTimeBudgetMinutes">>,
+  project?: Partial<Pick<ProjectSettings, "taskTimeBudgetMinutes">>,
+): number {
+  return pickLayeredThreshold(project?.taskTimeBudgetMinutes, runtime?.taskTimeBudgetMinutes, false);
+}
+
+/**
+ * Resolve effective task cumulative USD cost budget (`0` disables / unlimited).
+ */
+export function resolveTaskCostBudgetUsd(
+  runtime?: Partial<Pick<RuntimeSettings, "taskCostBudgetUsd">>,
+  project?: Partial<Pick<ProjectSettings, "taskCostBudgetUsd">>,
+): number {
+  return pickLayeredThreshold(project?.taskCostBudgetUsd, runtime?.taskCostBudgetUsd, false);
+}
+
+/**
+ * Resolve effective task cumulative token budget in millions (`M`, `0` disables / unlimited).
+ */
+export function resolveTaskTokenBudgetM(
+  runtime?: Partial<Pick<RuntimeSettings, "taskTokenBudgetM">>,
+  project?: Partial<Pick<ProjectSettings, "taskTokenBudgetM">>,
+): number {
+  return pickLayeredThreshold(project?.taskTokenBudgetM, runtime?.taskTokenBudgetM, false);
+}
+
+/**
+ * Resolve effective open-Possibility selection policy (`"llm"` or `"programmatic_cost"`).
+ */
+export function resolvePossibilitySelectionMode(
+  runtime?: Partial<Pick<RuntimeSettings, "possibilitySelectionMode">>,
+  project?: Partial<Pick<ProjectSettings, "possibilitySelectionMode">>,
+): PossibilitySelectionMode {
+  const raw = project?.possibilitySelectionMode ?? runtime?.possibilitySelectionMode;
+  return raw === "programmatic_cost" ? "programmatic_cost" : "llm";
+}
+
 /**
  * Resolve effective auto-hint thresholds by layering per-project overrides over
  * global runtime settings (`null`/`undefined` on project inherits global; `0`
@@ -98,20 +154,10 @@ export function resolveAutoHintThresholds(
     Pick<ProjectSettings, "autoHintAfterMinutes" | "autoHintAfterRounds" | "autoHintAfterTokensM">
   >,
 ): AutoHintThresholds {
-  const pick = (
-    projVal: number | null | undefined,
-    rtVal: number | undefined,
-    integerOnly = false,
-  ): number => {
-    const raw =
-      projVal !== undefined && projVal !== null ? clampNonNegative(projVal) : clampNonNegative(rtVal);
-    return integerOnly ? Math.floor(raw) : raw;
-  };
-
   return {
-    afterMinutes: pick(project?.autoHintAfterMinutes, runtime?.autoHintAfterMinutes, false),
-    afterRounds: pick(project?.autoHintAfterRounds, runtime?.autoHintAfterRounds, true),
-    afterTokensM: pick(project?.autoHintAfterTokensM, runtime?.autoHintAfterTokensM, false),
+    afterMinutes: pickLayeredThreshold(project?.autoHintAfterMinutes, runtime?.autoHintAfterMinutes, false),
+    afterRounds: pickLayeredThreshold(project?.autoHintAfterRounds, runtime?.autoHintAfterRounds, true),
+    afterTokensM: pickLayeredThreshold(project?.autoHintAfterTokensM, runtime?.autoHintAfterTokensM, false),
   };
 }
 
@@ -191,6 +237,88 @@ function countPriorRounds(
   return total + currentMax;
 }
 
+function collectMergedElapsedMs(
+  runs: readonly AgentRunSummary[],
+  options: { currentRunStartedAtMs?: number; nowMs?: number; sinceMs?: number } = {},
+): number {
+  const nowMs = options.nowMs ?? Date.now();
+  const sinceMs =
+    options.sinceMs !== undefined && Number.isFinite(options.sinceMs) ? options.sinceMs : undefined;
+  const intervals: Array<[number, number]> = [];
+
+  for (const run of runs) {
+    if (run.kind === "reporter") continue;
+    const startMs = Date.parse(run.startedAt);
+    if (!Number.isFinite(startMs)) continue;
+    let endMs = run.finishedAt ? Date.parse(run.finishedAt) : Number.NaN;
+    if (!Number.isFinite(endMs)) {
+      endMs = run.status === "running" ? nowMs : startMs;
+    }
+    const clampedStart = sinceMs !== undefined ? Math.max(startMs, sinceMs) : startMs;
+    if (endMs > clampedStart) {
+      intervals.push([clampedStart, endMs]);
+    }
+  }
+
+  if (options.currentRunStartedAtMs !== undefined && Number.isFinite(options.currentRunStartedAtMs)) {
+    const curStart =
+      sinceMs !== undefined
+        ? Math.max(options.currentRunStartedAtMs, sinceMs)
+        : options.currentRunStartedAtMs;
+    if (nowMs > curStart) {
+      intervals.push([curStart, nowMs]);
+    }
+  }
+
+  return mergeElapsedMs(intervals);
+}
+
+/**
+ * Measure cumulative USD cost and total tokens for a Task across all Agent runs.
+ */
+export function measureTaskCostUsage(
+  repos: Repositories,
+  taskId: string,
+): { totalCostUsd: number; totalTokens: number; totalTokensM: number } {
+  const runs: AgentRunSummary[] =
+    repos.agentRuns.listSummariesByTask?.(taskId) ??
+    repos.agentRuns.listByTask(taskId).map(summarizeAgentRun);
+
+  let totalCostUsd = 0;
+  let totalTokens = 0;
+  for (const run of runs) {
+    const runCost = run.tokenUsage?.total.cost ?? 0;
+    if (Number.isFinite(runCost) && runCost > 0) {
+      totalCostUsd += runCost;
+    }
+    const runTokens = run.tokenUsage?.total.totalTokens ?? run.totalTokens ?? 0;
+    if (Number.isFinite(runTokens) && runTokens > 0) {
+      totalTokens += runTokens;
+    }
+  }
+  return {
+    totalCostUsd,
+    totalTokens,
+    totalTokensM: totalTokens / 1_000_000,
+  };
+}
+
+/**
+ * Measure cumulative active execution time (in ms) for a Task across persisted
+ * non-reporter Agent runs plus the optional current session window, excluding
+ * paused/queued idle gaps between runs.
+ */
+export function measureTaskActiveElapsedMs(
+  repos: Repositories,
+  taskId: string,
+  options: Pick<MeasureAutoHintUsageOptions, "currentRunStartedAtMs" | "nowMs" | "sinceMs"> = {},
+): number {
+  const runs: AgentRunSummary[] =
+    repos.agentRuns.listSummariesByTask?.(taskId) ??
+    repos.agentRuns.listByTask(taskId).map(summarizeAgentRun);
+  return collectMergedElapsedMs(runs, options);
+}
+
 /**
  * Measure cumulative active execution time, exploration rounds, and tokens for a Task.
  */
@@ -205,35 +333,17 @@ export function measureTaskAutoHintUsage(
     repos.agentRuns.listByTask(taskId).map(summarizeAgentRun);
 
   let totalTokens = 0;
-  const intervals: Array<[number, number]> = [];
-
   for (const run of runs) {
     const runTokens = run.tokenUsage?.total.totalTokens ?? run.totalTokens ?? 0;
     if (Number.isFinite(runTokens) && runTokens > 0) {
       totalTokens += runTokens;
     }
-
-    if (run.kind === "reporter") continue;
-    const startMs = Date.parse(run.startedAt);
-    if (!Number.isFinite(startMs)) continue;
-    let endMs = run.finishedAt ? Date.parse(run.finishedAt) : Number.NaN;
-    if (!Number.isFinite(endMs)) {
-      endMs = run.status === "running" ? nowMs : startMs;
-    }
-    if (endMs > startMs) {
-      intervals.push([startMs, endMs]);
-    }
   }
 
-  if (
-    options.currentRunStartedAtMs !== undefined &&
-    Number.isFinite(options.currentRunStartedAtMs) &&
-    nowMs > options.currentRunStartedAtMs
-  ) {
-    intervals.push([options.currentRunStartedAtMs, nowMs]);
-  }
-
-  const elapsedMs = mergeElapsedMs(intervals);
+  const elapsedMs = collectMergedElapsedMs(runs, {
+    currentRunStartedAtMs: options.currentRunStartedAtMs,
+    nowMs,
+  });
   const elapsedMinutes = elapsedMs / 60_000;
   const priorRounds = countPriorRounds(runs, options);
   const currentRound =

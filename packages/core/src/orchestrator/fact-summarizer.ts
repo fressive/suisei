@@ -1,5 +1,5 @@
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { isLlmAuthError, isLlmDeferrableError } from "../agent/llm-errors.ts";
+import { isLlmApiError } from "../agent/llm-errors.ts";
 import { createSubagentSession, isAbortError, runAbortablePrompt } from "../agent/pi-runtime.ts";
 import { selectSteppedTail } from "../agent/prompts.ts";
 import { serializeAgentTranscript, trackSessionTranscript } from "../agent/transcript.ts";
@@ -11,6 +11,7 @@ const FACT_SUMMARIZER_SYSTEM_PROMPT =
   "你是 Suisei 的事实摘要与精简 Agent，只负责将当前积累的 Fact 合并去重并提炼为结构化状态摘要，不使用任何工具，严格输出精简 Markdown 摘要。";
 
 const DEFAULT_MIN_FACTS_TO_SUMMARIZE = 8;
+const DEFAULT_SUMMARIZE_TIMEOUT_MS = 120_000;
 const MAX_FULL_FACTS = 120;
 const MAX_DELTA_FACTS = 60;
 
@@ -49,6 +50,8 @@ export interface LlmFactSummarizerOptions {
   onAgentUpdate?: (run: AgentRunRecord) => void;
   /** Minimum number of Facts before calling the LLM summarizer (default: 8). */
   minFactsToSummarize?: number;
+  /** Per-call timeout (ms) before falling back to raw facts instead of blocking planning (default: 120s). */
+  timeoutMs?: number;
 }
 
 /**
@@ -75,10 +78,10 @@ export function buildFactSummaryPrompt(input: {
     "1. **保留 8 位 `fact_id` 锚点**：每条关键结论必须保留其代表性 `` `xxxxxxxx` `` id（供 Planner 在 `declare[].from` 引用）。",
     "2. **合并去重与淘汰过期信息**：把同源重复探测、同一接口反复验证合并成一条精炼结论；若容器实例已变更（新 IP/新动态 flag），明确标出最新有效入口，淘汰失效旧地址。",
     "3. **按结构分组输出**（有内容才写，无内容省略，总字数控制在 1500 字内）：",
-    "   - `### 已确立入口与利用链`（URL/端口、LFI/RCE/SQLi 等有效利用方式与 webshell/中继通道）",
-    "   - `### 资产与内网拓扑`（各主机/端口/服务指纹及真实网段归属）",
-    "   - `### 凭据、密钥与会话`（已验证用户名/密码/API Key/Secret，明确区分失败尝试）",
-    "   - `### 已验收关卡与已排除方向`（已拿到并验收的 flag 位置 + 已彻底排除的接口/参数/Header/词表边界；禁止模糊概括，须保留具体排除项以防 Planner 重派）",
+    "   - `### 已确立入口与利用链`（有效入口坐标、已验证利用路径与持久通道）",
+    "   - `### 资产与内网拓扑`（各节点端口、服务指纹及网络归属）",
+    "   - `### 凭据、密钥与会话`（已验证凭据/令牌/密钥，明确区分失败尝试）",
+    "   - `### 已验收关卡与已排除方向`（已达成目标位置 + 已彻底排除的测试范围与前置边界；禁止模糊概括，须保留具体排除项以防重复派发）",
     "4. 仅陈述已确认事实，不臆测、不输出 JSON、不给出下一步行动计划。",
   ];
 
@@ -207,6 +210,28 @@ export class LlmFactSummarizer implements FactSummarizer {
 
     let handle: Awaited<ReturnType<typeof createSubagentSession>> | undefined;
     let untrack: (() => void) | undefined;
+    const timeoutMs = this.options.timeoutMs ?? DEFAULT_SUMMARIZE_TIMEOUT_MS;
+    const callController = new AbortController();
+    let timedOut = false;
+    const onExternalAbort = (): void => {
+      callController.abort(input.signal?.reason);
+    };
+    if (input.signal) {
+      if (input.signal.aborted) {
+        callController.abort(input.signal.reason);
+      } else {
+        input.signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+    const timeoutTimer =
+      timeoutMs > 0 && Number.isFinite(timeoutMs)
+        ? setTimeout(() => {
+            if (!input.signal?.aborted) {
+              timedOut = true;
+              callController.abort("fact_summarizer_timeout");
+            }
+          }, timeoutMs)
+        : undefined;
     try {
       const modelRuntime = this.options.getModelRuntime
         ? await this.options.getModelRuntime()
@@ -236,7 +261,7 @@ export class LlmFactSummarizer implements FactSummarizer {
         );
       }
 
-      const text = (await runAbortablePrompt(handle, prompt, input.signal)).trim();
+      const text = (await runAbortablePrompt(handle, prompt, callController.signal)).trim();
       if (repos && shouldPersist) {
         const snapshot = serializeAgentTranscript(handle.session.messages, model);
         repos.agentRuns.update(agentId, {
@@ -258,7 +283,8 @@ export class LlmFactSummarizer implements FactSummarizer {
       this.cacheByTask.set(input.taskId, nextResult);
       return nextResult;
     } catch (error) {
-      const aborted = Boolean(input.signal?.aborted || isAbortError(error));
+      const abortedExternally = Boolean(input.signal?.aborted);
+      const aborted = abortedExternally || (!timedOut && isAbortError(error));
       if (repos && shouldPersist) {
         const snapshot = handle
           ? serializeAgentTranscript(handle.session.messages, model)
@@ -266,21 +292,27 @@ export class LlmFactSummarizer implements FactSummarizer {
         repos.agentRuns.update(agentId, {
           status: "failed",
           finishedAt: now(),
-          error: aborted
+          error: abortedExternally
             ? "程序停止，任务已暂停"
-            : error instanceof Error
-              ? error.message
-              : String(error),
+            : timedOut
+              ? `Fact 摘要超时（${Math.round(timeoutMs / 1000)}s），回退使用原始事实`
+              : aborted
+                ? "程序停止，任务已暂停"
+                : error instanceof Error
+                  ? error.message
+                  : String(error),
           ...(snapshot ? { messages: snapshot.messages, tokenUsage: snapshot.tokenUsage } : {}),
         });
         emitUpdate();
       }
       if (aborted) return undefined;
-      if (isLlmAuthError(error) || isLlmDeferrableError(error)) {
+      if (isLlmApiError(error)) {
         throw error;
       }
       return prev;
     } finally {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      input.signal?.removeEventListener("abort", onExternalAbort);
       untrack?.();
       handle?.dispose();
     }

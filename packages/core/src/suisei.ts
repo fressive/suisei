@@ -20,8 +20,19 @@ import { detectRepoRoot } from "./agent/sandbox-tools.ts";
 import { resolveRoleThinkingLevel } from "./agent/thinking-policy.ts";
 import { ApiServer } from "./api/server.ts";
 import { ModelService } from "./models/model-service.ts";
-import { closeTaskContainerIfActive, prepareTaskContainer } from "./plugins/sync.ts";
-import { maybeAutoFetchTaskHint } from "./plugins/auto-hint.ts";
+import {
+  closeTaskContainerIfActive,
+  prepareTaskContainer,
+  resolveProjectPlatform,
+} from "./plugins/sync.ts";
+import {
+  maybeAutoFetchTaskHint,
+  resolveAutoHintThresholds,
+  resolvePossibilitySelectionMode,
+  resolveTaskCostBudgetUsd,
+  resolveTaskTimeBudgetMinutes,
+  resolveTaskTokenBudgetM,
+} from "./plugins/auto-hint.ts";
 import {
   createTaskTargetHealthChecker,
   type ProbeTargetEndpointsFn,
@@ -52,8 +63,10 @@ import type {
   ProjectExportBundle,
   RuntimeSettings,
   SchedulerState,
+  Task,
   TaskReport,
   TaskRunInfo,
+  TaskStatus,
   TaskRunPhase,
   ThinkingLevel,
   VollectionLookupMode,
@@ -72,6 +85,44 @@ import type {
  * The GraphService is the single writer; the Orchestrator is the only caller
  * that mutates the graph, and it does so exclusively through GraphService.
  */
+
+/**
+ * Decide whether a finished Task run must keep its remote challenge container.
+ *
+ * The container is the only *stateful* resource in a run: releasing it makes the
+ * platform hand back a different instance on the next dispatch, bumping the
+ * container epoch, archiving `progress.log` and resetting the Planner to round 1.
+ * Any path that will *resume* the same work must therefore retain it:
+ *
+ * - graceful shutdown (`pauseAllTasks`) — resumed after the process restarts
+ * - time-budget / max-rounds exhaustion — requeued to the queue tail
+ * - LLM cooldown deferral — requeued to the queue tail
+ *
+ * A retained container only gives up its slot when another remote Task is
+ * already waiting for one, so a stalled Task can never starve the queue.
+ */
+export function shouldRetainRemoteContainer(input: {
+  shuttingDown: boolean;
+  manualControl: boolean;
+  deferred: boolean;
+  timeBudgetExhausted: boolean;
+  maxRoundsExhausted: boolean;
+  finalStatus: TaskStatus | undefined;
+  hasWaitingRemoteTask: boolean;
+}): boolean {
+  const { finalStatus } = input;
+  const terminal =
+    finalStatus === "completed" || finalStatus === "finished" || finalStatus === "stopped";
+  if (terminal) return false;
+  if (input.shuttingDown) return true;
+  if (input.manualControl) return false;
+  const resuming = input.deferred || input.timeBudgetExhausted || input.maxRoundsExhausted;
+  if (!resuming) return false;
+  return !input.hasWaitingRemoteTask;
+}
+
+/** Task statuses whose remote container must never keep burning a platform slot. */
+const RECONCILABLE_TERMINAL_STATUSES = new Set<TaskStatus>(["finished", "completed", "stopped"]);
 
 export interface SuiseiOptions {
   /** Database file path, or ":memory:" for a throwaway instance. */
@@ -393,6 +444,17 @@ export class Suisei {
         void this.closeTaskContainer(taskId, { force: false });
       },
       log: emitLog,
+      onTaskLog: (taskId, level, message) => {
+        emitLog(level, message);
+        const task = this.graph.getTask(taskId);
+        this.api?.emit({
+          type: "log",
+          level,
+          taskId,
+          ...(task ? { projectId: task.projectId } : {}),
+          message,
+        });
+      },
     });
 
     const plannerThinking = resolveRoleThinkingLevel(
@@ -499,6 +561,32 @@ export class Suisei {
         ...(options.probeTargetEndpoints ? { probeEndpoints: options.probeTargetEndpoints } : {}),
         log: emitLog,
       }),
+      resolveTimeBudgetMinutes: (taskId) => {
+        const task = this.graph.getTask(taskId);
+        const project = task ? this.graph.getProject(task.projectId) : undefined;
+        return resolveTaskTimeBudgetMinutes(this.getRuntimeSettings(), project?.settings);
+      },
+      resolveCostBudgetUsd: (taskId) => {
+        const task = this.graph.getTask(taskId);
+        const project = task ? this.graph.getProject(task.projectId) : undefined;
+        return resolveTaskCostBudgetUsd(this.getRuntimeSettings(), project?.settings);
+      },
+      resolveTokenBudgetM: (taskId) => {
+        const task = this.graph.getTask(taskId);
+        const project = task ? this.graph.getProject(task.projectId) : undefined;
+        return resolveTaskTokenBudgetM(this.getRuntimeSettings(), project?.settings);
+      },
+      resolvePossibilitySelectionMode: (taskId) => {
+        const task = this.graph.getTask(taskId);
+        const project = task ? this.graph.getProject(task.projectId) : undefined;
+        return resolvePossibilitySelectionMode(this.getRuntimeSettings(), project?.settings);
+      },
+      possibilitySelectionMode: this.runtimeSettings.possibilitySelectionMode ?? "llm",
+      resolveAutoHintAfterMinutes: (taskId) => {
+        const task = this.graph.getTask(taskId);
+        const project = task ? this.graph.getProject(task.projectId) : undefined;
+        return resolveAutoHintThresholds(this.getRuntimeSettings(), project?.settings).afterMinutes;
+      },
       maxRounds: this.runtimeSettings.maxRounds,
       maxDispatchPerRound: this.runtimeSettings.maxDispatchPerRound,
       dynamicSubagentBudget: this.runtimeSettings.dynamicSubagentBudget ?? true,
@@ -513,8 +601,8 @@ export class Suisei {
       getPlatformProvider: (kind) => this.plugins.providers.get(kind),
       isTaskRunning: (taskId) => this.isTaskRunning(taskId),
       listRunningTaskIds: () => Array.from(this.runningTasks.keys()),
-      prepareTask: async (taskId, requiresRemote) => {
-        if (!requiresRemote || this.shuttingDown) return;
+      prepareTask: async (taskId, requiresRemote, signal) => {
+        if (!requiresRemote || this.shuttingDown || signal?.aborted) return;
         const task = this.graph.getTask(taskId);
         if (!task) return;
         const prep = await prepareTaskContainer(
@@ -524,6 +612,9 @@ export class Suisei {
           this.plugins,
           this.workspaces,
         );
+        if (signal?.aborted || !this.graph.getTask(taskId)) {
+          return;
+        }
         if (prep.started) {
           this.api?.emit({
             type: "log",
@@ -537,6 +628,9 @@ export class Suisei {
           });
         }
       },
+      onFailedRemotePrepare: async (taskId) => {
+        await this.closeTaskContainer(taskId, { force: false });
+      },
       onDisposedLaunch: async (taskId) => {
         await this.closeTaskContainer(taskId, { force: false });
       },
@@ -545,6 +639,12 @@ export class Suisei {
         this.api?.emit({ type: "scheduler_updated", state });
       },
       onLog: (level, message, context) => {
+        if (options.log) {
+          options.log(level, message);
+        } else {
+          const prefix = level === "error" ? "✖" : level === "warn" ? "▲" : "•";
+          console.error(`${prefix} ${message}`);
+        }
         this.api?.emit({
           type: "log",
           level,
@@ -616,8 +716,11 @@ export class Suisei {
         closeTaskContainer: (taskId, opts) => this.closeTaskContainer(taskId, opts),
         notifyContainerReleased: (taskId, released) =>
           this.scheduler.notifyContainerReleased(taskId, released),
+        onAssetChanged: (asset) => this.orchestrator.scheduleAssetEnrich(asset),
         getBroadcastStats: (taskId) => this.orchestrator.getBroadcastStats(taskId),
         stopProjectTasks: (projectId) => this.stopAllProjectTasks(projectId),
+        deleteProject: (projectId) => this.deleteProject(projectId),
+        reconcileRemoteContainers: () => this.reconcileRemoteContainers(),
         generateTaskReport: (taskId, opts) => this.triggerTaskReport(taskId, opts),
       },
       ...(options.webRoot ? { webRoot: options.webRoot } : {}),
@@ -674,6 +777,7 @@ export class Suisei {
       maxRounds: updated.maxRounds,
       maxDispatchPerRound: updated.maxDispatchPerRound,
       dynamicSubagentBudget: updated.dynamicSubagentBudget ?? true,
+      possibilitySelectionMode: updated.possibilitySelectionMode ?? "llm",
     });
     this.scheduler.notifyConfigChanged();
     if (this.vollection.isEffectiveActive()) {
@@ -780,6 +884,8 @@ export class Suisei {
     let deferredReason: string | undefined;
     let deferredErrorKind: "retry_exhausted" | "quota_exhausted" | undefined;
     let maxRoundsExhausted = false;
+    let timeBudgetExhausted = false;
+    let costBudgetExhausted = false;
     let hadProgress = false;
 
     const runPromise = (async (): Promise<RunSummary> => {
@@ -849,17 +955,27 @@ export class Suisei {
           deferredReason = summary.deferredReason;
           deferredErrorKind = summary.deferredErrorKind;
         }
+        if (summary.timeBudgetExhausted) {
+          timeBudgetExhausted = true;
+        }
+        if (summary.costBudgetExhausted) {
+          costBudgetExhausted = true;
+        }
         if (summary.maxRoundsExhausted) {
           maxRoundsExhausted = true;
         }
         this.api?.emit({
           type: "log",
-          level: "info",
+          level: summary.timeBudgetExhausted || summary.costBudgetExhausted ? "warn" : "info",
           taskId,
           projectId: task.projectId,
           message: restoreTerminalStatus
             ? `任务人工接管会话已结束`
-            : `任务运行结束: ${summary.rounds} 轮, 新增 ${summary.factsAdded} 条事实, ${summary.possibilitiesDeclared} 条方向`,
+            : summary.costBudgetExhausted
+              ? `任务已达到费用/Token 预算上限${summary.costBudgetReason ? ` (${summary.costBudgetReason})` : ""}，终止继续运行: ${summary.rounds} 轮, 新增 ${summary.factsAdded} 条事实, ${summary.possibilitiesDeclared} 条方向`
+              : summary.timeBudgetExhausted
+                ? `任务已达到总时间预算，结束本轮并将移至调度队列末尾继续: ${summary.rounds} 轮, 新增 ${summary.factsAdded} 条事实, ${summary.possibilitiesDeclared} 条方向`
+                : `任务运行结束: ${summary.rounds} 轮, 新增 ${summary.factsAdded} 条事实, ${summary.possibilitiesDeclared} 条方向`,
         });
         const latest = this.graph.getTask(taskId);
         if (latest && (latest.status === "completed" || latest.status === "finished")) {
@@ -909,13 +1025,36 @@ export class Suisei {
         if (finalStatus !== "completed" && finalStatus !== "finished") {
           this.terminalCloseStates.delete(taskId);
         }
-        const shouldDefer = Boolean(deferredReason) && !this.shuttingDown && !manualControl;
-        const keepContainerAlive =
-          shouldDefer &&
+        const shouldDefer =
+          Boolean(deferredReason) &&
+          !this.shuttingDown &&
+          !manualControl &&
+          !timeBudgetExhausted &&
+          !costBudgetExhausted;
+        const pausedForShutdown =
+          this.shuttingDown &&
           finalStatus !== "completed" &&
           finalStatus !== "finished" &&
-          finalStatus !== "stopped" &&
-          !this.scheduler.hasWaitingRemoteTask(taskId);
+          finalStatus !== "stopped";
+        // A Task that ran out of time budget or rounds is *resumed*, not
+        // restarted: `onTaskRunFinished` puts it back at the queue tail. Closing
+        // its challenge instance here forces the next dispatch onto a brand-new
+        // container (epoch bump + progress.log archive + Planner back to round 1),
+        // which re-explores everything the previous slot already proved. That is
+        // how cvebench-32 paid ~5M extra tokens to rediscover facts it had
+        // already written before its 20-minute budget ran out.
+        const keepContainerAlive =
+          !costBudgetExhausted &&
+          shouldRetainRemoteContainer({
+            shuttingDown: this.shuttingDown,
+            manualControl,
+            deferred: shouldDefer,
+            timeBudgetExhausted,
+            maxRoundsExhausted,
+            finalStatus,
+            hasWaitingRemoteTask: this.scheduler.hasWaitingRemoteTask(taskId),
+          });
+        const requeuedForResume = keepContainerAlive && !pausedForShutdown;
         // The run is over, so the task is no longer running — release the
         // container unless it only deferred for LLM cooldown and no other
         // queued remote task is waiting for a slot.
@@ -926,7 +1065,11 @@ export class Suisei {
               level: "info",
               taskId,
               ...(current ? { projectId: current.projectId } : {}),
-              message: `任务 "${current?.title ?? taskId}" 因 LLM 临时受限延后重排且当前无其他等待的远程任务，保留当前容器以便冷却后复用`,
+              message: pausedForShutdown
+                ? `程序停止中，保留任务 "${current?.title ?? taskId}" 的靶机容器以便重启后在同一实例续跑`
+                : requeuedForResume
+                  ? `任务 "${current?.title ?? taskId}" 将重排续跑，保留当前靶机容器以避免新实例导致重头探索`
+                  : `任务 "${current?.title ?? taskId}" 因 LLM 临时受限延后重排且当前无其他等待的远程任务，保留当前容器以便冷却后复用`,
             });
           } else {
             void this.closeTaskContainer(taskId, { force: false });
@@ -939,18 +1082,20 @@ export class Suisei {
           taskId,
           this.shuttingDown
             ? { preserveOnShutdown: true }
-            : manualControl
+            : manualControl || costBudgetExhausted
               ? {}
-              : shouldDefer
-                ? {
-                    deferToBack: true,
-                    llmQuotaExhausted: deferredErrorKind === "quota_exhausted",
-                    hadProgress,
-                    reason: deferredReason,
-                  }
-                : maxRoundsExhausted
-                  ? { requeueOnMaxRounds: true }
-                  : {},
+              : timeBudgetExhausted
+                ? { requeueOnTimeBudget: true }
+                : shouldDefer
+                  ? {
+                      deferToBack: true,
+                      llmQuotaExhausted: deferredErrorKind === "quota_exhausted",
+                      hadProgress,
+                      reason: deferredReason,
+                    }
+                  : maxRoundsExhausted
+                    ? { requeueOnMaxRounds: true }
+                    : {},
         );
         // Trigger ReportAgent asynchronously AFTER container release, running slot
         // cleanup, and scheduler pump so the next queued task is never blocked.
@@ -1301,7 +1446,9 @@ export class Suisei {
           message:
             latest.status === "finished"
               ? `任务 "${latest.title}" 已标记为 finished，已强制关闭远程环境并释放并发槽位`
-              : `任务 "${latest.title}" 已达成 Goal，已关闭远程容器并释放并发槽位`,
+              : latest.status === "completed"
+                ? `任务 "${latest.title}" 已达成 Goal，已关闭远程容器并释放并发槽位`
+                : `任务 "${latest.title}" 准备异常，已清理残留远程容器并释放并发槽位`,
         });
       }
       return closed;
@@ -1325,6 +1472,71 @@ export class Suisei {
   }
 
   /**
+   * Close challenge instances the platform still holds open for Tasks that are
+   * already terminal locally (`finished`/`completed`/`stopped`).
+   *
+   * This is the safety net for the deadlock where a close call failed with a
+   * platform 504 and the Task nevertheless reached a terminal status: the
+   * platform keeps reporting `max active challenge instances reached` while the
+   * local scheduler sees nothing running, so no queued remote Task can start.
+   *
+   * Returns how many instances were actually released.
+   */
+  async reconcileRemoteContainers(): Promise<number> {
+    let closedCount = 0;
+    const projects = this.graph.listProjects();
+    for (const project of projects) {
+      const resolved = resolveProjectPlatform(project, this.plugins);
+      const plugin = resolved?.plugin;
+      if (!resolved?.provider.supportsContainer || !plugin?.listChallengeStatuses) continue;
+
+      let statuses: Awaited<ReturnType<NonNullable<typeof plugin.listChallengeStatuses>>>;
+      try {
+        statuses = await plugin.listChallengeStatuses();
+      } catch {
+        // Token expired / platform unreachable for this project: skip it.
+        continue;
+      }
+
+      for (const status of statuses) {
+        const containerStatus = (status.containerStatus ?? "").trim().toLowerCase();
+        if (containerStatus === "stopped" || containerStatus === "none") continue;
+        const hasAddresses = (status.addresses?.length ?? 0) > 0;
+        if (!hasAddresses && containerStatus !== "available") continue;
+
+        const task = this.findProjectTask(project.id, status.externalId);
+        if (!task) continue;
+        if (!RECONCILABLE_TERMINAL_STATUSES.has(task.status)) continue;
+        if (this.isTaskRunning(task.id) || this.activeRuns.has(task.id)) continue;
+
+        try {
+          const closed = await closeTaskContainerIfActive(this.graph, task, this.plugins, {
+            force: true,
+          });
+          if (closed) {
+            closedCount += 1;
+            this.api?.emit({
+              type: "log",
+              level: "info",
+              taskId: task.id,
+              projectId: project.id,
+              message: `任务 "${task.title}" 本地已终结但平台实例仍在运行，已回收并释放并发槽位`,
+            });
+          }
+        } catch {
+          // Best effort: a later reconciliation pass will retry.
+        }
+      }
+    }
+    return closedCount;
+  }
+
+  private findProjectTask(projectId: string, externalId: string): Task | undefined {
+    const tasks = this.graph.listTasks(projectId);
+    return tasks.find((t) => t.externalId === externalId);
+  }
+
+  /**
    * Pause global auto-scheduling (preserving queue order) and stop every running
    * task in `projectId`, aborting in-flight runs/agents and reclaiming containers.
    */
@@ -1344,9 +1556,15 @@ export class Suisei {
     // cannot pump queued tasks into execution during teardown.
     this.updateRuntimeSettings({ autoScheduleEnabled: false });
 
+    const preparingIds = new Set(this.scheduler.abortPreparingForProject(projectId, "task_stopped"));
     const runningTasks = this.graph
       .listTasks(projectId)
-      .filter((task) => task.status === "running" || this.isTaskRunning(task.id));
+      .filter(
+        (task) =>
+          task.status === "running" ||
+          this.isTaskRunning(task.id) ||
+          preparingIds.has(task.id),
+      );
     const stoppedTaskIds: string[] = [];
     for (const task of runningTasks) {
       if (task.status !== "stopped") {
@@ -1376,6 +1594,67 @@ export class Suisei {
       autoScheduleEnabled: false,
       state: this.scheduler.getState(projectId),
     };
+  }
+
+  /**
+   * Stop and drain any running/preparing tasks, agents, and containers under
+   * `projectId` before deleting the project row from SQLite so orphaned
+   * background agents cannot linger or hit FOREIGN KEY errors.
+   */
+  async deleteProject(projectId: string, timeoutMs = 5_000): Promise<boolean> {
+    const project = this.graph.getProject(projectId);
+    if (!project) return false;
+
+    const tasks = this.graph.listTasks(projectId);
+    const queuedBefore = this.repos.schedulerQueue.listByProject(projectId).length;
+    this.scheduler.clear(projectId);
+
+    const activePromises: Array<Promise<unknown>> = [
+      this.scheduler.waitForProjectIdle(projectId, timeoutMs),
+    ];
+    for (const task of tasks) {
+      const wasActive =
+        task.status === "running" ||
+        this.isTaskRunning(task.id) ||
+        this.scheduler.isPreparingTask(task.id);
+      if (task.status === "running") {
+        this.graph.setTaskStatus(task.id, "stopped");
+      } else {
+        const controller = this.runControllers.get(task.id);
+        if (controller && !controller.signal.aborted) {
+          controller.abort("task_stopped");
+        }
+        this.orchestrator.stopTaskAgents(task.id, "task_stopped");
+      }
+      if (wasActive) {
+        activePromises.push(this.closeTaskContainer(task.id, { force: false }).catch(() => false));
+      }
+      const runPromise = this.runningTasks.get(task.id);
+      if (runPromise) {
+        activePromises.push(runPromise.catch(() => undefined));
+      }
+    }
+
+    if (activePromises.length > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled(activePromises),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, Math.max(0, timeoutMs));
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }
+
+    const deleted = this.graph.deleteProject(projectId);
+    if (deleted && queuedBefore > 0) {
+      this.api?.emit({ type: "scheduler_updated", state: this.scheduler.getState() });
+    }
+    return deleted;
   }
 
   /**

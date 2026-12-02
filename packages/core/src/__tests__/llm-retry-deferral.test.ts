@@ -165,6 +165,9 @@ describe("runPrompt LLM retry-exhausted detection", () => {
       '429 {"type":"error","error":{"type":"rate_limit_error","message":"已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)"}}';
     expect(classifyLlmErrorMessage(minimaxMsg)).toBe("quota_exhausted");
     expect(classifyLlmErrorMessage("insufficient_quota: billing limit")).toBe("quota_exhausted");
+    expect(
+      classifyLlmErrorMessage('Mistral Vibe Code: API budget exhausted. (HTTP 402, 2303)'),
+    ).toBe("quota_exhausted");
     expect(classifyLlmErrorMessage('{"code":"1308","message":"usage limit"}')).toBe(
       "quota_exhausted",
     );
@@ -201,7 +204,7 @@ describe("runPrompt LLM retry-exhausted detection", () => {
     const authErr = new LlmApiError("401 Unauthorized", { retryExhausted: false });
     expect(isLlmAuthError(authErr)).toBe(true);
     expect(isLlmQuotaExhaustedError(authErr)).toBe(false);
-    expect(isLlmDeferrableError(authErr)).toBe(false);
+    expect(isLlmDeferrableError(authErr)).toBe(true);
 
     let abortRetryCalled = false;
     const handle = createFakeSessionHandle(async ({ emit, messages }) => {
@@ -486,6 +489,67 @@ describe("TaskScheduler requeueToBack and cooldown", () => {
       });
       await new Promise((resolve) => setTimeout(resolve, 65));
       expect(started.length).toBe(5);
+
+      scheduler.dispose();
+    } finally {
+      db.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("caps default scheduler retry backoff and quota cooldown at 60s across repeated deferrals", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-sched-cap-60s-"));
+    const db = new Database(join(tempDir, "test.db"));
+
+    try {
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const project = graph.createProject("proj");
+      const t1 = graph.createTask({
+        projectId: project.id,
+        title: "t1",
+        origin: "t1",
+        goals: [],
+      });
+
+      const settings = {
+        ...loadRuntimeSettings(repos.settings),
+        autoScheduleEnabled: true,
+        maxConcurrentTasks: 1,
+        maxConcurrentRemoteTasks: 1,
+        maxConcurrentLocalTasks: 1,
+      };
+      const logs: string[] = [];
+
+      const scheduler = new TaskScheduler({
+        graph,
+        repos,
+        getSettings: () => settings,
+        isTaskRunning: () => false,
+        listRunningTaskIds: () => [],
+        startTask: () => {},
+        onLog: (_level, message) => {
+          logs.push(message);
+        },
+      });
+
+      scheduler.enqueue([t1.id]);
+      for (let i = 1; i <= 5; i += 1) {
+        graph.setTaskStatus(t1.id, "active");
+        scheduler.onTaskRunFinished(t1.id, {
+          deferToBack: true,
+          llmQuotaExhausted: i === 5,
+          reason: `llm error ${i}`,
+        });
+      }
+
+      const backoffLogs = logs.filter((msg) => msg.includes("移至调度队列末尾"));
+      expect(backoffLogs.length).toBe(5);
+      expect(backoffLogs[0]).toContain("冷却 30s");
+      for (const msg of backoffLogs.slice(1)) {
+        expect(msg).toContain("60s 后可重排");
+      }
+      expect(logs.some((msg) => msg.includes("已暂停自动调度 60s"))).toBe(true);
 
       scheduler.dispose();
     } finally {

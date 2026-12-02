@@ -1,3 +1,5 @@
+import { parseEdgeOperations } from "../../graph/edge-operations.ts";
+import { parsePossibilityCostProfile } from "../../graph/possibility-cost.ts";
 import { summarizeMessagesTokenUsage } from "../../agent/usage.ts";
 import type {
   AgentKind,
@@ -11,6 +13,7 @@ import type {
   Branch,
   Fact,
   FactOrigin,
+  FactRetraction,
   Goal,
   CheckerKind,
   Possibility,
@@ -131,6 +134,9 @@ export function toAsset(row: Row): Asset {
 }
 
 export function toFact(row: Row): Fact {
+  const isDynamic = Boolean(row["dynamic"]);
+  const epochRaw = row["container_epoch"];
+  const containerEpoch = typeof epochRaw === "number" ? epochRaw : undefined;
   return {
     id: str(row, "id"),
     taskId: str(row, "task_id"),
@@ -140,11 +146,15 @@ export function toFact(row: Row): Fact {
     origin: str(row, "origin") as FactOrigin,
     discoveredBy: strOrNull(row, "discovered_by"),
     createdAt: str(row, "created_at"),
+    ...(isDynamic ? { dynamic: true } : {}),
+    ...(containerEpoch !== undefined ? { containerEpoch } : {}),
     seq: Number(row["seq"] ?? 0),
   };
 }
 
 export function toPossibility(row: Row): Possibility {
+  const operations = parseEdgeOperations(row["operations_json"]);
+  const costProfile = parsePossibilityCostProfile(row["cost_profile_json"]);
   return {
     id: str(row, "id"),
     taskId: str(row, "task_id"),
@@ -160,6 +170,20 @@ export function toPossibility(row: Row): Possibility {
     concludedAt: strOrNull(row, "concluded_at"),
     supersededAt: strOrNull(row, "superseded_at"),
     seq: Number(row["seq"] ?? 0),
+    ...(operations ? { operations } : {}),
+    ...(costProfile ? { costProfile } : {}),
+  };
+}
+
+export function toFactRetraction(row: Row): FactRetraction {
+  const epochRaw = row["container_epoch"];
+  return {
+    factId: str(row, "fact_id"),
+    taskId: str(row, "task_id"),
+    retractedByPossibilityId: strOrNull(row, "retracted_by_possibility_id"),
+    reason: str(row, "reason"),
+    containerEpoch: typeof epochRaw === "number" ? epochRaw : null,
+    createdAt: str(row, "created_at"),
   };
 }
 

@@ -2,11 +2,22 @@ import type { Repositories } from "../repositories/interfaces.ts";
 import { GraphService } from "../graph/graph-service.ts";
 import { CheckerService } from "../checker/checker-service.ts";
 import { newId, now } from "../ids.ts";
-import type { AgentRunRecord, Fact, PossibilityWithSources, TaskRunPhase } from "../types.ts";
+import type {
+  AgentRunRecord,
+  Fact,
+  PossibilitySelectionMode,
+  PossibilityWithSources,
+  TaskRunPhase,
+} from "../types.ts";
 import type {
   TargetHealthCheckInput,
   TargetHealthCheckResult,
 } from "../plugins/target-circuit-breaker.ts";
+import {
+  hasFetchedPlatformHint,
+  measureTaskActiveElapsedMs,
+  measureTaskCostUsage,
+} from "../plugins/auto-hint.ts";
 import {
   descriptionSimilarity,
   findHistoricalDuplicate,
@@ -15,21 +26,34 @@ import {
   type SupervisorDecision,
 } from "../supervisor/supervisor.ts";
 import {
+  isLlmApiError,
   isLlmAuthError,
-  isLlmDeferrableError,
   isLlmQuotaExhaustedError,
+  isLlmRetryExhaustedError,
+  type LlmErrorKind,
 } from "../agent/llm-errors.ts";
+import { isTransientProviderError } from "./transient-errors.ts";
 import { ProgressLog } from "../agent/progress-log.ts";
 import { computeCausalDifficulty } from "../metrics/causal-difficulty.ts";
 import { buildTaskMetrics } from "../metrics/project-metrics.ts";
 import { isConvergenceFailureReason } from "../metrics/task-metrics.ts";
 import { isBinaryCategory } from "./category.ts";
-import { computeCoverage, renderCoverageSection } from "./coverage.ts";
-import { resolveRoundSubagentBudget } from "./dynamic-budget.ts";
+import {
+  resolveInitialDynamicMaxRounds,
+  resolveRequeuedMaxRounds,
+  resolveRoundSubagentBudget,
+} from "./dynamic-budget.ts";
 import { inferExpectedFlagCount } from "./flag-candidates.ts";
+import {
+  collectRecoveryPlan,
+  finalizeRecoveryEpoch,
+  type RecoverAgentTaskResult,
+  type RecoveryPlan,
+} from "./edge-replay.ts";
 import type { FactSummarizer, FactSummaryResult } from "./fact-summarizer.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { LlmPlanner, resolvePlanDispatchIds, type Planner } from "./planner.ts";
+import { rankOpenPossibilitiesByCost } from "./possibility-selector.ts";
 import { SupervisorRuntime } from "./supervisor-runtime.ts";
 import type { WorkspaceManager } from "./workspace.ts";
 
@@ -67,8 +91,27 @@ export interface TaskRunnerOptions {
   maybeAutoFetchHint?: (ctx: AutoHintCheckContext) => Promise<unknown>;
   /** Optional target/container health check & circuit breaker evaluated before planning round >= 2. */
   checkTargetHealth?: (ctx: TargetHealthCheckInput) => Promise<TargetHealthCheckResult>;
+  /** Resolve the active execution time budget in minutes for a Task (`0` = unlimited). */
+  resolveTimeBudgetMinutes?: (taskId: string) => number;
+  /** Resolve cumulative USD cost budget for a Task (`0` = unlimited). */
+  resolveCostBudgetUsd?: (taskId: string) => number;
+  /** Resolve cumulative million-token (`M`) budget for a Task (`0` = unlimited). */
+  resolveTokenBudgetM?: (taskId: string) => number;
+  /** Resolve open Possibility selection policy (`"llm"` or `"programmatic_cost"`) for a Task. */
+  resolvePossibilitySelectionMode?: (taskId: string) => PossibilitySelectionMode;
+  /** Default Possibility selection policy when resolver is omitted. */
+  possibilitySelectionMode?: PossibilitySelectionMode;
+  /** Resolve the active minutes threshold for automatic hint fetching (`0` = disabled). */
+  resolveAutoHintAfterMinutes?: (taskId: string) => number;
   /** Task workspaces, used to surface recent `progress.log` context into the Planner. */
   workspaces?: WorkspaceManager;
+  /** Optional custom `RecoverAgent` runner used when restarting container epochs. */
+  recoverAgent?: (input: {
+    taskId: string;
+    plan: RecoveryPlan;
+    round?: number;
+    signal?: AbortSignal;
+  }) => Promise<RecoverAgentTaskResult>;
   /** Interval (ms) for periodic supervisor watchdog checks while Subagents run. Set `<= 0` to disable. */
   watchdogIntervalMs?: number;
   /** Maximum number of rounds. */
@@ -88,6 +131,14 @@ export interface TaskRunnerOptions {
 
 export interface TaskRunCallbacks {
   maxRounds?: number;
+  /** Optional override for this run's active time budget in minutes (`0` = unlimited). */
+  timeBudgetMinutes?: number;
+  /** Optional override for this run's cumulative USD cost budget (`0` = unlimited). */
+  costBudgetUsd?: number;
+  /** Optional override for this run's cumulative million-token budget (`0` = unlimited). */
+  tokenBudgetM?: number;
+  /** Optional override for this run's Possibility selection mode (`"llm"` or `"programmatic_cost"`). */
+  possibilitySelectionMode?: PossibilitySelectionMode;
   /** Allow running even when the Task is already `finished` / `completed` (manual user control). */
   manualControl?: boolean;
   signal?: AbortSignal;
@@ -108,6 +159,12 @@ export interface RunSummary {
   deferredErrorKind?: "retry_exhausted" | "quota_exhausted";
   /** True when the run stopped specifically because it reached the `maxRounds` ceiling with open goals. */
   maxRoundsExhausted?: boolean;
+  /** True when the run terminated because the Task reached its cumulative active time budget. */
+  timeBudgetExhausted?: boolean;
+  /** True when the run terminated because the Task reached its USD cost or token budget. */
+  costBudgetExhausted?: boolean;
+  /** Human-readable explanation when `costBudgetExhausted` is true. */
+  costBudgetReason?: string;
 }
 
 export class TaskRunner {
@@ -129,7 +186,18 @@ export class TaskRunner {
 
   updateOptions(
     patch: Partial<
-      Pick<TaskRunnerOptions, "maxRounds" | "maxDispatchPerRound" | "dynamicSubagentBudget">
+      Pick<
+        TaskRunnerOptions,
+        | "maxRounds"
+        | "maxDispatchPerRound"
+        | "dynamicSubagentBudget"
+        | "possibilitySelectionMode"
+        | "resolveTimeBudgetMinutes"
+        | "resolveCostBudgetUsd"
+        | "resolveTokenBudgetM"
+        | "resolvePossibilitySelectionMode"
+        | "resolveAutoHintAfterMinutes"
+      >
     >,
   ): void {
     this.options = { ...this.options, ...patch };
@@ -182,7 +250,7 @@ export class TaskRunner {
     }
     taskSet.add(controller);
 
-    const promise = this.executeRun(taskId, controller.signal, runOptions);
+    const promise = this.executeRun(taskId, controller.signal, runOptions, controller);
     this.activePromises.add(promise);
     try {
       return await promise;
@@ -201,7 +269,8 @@ export class TaskRunner {
   private async executeRun(
     taskId: string,
     signal: AbortSignal,
-    runOptions?: TaskRunCallbacks,
+    runOptions: TaskRunCallbacks | undefined,
+    runController: AbortController,
   ): Promise<RunSummary> {
     const { graph, orchestrator, planner } = this.options;
     const baseMaxRounds = runOptions?.maxRounds ?? this.options.maxRounds ?? 10;
@@ -213,13 +282,51 @@ export class TaskRunner {
           initialTask.meta?.flagCount,
         )
       : 1;
-    // Multi-flag penetration tasks need room beyond the default 10 rounds unless
-    // the caller pinned a smaller explicit test ceiling.
+    // Multi-flag and difficulty-aware round scaling: keep Run 1 strictly at
+    // `initialMaxRounds` (`>= 50% of ceiling`) so slow/underestimated easy tasks
+    // release slots cleanly; escalate only when re-queued for a subsequent run.
     const manualControl = Boolean(runOptions?.manualControl);
-    const maxRounds =
-      runOptions?.maxRounds === undefined && expectedFlags > 1 && baseMaxRounds >= 10
-        ? Math.max(baseMaxRounds, Math.min(20, expectedFlags * 4))
-        : baseMaxRounds;
+    const maxRoundsPlan = resolveInitialDynamicMaxRounds({
+      baseMaxRounds,
+      explicitMaxRounds: runOptions?.maxRounds,
+      expectedFlags: expectedFlags ?? 1,
+      meta: initialTask?.meta,
+    });
+    let maxRounds = maxRoundsPlan.initialMaxRounds;
+    if (maxRoundsPlan.enabled && initialTask) {
+      const priorFacts = graph.listFacts(taskId);
+      const priorPossibilities = graph.listPossibilities(taskId);
+      const priorAgentRuns = this.options.repos.agentRuns.listByTask(taskId);
+      const priorAgentFacts = priorFacts.filter(
+        (f) => f.path !== "__origin__" && f.origin === "agent",
+      );
+      const hasPriorRun =
+        priorAgentRuns.length > 0 || priorAgentFacts.length > 0 || priorPossibilities.length > 0;
+      if (hasPriorRun) {
+        const priorCausal = computeCausalDifficulty({
+          task: initialTask,
+          goals: graph.listGoals(taskId),
+          facts: priorFacts,
+          possibilities: priorPossibilities,
+        });
+        const requeuedDecision = resolveRequeuedMaxRounds({
+          plan: maxRoundsPlan,
+          hasPriorRun: true,
+          priorAgentFactCount: priorAgentFacts.length,
+          priorCausal,
+        });
+        if (requeuedDecision.escalated) {
+          maxRounds = requeuedDecision.maxRounds;
+          if (requeuedDecision.reason) {
+            this.log("info", `task ${taskId} ${requeuedDecision.reason}`);
+          }
+        } else if (maxRounds !== baseMaxRounds) {
+          this.log("info", `task ${taskId} ${maxRoundsPlan.reason}`);
+        }
+      } else if (maxRounds !== baseMaxRounds) {
+        this.log("info", `task ${taskId} ${maxRoundsPlan.reason}`);
+      }
+    }
     const maxDispatch = this.options.maxDispatchPerRound ?? 3;
     const emitPhase = (phase: TaskRunPhase, round: number, detail?: string): void => {
       this.options.onPhase?.(phase, round, detail);
@@ -238,6 +345,7 @@ export class TaskRunner {
 
     const runStartedAtMs = Date.now();
     const sessionPlannerIds = new Set<string>();
+    const watchdogMs = this.options.watchdogIntervalMs ?? 20_000;
     let rounds = 0;
     let factsAdded = 0;
     let possibilitiesDeclared = 0;
@@ -245,7 +353,25 @@ export class TaskRunner {
     let lastSupervisorDecision: SupervisorDecision | undefined;
     let deferredReason: string | undefined;
     let deferredErrorKind: "retry_exhausted" | "quota_exhausted" | undefined;
-    let fatalLlmError = false;
+    const MAX_CONSECUTIVE_LLM_ERRORS = 3;
+    let consecutiveLlmErrors = 0;
+    const recordLlmError = (input: {
+      kind?: LlmErrorKind;
+      retryExhausted?: boolean;
+    }): {
+      reachedThreshold: boolean;
+      deferKind: "retry_exhausted" | "quota_exhausted";
+    } => {
+      if (input.retryExhausted) {
+        consecutiveLlmErrors = MAX_CONSECUTIVE_LLM_ERRORS;
+      } else {
+        consecutiveLlmErrors += 1;
+      }
+      return {
+        reachedThreshold: consecutiveLlmErrors >= MAX_CONSECUTIVE_LLM_ERRORS,
+        deferKind: input.kind === "quota_exhausted" ? "quota_exhausted" : "retry_exhausted",
+      };
+    };
     let stoppedOnNoCandidates = false;
     let consecutivePlannerErrors = 0;
     let prevRoundRuns = 0;
@@ -256,9 +382,245 @@ export class TaskRunner {
     let prevRoundStartFactSeq = 0;
     let lastFactSummary: FactSummaryResult | undefined;
 
+    // Track auto-hint checks across the entire `executeRun` session (planning,
+    // summarizing, supervising, and dispatching) instead of only during dispatch,
+    // serializing concurrent ticks and boundary checks through one promise.
+    let activeAutoHintPromise: Promise<void> | null = null;
+    const triggerAutoHintCheck = async (
+      round: number,
+      source: "check" | "watchdog",
+    ): Promise<void> => {
+      if (!this.options.maybeAutoFetchHint || this.isHalted(taskId, signal, manualControl)) {
+        return;
+      }
+      if (activeAutoHintPromise) {
+        await activeAutoHintPromise;
+        return;
+      }
+      const checkPromise = this.options
+        .maybeAutoFetchHint({
+          taskId,
+          round,
+          runStartedAtMs,
+          sessionPlannerIds,
+          signal,
+        })
+        .then(() => undefined)
+        .catch((err) => {
+          const label = source === "watchdog" ? "auto-hint watchdog failed" : "auto-hint check failed";
+          this.log(
+            "warn",
+            `${label}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        })
+        .finally(() => {
+          if (activeAutoHintPromise === checkPromise) {
+            activeAutoHintPromise = null;
+          }
+        });
+      activeAutoHintPromise = checkPromise;
+      await checkPromise;
+    };
+
+    let hintWatchdogTimer: NodeJS.Timeout | undefined;
+    let autoHintDeadlineTimer: NodeJS.Timeout | undefined;
+    const stopAutoHintDeadlineTimer = (): void => {
+      if (autoHintDeadlineTimer) {
+        clearTimeout(autoHintDeadlineTimer);
+        autoHintDeadlineTimer = undefined;
+      }
+    };
+    const stopHintWatchdog = (): void => {
+      if (hintWatchdogTimer) {
+        clearInterval(hintWatchdogTimer);
+        hintWatchdogTimer = undefined;
+      }
+      stopAutoHintDeadlineTimer();
+    };
+
+    const enforceTimeBudget = !manualControl || runOptions?.timeBudgetMinutes !== undefined;
+    let timeBudgetExhausted = false;
+    let timeBudgetTimer: NodeJS.Timeout | undefined;
+    const stopTimeBudgetTimer = (): void => {
+      if (timeBudgetTimer) {
+        clearTimeout(timeBudgetTimer);
+        timeBudgetTimer = undefined;
+      }
+    };
+    const resolveBudgetMs = (): number => {
+      if (!enforceTimeBudget) return 0;
+      const raw =
+        runOptions?.timeBudgetMinutes ?? this.options.resolveTimeBudgetMinutes?.(taskId) ?? 0;
+      return typeof raw === "number" && Number.isFinite(raw) && raw > 0
+        ? Math.round(raw * 60_000)
+        : 0;
+    };
+    const syncTimeBudget = (): boolean => {
+      if (timeBudgetExhausted) return true;
+      if (!enforceTimeBudget || signal.aborted) {
+        stopTimeBudgetTimer();
+        return false;
+      }
+      const budgetMs = resolveBudgetMs();
+      if (budgetMs <= 0) {
+        stopTimeBudgetTimer();
+        return false;
+      }
+      const currentTaskForBudget = graph.getTask(taskId);
+      const resetAtMsRaw = currentTaskForBudget?.meta?.timeBudgetResetAt
+        ? Date.parse(currentTaskForBudget.meta.timeBudgetResetAt)
+        : Number.NaN;
+      const budgetSinceMs = Number.isFinite(resetAtMsRaw) ? resetAtMsRaw : undefined;
+      const elapsedMs = measureTaskActiveElapsedMs(this.options.repos, taskId, {
+        currentRunStartedAtMs: runStartedAtMs,
+        ...(budgetSinceMs !== undefined ? { sinceMs: budgetSinceMs } : {}),
+      });
+      const remainingMs = budgetMs - elapsedMs;
+      if (remainingMs <= 0) {
+        const current = graph.getTask(taskId);
+        if (
+          !current ||
+          current.status === "completed" ||
+          current.status === "finished" ||
+          (!manualControl && orchestrator.openGoals(taskId).length === 0)
+        ) {
+          stopTimeBudgetTimer();
+          return false;
+        }
+        timeBudgetExhausted = true;
+        stopTimeBudgetTimer();
+        stopHintWatchdog();
+        this.log(
+          "warn",
+          `task ${taskId} 已达到任务时间预算 (${(elapsedMs / 60_000).toFixed(2)}/${(budgetMs / 60_000).toFixed(2)} 分钟)，结束本轮占用并准备移至队尾`,
+        );
+        orchestrator.stopTaskAgents(taskId, "task_time_budget_exhausted");
+        runController.abort("task_time_budget_exhausted");
+        return true;
+      }
+      stopTimeBudgetTimer();
+      timeBudgetTimer = setTimeout(() => {
+        syncTimeBudget();
+      }, Math.min(remainingMs, 0x7fffffff));
+      return false;
+    };
+
+    const enforceCostBudget =
+      !manualControl ||
+      runOptions?.costBudgetUsd !== undefined ||
+      runOptions?.tokenBudgetM !== undefined;
+    let costBudgetExhausted = false;
+    let costBudgetReason: string | undefined;
+    const resolveCostLimits = (): { costUsd: number; tokenM: number } => {
+      if (!enforceCostBudget) return { costUsd: 0, tokenM: 0 };
+      const rawUsd = runOptions?.costBudgetUsd ?? this.options.resolveCostBudgetUsd?.(taskId) ?? 0;
+      const rawTokenM = runOptions?.tokenBudgetM ?? this.options.resolveTokenBudgetM?.(taskId) ?? 0;
+      return {
+        costUsd: typeof rawUsd === "number" && Number.isFinite(rawUsd) && rawUsd > 0 ? rawUsd : 0,
+        tokenM:
+          typeof rawTokenM === "number" && Number.isFinite(rawTokenM) && rawTokenM > 0
+            ? rawTokenM
+            : 0,
+      };
+    };
+    const syncCostBudget = (): boolean => {
+      if (costBudgetExhausted) return true;
+      if (!enforceCostBudget || signal.aborted) return false;
+      const limits = resolveCostLimits();
+      if (limits.costUsd <= 0 && limits.tokenM <= 0) return false;
+      const usage = measureTaskCostUsage(this.options.repos, taskId);
+      const hitUsd = limits.costUsd > 0 && usage.totalCostUsd >= limits.costUsd;
+      const hitToken = limits.tokenM > 0 && usage.totalTokensM >= limits.tokenM;
+      if (!hitUsd && !hitToken) return false;
+      const current = graph.getTask(taskId);
+      if (
+        !current ||
+        current.status === "completed" ||
+        current.status === "finished" ||
+        (!manualControl && orchestrator.openGoals(taskId).length === 0)
+      ) {
+        return false;
+      }
+      costBudgetExhausted = true;
+      const reasons: string[] = [];
+      if (hitUsd) {
+        reasons.push(`USD $${usage.totalCostUsd.toFixed(4)} / $${limits.costUsd.toFixed(4)}`);
+      }
+      if (hitToken) {
+        reasons.push(`Token ${usage.totalTokensM.toFixed(3)}M / ${limits.tokenM.toFixed(3)}M`);
+      }
+      costBudgetReason = reasons.join(", ");
+      stopTimeBudgetTimer();
+      stopHintWatchdog();
+      this.log(
+        "warn",
+        `task ${taskId} 已达到任务 Cost 预算上限 (${costBudgetReason})，安全中止并停止后续调度`,
+      );
+      orchestrator.stopTaskAgents(taskId, "task_cost_budget_exhausted");
+      runController.abort("task_cost_budget_exhausted");
+      return true;
+    };
+
+    const syncAutoHintDeadline = (): void => {
+      stopAutoHintDeadlineTimer();
+      if (!this.options.maybeAutoFetchHint || !this.options.resolveAutoHintAfterMinutes) return;
+      if (this.isHalted(taskId, signal, manualControl)) return;
+      if (hasFetchedPlatformHint(graph.listFacts(taskId))) return;
+      const afterMinutes = this.options.resolveAutoHintAfterMinutes(taskId);
+      if (typeof afterMinutes !== "number" || !Number.isFinite(afterMinutes) || afterMinutes <= 0) {
+        return;
+      }
+      const thresholdMs = Math.round(afterMinutes * 60_000);
+      const elapsedMs = measureTaskActiveElapsedMs(this.options.repos, taskId, {
+        currentRunStartedAtMs: runStartedAtMs,
+      });
+      const remainingMs = Math.max(0, thresholdMs - elapsedMs);
+      autoHintDeadlineTimer = setTimeout(() => {
+        autoHintDeadlineTimer = undefined;
+        if (this.isHalted(taskId, signal, manualControl)) return;
+        void triggerAutoHintCheck(Math.max(1, rounds), "watchdog");
+      }, Math.min(remainingMs, 0x7fffffff));
+    };
+
+    const onSessionAbort = (): void => {
+      stopHintWatchdog();
+      stopTimeBudgetTimer();
+    };
+    signal.addEventListener("abort", onSessionAbort, { once: true });
+    if (
+      (this.options.maybeAutoFetchHint || enforceTimeBudget || enforceCostBudget) &&
+      watchdogMs > 0 &&
+      Number.isFinite(watchdogMs) &&
+      !signal.aborted
+    ) {
+      hintWatchdogTimer = setInterval(() => {
+        if (syncTimeBudget() || syncCostBudget()) {
+          return;
+        }
+        syncAutoHintDeadline();
+        if (
+          this.options.maybeAutoFetchHint &&
+          rounds > 0 &&
+          !activeAutoHintPromise &&
+          !this.isHalted(taskId, signal, manualControl)
+        ) {
+          void triggerAutoHintCheck(rounds, "watchdog");
+        }
+      }, watchdogMs);
+    }
+
+    try {
+    syncTimeBudget();
+    syncCostBudget();
+    syncAutoHintDeadline();
     while (rounds < maxRounds) {
+      if (syncTimeBudget() || syncCostBudget()) {
+        break;
+      }
       if (signal.aborted) {
-        this.log("info", `task ${taskId} 已暂停`);
+        if (!timeBudgetExhausted && !costBudgetExhausted) {
+          this.log("info", `task ${taskId} 已暂停`);
+        }
         break;
       }
       rounds++;
@@ -314,30 +676,93 @@ export class TaskRunner {
           );
         }
       }
-      if (this.options.maybeAutoFetchHint) {
-        await this.options
-          .maybeAutoFetchHint({
-            taskId,
-            round: rounds,
-            runStartedAtMs,
-            sessionPlannerIds,
-            signal,
-          })
-          .catch((err) => {
-            this.log(
-              "warn",
-              `auto-hint check failed: ${err instanceof Error ? err.message : String(err)}`,
-            );
+      await triggerAutoHintCheck(rounds, "check");
+      const currentTaskEpoch = graph.getTask(taskId)?.meta?.containerEpoch;
+      if (currentTaskEpoch && currentTaskEpoch > 1 && (this.options.recoverAgent || this.options.workspaces)) {
+        try {
+          const latestTask = graph.getTask(taskId) ?? task;
+          const liveAddresses =
+            latestTask.meta?.lastContainerAddresses && latestTask.meta.lastContainerAddresses.length > 0
+              ? latestTask.meta.lastContainerAddresses
+              : orchestrator
+                  .readTaskAssets(taskId)
+                  .filter(
+                    (a) =>
+                      a.kind === "host" &&
+                      a.meta?.container_status !== "stopped" &&
+                      a.name.trim().length > 0,
+                  )
+                  .map((a) => a.name);
+          const plan = collectRecoveryPlan({
+            facts: graph.listFacts(taskId),
+            possibilities: graph.listPossibilities(taskId),
+            retractedFactIds: new Set(this.options.repos.facts.listRetractedIds(taskId)),
+            containerEpoch: currentTaskEpoch,
+            liveAddresses,
+            ...(this.options.workspaces
+              ? {
+                  resolveAgentWorkspace: (ownerKey: string) =>
+                    this.options.workspaces!.agentWorkspace(taskId, ownerKey),
+                }
+              : {}),
           });
+          if (plan.shouldRecover) {
+            emitPhase(
+              "dispatching",
+              rounds,
+              `启动 RecoverAgent 恢复第 ${currentTaskEpoch} 实例现场 (${plan.dynamicFacts.length} 条动态状态)`,
+            );
+            this.log(
+              "info",
+              `task ${taskId}: 容器进入第 ${currentTaskEpoch} 实例，启动 RecoverAgent 恢复 ${plan.dynamicFacts.length} 条动态前置状态`,
+            );
+            const runRecover = this.options.recoverAgent
+              ? await this.options.recoverAgent({
+                  taskId,
+                  plan,
+                  round: rounds,
+                  ...(signal ? { signal } : {}),
+                })
+              : await orchestrator.runRecoverAgent({
+                  taskId,
+                  plan,
+                  round: rounds,
+                  ...(signal ? { signal } : {}),
+                });
+            if (!signal?.aborted && runRecover.status !== "skipped") {
+              const finalized = finalizeRecoveryEpoch({
+                graph,
+                taskId,
+                containerEpoch: currentTaskEpoch,
+                containerAddresses: liveAddresses,
+                oldDynamicFacts: plan.dynamicFacts,
+                recoveredFacts: runRecover.recoveredFacts,
+                outcomeStatus: runRecover.status,
+                ...(runRecover.error ? { detail: runRecover.error } : {}),
+              });
+              if (finalized.restoredFact) {
+                factsAdded += 1;
+              }
+              this.log(
+                runRecover.status === "completed" ? "info" : "warn",
+                `task ${taskId}: RecoverAgent (${runRecover.status}) 完成，新建 ${runRecover.recoveredFacts.length} 条状态 Fact，淘汰 ${finalized.retractedFactIds.length} 条旧动态状态`,
+              );
+            }
+          }
+        } catch (recoverErr) {
+          this.log(
+            "warn",
+            `recover agent failed: ${recoverErr instanceof Error ? recoverErr.message : String(recoverErr)}`,
+          );
+        }
       }
-      const state = orchestrator.readTaskState(taskId);
+      let state = orchestrator.readTaskState(taskId);
       const roundStartFactSeq = state.facts.reduce((max, f) => Math.max(max, f.seq), 0);
 
       // --- 2. Plan ----------------------------------------------------------
       emitPhase("planning", rounds, `规划第 ${rounds} 轮探索`);
       const project = graph.getProject(task.projectId);
-      const plannerAgentId = newId("planner");
-      sessionPlannerIds.add(plannerAgentId);
+      let plannerAgentId = "";
       const activePlanner =
         planner ??
         new LlmPlanner({
@@ -350,107 +775,154 @@ export class TaskRunner {
         reasoning: "",
       };
       let plannerFailedThisRound = false;
+      let plannerSucceeded = false;
       const taskCategory =
         typeof (orchestrator as { resolveTaskCategory?: (id: string) => string | undefined })
           .resolveTaskCategory === "function"
           ? orchestrator.resolveTaskCategory(taskId)
           : undefined;
+      const syncAssetIntelFn = (
+        orchestrator as {
+          syncAssetIntel?: (id: string, cat?: string, sig?: AbortSignal) => Promise<number>;
+        }
+      ).syncAssetIntel;
+      if (typeof syncAssetIntelFn === "function") {
+        try {
+          const intelAdded = await syncAssetIntelFn.call(
+            orchestrator,
+            taskId,
+            taskCategory,
+            signal,
+          );
+          if (intelAdded > 0) {
+            state = orchestrator.readTaskState(taskId);
+          }
+        } catch {
+          // Non-fatal: programmatic intel lookup must never block planning.
+        }
+      }
       const intelHints =
         typeof (orchestrator as { activeIntelHints?: (category?: string) => string[] })
           .activeIntelHints === "function"
           ? orchestrator.activeIntelHints(taskCategory)
           : [];
-      const coverageSection = renderCoverageSection(
-        computeCoverage({
-          facts: state.facts,
-          possibilities: state.possibilities,
-          goals: state.goals,
-          ...(taskCategory ? { category: taskCategory } : {}),
-          expectedFlagCount: inferExpectedFlagCount(state.goals, state.facts, task.meta?.flagCount),
-        }),
-      ).join("\n");
-      try {
-        if (this.options.factSummarizer) {
-          try {
-            const summarized = await this.options.factSummarizer.summarize({
-              taskId,
-              taskTitle: task.title,
-              facts: state.facts,
-              goals: state.goals,
-              round: rounds,
-              ...(lastFactSummary ? { previousSummary: lastFactSummary } : {}),
-              ...(project?.settings.plannerModel ? { model: project.settings.plannerModel } : {}),
-              signal,
-            });
-            if (summarized) {
-              lastFactSummary = summarized;
+      const selectionMode: PossibilitySelectionMode =
+        runOptions?.possibilitySelectionMode ??
+        this.options.resolvePossibilitySelectionMode?.(taskId) ??
+        this.options.possibilitySelectionMode ??
+        "llm";
+      while (!timeBudgetExhausted && !costBudgetExhausted && !this.isHalted(taskId, signal, manualControl)) {
+        plannerAgentId = newId("planner");
+        sessionPlannerIds.add(plannerAgentId);
+        try {
+          if (this.options.factSummarizer) {
+            emitPhase("planning", rounds, `压缩第 ${rounds} 轮事实摘要`);
+            try {
+              const summarized = await this.options.factSummarizer.summarize({
+                taskId,
+                taskTitle: task.title,
+                facts: state.facts,
+                goals: state.goals,
+                round: rounds,
+                ...(lastFactSummary ? { previousSummary: lastFactSummary } : {}),
+                ...(project?.settings.plannerModel ? { model: project.settings.plannerModel } : {}),
+                signal,
+              });
+              if (summarized) {
+                lastFactSummary = summarized;
+              }
+            } catch (sumErr) {
+              const sumMsg = sumErr instanceof Error ? sumErr.message : String(sumErr);
+              if (isLlmApiError(sumErr) || isTransientProviderError(sumMsg)) {
+                throw sumErr;
+              }
+              this.log(
+                "warn",
+                `fact summarizer failed (falling back to raw facts): ${sumMsg}`,
+              );
+            } finally {
+              emitPhase("planning", rounds, `规划第 ${rounds} 轮探索`);
             }
-          } catch (sumErr) {
-            if (isLlmDeferrableError(sumErr) || isLlmAuthError(sumErr)) {
-              throw sumErr;
+          }
+          // Re-check auto-hint right before planning (or wait for an in-flight
+          // watchdog check) and refresh `state` so the Planner receives any hint
+          // fetched during summarization or target health checks.
+          if (this.options.factSummarizer || activeAutoHintPromise) {
+            await triggerAutoHintCheck(rounds, "check");
+            state = orchestrator.readTaskState(taskId);
+          }
+          const assets = orchestrator.readTaskAssets(taskId);
+          const progressTail = this.options.workspaces
+            ? new ProgressLog(this.options.workspaces.taskRoot(taskId)).read()
+            : "";
+          plan = await activePlanner.plan({
+            taskId,
+            taskTitle: task.title,
+            goals: state.goals,
+            facts: state.facts,
+            possibilities: state.possibilities,
+            assets,
+            ...(taskCategory ? { category: taskCategory } : {}),
+            ...(intelHints.length > 0 ? { intelHints } : {}),
+            ...(task.meta?.containerEpoch !== undefined
+              ? { containerEpoch: task.meta.containerEpoch }
+              : {}),
+            ...(progressTail.trim().length > 0 ? { progressTail } : {}),
+            ...(lastFactSummary ? { factSummary: lastFactSummary } : {}),
+            round: rounds,
+            maxDispatch,
+            possibilitySelectionMode: selectionMode,
+            agentId: plannerAgentId,
+            signal,
+            ...(manualControl ? { manualControl: true } : {}),
+            ...(lastSupervisorDecision ? { supervisorFeedback: lastSupervisorDecision } : {}),
+            ...(project?.settings.plannerModel ? { model: project.settings.plannerModel } : {}),
+          });
+          consecutivePlannerErrors = 0;
+          plannerSucceeded = true;
+          if (plan.reasoning) this.log("info", `plan: ${plan.reasoning}`);
+          break;
+        } catch (error) {
+          if (timeBudgetExhausted || costBudgetExhausted || this.isHalted(taskId, signal, manualControl)) {
+            break;
+          }
+          const msg = error instanceof Error ? error.message : String(error);
+          if ((isLlmApiError(error) || isTransientProviderError(msg)) && !signal.aborted) {
+            const kind: LlmErrorKind = isLlmQuotaExhaustedError(error)
+              ? "quota_exhausted"
+              : isLlmAuthError(error)
+                ? "auth_error"
+                : isLlmRetryExhaustedError(error)
+                  ? "retry_exhausted"
+                  : "other";
+            const { reachedThreshold, deferKind } = recordLlmError({
+              kind,
+              retryExhausted: isLlmRetryExhaustedError(error),
+            });
+            if (reachedThreshold) {
+              deferredReason = msg;
+              deferredErrorKind = deferKind;
+              this.log(
+                "error",
+                `task ${taskId}: Planner LLM 错误已达 ${consecutiveLlmErrors} 次（${kind}），中止本轮并将任务移至调度队列末尾: ${deferredReason}`,
+              );
+              break;
             }
             this.log(
               "warn",
-              `fact summarizer failed (falling back to raw facts): ${
-                sumErr instanceof Error ? sumErr.message : String(sumErr)
-              }`,
+              `task ${taskId}: Planner 遭遇 LLM 错误 (${consecutiveLlmErrors}/${MAX_CONSECUTIVE_LLM_ERRORS}, ${kind})，继续重试: ${msg}`,
             );
+            continue;
           }
-        }
-        const assets = orchestrator.readTaskAssets(taskId);
-        const progressTail = this.options.workspaces
-          ? new ProgressLog(this.options.workspaces.taskRoot(taskId)).read()
-          : "";
-        plan = await activePlanner.plan({
-          taskId,
-          taskTitle: task.title,
-          goals: state.goals,
-          facts: state.facts,
-          possibilities: state.possibilities,
-          assets,
-          ...(taskCategory ? { category: taskCategory } : {}),
-          ...(coverageSection ? { coverageSection } : {}),
-          ...(intelHints.length > 0 ? { intelHints } : {}),
-          ...(task.meta?.containerEpoch !== undefined
-            ? { containerEpoch: task.meta.containerEpoch }
-            : {}),
-          ...(progressTail.trim().length > 0 ? { progressTail } : {}),
-          ...(lastFactSummary ? { factSummary: lastFactSummary } : {}),
-          round: rounds,
-          maxDispatch,
-          agentId: plannerAgentId,
-          signal,
-          ...(manualControl ? { manualControl: true } : {}),
-          ...(lastSupervisorDecision ? { supervisorFeedback: lastSupervisorDecision } : {}),
-          ...(project?.settings.plannerModel ? { model: project.settings.plannerModel } : {}),
-        });
-        consecutivePlannerErrors = 0;
-        if (plan.reasoning) this.log("info", `plan: ${plan.reasoning}`);
-      } catch (error) {
-        if (isLlmDeferrableError(error) && !signal.aborted) {
-          deferredReason = error instanceof Error ? error.message : String(error);
-          deferredErrorKind = isLlmQuotaExhaustedError(error)
-            ? "quota_exhausted"
-            : "retry_exhausted";
-          const label =
-            deferredErrorKind === "quota_exhausted"
-              ? "Planner 触发 LLM 配额/用量上限，中止本轮并将任务移至调度队列末尾"
-              : "Planner LLM API 连续重试失败，中止本轮并将任务移至调度队列末尾";
-          this.log("error", `task ${taskId}: ${label}: ${deferredReason}`);
+          plannerFailedThisRound = true;
+          consecutivePlannerErrors += 1;
+          this.log("error", `planner failed: ${String(error)}`);
           break;
         }
-        if (isLlmAuthError(error) && !signal.aborted) {
-          const msg = error instanceof Error ? error.message : String(error);
-          this.log(
-            "error",
-            `task ${taskId}: Planner 遭遇 LLM 鉴权/权限错误，立即中止任务运行: ${msg}`,
-          );
-          fatalLlmError = true;
-          break;
-        }
-        plannerFailedThisRound = true;
-        consecutivePlannerErrors += 1;
-        this.log("error", `planner failed: ${String(error)}`);
+      }
+
+      if (deferredReason || timeBudgetExhausted || costBudgetExhausted) {
+        break;
       }
 
       if (
@@ -459,7 +931,7 @@ export class TaskRunner {
       ) {
         if (!manualControl && orchestrator.openGoals(taskId).length === 0) {
           graph.syncTaskCompletion(taskId);
-        } else if (signal.aborted) {
+        } else if (signal.aborted && !timeBudgetExhausted && !costBudgetExhausted) {
           this.log("info", `task ${taskId} 已暂停`);
         }
         break;
@@ -599,6 +1071,7 @@ export class TaskRunner {
             from: sources,
             path: declaration.path,
             creator: "main-agent",
+            ...(declaration.costProfile ? { costProfile: declaration.costProfile } : {}),
           });
           const createdWithSources = { ...created, sources };
           if (declPathKey && !openOrActiveByPath.has(declPathKey)) {
@@ -624,44 +1097,85 @@ export class TaskRunner {
         }
       }
 
-      const preferredDispatch = resolvePlanDispatchIds(plan, declareIndexToId);
+      let preferredDispatch: string[];
+      let respectPreferredDispatch: boolean;
 
-      /*
-       * Replace, don't accumulate — before this round's dispatch when the
-       * planner supplied a declaration set.
-       *
-       * The planner's declaration represents its current intent: unclaimed older
-       * directions omitted from both `declare` and `dispatch` leave the
-       * candidate pool rather than consuming dispatch budget.
-       */
-      const resolveKeepIds = (): Set<string> => {
-        const keep = new Set<string>(declaredIds);
-        const unclaimed = this.options.repos.possibilities.listUnclaimed(taskId);
-        for (const rawId of preferredDispatch) {
-          keep.add(rawId);
-          for (const candidate of unclaimed) {
-            if (
-              candidate.id === rawId ||
-              candidate.id.startsWith(rawId) ||
-              rawId.startsWith(candidate.id)
-            ) {
-              keep.add(candidate.id);
-            }
-          }
-        }
-        return keep;
-      };
-      if (plan.declare.length > 0) {
-        const supersededIds = this.options.repos.possibilities.supersedeUnclaimed(
-          taskId,
-          [...resolveKeepIds()],
-          now(),
-        );
-        if (supersededIds.length > 0) {
+      if (selectionMode === "programmatic_cost") {
+        // Keep surviving non-duplicate, non-saturated historical open Possibilities in
+        // the global Open List so A* minimum-cost scheduling can compare newly declared
+        // edges against earlier deferred alternatives without losing candidates.
+        const taskPossibilitiesNow = graph.listPossibilities(taskId);
+        const taskFactsNow = graph.listFacts(taskId);
+        const taskGoalsNow = graph.listGoals(taskId);
+        const retractedSet = new Set(this.options.repos.facts.listRetractedIds(taskId));
+        const runsForSelector =
+          this.options.repos.agentRuns.listSummariesByTask?.(taskId) ??
+          this.options.repos.agentRuns.listByTask(taskId);
+        const ranked = rankOpenPossibilitiesByCost({
+          possibilities: taskPossibilitiesNow,
+          facts: taskFactsNow,
+          goals: taskGoalsNow,
+          retractedFactIds: retractedSet,
+          agentRuns: runsForSelector,
+          ...(taskCategory ? { category: taskCategory } : {}),
+          ...(expectedFlags !== undefined ? { expectedFlagCount: expectedFlags } : {}),
+        });
+        preferredDispatch = ranked.orderedIds;
+        respectPreferredDispatch = ranked.orderedIds.length > 0;
+        if (ranked.ranked.length > 0) {
+          const preview = ranked.ranked
+            .slice(0, 4)
+            .map(
+              (r) =>
+                `${r.possibilityId.slice(0, 8)}(${r.path || "general"}:f=${r.totalScore.toFixed(1)},g=${r.g.toFixed(1)},h=${r.h.toFixed(1)},k=${r.failureCount}${r.saturated ? ",SAT" : ""})`,
+            )
+            .join(" < ");
           this.log(
             "info",
-            `task ${taskId} 第 ${rounds} 轮替换 ${supersededIds.length} 个未派发的旧探索方向`,
+            `task ${taskId} 第 ${rounds} 轮 A* 最小 Cost 排序 (Open=${ranked.ranked.length}): ${preview}`,
           );
+        }
+      } else {
+        preferredDispatch = resolvePlanDispatchIds(plan, declareIndexToId);
+        respectPreferredDispatch = plan.dispatch.length > 0;
+
+        /*
+         * Replace, don't accumulate — before this round's dispatch when the
+         * planner supplied a declaration set.
+         *
+         * The planner's declaration represents its current intent: unclaimed older
+         * directions omitted from both `declare` and `dispatch` leave the
+         * candidate pool rather than consuming dispatch budget.
+         */
+        const resolveKeepIds = (): Set<string> => {
+          const keep = new Set<string>(declaredIds);
+          const unclaimed = this.options.repos.possibilities.listUnclaimed(taskId);
+          for (const rawId of preferredDispatch) {
+            keep.add(rawId);
+            for (const candidate of unclaimed) {
+              if (
+                candidate.id === rawId ||
+                candidate.id.startsWith(rawId) ||
+                rawId.startsWith(candidate.id)
+              ) {
+                keep.add(candidate.id);
+              }
+            }
+          }
+          return keep;
+        };
+        if (plan.declare.length > 0) {
+          const supersededIds = this.options.repos.possibilities.supersedeUnclaimed(
+            taskId,
+            [...resolveKeepIds()],
+            now(),
+          );
+          if (supersededIds.length > 0) {
+            this.log(
+              "info",
+              `task ${taskId} 第 ${rounds} 轮替换 ${supersededIds.length} 个未派发的旧探索方向`,
+            );
+          }
         }
       }
 
@@ -701,16 +1215,23 @@ export class TaskRunner {
         round: rounds,
         parentAgentId: plannerAgentId,
         preferredDispatch,
-        respectPreferredDispatch: plan.dispatch.length > 0,
+        respectPreferredDispatch,
         maxDispatch: roundMaxDispatch,
         signal,
       });
       lastSupervisorDecision = inspection.decision;
 
-      if (this.isHalted(taskId, signal, manualControl)) {
-        if (signal.aborted) {
+      if (syncTimeBudget() || syncCostBudget() || this.isHalted(taskId, signal, manualControl)) {
+        if (signal.aborted && !timeBudgetExhausted && !costBudgetExhausted) {
           this.log("info", `task ${taskId} 已暂停`);
         }
+        break;
+      }
+
+      // Catch thresholds crossed during Planning or Supervision before Subagent
+      // dispatch (or before breaking cleanly when no candidates remain).
+      await triggerAutoHintCheck(rounds, "check");
+      if (syncTimeBudget() || syncCostBudget()) {
         break;
       }
 
@@ -730,10 +1251,8 @@ export class TaskRunner {
 
       // --- 4. Dispatch concurrently + live Supervisor watchdog --------------
       emitPhase("dispatching", rounds, `并发派发 ${candidates.length} 个探索方向`);
-      const watchdogMs = this.options.watchdogIntervalMs ?? 20_000;
       let watchdogTimer: NodeJS.Timeout | undefined;
       let watchdogInFlight = false;
-      let autoHintInFlight = false;
       const stopWatchdog = (): void => {
         if (watchdogTimer) {
           clearInterval(watchdogTimer);
@@ -743,26 +1262,6 @@ export class TaskRunner {
       signal.addEventListener("abort", stopWatchdog, { once: true });
       if (watchdogMs > 0 && Number.isFinite(watchdogMs) && !signal.aborted) {
         watchdogTimer = setInterval(() => {
-          if (this.options.maybeAutoFetchHint && !autoHintInFlight && !this.isHalted(taskId, signal)) {
-            autoHintInFlight = true;
-            void this.options
-              .maybeAutoFetchHint({
-                taskId,
-                round: rounds,
-                runStartedAtMs,
-                sessionPlannerIds,
-                signal,
-              })
-              .catch((err) => {
-                this.log(
-                  "warn",
-                  `auto-hint watchdog failed: ${err instanceof Error ? err.message : String(err)}`,
-                );
-              })
-              .finally(() => {
-                autoHintInFlight = false;
-              });
-          }
           if (watchdogInFlight || this.isHalted(taskId, signal)) return;
           watchdogInFlight = true;
           void supervisor
@@ -795,6 +1294,7 @@ export class TaskRunner {
       }
 
       let results: Awaited<ReturnType<Orchestrator["dispatch"]>>[];
+      let roundHadSubagentLlmError = false;
       try {
         results = await Promise.all(
           candidates.map((possibility) =>
@@ -812,40 +1312,37 @@ export class TaskRunner {
                   : {}),
               })
               .then((res) => {
-                if (res.llmErrorKind === "auth_error" && !signal.aborted && !fatalLlmError) {
-                  fatalLlmError = true;
-                  stopWatchdog();
-                  this.log(
-                    "error",
-                    `task ${taskId}: Subagent ${res.agentKey} 触发 LLM 鉴权失败，立即中止任务运行: ${
-                      res.error ?? "auth error"
-                    }`,
-                  );
-                  orchestrator.stopTaskAgents(taskId, "llm_auth_error");
-                } else if (
-                  (res.llmRetryExhausted || res.llmErrorKind === "quota_exhausted") &&
-                  !signal.aborted &&
-                  !deferredReason &&
-                  !fatalLlmError
-                ) {
-                  deferredReason = res.error ?? "Subagent LLM API 连续重试失败";
-                  deferredErrorKind =
-                    res.llmErrorKind === "quota_exhausted" ? "quota_exhausted" : "retry_exhausted";
-                  stopWatchdog();
-                  const label =
-                    deferredErrorKind === "quota_exhausted"
-                      ? "触发 LLM 配额/用量上限"
-                      : "LLM API 连续重试失败";
-                  this.log(
-                    "error",
-                    `task ${taskId}: Subagent ${res.agentKey} ${label}，中止同任务其余 Subagent 并将任务移至调度队列末尾: ${deferredReason}`,
-                  );
-                  orchestrator.stopTaskAgents(
-                    taskId,
-                    deferredErrorKind === "quota_exhausted"
-                      ? "llm_quota_exhausted"
-                      : "llm_retry_exhausted",
-                  );
+                if (res.llmErrorKind) {
+                  roundHadSubagentLlmError = true;
+                }
+                if (res.llmErrorKind && !signal.aborted && !deferredReason) {
+                  const { reachedThreshold, deferKind } = recordLlmError({
+                    kind: res.llmErrorKind,
+                    retryExhausted: Boolean(res.llmRetryExhausted),
+                  });
+                  if (reachedThreshold) {
+                    deferredReason = res.error ?? "Subagent LLM API 连续错误 3 次";
+                    deferredErrorKind = deferKind;
+                    stopWatchdog();
+                    this.log(
+                      "error",
+                      `task ${taskId}: Subagent ${res.agentKey} LLM 错误已达 ${consecutiveLlmErrors} 次（${res.llmErrorKind}），中止同任务其余 Subagent 并将任务移至调度队列末尾: ${deferredReason}`,
+                    );
+                    const stopReason =
+                      res.llmErrorKind === "quota_exhausted"
+                        ? "llm_quota_exhausted"
+                        : res.llmErrorKind === "auth_error"
+                          ? "llm_auth_error"
+                          : res.llmErrorKind === "other"
+                            ? "llm_error"
+                            : "llm_retry_exhausted";
+                    orchestrator.stopTaskAgents(taskId, stopReason);
+                  } else {
+                    this.log(
+                      "warn",
+                      `task ${taskId}: Subagent ${res.agentKey} 遭遇 LLM 错误 (${consecutiveLlmErrors}/${MAX_CONSECUTIVE_LLM_ERRORS}, ${res.llmErrorKind})，保留任务并继续重试: ${res.error ?? res.llmErrorKind}`,
+                    );
+                  }
                 }
                 return res;
               }),
@@ -854,6 +1351,9 @@ export class TaskRunner {
       } finally {
         signal.removeEventListener("abort", stopWatchdog);
         stopWatchdog();
+      }
+      if (!roundHadSubagentLlmError && (results.length > 0 || plannerSucceeded)) {
+        consecutiveLlmErrors = 0;
       }
       const liveDifficulty =
         results.length > 0
@@ -906,11 +1406,15 @@ export class TaskRunner {
         const current = graph.getTask(taskId);
         if (!manualControl && (current?.status === "completed" || current?.status === "finished")) {
           this.log("info", `task ${taskId} 全部 Goal 已满足`);
-        } else if (signal.aborted) {
+        } else if (signal.aborted && !timeBudgetExhausted && !costBudgetExhausted) {
           this.log("info", `task ${taskId} 已暂停`);
-        } else {
+        } else if (!timeBudgetExhausted && !costBudgetExhausted) {
           this.log("info", `task ${taskId} 已停止`);
         }
+        break;
+      }
+
+      if (syncTimeBudget() || syncCostBudget()) {
         break;
       }
 
@@ -924,24 +1428,46 @@ export class TaskRunner {
         if (updated?.status === "completed" || updated?.status === "finished") {
           deferredReason = undefined;
           deferredErrorKind = undefined;
-          fatalLlmError = false;
           this.log("info", `task ${taskId} 全部 Goal 已满足`);
           break;
         }
       }
 
-      if (deferredReason || fatalLlmError) {
+      if (deferredReason) {
         break;
+      }
+    }
+    if (
+      rounds > 0 &&
+      !deferredReason &&
+      !signal.aborted &&
+      !this.isHalted(taskId, signal, manualControl) &&
+      (manualControl || orchestrator.openGoals(taskId).length > 0)
+    ) {
+      await triggerAutoHintCheck(rounds, "check");
+    }
+    } finally {
+      signal.removeEventListener("abort", onSessionAbort);
+      stopHintWatchdog();
+      stopTimeBudgetTimer();
+      if (activeAutoHintPromise) {
+        await activeAutoHintPromise;
       }
     }
 
     const finalTask = this.options.graph.getTask(taskId);
     const completed = finalTask?.status === "completed" || finalTask?.status === "finished";
+    const endedByTimeBudget = timeBudgetExhausted && !completed;
+    const endedByCostBudget = costBudgetExhausted && !completed;
+    if (endedByTimeBudget && finalTask && !manualControl) {
+      this.options.graph.updateTaskMeta(taskId, { timeBudgetResetAt: now() });
+    }
     const maxRoundsExhausted =
       !completed &&
+      !endedByTimeBudget &&
+      !endedByCostBudget &&
       !manualControl &&
       !signal.aborted &&
-      !fatalLlmError &&
       !deferredReason &&
       !stoppedOnNoCandidates &&
       !this.isHalted(taskId, signal, manualControl) &&
@@ -956,8 +1482,15 @@ export class TaskRunner {
       factsAdded,
       possibilitiesDeclared,
       goalsSatisfied,
+      ...(endedByTimeBudget ? { timeBudgetExhausted: true } : {}),
+      ...(endedByCostBudget
+        ? {
+            costBudgetExhausted: true,
+            ...(costBudgetReason ? { costBudgetReason } : {}),
+          }
+        : {}),
       ...(maxRoundsExhausted ? { maxRoundsExhausted: true } : {}),
-      ...(!completed && !signal.aborted && !fatalLlmError && deferredReason
+      ...(!completed && !endedByTimeBudget && !endedByCostBudget && !signal.aborted && deferredReason
         ? { deferredReason, ...(deferredErrorKind ? { deferredErrorKind } : {}) }
         : {}),
     };

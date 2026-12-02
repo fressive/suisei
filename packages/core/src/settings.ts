@@ -3,6 +3,7 @@ import { DEFAULT_CONCURRENCY } from "./orchestrator/concurrency.ts";
 import type { SettingsRepository } from "./repositories/interfaces.ts";
 import type {
   NekozukiLookupMode,
+  PossibilitySelectionMode,
   RuntimeSettings,
   SchedulePolicy,
   ThinkingLevel,
@@ -12,6 +13,7 @@ import type {
 const SETTINGS_PREFIX = "runtime.";
 const VALID_THINKING_LEVELS = new Set<string>(["", "off", "low", "medium", "high", "xhigh", "max"]);
 const VALID_LOOKUP_MODES = new Set<string>(["auto", "online", "offline"]);
+const VALID_POSSIBILITY_SELECTION_MODES = new Set<string>(["llm", "programmatic_cost"]);
 const VALID_SCHEDULE_POLICIES = new Set<string>([
   "fifo",
   "solves_desc",
@@ -37,6 +39,10 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   timeoutMs: DEFAULT_SUBAGENT_TIMEOUT_MS,
   maxRounds: 10,
   maxDispatchPerRound: 3,
+  taskTimeBudgetMinutes: 0,
+  taskCostBudgetUsd: 0,
+  taskTokenBudgetM: 0,
+  possibilitySelectionMode: "llm",
   autoScheduleEnabled: true,
   requeueOnMaxRounds: false,
   factDedupEnabled: true,
@@ -143,6 +149,14 @@ export function loadRuntimeSettings(
     ? ((policyRaw ?? "fifo") as SchedulePolicy)
     : base.schedulePolicy;
 
+  const selectionModeRaw =
+    keyFor("possibilitySelectionMode") in stored
+      ? stored[keyFor("possibilitySelectionMode")]
+      : (base.possibilitySelectionMode ?? "llm");
+  const possibilitySelectionMode = VALID_POSSIBILITY_SELECTION_MODES.has(selectionModeRaw ?? "")
+    ? ((selectionModeRaw ?? "llm") as PossibilitySelectionMode)
+    : "llm";
+
   const vollectionUrlRaw =
     keyFor("vollectionBaseUrl") in stored
       ? (stored[keyFor("vollectionBaseUrl")] ?? "")
@@ -242,6 +256,19 @@ export function loadRuntimeSettings(
       base.maxConcurrentLocalTasks,
       0,
     ),
+    taskTimeBudgetMinutes: readNonNegativeNumber(
+      stored[keyFor("taskTimeBudgetMinutes")],
+      base.taskTimeBudgetMinutes ?? 0,
+    ),
+    taskCostBudgetUsd: readNonNegativeNumber(
+      stored[keyFor("taskCostBudgetUsd")],
+      base.taskCostBudgetUsd ?? 0,
+    ),
+    taskTokenBudgetM: readNonNegativeNumber(
+      stored[keyFor("taskTokenBudgetM")],
+      base.taskTokenBudgetM ?? 0,
+    ),
+    possibilitySelectionMode,
     autoHintAfterMinutes: readNonNegativeNumber(
       stored[keyFor("autoHintAfterMinutes")],
       base.autoHintAfterMinutes,
@@ -317,7 +344,12 @@ export function saveRuntimeSettings(
   };
 
   const checkNonNegativeNumber = (
-    field: "autoHintAfterMinutes" | "autoHintAfterTokensM",
+    field:
+      | "taskTimeBudgetMinutes"
+      | "taskCostBudgetUsd"
+      | "taskTokenBudgetM"
+      | "autoHintAfterMinutes"
+      | "autoHintAfterTokensM",
     value: unknown,
   ): void => {
     if (value === undefined) return;
@@ -434,6 +466,17 @@ export function saveRuntimeSettings(
     writes.push([keyFor("schedulePolicy"), patch.schedulePolicy]);
   }
 
+  if (patch.possibilitySelectionMode !== undefined) {
+    if (
+      typeof patch.possibilitySelectionMode !== "string" ||
+      !VALID_POSSIBILITY_SELECTION_MODES.has(patch.possibilitySelectionMode)
+    ) {
+      throw new Error("possibilitySelectionMode must be 'llm' or 'programmatic_cost'");
+    }
+    candidate.possibilitySelectionMode = patch.possibilitySelectionMode;
+    writes.push([keyFor("possibilitySelectionMode"), patch.possibilitySelectionMode]);
+  }
+
   checkInt("maxConcurrentSubagents", patch.maxConcurrentSubagents, 1);
   checkInt("maxConcurrentPerTask", patch.maxConcurrentPerTask, 1);
   checkInt("maxConcurrentPerProvider", patch.maxConcurrentPerProvider, 1);
@@ -444,6 +487,9 @@ export function saveRuntimeSettings(
   checkInt("maxConcurrentTasks", patch.maxConcurrentTasks, 1);
   checkInt("maxConcurrentRemoteTasks", patch.maxConcurrentRemoteTasks, 0);
   checkInt("maxConcurrentLocalTasks", patch.maxConcurrentLocalTasks, 0);
+  checkNonNegativeNumber("taskTimeBudgetMinutes", patch.taskTimeBudgetMinutes);
+  checkNonNegativeNumber("taskCostBudgetUsd", patch.taskCostBudgetUsd);
+  checkNonNegativeNumber("taskTokenBudgetM", patch.taskTokenBudgetM);
   checkNonNegativeNumber("autoHintAfterMinutes", patch.autoHintAfterMinutes);
   checkInt("autoHintAfterRounds", patch.autoHintAfterRounds, 0);
   checkNonNegativeNumber("autoHintAfterTokensM", patch.autoHintAfterTokensM);
@@ -456,4 +502,171 @@ export function saveRuntimeSettings(
   }
 
   return loadRuntimeSettings(repo, initial);
+}
+
+export const CONCURRENCY_SETTING_KEYS = [
+  "maxConcurrentSubagents",
+  "maxConcurrentPerTask",
+  "maxConcurrentPerProvider",
+  "timeoutMs",
+  "maxRounds",
+  "maxDispatchPerRound",
+  "taskTimeBudgetMinutes",
+  "taskCostBudgetUsd",
+  "taskTokenBudgetM",
+  "possibilitySelectionMode",
+  "dynamicSubagentBudget",
+  "autoScheduleEnabled",
+  "requeueOnMaxRounds",
+  "schedulePolicy",
+  "platformMaxContainers",
+  "maxConcurrentTasks",
+  "maxConcurrentRemoteTasks",
+  "maxConcurrentLocalTasks",
+  "autoHintAfterMinutes",
+  "autoHintAfterRounds",
+  "autoHintAfterTokensM",
+] as const;
+
+export type ConcurrencySettingKey = (typeof CONCURRENCY_SETTING_KEYS)[number];
+export type ConcurrencySettingsValues = Pick<RuntimeSettings, ConcurrencySettingKey>;
+
+export interface ConcurrencyConfigExport {
+  format: "suisei-concurrency-config/v1";
+  exportedAt: string;
+  concurrency: ConcurrencySettingsValues;
+}
+
+/**
+ * Snapshot all concurrency and task-scheduler budget settings as portable JSON.
+ */
+export function exportConcurrencyConfig(
+  runtime: ConcurrencySettingsValues,
+): ConcurrencyConfigExport {
+  return {
+    format: "suisei-concurrency-config/v1",
+    exportedAt: now(),
+    concurrency: {
+      maxConcurrentSubagents: runtime.maxConcurrentSubagents,
+      maxConcurrentPerTask: runtime.maxConcurrentPerTask,
+      maxConcurrentPerProvider: runtime.maxConcurrentPerProvider,
+      timeoutMs: runtime.timeoutMs,
+      maxRounds: runtime.maxRounds,
+      maxDispatchPerRound: runtime.maxDispatchPerRound,
+      taskTimeBudgetMinutes: runtime.taskTimeBudgetMinutes ?? 0,
+      taskCostBudgetUsd: runtime.taskCostBudgetUsd ?? 0,
+      taskTokenBudgetM: runtime.taskTokenBudgetM ?? 0,
+      possibilitySelectionMode: runtime.possibilitySelectionMode ?? "llm",
+      dynamicSubagentBudget: runtime.dynamicSubagentBudget ?? true,
+      autoScheduleEnabled: runtime.autoScheduleEnabled,
+      requeueOnMaxRounds: runtime.requeueOnMaxRounds ?? false,
+      schedulePolicy: runtime.schedulePolicy,
+      platformMaxContainers: runtime.platformMaxContainers,
+      maxConcurrentTasks: runtime.maxConcurrentTasks,
+      maxConcurrentRemoteTasks: runtime.maxConcurrentRemoteTasks,
+      maxConcurrentLocalTasks: runtime.maxConcurrentLocalTasks,
+      autoHintAfterMinutes: runtime.autoHintAfterMinutes ?? 0,
+      autoHintAfterRounds: runtime.autoHintAfterRounds ?? 0,
+      autoHintAfterTokensM: runtime.autoHintAfterTokensM ?? 0,
+    },
+  };
+}
+
+/**
+ * Encode any JSON-serializable configuration object into a UTF-8 Base64 string.
+ */
+export function encodeConfigBase64(data: unknown): string {
+  return Buffer.from(JSON.stringify(data), "utf8").toString("base64");
+}
+
+/**
+ * Decode a Base64 (or Base64URL) string into its parsed JSON configuration object.
+ */
+export function decodeConfigBase64(encoded: string): unknown {
+  const compact = encoded.trim().replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+  if (!compact) {
+    throw new Error("Base64 配置内容不能为空");
+  }
+  const mod = compact.length % 4;
+  if (mod === 1) {
+    throw new Error("无效的 Base64 配置字符串");
+  }
+  const padded = mod === 0 ? compact : compact + "=".repeat(4 - mod);
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(padded)) {
+    throw new Error("无效的 Base64 配置字符串");
+  }
+  const decoded = Buffer.from(padded, "base64").toString("utf8");
+  try {
+    return JSON.parse(decoded) as unknown;
+  } catch (cause) {
+    throw new Error(
+      `Base64 解码后的内容不是有效的 JSON 配置: ${cause instanceof Error ? cause.message : String(cause)}`,
+    );
+  }
+}
+
+/**
+ * Unwrap an imported configuration payload provided as a raw Base64 string,
+ * UTF-8 `Buffer`, `{ base64 }`, `{ encoding: "base64", data }`, or decoded JSON object.
+ */
+export function unwrapConfigPayload(payload: unknown): unknown {
+  if (Buffer.isBuffer(payload)) {
+    return unwrapConfigPayload(payload.toString("utf8"));
+  }
+  if (typeof payload === "string") {
+    const trimmed = payload.trim();
+    if (!trimmed) {
+      throw new Error("配置内容不能为空");
+    }
+    if (trimmed.startsWith("{") || trimmed.startsWith('"')) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        return unwrapConfigPayload(parsed);
+      } catch {
+        throw new Error("导入内容既不是合法的 Base64 也不是有效的 JSON");
+      }
+    }
+    return decodeConfigBase64(trimmed);
+  }
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    const rec = payload as Record<string, unknown>;
+    if (typeof rec["base64"] === "string") {
+      return decodeConfigBase64(rec["base64"]);
+    }
+    if (rec["encoding"] === "base64" && typeof rec["data"] === "string") {
+      return decodeConfigBase64(rec["data"]);
+    }
+  }
+  return payload;
+}
+
+/**
+ * Parse and whitelist-extract concurrency settings from a Base64 or JSON payload.
+ */
+export function parseConcurrencyConfigImport(payload: unknown): Partial<RuntimeSettings> {
+  const unwrapped = unwrapConfigPayload(payload);
+  if (!unwrapped || typeof unwrapped !== "object" || Array.isArray(unwrapped)) {
+    throw new Error("并发配置必须解码为 JSON 对象");
+  }
+  const obj = unwrapped as Record<string, unknown>;
+  if (obj["format"] !== undefined && obj["format"] !== "suisei-concurrency-config/v1") {
+    throw new Error(`不支持的并发配置格式: ${String(obj["format"])}`);
+  }
+  const source =
+    "concurrency" in obj && obj["concurrency"] !== undefined ? obj["concurrency"] : obj;
+  if (!source || typeof source !== "object" || Array.isArray(source)) {
+    throw new Error("并发配置缺少有效的 concurrency 对象");
+  }
+  const srcObj = source as Record<string, unknown>;
+  const patch: Partial<RuntimeSettings> = {};
+  const patchRecord = patch as Record<string, unknown>;
+  for (const key of CONCURRENCY_SETTING_KEYS) {
+    if (srcObj[key] !== undefined) {
+      patchRecord[key] = srcObj[key];
+    }
+  }
+  if (Object.keys(patch).length === 0) {
+    throw new Error("并发配置中未包含任何有效的并发参数");
+  }
+  return patch;
 }

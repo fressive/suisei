@@ -1,5 +1,6 @@
 import { normalizeAssetBanner, normalizeAssetComponents } from "../graph/asset-meta.ts";
-import type { AssetComponent } from "../types.ts";
+import { parsePossibilityCostProfile } from "../graph/possibility-cost.ts";
+import type { AssetComponent, PossibilityCostProfile } from "../types.ts";
 
 /**
  * Structured output parsing (spec §4.3).
@@ -21,6 +22,7 @@ export interface CandidateFact {
   content: string;
   path: string;
   asset?: string | null;
+  dynamic?: boolean;
   product?: string | null;
   version?: string | null;
   banner?: string | null;
@@ -31,6 +33,7 @@ export interface CandidatePossibility {
   from: string[];
   description: string;
   path?: string;
+  costProfile?: PossibilityCostProfile;
 }
 
 export interface AgentSubmission {
@@ -219,10 +222,13 @@ function parseCandidateFact(entry: unknown): CandidateFact | null {
   ]);
   const bannerRaw = bannerCandidate ? normalizeAssetBanner(bannerCandidate) : null;
   const componentsRaw = normalizeAssetComponents(obj["components"] ?? obj["assetComponents"]);
+  const dynamicRaw = obj["dynamic"] ?? obj["stateSetup"];
+  const dynamic = typeof dynamicRaw === "boolean" ? dynamicRaw : undefined;
   return {
     content,
     path,
     asset: asset || null,
+    ...(dynamic !== undefined ? { dynamic } : {}),
     ...(productRaw ? { product: productRaw } : {}),
     ...(versionRaw ? { version: versionRaw } : {}),
     ...(bannerRaw ? { banner: bannerRaw } : {}),
@@ -245,5 +251,13 @@ function parseCandidatePossibility(entry: unknown): CandidatePossibility | null 
   }
 
   const path = typeof obj["path"] === "string" ? obj["path"].trim() : "";
-  return { from, description, path: path || undefined };
+  const costProfile = parsePossibilityCostProfile(
+    obj["cost_profile"] ?? obj["costProfile"] ?? obj,
+  );
+  return {
+    from,
+    description,
+    path: path || undefined,
+    ...(costProfile ? { costProfile } : {}),
+  };
 }

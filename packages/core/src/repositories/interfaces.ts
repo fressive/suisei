@@ -6,7 +6,9 @@ import type {
   AssetState,
   Branch,
   CheckerKind,
+  EdgeOperation,
   Fact,
+  FactRetraction,
   Goal,
   Possibility,
   PossibilityWithSources,
@@ -121,6 +123,14 @@ export interface FactRepository {
   getSeq(id: string): number | undefined;
   /** All Fact sequence numbers, used to seed the counter on startup. */
   listAllSeq(): number[];
+  /** Mark Facts as logically retracted (without deleting append-only fact rows). */
+  retract(entries: FactRetraction[]): number;
+  /** Ids of Facts logically retracted in a Task. */
+  listRetractedIds(taskId: string): string[];
+  /** Full logical retraction metadata rows for a Task. */
+  listRetractions(taskId: string): FactRetraction[];
+  /** Restore previously retracted Facts back to active visibility. */
+  unretract(taskId: string, factIds: string[]): number;
 }
 
 // ---------------------------------------------------------------------------
@@ -161,7 +171,10 @@ export interface PossibilityRepository {
     id: string,
     to: { factId: string; factIds?: string[] } | { factIds: string[] } | { goalId: string },
     at: string,
+    operations?: EdgeOperation[],
   ): void;
+  /** Attach or merge compact forward operations executed along a Possibility edge. */
+  setOperations(id: string, operations: EdgeOperation[]): void;
   addSources(possibilityId: string, factIds: string[], taskId: string): void;
   addTargets(possibilityId: string, factIds: string[], taskId: string): void;
   listSources(possibilityId: string): string[];

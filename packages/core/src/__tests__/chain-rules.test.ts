@@ -92,9 +92,8 @@ describe("chain rule classification", () => {
     expect(derived).toHaveLength(1);
     const poss = graph.getPossibility(derived[0]!.possibilityId)!;
     expect(poss.path).toBe("harvest/read");
-    expect(poss.description).toContain("/challenge/flag*");
-    expect(poss.description).toContain("/proc/self/mountinfo");
-    expect(poss.description).toContain("/proc/1/environ");
+    expect(poss.description).toContain("已获得数据/文件读取能力");
+    expect(poss.description).toContain("不要另起无关路线");
   });
 
   it("reads a new reachable host as host", () => {

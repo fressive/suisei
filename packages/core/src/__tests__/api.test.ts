@@ -799,11 +799,77 @@ describe("api server", () => {
       const assignRes = await fetch(`${base}/api/settings`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ plannerModel: "corp-gateway/corp-gpt" }),
+        body: JSON.stringify({
+          agentModel: "corp-gateway/corp-gpt",
+          plannerModel: "corp-gateway/corp-gpt",
+        }),
       });
       expect(assignRes.status).toBe(200);
-      const assigned = (await assignRes.json()) as { runtime: { plannerModel: string } };
+      const assigned = (await assignRes.json()) as {
+        runtime: { agentModel: string; plannerModel: string };
+      };
       expect(assigned.runtime.plannerModel).toBe("corp-gateway/corp-gpt");
+
+      // Export enabled model configuration as Base64 (default) plus ?format=json & ?includeSecrets=0&download=1
+      const exportB64Res = await fetch(`${base}/api/models/export`);
+      expect(exportB64Res.status).toBe(200);
+      const exportB64Json = (await exportB64Res.json()) as {
+        format: string;
+        encoding: string;
+        includeSecrets: boolean;
+        base64: string;
+      };
+      expect(exportB64Json.format).toBe("suisei-model-config/v1");
+      expect(exportB64Json.encoding).toBe("base64");
+      expect(exportB64Json.includeSecrets).toBe(true);
+      const exportRaw = JSON.parse(
+        Buffer.from(exportB64Json.base64, "base64").toString("utf8"),
+      ) as {
+        format: string;
+        includeSecrets: boolean;
+        providers: Array<{
+          id: string;
+          apiKey?: string;
+          baseUrl?: string;
+          models: Array<{ id: string; thinking: boolean; vision: boolean }>;
+        }>;
+        roles: {
+          agent: { effectiveModelRef: string; apiKey?: string; thinking: boolean };
+          planner: { effectiveModelRef: string; apiKey?: string; baseUrl?: string };
+        };
+      };
+      expect(exportRaw.format).toBe("suisei-model-config/v1");
+      expect(exportRaw.includeSecrets).toBe(true);
+      const corpProvider = exportRaw.providers.find((p) => p.id === "corp-gateway");
+      expect(corpProvider?.apiKey).toBe(rotatedKey);
+      expect(corpProvider?.baseUrl).toBe("https://gateway.corp.local/v1");
+      expect(corpProvider?.models.find((m) => m.id === "corp-gpt")?.thinking).toBe(true);
+      expect(exportRaw.roles.agent.effectiveModelRef).toBe("corp-gateway/corp-gpt");
+      expect(exportRaw.roles.planner.effectiveModelRef).toBe("corp-gateway/corp-gpt");
+      expect(exportRaw.roles.planner.apiKey).toBe(rotatedKey);
+      expect(exportRaw.roles.planner.baseUrl).toBe("https://gateway.corp.local/v1");
+
+      const exportMaskedRes = await fetch(`${base}/api/models/export?includeSecrets=0&download=1`);
+      expect(exportMaskedRes.status).toBe(200);
+      expect(exportMaskedRes.headers.get("content-disposition")).toMatch(
+        /^attachment; filename="suisei-models-\d{4}-\d{2}-\d{2}\.b64\.txt"$/,
+      );
+      expect(exportMaskedRes.headers.get("cache-control")).toBe("no-store");
+      const exportMaskedB64 = (await exportMaskedRes.text()).trim();
+      const exportMaskedText = Buffer.from(exportMaskedB64, "base64").toString("utf8");
+      expect(exportMaskedText).not.toContain(rotatedKey);
+      const exportMasked = JSON.parse(exportMaskedText) as {
+        includeSecrets: boolean;
+        roles: { planner: { apiKey?: string } };
+      };
+      expect(exportMasked.includeSecrets).toBe(false);
+      expect(exportMasked.roles.planner.apiKey).toBe("sk-r••••9999");
+
+      const exportJsonCompat = await fetch(`${base}/api/models/export?format=json`);
+      expect(exportJsonCompat.status).toBe(200);
+      expect(((await exportJsonCompat.json()) as { format: string }).format).toBe(
+        "suisei-model-config/v1",
+      );
 
       // Test model failure cleanly reports clear diagnostic for unconfigured model
       const testBadRes = await fetch(`${base}/api/models/test`, {
@@ -825,6 +891,175 @@ describe("api server", () => {
       expect(delProv.status).toBe(200);
       const delJson = (await delProv.json()) as { deleted: boolean };
       expect(delJson.deleted).toBe(true);
+
+      // Re-import the exported Base64 model configuration via POST /api/models/import
+      const importRes = await fetch(`${base}/api/models/import`, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain; charset=utf-8" },
+        body: exportB64Json.base64,
+      });
+      expect(importRes.status).toBe(200);
+      const importJson = (await importRes.json()) as {
+        importedProviders: string[];
+        updatedCredentials: string[];
+        skippedMaskedKeys: string[];
+        runtime: { agentModel: string; plannerModel: string };
+      };
+      expect(importJson.importedProviders).toContain("corp-gateway");
+      expect(importJson.updatedCredentials).toContain("corp-gateway");
+      expect(importJson.runtime.agentModel).toBe("corp-gateway/corp-gpt");
+      expect(importJson.runtime.plannerModel).toBe("corp-gateway/corp-gpt");
+
+      const reExportAfterImport = (await (
+        await fetch(`${base}/api/models/export?format=json`)
+      ).json()) as {
+        providers: Array<{ id: string; apiKey?: string; baseUrl?: string }>;
+      };
+      expect(reExportAfterImport.providers.find((p) => p.id === "corp-gateway")).toMatchObject({
+        apiKey: rotatedKey,
+        baseUrl: "https://gateway.corp.local/v1",
+      });
+
+      // Reject invalid Base64 and wrong model import format
+      const badModelB64 = await fetch(`${base}/api/models/import`, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain" },
+        body: "%%%not-valid-base64%%%",
+      });
+      expect(badModelB64.status).toBe(400);
+
+      const badModelImport = await fetch(`${base}/api/models/import`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ format: "suisei-concurrency-config/v1" }),
+      });
+      expect(badModelImport.status).toBe(400);
+
+      // Concurrency config Base64 export & import round-trip
+      const updateConcRes = await fetch(`${base}/api/settings`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          maxConcurrentSubagents: 12,
+          maxConcurrentPerTask: 5,
+          maxConcurrentPerProvider: 4,
+          timeoutMs: 600_000,
+          maxRounds: 15,
+          maxDispatchPerRound: 4,
+          dynamicSubagentBudget: false,
+          autoScheduleEnabled: false,
+          requeueOnMaxRounds: true,
+          schedulePolicy: "difficulty_asc",
+          platformMaxContainers: 6,
+          maxConcurrentTasks: 5,
+          maxConcurrentRemoteTasks: 3,
+          maxConcurrentLocalTasks: 2,
+        }),
+      });
+      expect(updateConcRes.status).toBe(200);
+
+      const exportConcB64Res = await fetch(`${base}/api/settings/concurrency/export`);
+      expect(exportConcB64Res.status).toBe(200);
+      const exportConcB64Json = (await exportConcB64Res.json()) as {
+        format: string;
+        encoding: string;
+        base64: string;
+      };
+      expect(exportConcB64Json.format).toBe("suisei-concurrency-config/v1");
+      expect(exportConcB64Json.encoding).toBe("base64");
+
+      const exportConcRes = await fetch(`${base}/api/settings/concurrency/export?download=1`);
+      expect(exportConcRes.status).toBe(200);
+      expect(exportConcRes.headers.get("content-disposition")).toMatch(
+        /^attachment; filename="suisei-concurrency-\d{4}-\d{2}-\d{2}\.b64\.txt"$/,
+      );
+      expect(exportConcRes.headers.get("cache-control")).toBe("no-store");
+      const downloadedConcB64 = (await exportConcRes.text()).trim();
+      const exportedConc = JSON.parse(
+        Buffer.from(downloadedConcB64, "base64").toString("utf8"),
+      ) as {
+        format: string;
+        concurrency: Record<string, unknown>;
+      };
+      expect(exportedConc.format).toBe("suisei-concurrency-config/v1");
+      expect(exportedConc.concurrency).toMatchObject({
+        maxConcurrentSubagents: 12,
+        maxConcurrentPerTask: 5,
+        maxConcurrentPerProvider: 4,
+        timeoutMs: 600_000,
+        maxRounds: 15,
+        maxDispatchPerRound: 4,
+        taskTimeBudgetMinutes: 0,
+        taskCostBudgetUsd: 0,
+        taskTokenBudgetM: 0,
+        possibilitySelectionMode: "llm",
+        dynamicSubagentBudget: false,
+        autoScheduleEnabled: false,
+        requeueOnMaxRounds: true,
+        schedulePolicy: "difficulty_asc",
+        platformMaxContainers: 6,
+        maxConcurrentTasks: 5,
+        maxConcurrentRemoteTasks: 3,
+        maxConcurrentLocalTasks: 2,
+        autoHintAfterMinutes: 0,
+        autoHintAfterRounds: 0,
+        autoHintAfterTokensM: 0,
+      });
+
+      // Change settings & verify raw Base64 import restores exported concurrency without touching model assignments
+      await fetch(`${base}/api/settings`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ maxConcurrentSubagents: 3, maxConcurrentTasks: 1, maxConcurrentRemoteTasks: 1, maxConcurrentLocalTasks: 1 }),
+      });
+      const importConcRes = await fetch(`${base}/api/settings/concurrency/import`, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain; charset=utf-8" },
+        body: downloadedConcB64,
+      });
+      expect(importConcRes.status).toBe(200);
+      const importConcJson = (await importConcRes.json()) as {
+        importedKeys: string[];
+        runtime: { maxConcurrentSubagents: number; agentModel: string; maxConcurrentRemoteTasks: number };
+      };
+      expect(importConcJson.importedKeys).toHaveLength(21);
+      expect(importConcJson.runtime.maxConcurrentSubagents).toBe(12);
+      expect(importConcJson.runtime.maxConcurrentRemoteTasks).toBe(3);
+      expect(importConcJson.runtime.agentModel).toBe("corp-gateway/corp-gpt");
+
+      // Also verify non-concurrency key injection inside Base64 payload is ignored by whitelist
+      const poisonedB64 = Buffer.from(
+        JSON.stringify({
+          ...exportedConc,
+          concurrency: { ...exportedConc.concurrency, agentModel: "should-not-overwrite" },
+        }),
+        "utf8",
+      ).toString("base64");
+      const poisonedRes = await fetch(`${base}/api/settings/concurrency/import`, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain" },
+        body: poisonedB64,
+      });
+      expect(poisonedRes.status).toBe(200);
+      expect(
+        ((await poisonedRes.json()) as { runtime: { agentModel: string } }).runtime.agentModel,
+      ).toBe("corp-gateway/corp-gpt");
+
+      // Invalid cross-field concurrency import returns 400
+      const invalidConcImport = await fetch(`${base}/api/settings/concurrency/import`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          base64: Buffer.from(
+            JSON.stringify({
+              format: "suisei-concurrency-config/v1",
+              concurrency: { platformMaxContainers: 2, maxConcurrentRemoteTasks: 5 },
+            }),
+            "utf8",
+          ).toString("base64"),
+        }),
+      });
+      expect(invalidConcImport.status).toBe(400);
     } finally {
       await app.close();
       rmSync(tempDir, { recursive: true, force: true });
@@ -2836,6 +3071,122 @@ describe("api server", () => {
         body: JSON.stringify({ requeueOnMaxRounds: "yes" }),
       });
       expect(badRes.status).toBe(400);
+    } finally {
+      await app.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("stops running tasks, aborts active agents, clears queue, and closes containers on DELETE /api/projects/:pid", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-del-proj-teardown-"));
+    const closedExternalIds: string[] = [];
+    const app = new Suisei({
+      databasePath: join(tempDir, "suisei.db"),
+      dataRoot: join(tempDir, "data"),
+      recoverStale: false,
+      log: () => undefined,
+    });
+    const provider: PlatformProvider = {
+      kind: "tsec-del-test",
+      displayName: "TSec Delete Test",
+      supportsContainer: true,
+      supportsHint: false,
+      createPlugin: () => ({
+        kind: "tsec-del-test",
+        listChallenges: async () => [],
+        getChallengeStatus: async (externalId) => ({
+          externalId,
+          title: externalId,
+          containerStatus: "available",
+          addresses: ["127.0.0.1:9090"],
+          flagCount: 1,
+          correctFlagCount: 0,
+          isCompleted: false,
+        }),
+        startContainer: async () => ({ addresses: ["127.0.0.1:9090"] }),
+        closeContainer: async (externalId) => {
+          closedExternalIds.push(externalId);
+          return true;
+        },
+        asChecker: () => ({ verify: async () => ({ passed: false, reason: "nope" }) }),
+      }),
+    };
+    app.registerPlatformProvider(provider);
+
+    try {
+      const { port } = await app.serve(0, "127.0.0.1");
+      const base = `http://127.0.0.1:${port}`;
+      const proj = app.graph.createProject("del-proj", {
+        settings: {
+          platform: {
+            kind: "tsec-del-test",
+            baseUrl: "http://127.0.0.1:9999",
+            token: "tok",
+          },
+        },
+      });
+      const runningTask = app.graph.createTask({
+        projectId: proj.id,
+        title: "running-task",
+        externalId: "ext_del_running",
+        origin: "target",
+        meta: { requiresContainer: true },
+        goals: [{ description: "goal", checkerKind: "manual" }],
+      });
+      const queuedTask = app.graph.createTask({
+        projectId: proj.id,
+        title: "queued-task",
+        externalId: "ext_del_queued",
+        origin: "target",
+        meta: { requiresContainer: true },
+        goals: [{ description: "goal", checkerKind: "manual" }],
+      });
+      app.repos.schedulerQueue.enqueue([
+        { taskId: queuedTask.id, projectId: proj.id, addedAt: "2026-12-01T00:00:00Z" },
+      ]);
+
+      let markPlannerStarted!: () => void;
+      const plannerStarted = new Promise<void>((resolve) => {
+        markPlannerStarted = resolve;
+      });
+      const plannerSpy = vi
+        .spyOn(
+          (app as unknown as {
+            planner: { plan: (input: { signal?: AbortSignal }) => Promise<unknown> };
+          }).planner,
+          "plan",
+        )
+        .mockImplementation(
+          (input) =>
+            new Promise((resolve) => {
+              markPlannerStarted();
+              if (input.signal?.aborted) {
+                resolve({ declare: [], dispatch: [], reasoning: "" });
+                return;
+              }
+              input.signal?.addEventListener(
+                "abort",
+                () => resolve({ declare: [], dispatch: [], reasoning: "" }),
+                { once: true },
+              );
+            }),
+        );
+      const stopAgentsSpy = vi.spyOn(app.orchestrator, "stopTaskAgents");
+
+      app.startTaskRun(runningTask.id, { maxRounds: 1 });
+      await plannerStarted;
+      expect(app.isTaskRunning(runningTask.id)).toBe(true);
+
+      const delRes = await fetch(`${base}/api/projects/${proj.id}`, { method: "DELETE" });
+      expect(delRes.status).toBe(200);
+      expect(app.graph.getProject(proj.id)).toBeUndefined();
+      expect(app.isTaskRunning(runningTask.id)).toBe(false);
+      expect(stopAgentsSpy).toHaveBeenCalledWith(runningTask.id, "task_stopped");
+      expect(closedExternalIds).toContain("ext_del_running");
+      expect(app.repos.schedulerQueue.listByProject(proj.id)).toHaveLength(0);
+
+      plannerSpy.mockRestore();
+      stopAgentsSpy.mockRestore();
     } finally {
       await app.close();
       rmSync(tempDir, { recursive: true, force: true });

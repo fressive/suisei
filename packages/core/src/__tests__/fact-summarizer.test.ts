@@ -36,20 +36,24 @@ interface CapturedSessionOptions {
 let capturedSessionOptions: CapturedSessionOptions[] = [];
 let capturedPrompts: string[] = [];
 let runPromptHook:
-  | ((prompt: string, options: CapturedSessionOptions) => Promise<string>)
+  | ((prompt: string, options: CapturedSessionOptions, signal?: AbortSignal) => Promise<string>)
   | undefined;
 
 vi.mock("../agent/pi-runtime.ts", () => {
-  const runPromptFn = vi.fn(async (handle: AgentSessionHandle, prompt: string) => {
-    const ext = handle as AgentSessionHandle & {
-      __options?: CapturedSessionOptions;
-      __setText?: (t: string) => void;
-    };
-    capturedPrompts.push(prompt);
-    const out = runPromptHook ? await runPromptHook(prompt, ext.__options ?? {}) : "- summary";
-    ext.__setText?.(out);
-    return out;
-  });
+  const runPromptFn = vi.fn(
+    async (handle: AgentSessionHandle, prompt: string, signal?: AbortSignal) => {
+      const ext = handle as AgentSessionHandle & {
+        __options?: CapturedSessionOptions;
+        __setText?: (t: string) => void;
+      };
+      capturedPrompts.push(prompt);
+      const out = runPromptHook
+        ? await runPromptHook(prompt, ext.__options ?? {}, signal)
+        : "- summary";
+      ext.__setText?.(out);
+      return out;
+    },
+  );
 
   return {
     createSubagentSession: vi.fn(
@@ -105,7 +109,7 @@ vi.mock("../agent/pi-runtime.ts", () => {
           err.name = "AbortError";
           throw err;
         }
-        return runPromptFn(handle, prompt);
+        return runPromptFn(handle, prompt, signal);
       },
     ),
   };
@@ -460,6 +464,55 @@ describe("LlmFactSummarizer & Planner/TaskRunner integration", () => {
       ).toBe(true);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("aborts a hung summarizer call after timeoutMs and falls back to previous summary", async () => {
+    const db = new Database(":memory:");
+    const repos = createSqliteRepositories(db);
+    const graph = new GraphService(repos);
+    const project = graph.createProject("timeout-proj");
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "hung-summarizer",
+      origin: "target.local",
+      goals: [{ description: "goal", checkerKind: "manual" }],
+    });
+    const facts = Array.from({ length: 8 }, (_, idx) =>
+      graph.addFact({ taskId: task.id, content: `fact ${idx}`, path: "recon/web", origin: "agent" })!,
+    );
+
+    runPromptHook = async (_prompt, _opts, signal) =>
+      await new Promise<string>((_resolve, reject) => {
+        signal?.addEventListener(
+          "abort",
+          () => {
+            const err = new Error("aborted");
+            err.name = "AbortError";
+            reject(err);
+          },
+          { once: true },
+        );
+      });
+
+    try {
+      const summarizer = new LlmFactSummarizer({ repos, timeoutMs: 30 });
+      const prev: FactSummaryResult = { summary: "Prev digest", coveredUpToSeq: 2, coveredCount: 2 };
+      const result = await summarizer.summarize({
+        taskId: task.id,
+        taskTitle: task.title,
+        facts,
+        goals: graph.listGoals(task.id),
+        round: 2,
+        previousSummary: prev,
+      });
+
+      expect(result).toEqual(prev);
+      const run = repos.agentRuns.listByTask(task.id).find((r) => r.kind === "summarizer");
+      expect(run?.status).toBe("failed");
+      expect(run?.error).toContain("Fact 摘要超时");
+    } finally {
+      runPromptHook = undefined;
     }
   });
 });

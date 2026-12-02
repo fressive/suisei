@@ -17,9 +17,12 @@ import {
   type AssetState,
   type Branch,
   type CheckerKind,
+  type EdgeOperation,
   type Fact,
+  type FactRetraction,
   type Goal,
   type Possibility,
+  type PossibilityCostProfile,
   type PossibilityWithSources,
   type Project,
   type ProjectSettings,
@@ -644,6 +647,8 @@ export class GraphService {
     assetId?: string | null;
     origin?: Fact["origin"];
     discoveredBy?: string | null;
+    dynamic?: boolean;
+    containerEpoch?: number;
     createdAt?: string;
   }): Fact | undefined {
     const content = input.content.trim();
@@ -662,6 +667,8 @@ export class GraphService {
     assetId?: string | null;
     origin?: Fact["origin"];
     discoveredBy?: string | null;
+    dynamic?: boolean;
+    containerEpoch?: number;
     createdAt?: string;
   }): Promise<{ fact?: Fact; duplicateOf?: Fact; created: boolean }> {
     const content = input.content.trim();
@@ -715,6 +722,8 @@ export class GraphService {
     assetId?: string | null;
     origin?: Fact["origin"];
     discoveredBy?: string | null;
+    dynamic?: boolean;
+    containerEpoch?: number;
     createdAt?: string;
   }): Promise<Fact | undefined> {
     const outcome = await this.addFactDetailedAsync(input);
@@ -733,11 +742,14 @@ export class GraphService {
     assetId?: string | null;
     origin?: Fact["origin"];
     discoveredBy?: string | null;
+    dynamic?: boolean;
+    containerEpoch?: number;
     createdAt?: string;
     from?: string[];
     edgeDescription?: string;
     edgeCreator?: string;
     edgePath?: string;
+    operations?: EdgeOperation[];
   }): Fact | undefined {
     const fact = this.addFact(input);
     if (!fact || fact.path.startsWith("__")) {
@@ -754,11 +766,14 @@ export class GraphService {
     assetId?: string | null;
     origin?: Fact["origin"];
     discoveredBy?: string | null;
+    dynamic?: boolean;
+    containerEpoch?: number;
     createdAt?: string;
     from?: string[];
     edgeDescription?: string;
     edgeCreator?: string;
     edgePath?: string;
+    operations?: EdgeOperation[];
   }): Promise<{ fact?: Fact; duplicateOf?: Fact; created: boolean }> {
     const outcome = await this.addFactDetailedAsync(input);
     if (outcome.created && outcome.fact && !outcome.fact.path.startsWith("__")) {
@@ -774,11 +789,14 @@ export class GraphService {
     assetId?: string | null;
     origin?: Fact["origin"];
     discoveredBy?: string | null;
+    dynamic?: boolean;
+    containerEpoch?: number;
     createdAt?: string;
     from?: string[];
     edgeDescription?: string;
     edgeCreator?: string;
     edgePath?: string;
+    operations?: EdgeOperation[];
   }): Promise<Fact | undefined> {
     const outcome = await this.addAnchoredFactDetailedAsync(input);
     return outcome.created ? outcome.fact : undefined;
@@ -791,10 +809,14 @@ export class GraphService {
       assetId?: string | null;
       origin?: Fact["origin"];
       discoveredBy?: string | null;
+      dynamic?: boolean;
+      containerEpoch?: number;
       createdAt?: string;
     },
     content: string,
   ): Fact | undefined {
+    const taskEpoch = input.containerEpoch ?? this.repos.tasks.get(input.taskId)?.meta?.containerEpoch;
+    const isDynamic = Boolean(input.dynamic);
     const fact: Fact = {
       id: computeFactId(input.taskId, content),
       taskId: input.taskId,
@@ -804,6 +826,8 @@ export class GraphService {
       origin: input.origin ?? "agent",
       discoveredBy: input.discoveredBy ?? null,
       createdAt: input.createdAt ?? now(),
+      ...(isDynamic ? { dynamic: true } : {}),
+      ...(taskEpoch !== undefined ? { containerEpoch: taskEpoch } : {}),
       seq: this.nextSeq(),
     };
     const inserted = this.repos.facts.insert(fact);
@@ -820,6 +844,7 @@ export class GraphService {
       edgeDescription?: string;
       edgeCreator?: string;
       edgePath?: string;
+      operations?: EdgeOperation[];
     },
   ): void {
     let sources: string[] = [];
@@ -850,7 +875,11 @@ export class GraphService {
         path: input.edgePath ?? fact.path,
         creator: input.edgeCreator ?? "system",
       });
-      this.concludePossibility({ possibilityId: edge.id, factId: fact.id });
+      this.concludePossibility({
+        possibilityId: edge.id,
+        factId: fact.id,
+        ...(input.operations ? { operations: input.operations } : {}),
+      });
     }
   }
 
@@ -966,6 +995,7 @@ export class GraphService {
     from: string[];
     path?: string;
     creator?: string;
+    costProfile?: PossibilityCostProfile;
   }): Possibility {
     if (input.from.length === 0) {
       throw new Error("a possibility must have at least one source fact");
@@ -992,6 +1022,9 @@ export class GraphService {
       concludedAt: null,
       supersededAt: null,
       seq: this.nextSeq(),
+      ...(input.costProfile && Object.keys(input.costProfile).length > 0
+        ? { costProfile: input.costProfile }
+        : {}),
     };
     this.repos.possibilities.insert(possibility);
     this.repos.possibilities.addSources(possibility.id, sources, input.taskId);
@@ -1054,6 +1087,7 @@ export class GraphService {
     possibilityId: string;
     factId?: string;
     factIds?: string[];
+    operations?: EdgeOperation[];
   }): Possibility {
     const targetIds = Array.from(
       new Set([...(input.factId ? [input.factId] : []), ...(input.factIds ?? [])]),
@@ -1075,6 +1109,7 @@ export class GraphService {
       input.possibilityId,
       { factId: targetIds[0]!, factIds: targetIds },
       now(),
+      input.operations,
     );
     const possibility = this.repos.possibilities.get(input.possibilityId) as Possibility;
     const sources = this.repos.possibilities.listSources(input.possibilityId);
@@ -1085,6 +1120,11 @@ export class GraphService {
       facts,
     });
     return possibility;
+  }
+
+  /** Attach or update structured operations on a Possibility edge. */
+  setPossibilityOperations(possibilityId: string, operations: EdgeOperation[]): void {
+    this.repos.possibilities.setOperations(possibilityId, operations);
   }
 
   /**
@@ -1099,6 +1139,7 @@ export class GraphService {
     path?: string;
     description?: string;
     creator?: string;
+    operations?: EdgeOperation[];
   }): Possibility | undefined {
     const resolved = Array.from(new Set(this.resolveFactIds(input.taskId, [...input.from]))).filter(
       (id) => id !== input.toFactId,
@@ -1125,7 +1166,199 @@ export class GraphService {
     return this.concludePossibility({
       possibilityId: edge.id,
       factId: input.toFactId,
+      ...(input.operations ? { operations: input.operations } : {}),
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // Logical Fact Retractions & Negative-State Branch Rollback
+  // -------------------------------------------------------------------------
+
+  listRetractedFactIds(taskId: string): string[] {
+    return this.repos.facts.listRetractedIds(taskId);
+  }
+
+  listRetractions(taskId: string): FactRetraction[] {
+    return this.repos.facts.listRetractions(taskId);
+  }
+
+  listActiveFacts(taskId: string): Fact[] {
+    const retracted = new Set(this.repos.facts.listRetractedIds(taskId));
+    const all = this.repos.facts.listByTask(taskId);
+    return retracted.size === 0 ? all : all.filter((f) => !retracted.has(f.id));
+  }
+
+  retractFacts(input: {
+    taskId: string;
+    factIds: readonly string[];
+    retractedByPossibilityId?: string | null;
+    reason: string;
+    containerEpoch?: number | null;
+  }): FactRetraction[] {
+    const uniqueIds = Array.from(new Set(input.factIds.filter(Boolean)));
+    if (uniqueIds.length === 0) return [];
+    const at = now();
+    const entries: FactRetraction[] = [];
+    for (const factId of uniqueIds) {
+      const fact = this.repos.facts.get(factId);
+      if (!fact || fact.taskId !== input.taskId) continue;
+      if (isReservedFactPath(fact.path) || fact.path.startsWith("validation/")) continue;
+      entries.push({
+        factId,
+        taskId: input.taskId,
+        retractedByPossibilityId: input.retractedByPossibilityId ?? null,
+        reason: input.reason,
+        containerEpoch: input.containerEpoch ?? null,
+        createdAt: at,
+      });
+    }
+    if (entries.length > 0) {
+      this.repos.facts.retract(entries);
+      this.emit?.({
+        type: "facts_retracted",
+        taskId: input.taskId,
+        factIds: entries.map((e) => e.factId),
+        reason: input.reason,
+      });
+    }
+    return entries;
+  }
+
+  /**
+   * Roll back cognitive state from a negative/polluting Possibility edge:
+   *  1. Retract downstream Facts produced along or causally after `badPossibilityId`
+   *     (plus optional concurrent `negative/*` Facts produced after a destructive edge's seq).
+   *  2. Retire unconcluded child Possibilities whose sources were retracted.
+   *  3. Move the active Branch head back to `targetHeadFactId` (or the parent source Fact)
+   *     and append an auditable `reflog` entry.
+   */
+  rollbackNegativeBranch(input: {
+    taskId: string;
+    badPossibilityId: string;
+    reason: string;
+    branchId?: string;
+    targetHeadFactId?: string | null;
+    containerEpoch?: number | null;
+    retractPollutedNegativesAfterSeq?: boolean;
+    /** When false, keep `badPossibilityId`'s own non-negative target Fact and only retract negative fallout. */
+    includeTargetAndDescendants?: boolean;
+  }): {
+    retractedFactIds: string[];
+    supersededPossibilityIds: string[];
+    branchId: string;
+    newHeadFactId: string | null;
+  } {
+    const allPoss = this.repos.possibilities.listByTaskWithSources(input.taskId);
+    const allFacts = this.repos.facts.listByTask(input.taskId);
+    const factById = new Map(allFacts.map((f) => [f.id, f]));
+    const possById = new Map(allPoss.map((p) => [p.id, p]));
+    const badPoss = possById.get(input.badPossibilityId);
+
+    const toRetract = new Set<string>();
+    if (input.includeTargetAndDescendants !== false) {
+      const seedFactIds = badPoss
+        ? Array.from(
+            new Set([...(badPoss.toFactId ? [badPoss.toFactId] : []), ...(badPoss.targets ?? [])]),
+          )
+        : [];
+      for (const fid of seedFactIds) {
+        toRetract.add(fid);
+      }
+
+      // Walk causal descendants via Possibility edges whose sources are retracted.
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const p of allPoss) {
+          if (p.sources.length === 0) continue;
+          if (!p.sources.some((src) => toRetract.has(src))) continue;
+          const targets = Array.from(
+            new Set([...(p.toFactId ? [p.toFactId] : []), ...(p.targets ?? [])]),
+          );
+          for (const tfid of targets) {
+            if (!toRetract.has(tfid)) {
+              toRetract.add(tfid);
+              changed = true;
+            }
+          }
+        }
+      }
+    }
+
+    // Optionally retract negative/* observations emitted after a destructive edge
+    // in the same runtime window, since they often reflect a broken target.
+    if (input.retractPollutedNegativesAfterSeq && badPoss) {
+      const badTargetSeq = badPoss.toFactId ? (factById.get(badPoss.toFactId)?.seq ?? badPoss.seq) : badPoss.seq;
+      const cutoffSeq = Math.min(badPoss.seq, badTargetSeq);
+      for (const fact of allFacts) {
+        if (fact.seq >= cutoffSeq && fact.path.startsWith("negative/")) {
+          toRetract.add(fact.id);
+        }
+      }
+    }
+
+    const retracted = this.retractFacts({
+      taskId: input.taskId,
+      factIds: Array.from(toRetract),
+      retractedByPossibilityId: input.badPossibilityId,
+      reason: input.reason,
+      ...(input.containerEpoch !== undefined ? { containerEpoch: input.containerEpoch } : {}),
+    });
+    const retractedSet = new Set(retracted.map((r) => r.factId));
+
+    const supersededPossibilityIds: string[] = [];
+    for (const p of allPoss) {
+      if (p.toFactId || p.toGoalId || p.supersededAt) continue;
+      if (p.id === input.badPossibilityId || p.sources.some((src) => retractedSet.has(src))) {
+        if (this.supersedePossibility(p.id)) {
+          supersededPossibilityIds.push(p.id);
+        }
+      }
+    }
+
+    let safeParentFactId: string | null =
+      input.targetHeadFactId !== undefined ? input.targetHeadFactId : null;
+    if (safeParentFactId === null && badPoss) {
+      const parentCandidate = badPoss.sources.find((src) => !retractedSet.has(src));
+      safeParentFactId = parentCandidate ?? null;
+    }
+    if (safeParentFactId === null) {
+      const latestActive = [...allFacts]
+        .reverse()
+        .find((f) => !retractedSet.has(f.id) && !f.path.startsWith("__") && !f.path.startsWith("negative/"));
+      safeParentFactId = latestActive?.id ?? factById.keys().next().value ?? null;
+    }
+
+    const branches = this.repos.branches.listByTask(input.taskId);
+    const headRef = this.repos.refs.get(input.taskId, "HEAD");
+    let targetBranch =
+      (input.branchId ? branches.find((b) => b.id === input.branchId) : undefined) ??
+      (headRef ? branches.find((b) => b.id === headRef.branchId) : undefined) ??
+      branches.find((b) => b.name === "main") ??
+      branches[0];
+    if (!targetBranch) {
+      targetBranch = this.createBranch({
+        taskId: input.taskId,
+        name: "main",
+        headFactId: safeParentFactId,
+      });
+    } else {
+      this.moveBranchHead(targetBranch.id, safeParentFactId);
+    }
+
+    this.moveRef({
+      taskId: input.taskId,
+      name: "HEAD",
+      branchId: targetBranch.id,
+      reason: input.reason,
+    });
+
+    return {
+      retractedFactIds: retracted.map((r) => r.factId),
+      supersededPossibilityIds,
+      branchId: targetBranch.id,
+      newHeadFactId: safeParentFactId,
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -1242,6 +1475,7 @@ export type GraphEventLike =
       facts?: Fact[];
     }
   | { type: "ref_moved"; ref: Ref; reason: string }
+  | { type: "facts_retracted"; taskId: string; factIds: string[]; reason: string }
   | { type: "goal_added"; goal: Goal }
   | { type: "goal_satisfied"; goal: Goal; fact: Fact }
   | { type: "asset_updated"; asset: Asset }
@@ -1282,6 +1516,10 @@ export function resolveReferences(knownIds: string[], references: string[]): str
 function mergeProjectSettings(existing: ProjectSettings, patch: ProjectSettings): ProjectSettings {
   const next: ProjectSettings = { ...existing, ...patch };
   for (const field of [
+    "taskTimeBudgetMinutes",
+    "taskCostBudgetUsd",
+    "taskTokenBudgetM",
+    "possibilitySelectionMode",
     "autoHintAfterMinutes",
     "autoHintAfterRounds",
     "autoHintAfterTokensM",

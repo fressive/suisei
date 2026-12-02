@@ -5,13 +5,23 @@
  * `docs/spec.md`.
  */
 
-export { Suisei, type SuiseiOptions } from "./suisei.ts";
+export { Suisei, shouldRetainRemoteContainer, type SuiseiOptions } from "./suisei.ts";
 export {
+  CONCURRENCY_SETTING_KEYS,
   DEFAULT_RUNTIME_SETTINGS,
   DEFAULT_SUBAGENT_TIMEOUT_MS,
   MAX_SUBAGENT_TIMEOUT_MS,
+  decodeConfigBase64,
+  encodeConfigBase64,
+  exportConcurrencyConfig,
   loadRuntimeSettings,
+  parseConcurrencyConfigImport,
   saveRuntimeSettings,
+  unwrapConfigPayload,
+  validateSchedulerSettings,
+  type ConcurrencyConfigExport,
+  type ConcurrencySettingKey,
+  type ConcurrencySettingsValues,
 } from "./settings.ts";
 
 export * from "./types.ts";
@@ -46,6 +56,36 @@ export {
   type FactDeduplicator,
   type LlmFactDeduplicatorOptions,
 } from "./graph/fact-dedup.ts";
+export {
+  COST_PROFILE_WEIGHTS,
+  computeChecklistCostBreakdown,
+  inferFallbackCostProfile,
+  parsePossibilityCostProfile,
+  serializePossibilityCostProfile,
+  type ChecklistCostBreakdown,
+} from "./graph/possibility-cost.ts";
+export {
+  EdgeOperationRecorder,
+  capEdgeOperations,
+  classifyBashOperation,
+  isDiscoveryOrBruteForceCommand,
+  isIncompleteCommand,
+  parameterizeCommandForAssets,
+  parseEdgeOperations,
+  resolveCommandTargets,
+  serializeEdgeOperations,
+  type EdgeOperationRecorderOptions,
+} from "./graph/edge-operations.ts";
+export {
+  buildRecoverSystemPrompt,
+  buildRecoverUserPrompt,
+  collectRecoveryPlan,
+  finalizeRecoveryEpoch,
+  stateRestoreFactPath,
+  type RecoverAgentTaskResult,
+  type RecoveryOperationItem,
+  type RecoveryPlan,
+} from "./orchestrator/edge-replay.ts";
 
 export { createSqliteRepositories } from "./repositories/sqlite/index.ts";
 export { summarizeAgentRun } from "./repositories/sqlite/mappers.ts";
@@ -196,6 +236,7 @@ export {
   type RecordFactInput,
   type RecordFactOutcome,
 } from "./agent/fact-tool.ts";
+export { createAssetUpdateTool, type AssetUpdateToolOptions } from "./agent/asset-tool.ts";
 
 export {
   CheckerRegistry,
@@ -218,6 +259,33 @@ export {
   type DispatchResult,
   type DispatchOptions,
 } from "./orchestrator/orchestrator.ts";
+export {
+  AssetIntelSync,
+  extractEligibleIntelComponents,
+  formatIntelLookupFact,
+  isWeakOrPlaceholderVersion,
+  type AssetIntelSyncOptions,
+  type EligibleIntelComponent,
+} from "./orchestrator/asset-intel-sync.ts";
+export {
+  AssetAutoEnricher,
+  createSubprocessProbeRunner,
+  extractNucleiCveLookupParams,
+  parseNucleiCveFindings,
+  parseNucleiTechFindings,
+  resolveDiscoveryScriptPath,
+  shouldAutoEnrichAsset,
+  shouldRunAutoNucleiCve,
+  type AssetAutoEnricherOptions,
+  type AssetEnrichProbeRunner,
+  type AssetEnrichResult,
+  type AssetFingerprintProbeHttpEntry,
+  type AssetFingerprintProbeReport,
+  type AssetFingerprintProbeTcpEntry,
+  type NucleiProbeFinding,
+  type NucleiProbeReport,
+  type VerifiedNucleiCveEntry,
+} from "./orchestrator/asset-enricher.ts";
 export { TaskRunner, type RunSummary, type TaskRunCallbacks } from "./orchestrator/task-runner.ts";
 export {
   LlmPlanner,
@@ -226,6 +294,16 @@ export {
   type Plan,
   type Planner,
 } from "./orchestrator/planner.ts";
+export {
+  DEFAULT_ASTAR_CONFIG,
+  rankOpenPossibilitiesByCost,
+  scorePossibilityForAStar,
+  type AStarSelectorConfig,
+  type PossibilityScoreBreakdown,
+  type RankOpenPossibilitiesInput,
+  type RankedPossibilitiesResult,
+  type SelectorAgentRunLike,
+} from "./orchestrator/possibility-selector.ts";
 export { inferAssetKind } from "./orchestrator/orchestrator.ts";
 export {
   ConcurrencyLimiter,
@@ -237,6 +315,7 @@ export {
   TaskScheduler,
   classifyRemoteTask,
   isContainerCapacityError,
+  isRetryablePrepareError,
   sortQueuedEntries,
   type TaskSchedulerOptions,
   type EnqueueTasksResult,
@@ -318,6 +397,8 @@ export {
   type PlatformContainerStatus,
   type PlatformContainerPlugin,
   type PlatformProvider,
+  type IntelVulnerabilityHit,
+  type IntelAssetLookupResult,
   type VulnerabilityIntelPlugin,
 } from "./plugins/types.ts";
 export {
@@ -340,6 +421,7 @@ export { createVollectionTool, type VollectionToolOptions } from "./plugins/voll
 export {
   NekozukiService,
   createNekozukiPlugin,
+  isNekozukiDisabledByEnv,
   parseNekozukiTrickSection,
   parseNekozukiMarkdownFile,
   type NekozukiDownloadStatus,
@@ -370,8 +452,10 @@ export {
   evaluateAutoHintTrigger,
   hasFetchedPlatformHint,
   maybeAutoFetchTaskHint,
+  measureTaskActiveElapsedMs,
   measureTaskAutoHintUsage,
   resolveAutoHintThresholds,
+  resolveTaskTimeBudgetMinutes,
   type AutoFetchTaskHintOptions,
   type AutoFetchTaskHintResult,
   type AutoHintThresholds,
@@ -431,9 +515,17 @@ export {
   type PlatformFlagGoalReconcileOptions,
 } from "./orchestrator/flag-candidates.ts";
 export {
+  TASK_DIFFICULTY_RANK,
+  parseDifficultyLabelRank,
+  resolveInitialDynamicMaxRounds,
+  resolveRequeuedMaxRounds,
   resolveRoundSubagentBudget,
+  type DynamicMaxRoundsInput,
+  type DynamicMaxRoundsPlan,
   type DynamicSubagentBudgetDecision,
   type DynamicSubagentBudgetInput,
+  type RequeuedMaxRoundsInput,
+  type RequeuedMaxRoundsResult,
 } from "./orchestrator/dynamic-budget.ts";
 export {
   classifyDifficultyTier,
@@ -462,6 +554,8 @@ export {
   type TaskOutlierReason,
 } from "./metrics/index.ts";
 export {
+  closeTaskContainerIfActive,
+  prepareTaskContainer,
   syncPlatformTasks,
   recordContainerAddresses,
   type PlatformSyncSummary,
@@ -487,7 +581,19 @@ export {
   type ProviderCatalogEntry,
   type ModelCatalogResponse,
   type ModelTestResult,
+  type ExportedModelEntry,
+  type ExportedEnabledProviderEntry,
+  type ExportedRoleModelEntry,
+  type ModelConfigExport,
+  type ModelConfigImportResult,
 } from "./models/model-service.ts";
+export {
+  TSEC_BENCH_LLM_HOST_SUFFIX,
+  isTsecBenchEnvEnabled,
+  resolveLlmBaseUrl,
+  toTsecBenchLlmUrl,
+  withTsecBenchLlmModelUrl,
+} from "./models/tsec-bench-url.ts";
 
 export {
   DEFAULT_REPORT_TEMPLATE,

@@ -64,10 +64,11 @@ export function computeScope(
   options: ScopeOptions = {},
 ): ScopeResult {
   const maxAncestors = options.maxAncestorsPerPath ?? DEFAULT_CONTEXT_BUDGET.maxAncestorsPerPath;
+  const retracted = new Set(repos.facts.listRetractedIds(taskId));
 
-  // Tier 1: the Possibility's own sources — always kept.
+  // Tier 1: the Possibility's own sources — always kept unless retracted.
   const directIds = repos.possibilities.listSources(possibility.id);
-  const direct = repos.facts.getMany(directIds);
+  const direct = repos.facts.getMany(directIds).filter((f) => !retracted.has(f.id));
 
   // Tier 2: walk causal edges backwards. A Fact's ancestors are the Facts
   // that supported the Possibilities which produced it.
@@ -87,7 +88,7 @@ export function computeScope(
       }
     }
     if (next.length === 0) break;
-    ancestors.push(...repos.facts.getMany(next));
+    ancestors.push(...repos.facts.getMany(next).filter((f) => !retracted.has(f.id)));
     frontier = next;
   }
 
@@ -109,7 +110,7 @@ export function computeScope(
           : [];
       const seenPathIds = new Set<string>(visited);
       pathRelated = [...samePath, ...negativeSamePath].filter((fact) => {
-        if (seenPathIds.has(fact.id)) return false;
+        if (retracted.has(fact.id) || seenPathIds.has(fact.id)) return false;
         seenPathIds.add(fact.id);
         return true;
       });
@@ -146,6 +147,7 @@ export function computeDelta(
   seenFactIds: string[],
 ): Fact[] {
   const seen = new Set(seenFactIds);
+  const retracted = new Set(repos.facts.listRetractedIds(possibility.taskId));
   const sourceIds = repos.possibilities.listSources(possibility.id);
 
   // Causally relevant: the sources themselves plus their causal ancestors.
@@ -171,7 +173,7 @@ export function computeDelta(
   const possibilitySeq = repos.possibilities.getSeq(possibility.id) ?? 0;
 
   return repos.facts.listByTask(possibility.taskId).filter((fact) => {
-    if (seen.has(fact.id)) return false;
+    if (retracted.has(fact.id) || seen.has(fact.id)) return false;
     if (causal.has(fact.id)) return true;
     // Discovered after this Possibility was declared. Compared on the
     // insertion sequence, not the timestamp: two Facts written in the
@@ -471,12 +473,13 @@ export function assembleContext(input: AssembleContextInput): AssembledContext {
   const seenFactIds = input.repos.seen.listSeen(input.agentKey);
   const delta = computeDelta(input.repos, input.possibility, seenFactIds);
 
+  const retracted = new Set(input.repos.facts.listRetractedIds(input.taskId));
   const directIds = input.repos.possibilities.listSources(input.possibility.id);
   const scopeCandidates = [
     ...scope.direct,
     ...scope.ancestors,
     ...scope.pathRelated,
-    ...input.repos.facts.getMany(input.includeFactIds ?? []),
+    ...input.repos.facts.getMany(input.includeFactIds ?? []).filter((f) => !retracted.has(f.id)),
   ];
 
   // Deduplicate while preserving tier order.
@@ -503,7 +506,7 @@ export function assembleContext(input: AssembleContextInput): AssembledContext {
   // The delta is capped independently of the scope budget.
   const cappedDelta = delta.slice(0, budget.maxDeltaFacts);
   const contextSeeds = extractContextSeeds(
-    input.repos.facts.listByTask(input.taskId),
+    input.repos.facts.listByTask(input.taskId).filter((f) => !retracted.has(f.id)),
     input.repos.assets.listByTask(input.taskId),
   );
 

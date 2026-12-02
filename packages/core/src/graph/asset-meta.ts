@@ -123,6 +123,60 @@ export function formatAssetComponent(comp: AssetComponent): string {
   return comp.role ? `${head} (${comp.role})` : head;
 }
 
+/**
+ * Extract compact display summaries for programmatically enriched asset metadata
+ * (`open_ports`, `discovered_urls`, and `verified_cves`) so prompts, tools, and UI
+ * stay consistent without duplicating parsing logic.
+ */
+export function summarizeAssetEnrichmentMeta(meta: AssetMeta | undefined): {
+  ports: string[];
+  urls: string[];
+  verifiedCves: string[];
+} {
+  if (!meta) return { ports: [], urls: [], verifiedCves: [] };
+
+  const ports: string[] = [];
+  if (Array.isArray(meta["open_ports"])) {
+    for (const entry of meta["open_ports"]) {
+      if (!entry || typeof entry !== "object") continue;
+      const rec = entry as Record<string, unknown>;
+      const port = typeof rec["port"] === "number" ? rec["port"] : Number(rec["port"]);
+      if (!Number.isFinite(port) || port <= 0) continue;
+      const svc = typeof rec["service"] === "string" && rec["service"].trim() ? rec["service"].trim() : "tcp";
+      const prod = typeof rec["product"] === "string" && rec["product"].trim() ? rec["product"].trim() : "";
+      const ver = typeof rec["version"] === "string" && rec["version"].trim() ? rec["version"].trim() : "";
+      const label = prod ? `${port}/${svc} (${ver ? `${prod} ${ver}` : prod})` : `${port}/${svc}`;
+      if (!ports.includes(label)) ports.push(label);
+    }
+  }
+
+  const urls: string[] = [];
+  if (Array.isArray(meta["discovered_urls"])) {
+    for (const item of meta["discovered_urls"]) {
+      if (typeof item !== "string") continue;
+      const trimmed = item.trim();
+      if (trimmed && !urls.includes(trimmed)) urls.push(trimmed);
+    }
+  }
+
+  const verifiedCves: string[] = [];
+  if (Array.isArray(meta["verified_cves"])) {
+    for (const entry of meta["verified_cves"]) {
+      if (!entry || typeof entry !== "object") continue;
+      const rec = entry as Record<string, unknown>;
+      const cveId = typeof rec["cveId"] === "string" ? rec["cveId"].trim() : "";
+      const tplId = typeof rec["templateId"] === "string" ? rec["templateId"].trim() : "";
+      const sev = typeof rec["severity"] === "string" ? rec["severity"].trim().toUpperCase() : "";
+      const id = cveId || tplId;
+      if (!id) continue;
+      const label = sev && sev !== "INFO" ? `${id} (${sev})` : id;
+      if (!verifiedCves.includes(label)) verifiedCves.push(label);
+    }
+  }
+
+  return { ports, urls, verifiedCves };
+}
+
 /** Check whether an AssetMeta already holds any non-proxy identified product/component. */
 export function hasIdentifiedBackendAssetMeta(meta: AssetMeta | undefined): boolean {
   if (!meta || meta["container_status"] === "stopped") return false;

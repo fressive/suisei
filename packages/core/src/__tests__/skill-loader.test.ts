@@ -43,7 +43,7 @@ const ALL_BUILTIN_SKILL_NAMES = readdirSync(join(REPO_ROOT, "skills"), { withFil
 
 describe("unified Pi native skill loading (available_skills)", () => {
   it("mounts all built-in skills cleanly into additionalSkillPaths for non-binary tasks and keeps extraReadOnlyPaths complete", () => {
-    expect(ALL_BUILTIN_SKILL_NAMES).toHaveLength(35);
+    expect(ALL_BUILTIN_SKILL_NAMES).toHaveLength(34);
     expect(ALL_BUILTIN_SKILL_NAMES).toContain("asset-discovery");
     expect(ALL_BUILTIN_SKILL_NAMES).toContain("ghost-bits-cast-attack");
     expect(ALL_BUILTIN_SKILL_NAMES).toContain("sandbox-escape-techniques");
@@ -64,6 +64,36 @@ describe("unified Pi native skill loading (available_skills)", () => {
     expect([...selection.mountedBuiltinNames].sort()).toEqual(ALL_BUILTIN_SKILL_NAMES);
     expect(selection.additionalSkillPaths).toHaveLength(ALL_BUILTIN_SKILL_NAMES.length);
     expect(selection.extraReadOnlyPaths).toHaveLength(ALL_BUILTIN_SKILL_NAMES.length);
+  });
+
+  it("falls back to containerSkillsRoot when repoRoot has no skills directory (Docker runtime layout)", () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "suisei-docker-layout-"));
+    try {
+      const appDir = join(tempRoot, "app");
+      const containerSkills = join(tempRoot, "suisei-skills");
+      mkdirSync(appDir, { recursive: true });
+      mkdirSync(join(containerSkills, "config-path-fuzz"), { recursive: true });
+      writeFileSync(
+        join(containerSkills, "config-path-fuzz", "SKILL.md"),
+        "---\nname: config-path-fuzz\ndescription: Config fuzzing\n---\n",
+        "utf8",
+      );
+
+      const selection = selectOnDemandSkills({
+        category: "pentest",
+        possibility: { description: "Blind file read", path: "cred/lateral" },
+        facts: [],
+        assets: [],
+        repoRoot: appDir,
+        containerSkillsRoot: containerSkills,
+      });
+
+      expect(selection.mountedBuiltinNames).toContain("config-path-fuzz");
+      expect(selection.additionalSkillPaths).toContain(join(containerSkills, "config-path-fuzz"));
+      expect(selection.extraReadOnlyPaths).toContain(join(containerSkills, "config-path-fuzz"));
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
   });
 
   it("mounts category-supported intel plugin skills natively via additionalSkillPaths", () => {

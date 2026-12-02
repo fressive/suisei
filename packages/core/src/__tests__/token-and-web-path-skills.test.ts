@@ -184,6 +184,18 @@ describe("ffuf-based token-usage-fuzz & web-path-discovery skills", () => {
     expect(vaultLines).toContain("/var/lib/postgresql/.vault_credential.json");
     expect(vaultLines).toContain("/etc/periodic/daily/vault-credential");
 
+    const multiStemRun = await execFileAsync(
+      "python3",
+      [genPath, "--dirs", "/var/lib/postgresql", "--stems", "vault,vault-db,sync-agent,postgres", "--max", "300"],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    const multiStemLines = multiStemRun.stdout.trim().split("\n");
+    expect(multiStemLines).toContain("/var/lib/postgresql/sync-agent-credentials.txt");
+    expect(multiStemLines).toContain("/var/lib/postgresql/sync-agent.conf");
+    expect(multiStemLines).toContain("/var/lib/postgresql/.env");
+    expect(multiStemLines).toContain("/var/lib/postgresql/.pgpass");
+    expect(multiStemLines).toContain("/var/lib/postgresql/creds.conf");
+
     const webPathMd = readFileSync(join(resolveWebPathDiscoverySkillDir(REPO_ROOT)!, "SKILL.md"), "utf8");
     expect(webPathMd).toContain("pivot-http-proxy");
     expect(webPathMd).toContain("-rate 3");

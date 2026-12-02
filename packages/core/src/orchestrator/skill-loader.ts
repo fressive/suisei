@@ -22,6 +22,8 @@ export interface SelectOnDemandSkillsInput {
   taskOrigin?: string;
   intelPlugins?: readonly VulnerabilityIntelPlugin[];
   repoRoot?: string;
+  /** Override container skills directory (defaults to `/opt/suisei-skills`, mainly for tests). */
+  containerSkillsRoot?: string;
 }
 
 export interface OnDemandSkillSelection {
@@ -36,18 +38,28 @@ export interface OnDemandSkillSelection {
 const LINUX_PRIVESC_SIGNAL_RE =
   /(?:\b(?:privesc|priv.?esc|suid|sgid|sudo|pkexec|polkit|dirtypipe|dirtycow|pwnkit|kernel|uname|linux-exploit|linpeas|foothold|webshell|reverse.?shell|rce|www-data|uid=\d+|capabilities|getcap|docker\.sock|gtfobins|lpe)\b|提权|内核|低权限|立足点|反弹\s*shell)/i;
 
+const DEFAULT_CONTAINER_SKILLS_ROOT = "/opt/suisei-skills";
 let cachedDefaultBuiltinSkills: BuiltinSkillDescriptor[] | undefined;
 
-function discoverBuiltinSkills(repoRoot?: string): BuiltinSkillDescriptor[] {
-  if (!repoRoot && cachedDefaultBuiltinSkills !== undefined) {
+function discoverBuiltinSkills(
+  repoRoot?: string,
+  containerSkillsRoot = DEFAULT_CONTAINER_SKILLS_ROOT,
+): BuiltinSkillDescriptor[] {
+  if (!repoRoot && containerSkillsRoot === DEFAULT_CONTAINER_SKILLS_ROOT && cachedDefaultBuiltinSkills !== undefined) {
     return cachedDefaultBuiltinSkills;
   }
 
   const candidateRoots: string[] = [];
   if (repoRoot) {
-    candidateRoots.push(join(repoRoot, "skills"));
+    const repoSkillsRoot = join(repoRoot, "skills");
+    candidateRoots.push(repoSkillsRoot);
+    // Inside the runtime container `detectRepoRoot()` resolves `/app` (from package.json),
+    // while Dockerfile installs built-in skills to `/opt/suisei-skills` rather than `/app/skills`.
+    if (!existsSync(repoSkillsRoot)) {
+      candidateRoots.push(containerSkillsRoot);
+    }
   } else {
-    candidateRoots.push("/opt/suisei-skills");
+    candidateRoots.push(containerSkillsRoot);
     const detectedRoot = detectRepoRoot();
     if (detectedRoot) {
       candidateRoots.push(join(detectedRoot, "skills"));
@@ -71,7 +83,7 @@ function discoverBuiltinSkills(repoRoot?: string): BuiltinSkillDescriptor[] {
     }
   }
 
-  if (!repoRoot) {
+  if (!repoRoot && containerSkillsRoot === DEFAULT_CONTAINER_SKILLS_ROOT) {
     cachedDefaultBuiltinSkills = resolved;
   }
   return resolved;
@@ -100,7 +112,7 @@ export function selectOnDemandSkills(input: SelectOnDemandSkillsInput): OnDemand
   const pathLower = input.possibility.path.trim().toLowerCase();
   const binaryCorpus = binaryTask ? buildBinarySignalCorpus(input) : "";
 
-  const resolved = discoverBuiltinSkills(input.repoRoot);
+  const resolved = discoverBuiltinSkills(input.repoRoot, input.containerSkillsRoot);
 
   const additionalSkillPaths: string[] = [];
   const mountedBuiltinNames: BuiltinSkillName[] = [];

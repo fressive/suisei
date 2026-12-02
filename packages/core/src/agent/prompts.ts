@@ -169,6 +169,7 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
     // so every Task and Subagent shares the static system prefix in KV cache.
     "- 严禁读写或执行框架自身源码、配置及数据库。",
     "- 围绕当前分支开展探索，不越权发散无关高耗时试错；脚本保持有限并发、显式超时与精简输出，报错或超时须先排查原因再下结论。",
+    "- 遇到专项攻击面或受限操作原语（如无目录枚举时的盲探或批量测试）时，先用 `read` 读取 `<available_skills>` 中匹配的 `SKILL.md` 并按其标准流程与配套脚本执行，严禁仅凭几十个手工猜测用例即下 `negative/*` 结论。",
     "- 仅对长期耗时任务（如大词表 Fuzz/爆破、全量模板扫描、耗时编译或长驻中继/监听）使用 `background_process(action=\"start\", ...)` 挂起（相当于 `nohup` 跨 Agent 运行，计入任务成本）以免阻塞当前 Agent；挂起后勿死等，继续其他检查或结束交由后续 Agent 读取日志与产物；快速命令直接用 `bash`，高负载试错避免拖垮跳板与共享节点。",
     "- 未经实测证实服务端真正拦截前，严禁在本地预过滤候选输入；外层网关/限流拦截（`blocked/edge`、`infra/rate-limit`）须与目标本体否定结论（`negative/*`）严格区分。",
     "- 目标行为突变或失联时优先核查实例变更与漂移，勿反复消耗基础设施/网关节点。",

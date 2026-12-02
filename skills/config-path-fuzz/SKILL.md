@@ -39,7 +39,7 @@ SKILL_DIR="$(find /opt/suisei-skills ./skills -maxdepth 2 -name config-path-fuzz
 python3 "$SKILL_DIR/scripts/config_path_gen.py" \
   --dirs /app,/etc/app,/var/lib/postgresql,/run/secrets \
   --stems "<从Context Seeds与题面/环境变量提取的服务与业务词根，逗号分隔>" \
-  --max 240 \
+  --max 300 \
   --out ./artifacts/cfg_paths.txt
 ```
 

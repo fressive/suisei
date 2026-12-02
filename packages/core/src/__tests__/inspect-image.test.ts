@@ -307,7 +307,8 @@ img.save(${JSON.stringify(outsidePngPath)}, format="PNG")
       supportsImages: false,
       hasInspectImageTool: true,
     });
-    expect(textPlusInspect).toContain("不支持直接用 `read` 读取图片");
+    expect(textPlusInspect).toContain("不支持图片视觉输入");
+    expect(textPlusInspect).toContain("请勿用 `read` 读取图片");
     expect(textPlusInspect).toContain("inspect_image");
     expect(textPlusInspect).not.toContain("验证码");
 

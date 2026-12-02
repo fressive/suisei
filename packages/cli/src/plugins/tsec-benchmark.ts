@@ -528,19 +528,45 @@ export class TsecBenchmarkPlugin implements InputPlugin, OutputPlugin, PlatformC
   }
 
   /**
-   * One place for the token header, the URL, and error decoding.
+   * One place for the token header, bounded request timeout, the URL, and error decoding.
    */
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
-    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
-      ...init,
-      headers: {
-        "Content-Type": "application/json",
-        // The platform authenticates with a dedicated header, not a bearer
-        // token (§1).
-        BENCHMARK_TOKEN: this.token,
-        ...normalizeHeaders(init.headers),
-      },
-    });
+    const isContainerLifecycle =
+      path.startsWith("/openapi/v1/challenges/start") ||
+      path.startsWith("/openapi/v1/challenges/close");
+    const timeoutMs = isContainerLifecycle ? 90_000 : 30_000;
+    const signal =
+      init.signal ??
+      (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+        ? AbortSignal.timeout(timeoutMs)
+        : undefined);
+
+    let response: Response;
+    try {
+      response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        ...init,
+        ...(signal ? { signal } : {}),
+        headers: {
+          "Content-Type": "application/json",
+          // The platform authenticates with a dedicated header, not a bearer
+          // token (§1).
+          BENCHMARK_TOKEN: this.token,
+          ...normalizeHeaders(init.headers),
+        },
+      });
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        (error.name === "TimeoutError" || error.name === "AbortError")
+      ) {
+        throw new TsecApiError(
+          504,
+          "resource_unavailable",
+          `TSec 平台请求超时 (${Math.round(timeoutMs / 1000)}s): ${path}`,
+        );
+      }
+      throw error;
+    }
 
     if (!response.ok) {
       throw await this.decodeError(response);

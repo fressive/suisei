@@ -96,6 +96,11 @@ ROCKYOU_SHA256=47c070a029bcdb4cbd0e02c69fed136ef46dce4048ddbadf177daa5e885b8172
 # or `<mirror>/ctf-micro/...` are both checked before falling back upstream.
 # The sha256 gate is unchanged, so a mirror serving different content still fails the build.
 WORDLIST_MIRROR="${WORDLIST_MIRROR:-}"
+GITHUB_MIRROR="${GITHUB_MIRROR:-}"
+GH_PREFIX=""
+if [ -n "$GITHUB_MIRROR" ]; then
+  GH_PREFIX="${GITHUB_MIRROR%/}/"
+fi
 
 # Fetch one wordlist file and install it only if its digest matches.
 # $1 = source-relative path, $2 = expected sha256, $3 = destination file
@@ -127,7 +132,11 @@ fetch() {
     esac
   fi
   if [ "$dl_ok" -eq 0 ]; then
-    wget -4 -q --tries=5 --timeout=20 "$base_url/$src" -O "$WORK/dl"
+    if [ -n "$GH_PREFIX" ] && wget -4 -q --tries=3 --timeout=20 "${GH_PREFIX}${base_url}/${src}" -O "$WORK/dl"; then
+      dl_ok=1
+    else
+      wget -4 -q --tries=5 --timeout=20 "$base_url/$src" -O "$WORK/dl"
+    fi
   fi
   got="$(sha256sum "$WORK/dl" | cut -d' ' -f1)"
   if [ "$got" != "$want" ]; then

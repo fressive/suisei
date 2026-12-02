@@ -1,8 +1,28 @@
 services:
+  suisei-base:
+    profiles: ["base"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: base
+      args:
+        NPM_CONFIG_REGISTRY: ${NPM_CONFIG_REGISTRY:-https://registry.npmjs.org}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+        GITHUB_MIRROR: ${GITHUB_MIRROR:-}
+        NEKOZUKI_BASE_URL: ${NEKOZUKI_BASE_URL:-}
+    image: suisei-base:latest
+
   suisei:
     build:
       context: .
       dockerfile: Dockerfile
+      target: runtime
+      args:
+        RUNTIME_BASE: ${SUISEI_BASE_IMAGE:-base}
+        NPM_CONFIG_REGISTRY: ${NPM_CONFIG_REGISTRY:-https://registry.npmjs.org}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+        GITHUB_MIRROR: ${GITHUB_MIRROR:-}
+        NEKOZUKI_BASE_URL: ${NEKOZUKI_BASE_URL:-}
     image: suisei:latest
     container_name: suisei
     init: true
@@ -13,6 +33,13 @@ services:
       SUISEI_PORT: "4317"
       SUISEI_WEB_ROOT: /app/packages/web/dist
       SQLITE_TMPDIR: /var/tmp
+      TSEC_BENCH: ${TSEC_BENCH:-${tsec_bench:-}}
+      BENCHMARK_TOKEN: ${BENCHMARK_TOKEN:-}
+      BENCHMARK_BASE_URL: ${BENCHMARK_BASE_URL:-}
+      LLM_CONFIG: ${LLM_CONFIG:-}
+      ORCHE_CONFIG: ${ORCHE_CONFIG:-}
+      TSEC_PROJECT_TITLE: ${TSEC_PROJECT_TITLE:-}
+      NEKOZUKI_DISABLE: ${NEKOZUKI_DISABLE:-}
     ports:
       - "${SUISEI_BIND_HOST:-127.0.0.1}:${SUISEI_PORT:-4317}:4317"
     volumes:

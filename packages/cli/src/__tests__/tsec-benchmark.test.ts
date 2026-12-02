@@ -730,4 +730,22 @@ describe("tsec benchmark plugin", () => {
     const specs = await plugin.fetchTasks();
     expect(specs[0]?.meta?.category).toBe("binary");
   });
+
+  it("attaches request AbortSignal and maps fetch TimeoutError to retryable TsecApiError(504)", async () => {
+    let seenSignal: AbortSignal | undefined;
+    const plugin = makePlugin(async (_url, init) => {
+      seenSignal = init?.signal ?? undefined;
+      const timeoutErr = new Error("The operation was aborted due to timeout");
+      timeoutErr.name = "TimeoutError";
+      throw timeoutErr;
+    });
+
+    await expect(plugin.startContainer("chal-timeout")).rejects.toMatchObject({
+      name: "TsecApiError",
+      status: 504,
+      code: "resource_unavailable",
+      retryable: true,
+    });
+    expect(seenSignal).toBeDefined();
+  });
 });

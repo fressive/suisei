@@ -1056,7 +1056,7 @@ describe("TaskScheduler dispatching & constraints", () => {
     }
   });
 
-  it("re-queues tasks to the tail on maxRoundsExhausted only when requeueOnMaxRounds is enabled", async () => {
+  it("re-queues tasks to the tail on maxSubagentsExhausted only when requeueOnMaxSubagents is enabled", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "suisei-requeue-max-rounds-"));
     const app = new Suisei({
       databasePath: join(tempDir, "suisei.db"),
@@ -1082,8 +1082,8 @@ describe("TaskScheduler dispatching & constraints", () => {
       const runOrder: string[] = [];
       let t1Runs = 0;
 
-      // 1) Default (requeueOnMaxRounds = false): exhausting maxRounds drops from queue cleanly.
-      expect(app.getRuntimeSettings().requeueOnMaxRounds).toBe(false);
+      // 1) Default (requeueOnMaxSubagents = false): exhausting maxSubagents drops from queue cleanly.
+      expect(app.getRuntimeSettings().requeueOnMaxSubagents).toBe(false);
       app.updateRuntimeSettings({
         autoScheduleEnabled: true,
         maxConcurrentTasks: 1,
@@ -1098,8 +1098,11 @@ describe("TaskScheduler dispatching & constraints", () => {
           if (t1Runs === 1) {
             return {
               taskId,
-              rounds: 10,
+              rounds: 5,
+              subagentsDispatched: 15,
+              maxSubagents: 15,
               completed: false,
+              maxSubagentsExhausted: true,
               maxRoundsExhausted: true,
               factsAdded: 1,
               possibilitiesDeclared: 1,
@@ -1109,8 +1112,11 @@ describe("TaskScheduler dispatching & constraints", () => {
           if (t1Runs === 2) {
             return {
               taskId,
-              rounds: 10,
+              rounds: 5,
+              subagentsDispatched: 15,
+              maxSubagents: 15,
               completed: false,
+              maxSubagentsExhausted: true,
               maxRoundsExhausted: true,
               factsAdded: 0,
               possibilitiesDeclared: 0,
@@ -1122,6 +1128,8 @@ describe("TaskScheduler dispatching & constraints", () => {
         return {
           taskId,
           rounds: 2,
+          subagentsDispatched: 2,
+          maxSubagents: 15,
           completed: true,
           factsAdded: 1,
           possibilitiesDeclared: 0,
@@ -1134,12 +1142,12 @@ describe("TaskScheduler dispatching & constraints", () => {
       expect(runOrder).toEqual([t1.id]);
       expect(app.scheduler.getState().queue).toHaveLength(0);
 
-      // 2) Enabled (requeueOnMaxRounds = true): even under difficulty_asc, an easy t1 that
-      // hits maxRoundsExhausted moves behind hard t2 (Wave 1 vs Wave 0) before running again.
+      // 2) Enabled (requeueOnMaxSubagents = true): even under difficulty_asc, an easy t1 that
+      // hits maxSubagentsExhausted moves behind hard t2 (Wave 1 vs Wave 0) before running again.
       runOrder.length = 0;
       app.graph.updateTaskMeta(t1.id, { difficulty: "easy", score: 100 });
       app.graph.updateTaskMeta(t2.id, { difficulty: "hard", score: 500 });
-      app.updateRuntimeSettings({ requeueOnMaxRounds: true, schedulePolicy: "difficulty_asc" });
+      app.updateRuntimeSettings({ requeueOnMaxSubagents: true, schedulePolicy: "difficulty_asc" });
       app.scheduler.enqueue([t2.id, t1.id]);
       await new Promise((resolve) => setTimeout(resolve, 120));
       expect(runOrder).toEqual([t1.id, t2.id, t1.id]);

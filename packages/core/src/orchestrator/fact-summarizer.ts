@@ -2,7 +2,7 @@ import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { isLlmApiError } from "../agent/llm-errors.ts";
 import { createSubagentSession, isAbortError, runAbortablePrompt } from "../agent/pi-runtime.ts";
 import { selectSteppedTail } from "../agent/prompts.ts";
-import { serializeAgentTranscript, trackSessionTranscript } from "../agent/transcript.ts";
+import { serializeSessionTranscript, trackSessionTranscript } from "../agent/transcript.ts";
 import { newId, now } from "../ids.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import type { AgentRunRecord, Fact, Goal } from "../types.ts";
@@ -10,7 +10,8 @@ import type { AgentRunRecord, Fact, Goal } from "../types.ts";
 const FACT_SUMMARIZER_SYSTEM_PROMPT =
   "你是 Suisei 的事实摘要与精简 Agent，只负责将当前积累的 Fact 合并去重并提炼为结构化状态摘要，不使用任何工具，严格输出精简 Markdown 摘要。";
 
-const DEFAULT_MIN_FACTS_TO_SUMMARIZE = 8;
+const DEFAULT_MIN_FACTS_TO_SUMMARIZE = 12;
+const DEFAULT_MIN_DELTA_FACTS_TO_SUMMARIZE = 5;
 const DEFAULT_SUMMARIZE_TIMEOUT_MS = 120_000;
 const MAX_FULL_FACTS = 120;
 const MAX_DELTA_FACTS = 60;
@@ -48,8 +49,15 @@ export interface LlmFactSummarizerOptions {
   getModelRuntime?: () => Promise<ModelRuntime>;
   repos?: Repositories;
   onAgentUpdate?: (run: AgentRunRecord) => void;
-  /** Minimum number of Facts before calling the LLM summarizer (default: 8). */
+  /** Minimum number of Facts before calling the LLM summarizer (default: 12). */
   minFactsToSummarize?: number;
+  /**
+   * Minimum number of new uncovered Facts since `previousSummary.coveredUpToSeq`
+   * required to trigger an incremental re-summarization (default: 5).
+   * Smaller deltas reuse `previousSummary` so Planner appends them raw under
+   * `## 最新未摘要事实` without paying a serial Summarizer LLM round-trip.
+   */
+  minDeltaFactsToSummarize?: number;
   /** Per-call timeout (ms) before falling back to raw facts instead of blocking planning (default: 120s). */
   timeoutMs?: number;
 }
@@ -138,7 +146,9 @@ export class LlmFactSummarizer implements FactSummarizer {
   }
 
   updateOptions(
-    patch: Partial<Pick<LlmFactSummarizerOptions, "model" | "minFactsToSummarize">>,
+    patch: Partial<
+      Pick<LlmFactSummarizerOptions, "model" | "minFactsToSummarize" | "minDeltaFactsToSummarize">
+    >,
   ): void {
     this.options = { ...this.options, ...patch };
   }
@@ -155,14 +165,27 @@ export class LlmFactSummarizer implements FactSummarizer {
       1,
       this.options.minFactsToSummarize ?? DEFAULT_MIN_FACTS_TO_SUMMARIZE,
     );
+    const minDeltaFacts = Math.max(
+      1,
+      this.options.minDeltaFactsToSummarize ?? DEFAULT_MIN_DELTA_FACTS_TO_SUMMARIZE,
+    );
     if (input.facts.length < minFacts) {
       return undefined;
     }
 
     const latestSeq = maxFactSeq(input.facts);
     const prev = input.previousSummary ?? this.cacheByTask.get(input.taskId);
-    if (prev && prev.coveredUpToSeq >= latestSeq) {
-      return { ...prev, cached: true };
+    if (prev) {
+      if (prev.coveredUpToSeq >= latestSeq) {
+        return { ...prev, cached: true };
+      }
+      const deltaCount = input.facts.reduce(
+        (acc, fact) => (fact.seq > prev.coveredUpToSeq ? acc + 1 : acc),
+        0,
+      );
+      if (deltaCount < minDeltaFacts) {
+        return { ...prev, cached: true };
+      }
     }
 
     const prompt = buildFactSummaryPrompt({
@@ -263,7 +286,7 @@ export class LlmFactSummarizer implements FactSummarizer {
 
       const text = (await runAbortablePrompt(handle, prompt, callController.signal)).trim();
       if (repos && shouldPersist) {
-        const snapshot = serializeAgentTranscript(handle.session.messages, model);
+        const snapshot = serializeSessionTranscript(handle, model);
         repos.agentRuns.update(agentId, {
           status: "completed",
           finishedAt: now(),
@@ -286,9 +309,7 @@ export class LlmFactSummarizer implements FactSummarizer {
       const abortedExternally = Boolean(input.signal?.aborted);
       const aborted = abortedExternally || (!timedOut && isAbortError(error));
       if (repos && shouldPersist) {
-        const snapshot = handle
-          ? serializeAgentTranscript(handle.session.messages, model)
-          : undefined;
+        const snapshot = handle ? serializeSessionTranscript(handle, model) : undefined;
         repos.agentRuns.update(agentId, {
           status: "failed",
           finishedAt: now(),

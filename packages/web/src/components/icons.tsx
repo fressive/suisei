@@ -281,3 +281,46 @@ export function IconTarget(props: IconProps): React.ReactElement {
     </Svg>
   );
 }
+
+export function IconTimeline(props: IconProps): React.ReactElement {
+  return (
+    <Svg {...props}>
+      <path d="M4.2 3.2v9.6" />
+      <circle cx="4.2" cy="4" r="1.3" fill="currentColor" stroke="none" />
+      <circle cx="4.2" cy="8" r="1.3" fill="currentColor" stroke="none" />
+      <circle cx="4.2" cy="12" r="1.3" fill="currentColor" stroke="none" />
+      <path d="M7.2 4h5.6M7.2 8h4.2M7.2 12h5.6" />
+    </Svg>
+  );
+}
+
+export function IconTasks(props: IconProps): React.ReactElement {
+  return (
+    <Svg {...props}>
+      <rect x="2.25" y="3" width="11.5" height="10" rx="1.6" />
+      <path d="M4.6 6.5l1.9 1.6-1.9 1.6M7.8 9.8h3.3" />
+    </Svg>
+  );
+}
+
+export function IconReport(props: IconProps): React.ReactElement {
+  return (
+    <Svg {...props}>
+      <path d="M4.2 2.5h5.2l2.4 2.4v8.6a1 1 0 01-1 1H4.2a1 1 0 01-1-1v-10a1 1 0 011-1z" />
+      <path d="M9.4 2.5v2.4h2.4M5.4 8h5.2M5.4 10.6h3.8" />
+    </Svg>
+  );
+}
+
+export function IconAnalytics(props: IconProps): React.ReactElement {
+  return (
+    <Svg {...props}>
+      <path d="M2.5 2.5v11h11" />
+      <path d="M4.5 10.2l2.6-3.1 2.4 1.8 3.6-4.7" />
+      <circle cx="4.5" cy="10.2" r="1" fill="currentColor" stroke="none" />
+      <circle cx="7.1" cy="7.1" r="1" fill="currentColor" stroke="none" />
+      <circle cx="9.5" cy="8.9" r="1" fill="currentColor" stroke="none" />
+      <circle cx="13.1" cy="4.2" r="1" fill="currentColor" stroke="none" />
+    </Svg>
+  );
+}

@@ -489,6 +489,57 @@ describe("Weighted A* ranking, retry penalty, and saturation unfreeze", () => {
       afterUnfreeze.orderedIds.indexOf(retryAuth.id),
     );
   });
+
+  it("strictly defers preconditionsMet=false behind all ready candidates regardless of direct signal strength", () => {
+    const { graph } = createEnv();
+    const project = graph.createProject("Precond Gate");
+    const task = graph.createTask({ projectId: project.id, title: "gate", origin: "http://target" });
+    const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+
+    const unreadyGoal = graph.declarePossibility({
+      taskId: task.id,
+      description: "Read admin flag after compromise",
+      from: [origin.id],
+      path: "post/admin-flag",
+      costProfile: {
+        expectedCost: "easy",
+        scope: "single_target",
+        needBruteforce: false,
+        estimatedTurns: "few",
+        preconditionsMet: false,
+        reproducibility: "high",
+        directSignalStrength: "strong",
+        goalProximity: "direct_goal",
+      },
+    });
+    const heavyRecon = graph.declarePossibility({
+      taskId: task.id,
+      description: "Audit plugin source routes",
+      from: [origin.id],
+      path: "recon/source-audit",
+      costProfile: {
+        expectedCost: "middle",
+        scope: "multi_step",
+        needHeavyAnalysis: true,
+        estimatedTurns: "moderate",
+        preconditionsMet: true,
+        directSignalStrength: "weak",
+        goalProximity: "discovery",
+      },
+    });
+
+    const ranked = rankOpenPossibilitiesByCost({
+      possibilities: graph.listPossibilities(task.id),
+      facts: graph.listFacts(task.id),
+      goals: graph.listGoals(task.id),
+    });
+
+    expect(ranked.orderedIds).toEqual([heavyRecon.id, unreadyGoal.id]);
+    expect(ranked.readyOrderedIds).toEqual([heavyRecon.id]);
+    expect(ranked.ranked.find((r) => r.possibilityId === unreadyGoal.id)?.preconditionsUnmet).toBe(
+      true,
+    );
+  });
 });
 
 describe("TaskRunner mode switch (llm vs programmatic_cost) and Task Cost/Token budget", () => {
@@ -627,6 +678,120 @@ describe("TaskRunner mode switch (llm vs programmatic_cost) and Task Cost/Token 
     expect(astarRes.possibilities.find((p) => p.path === "brute/dirs")?.supersededAt).toBeNull();
   });
 
+  it("defers preconditionsMet=false out of same-round concurrent slots and unlocks when re-declared ready", async () => {
+    const env = createEnv();
+    const project = env.graph.createProject("Gate Unlock", {
+      settings: { possibilitySelectionMode: "programmatic_cost" },
+    });
+    const task = env.graph.createTask({
+      projectId: project.id,
+      title: "t-gate",
+      origin: "http://target",
+      goals: [{ description: "Find flag", checkerKind: "manual", criteria: "flag" }],
+    });
+    const origin = env.graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+
+    const dispatchedByRound: Array<{ round: number; path: string }> = [];
+    let roundNum = 0;
+
+    const planner: Planner = {
+      plan: async (): Promise<Plan> => {
+        roundNum += 1;
+        if (roundNum === 1) {
+          return {
+            declare: [
+              {
+                description: "Enumerate target application endpoints",
+                from: [origin.id],
+                path: "recon/endpoints",
+                costProfile: {
+                  expectedCost: "easy",
+                  scope: "single_target",
+                  preconditionsMet: true,
+                  directSignalStrength: "medium",
+                  goalProximity: "pivot",
+                },
+              },
+              {
+                description: "Read admin flag after admin session",
+                from: [origin.id],
+                path: "post/admin-flag",
+                costProfile: {
+                  expectedCost: "easy",
+                  scope: "single_target",
+                  preconditionsMet: false,
+                  reproducibility: "high",
+                  directSignalStrength: "strong",
+                  goalProximity: "direct_goal",
+                },
+              },
+            ],
+            dispatch: [],
+            reasoning: "recon first, defer post/admin-flag via preconditions_met=false",
+          };
+        }
+        return {
+          declare: [
+            {
+              description: "Read admin flag after admin session",
+              from: [origin.id],
+              path: "post/admin-flag",
+              costProfile: {
+                expectedCost: "easy",
+                scope: "single_target",
+                preconditionsMet: true,
+                reproducibility: "high",
+                directSignalStrength: "strong",
+                goalProximity: "direct_goal",
+              },
+            },
+          ],
+          dispatch: [],
+          reasoning: "preconditions now satisfied",
+        };
+      },
+    };
+
+    vi.spyOn(env.orchestrator, "dispatch").mockImplementation(async ({ possibility, round }) => {
+      dispatchedByRound.push({ round, path: possibility.path });
+      const f = env.graph.addFact({
+        taskId: task.id,
+        content: `Result ${possibility.path}`,
+        path: possibility.path === "post/admin-flag" ? "goal/flag" : "cred/admin",
+        origin: "agent",
+      })!;
+      env.repos.possibilities.claim(possibility.id, `ag_r${round}`, now());
+      env.repos.possibilities.conclude(possibility.id, { factId: f.id }, now());
+      return {
+        agentKey: `ag_r${round}`,
+        possibilityId: possibility.id,
+        committed: [f],
+        newPossibilities: [],
+        claimedGoalIds: [],
+      };
+    });
+
+    const runner = new TaskRunner({
+      graph: env.graph,
+      repos: env.repos,
+      checker: env.checker,
+      orchestrator: env.orchestrator,
+      planner,
+      maxRounds: 2,
+      maxDispatchPerRound: 3,
+      resolvePossibilitySelectionMode: () => "programmatic_cost",
+    });
+
+    await runner.run(task.id);
+    // Even with maxDispatchPerRound=3, Round 1 dispatches ONLY `recon/endpoints` and keeps `post/admin-flag` deferred.
+    expect(dispatchedByRound).toEqual([
+      { round: 1, path: "recon/endpoints" },
+      { round: 2, path: "post/admin-flag" },
+    ]);
+    const unlockedPoss = env.graph.listPossibilities(task.id).find((p) => p.path === "post/admin-flag");
+    expect(unlockedPoss?.costProfile?.preconditionsMet).toBe(true);
+  });
+
   it("stops Task cleanly with costBudgetExhausted when cumulative USD cost or token budget is exceeded", async () => {
     const env = createEnv();
     const project = env.graph.createProject("Cost Cap", {
@@ -725,6 +890,222 @@ describe("TaskRunner mode switch (llm vs programmatic_cost) and Task Cost/Token 
     expect(tokSummary.rounds).toBe(0);
   });
 
+  it("folds background task duration into task cost budget and A* ancestor sunk cost", () => {
+    const env = createEnv();
+    const project = env.graph.createProject("BG Cost");
+    const task = env.graph.createTask({ projectId: project.id, title: "bg-cost", origin: "http://target" });
+    const origin = env.graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+
+    const recon = env.graph.declarePossibility({
+      taskId: task.id,
+      description: "Run initial scan",
+      from: [origin.id],
+      path: "recon/fuzz",
+    });
+    const f1 = env.graph.addFact({
+      taskId: task.id,
+      content: "Discovered /admin",
+      path: "recon/endpoint",
+      origin: "agent",
+    })!;
+    env.repos.possibilities.claim(recon.id, "ag_1", now());
+    env.repos.possibilities.conclude(recon.id, { factId: f1.id }, now());
+
+    const nextStep = env.graph.declarePossibility({
+      taskId: task.id,
+      description: "Probe /admin",
+      from: [f1.id],
+      path: "vuln/admin",
+    });
+
+    const bgRecords = [
+      {
+        id: "bg_fuzz_1",
+        kind: "agent" as const,
+        possibilityId: recon.id,
+        createdByAgentKey: "ag_1",
+        startedAtMs: 1_000,
+        endedAtMs: 121_000, // 120s fuzz job = +$0.012 USD & +180,000 equiv tokens
+      },
+    ];
+
+    const usage = measureTaskCostUsage(env.repos, task.id, { backgroundTasks: bgRecords });
+    expect(usage.backgroundTaskCount).toBe(1);
+    expect(usage.backgroundTaskDurationMs).toBe(120_000);
+    expect(usage.backgroundTaskEquivalentTokens).toBe(180_000);
+    expect(usage.totalTokens).toBe(180_000);
+    expect(usage.totalCostUsd).toBeCloseTo(0.012, 6);
+
+    const withoutBg = rankOpenPossibilitiesByCost({
+      possibilities: env.graph.listPossibilities(task.id),
+      facts: env.graph.listFacts(task.id),
+      goals: env.graph.listGoals(task.id),
+    });
+    const withBg = rankOpenPossibilitiesByCost({
+      possibilities: env.graph.listPossibilities(task.id),
+      facts: env.graph.listFacts(task.id),
+      goals: env.graph.listGoals(task.id),
+      backgroundTasks: bgRecords,
+    });
+    const rowNoBg = withoutBg.ranked.find((r) => r.possibilityId === nextStep.id)!;
+    const rowWithBg = withBg.ranked.find((r) => r.possibilityId === nextStep.id)!;
+    expect(rowWithBg.ancestorBackgroundDurationMs).toBe(120_000);
+    expect(rowWithBg.gAncestors).toBeGreaterThan(rowNoBg.gAncestors);
+  });
+
+  it("runs startup asset/CVE scan non-blocking and exposes it in Planner backgroundTasks", async () => {
+    const env = createEnv();
+    const project = env.graph.createProject("Startup Task Async");
+    const task = env.graph.createTask({
+      projectId: project.id,
+      title: "startup-async",
+      origin: "http://target",
+      goals: [{ description: "Find flag", checkerKind: "manual", criteria: "flag" }],
+    });
+
+    let plannerStartedAt = 0;
+    let startupFinishedAt = 0;
+    let plannerSawBgTasks: unknown[] | undefined;
+
+    const syncSpy = vi.spyOn(env.orchestrator, "syncAssetIntel").mockImplementation(async () => {
+      await new Promise((r) => setTimeout(r, 120));
+      startupFinishedAt = Date.now();
+      return 2;
+    });
+
+    const planner: Planner = {
+      plan: async (input): Promise<Plan> => {
+        plannerStartedAt = Date.now();
+        plannerSawBgTasks = input.backgroundTasks;
+        return { declare: [], dispatch: [], reasoning: "done" };
+      },
+    };
+
+    const runner = new TaskRunner({
+      graph: env.graph,
+      repos: env.repos,
+      checker: env.checker,
+      orchestrator: env.orchestrator,
+      planner,
+      maxRounds: 1,
+      maxDispatchPerRound: 1,
+    });
+
+    await runner.run(task.id);
+    // Planner must start BEFORE the 120ms startup asset/CVE scan finishes!
+    expect(syncSpy).toHaveBeenCalledTimes(1);
+    expect(plannerStartedAt).toBeGreaterThan(0);
+    expect(startupFinishedAt === 0 || plannerStartedAt < startupFinishedAt).toBe(true);
+    expect(plannerSawBgTasks?.length).toBeGreaterThanOrEqual(1);
+    expect((plannerSawBgTasks?.[0] as { kind?: string; label?: string })?.kind).toBe("startup");
+  });
+
+  it("steers all active agents on startup task completion, but only the creator agent on agent task completion", () => {
+    const env = createEnv();
+    const project = env.graph.createProject("BG Notify Scope");
+    const task = env.graph.createTask({ projectId: project.id, title: "notify", origin: "http://t" });
+
+    const steers: Record<string, string[]> = { ag_1: [], ag_2: [] };
+    const activeMap = new Map<
+      string,
+      {
+        agentKey: string;
+        controller: AbortController;
+        steer: (text: string) => Promise<void>;
+      }
+    >([
+      [
+        "ag_1",
+        {
+          agentKey: "ag_1",
+          controller: new AbortController(),
+          steer: async (text) => {
+            steers["ag_1"]!.push(text);
+          },
+        },
+      ],
+      [
+        "ag_2",
+        {
+          agentKey: "ag_2",
+          controller: new AbortController(),
+          steer: async (text) => {
+            steers["ag_2"]!.push(text);
+          },
+        },
+      ],
+    ]);
+    const internal = env.orchestrator as unknown as {
+      activeByTask: Map<string, typeof activeMap>;
+      notifyBackgroundTaskCompleted: (
+        taskId: string,
+        summary: {
+          id: string;
+          taskId: string;
+          kind: "startup" | "agent";
+          status: "completed";
+          label?: string;
+          command: string;
+          pid: number | null;
+          alive: boolean;
+          exitCode: number | null;
+          signal: string | null;
+          logPath: string;
+          startedAtMs: number;
+          endedAtMs: number;
+          durationMs: number;
+          costUsd: number;
+          equivalentTokens: number;
+          createdByAgentKey?: string;
+        },
+      ) => void;
+    };
+    internal.activeByTask.set(task.id, activeMap);
+
+    internal.notifyBackgroundTaskCompleted(task.id, {
+      id: "startup_1",
+      taskId: task.id,
+      kind: "startup",
+      status: "completed",
+      label: "asset-intel-scan",
+      command: "startup",
+      pid: null,
+      alive: false,
+      exitCode: 0,
+      signal: null,
+      logPath: "/tmp/startup_1.log",
+      startedAtMs: 0,
+      endedAtMs: 1000,
+      durationMs: 1000,
+      costUsd: 0.0001,
+      equivalentTokens: 1500,
+    });
+    expect(steers["ag_1"]).toHaveLength(1);
+    expect(steers["ag_2"]).toHaveLength(1);
+
+    internal.notifyBackgroundTaskCompleted(task.id, {
+      id: "bg_fuzz_1",
+      taskId: task.id,
+      kind: "agent",
+      status: "completed",
+      label: "ffuf-api",
+      command: "ffuf",
+      pid: 123,
+      alive: false,
+      exitCode: 0,
+      signal: null,
+      logPath: "/tmp/bg_fuzz_1.log",
+      startedAtMs: 0,
+      endedAtMs: 5000,
+      durationMs: 5000,
+      costUsd: 0.0005,
+      equivalentTokens: 7500,
+      createdByAgentKey: "ag_1",
+    });
+    expect(steers["ag_1"]).toHaveLength(2);
+    expect(steers["ag_2"]).toHaveLength(1);
+  });
+
   it("buildPlanPrompt stays domain-agnostic and clarifies mode-specific instructions", () => {
     const llmPrompt = buildPlanPrompt({
       taskId: "t1",
@@ -748,5 +1129,360 @@ describe("TaskRunner mode switch (llm vs programmatic_cost) and Task Cost/Token 
     expect(astarPrompt).toContain("程序化 A* 最小 Cost 调度");
     expect(astarPrompt).toContain("expected_cost");
     expect(astarPrompt).toContain("need_bruteforce");
+
+    const withInFlightPrompt = buildPlanPrompt({
+      taskId: "t1",
+      taskTitle: "c1",
+      goals: [],
+      facts: [],
+      possibilities: [
+        {
+          id: "pos_running_1",
+          taskId: "t1",
+          description: "ongoing probe",
+          creator: "main-agent",
+          owner: "ag_running",
+          claimedAt: new Date().toISOString(),
+          lastSeenAt: null,
+          toFactId: null,
+          toGoalId: null,
+          path: "recon/api",
+          createdAt: new Date().toISOString(),
+          concludedAt: null,
+          supersededAt: null,
+          seq: 1,
+        },
+      ],
+    });
+    expect(withInFlightPrompt).toContain("当前并行探索中方向");
+    expect(withInFlightPrompt).toContain("pos_runn");
+  });
+
+  it("dispatches replacement subagent immediately when one finishes without waiting for slow siblings and stops at maxSubagents", async () => {
+    const env = createEnv();
+    const project = env.graph.createProject("Sliding Window");
+    const task = env.graph.createTask({
+      projectId: project.id,
+      title: "sliding-window",
+      origin: "http://target",
+      goals: [{ description: "Find flag", checkerKind: "manual", criteria: "flag" }],
+    });
+    const origin = env.graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+
+    const pSlow = env.graph.declarePossibility({
+      taskId: task.id,
+      description: "Slow deep scan",
+      from: [origin.id],
+      path: "recon/slow",
+    });
+    const pFast = env.graph.declarePossibility({
+      taskId: task.id,
+      description: "Fast check",
+      from: [origin.id],
+      path: "recon/fast",
+    });
+
+    const events: string[] = [];
+    let plannerCalls = 0;
+    const planner: Planner = {
+      plan: async (input): Promise<Plan> => {
+        plannerCalls += 1;
+        if (plannerCalls === 1) {
+          return {
+            declare: [],
+            dispatch: [pFast.id, pSlow.id],
+            reasoning: "initial batch",
+          };
+        }
+        return {
+          declare: [
+            {
+              description: `Follow-up ${plannerCalls}`,
+              from: [origin.id],
+              path: `exploit/step-${plannerCalls}`,
+            },
+          ],
+          dispatch: ["@new:0"],
+          reasoning: "replenish freed slot immediately",
+        };
+      },
+    };
+
+    env.orchestrator.dispatch = (async ({ possibility }: { possibility: { id: string; path: string } }) => {
+      events.push(`start:${possibility.path}`);
+      env.repos.possibilities.claim(possibility.id, `ag_${possibility.path}`, now());
+      if (possibility.path === "recon/slow") {
+        await new Promise((r) => setTimeout(r, 150));
+      } else {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const f = env.graph.addFact({
+        taskId: task.id,
+        content: `done ${possibility.path}`,
+        path: possibility.path,
+        origin: "agent",
+      })!;
+      env.repos.possibilities.conclude(possibility.id, { factId: f.id }, now());
+      events.push(`end:${possibility.path}`);
+      return {
+        agentKey: `ag_${possibility.path}`,
+        possibilityId: possibility.id,
+        committed: [f],
+        newPossibilities: [],
+        claimedGoalIds: [],
+      };
+    }) as typeof env.orchestrator.dispatch;
+
+    const runner = new TaskRunner({
+      graph: env.graph,
+      repos: env.repos,
+      checker: env.checker,
+      orchestrator: env.orchestrator,
+      planner,
+      maxSubagents: 3,
+      maxDispatchPerRound: 2,
+      watchdogIntervalMs: 0,
+    });
+
+    const summary = await runner.run(task.id);
+    expect(summary.subagentsDispatched).toBe(3);
+    expect(summary.maxSubagents).toBe(3);
+    expect(summary.maxSubagentsExhausted).toBe(true);
+    expect(events).toContain("start:exploit/step-2");
+    // Step 2 started right after recon/fast finished and strictly BEFORE recon/slow finished!
+    expect(events.indexOf("end:recon/fast")).toBeLessThan(events.indexOf("start:exploit/step-2"));
+    expect(events.indexOf("start:exploit/step-2")).toBeLessThan(events.indexOf("end:recon/slow"));
+  });
+
+  it("waits for running in-flight subagent when temporary planner yields zero candidates instead of stopping prematurely", async () => {
+    const env = createEnv();
+    const project = env.graph.createProject("Wait On Empty");
+    const task = env.graph.createTask({
+      projectId: project.id,
+      title: "wait-on-empty-replenish",
+      origin: "http://target",
+      goals: [{ description: "Find flag", checkerKind: "manual", criteria: "flag" }],
+    });
+    const origin = env.graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+    const pFast = env.graph.declarePossibility({
+      taskId: task.id,
+      description: "Fast scout",
+      from: [origin.id],
+      path: "recon/fast",
+    });
+    const pSlow = env.graph.declarePossibility({
+      taskId: task.id,
+      description: "Slow deep scout",
+      from: [origin.id],
+      path: "recon/slow",
+    });
+
+    let plannerCalls = 0;
+    const planner: Planner = {
+      plan: async (input): Promise<Plan> => {
+        plannerCalls += 1;
+        if (plannerCalls === 1) {
+          return { declare: [], dispatch: [pFast.id, pSlow.id], reasoning: "start both" };
+        }
+        if (input.facts.some((f) => f.path === "exploit/done")) {
+          return { declare: [], dispatch: [], reasoning: "finished" };
+        }
+        const unlocked = input.facts.find((f) => f.path === "recon/unlocked");
+        if (!unlocked) {
+          // Called immediately when recon/fast finishes while recon/slow is still in-flight!
+          return { declare: [], dispatch: [], reasoning: "wait for slow scout" };
+        }
+        return {
+          declare: [{ description: "Second step", from: [unlocked.id], path: "exploit/second" }],
+          dispatch: ["@new:0"],
+          reasoning: "proceed with unlocked fact",
+        };
+      },
+    };
+
+    const dispatched: string[] = [];
+    env.orchestrator.dispatch = (async ({ possibility }: { possibility: { id: string; path: string } }) => {
+      dispatched.push(possibility.path);
+      env.repos.possibilities.claim(possibility.id, `ag_${possibility.path}`, now());
+      await new Promise((r) => setTimeout(r, possibility.path === "recon/slow" ? 80 : 10));
+      const f = env.graph.addFact({
+        taskId: task.id,
+        content: possibility.path === "recon/slow" ? "unlocked secret" : possibility.path === "exploit/second" ? "exploit done" : "fast nothing",
+        path: possibility.path === "recon/slow" ? "recon/unlocked" : possibility.path === "exploit/second" ? "exploit/done" : "recon/fast",
+        origin: "agent",
+      })!;
+      env.repos.possibilities.conclude(possibility.id, { factId: f.id }, now());
+      return {
+        agentKey: `ag_${possibility.path}`,
+        possibilityId: possibility.id,
+        committed: [f],
+        newPossibilities: [],
+        claimedGoalIds: [],
+      };
+    }) as typeof env.orchestrator.dispatch;
+
+    const runner = new TaskRunner({
+      graph: env.graph,
+      repos: env.repos,
+      checker: env.checker,
+      orchestrator: env.orchestrator,
+      planner,
+      maxSubagents: 5,
+      maxDispatchPerRound: 2,
+      watchdogIntervalMs: 0,
+    });
+
+    const summary = await runner.run(task.id);
+    expect(dispatched).toEqual(["recon/fast", "recon/slow", "exploit/second"]);
+    expect(plannerCalls).toBeGreaterThanOrEqual(3);
+    expect(summary.subagentsDispatched).toBe(3);
+    expect(summary.factsAdded).toBe(3);
+  });
+
+  it("skips Planner in programmatic_cost mode when ready high-value candidates exist (including DiscoverAgent outputs) and wakes Planner on uncited breakthroughs or pool exhaustion", async () => {
+    const env = createEnv();
+    const project = env.graph.createProject("Conditional Planner", {
+      settings: { possibilitySelectionMode: "programmatic_cost" },
+    });
+    const task = env.graph.createTask({
+      projectId: project.id,
+      title: "conditional-planner",
+      origin: "http://target",
+      goals: [{ description: "Find flag", checkerKind: "manual", criteria: "flag" }],
+    });
+    const origin = env.graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+
+    let plannerCalls = 0;
+    const dispatched: string[] = [];
+
+    const planner: Planner = {
+      plan: async (): Promise<Plan> => {
+        plannerCalls += 1;
+        if (plannerCalls === 1) {
+          return {
+            declare: [
+              {
+                description: "Inspect primary API surface routes",
+                from: [origin.id],
+                path: "recon/api",
+                costProfile: {
+                  expectedCost: "easy",
+                  scope: "single_target",
+                  preconditionsMet: true,
+                  directSignalStrength: "strong",
+                  goalProximity: "pivot",
+                },
+              },
+              {
+                description: "Inspect static backup manifest",
+                from: [origin.id],
+                path: "recon/backup",
+                costProfile: {
+                  expectedCost: "easy",
+                  scope: "single_target",
+                  preconditionsMet: true,
+                  directSignalStrength: "medium",
+                  goalProximity: "discovery",
+                },
+              },
+            ],
+            dispatch: [],
+            reasoning: "seed initial pool",
+          };
+        }
+        // Second Planner wake happens ONLY after `cred/admin` breakthrough arrives uncited!
+        const facts = env.graph.listFacts(task.id);
+        const credFact = facts.find((f) => f.path === "cred/admin");
+        if (credFact && plannerCalls === 2) {
+          return {
+            declare: [
+              {
+                description: "Login with discovered admin credential to read flag",
+                from: [credFact.id],
+                path: "exploit/admin-login",
+                costProfile: {
+                  expectedCost: "easy",
+                  scope: "single_target",
+                  preconditionsMet: true,
+                  directSignalStrength: "strong",
+                  goalProximity: "direct_goal",
+                },
+              },
+            ],
+            dispatch: [],
+            reasoning: "exploit newly discovered uncited cred/admin",
+          };
+        }
+        return { declare: [], dispatch: [], reasoning: "no more directions" };
+      },
+    };
+
+    env.orchestrator.dispatch = (async ({ possibility }: { possibility: { id: string; path: string } }) => {
+      dispatched.push(possibility.path);
+      env.repos.possibilities.claim(possibility.id, `ag_${possibility.path}`, now());
+      const f = env.graph.addFact({
+        taskId: task.id,
+        content: `result ${possibility.path}`,
+        // `recon/sub-pivot` (emitted by DiscoverAgent below) produces an uncited `cred/admin` breakthrough!
+        path: possibility.path === "recon/sub-pivot" ? "cred/admin" : `res/${possibility.path}`,
+        origin: "agent",
+      })!;
+      env.repos.possibilities.conclude(possibility.id, { factId: f.id }, now());
+
+      const newPossibilities = [];
+      if (possibility.path === "recon/api") {
+        // DiscoverAgent spawns a high-value pivot follow-up itself (`preconditionsMet: true`).
+        const spawned = env.graph.declarePossibility({
+          taskId: task.id,
+          description: "Probe discovered /internal/token endpoint directly",
+          from: [f.id],
+          path: "recon/sub-pivot",
+          creator: `ag_${possibility.path}`,
+          costProfile: {
+            expectedCost: "easy",
+            scope: "single_target",
+            preconditionsMet: true,
+            directSignalStrength: "strong",
+            goalProximity: "pivot",
+          },
+        });
+        newPossibilities.push(spawned);
+      }
+
+      return {
+        agentKey: `ag_${possibility.path}`,
+        possibilityId: possibility.id,
+        committed: [f],
+        newPossibilities,
+        claimedGoalIds: [],
+      };
+    }) as typeof env.orchestrator.dispatch;
+
+    const runner = new TaskRunner({
+      graph: env.graph,
+      repos: env.repos,
+      checker: env.checker,
+      orchestrator: env.orchestrator,
+      planner,
+      maxSubagents: 6,
+      maxDispatchPerRound: 1,
+      watchdogIntervalMs: 0,
+      resolvePossibilitySelectionMode: () => "programmatic_cost",
+    });
+
+    const summary = await runner.run(task.id);
+    // Cycle 1: Planner runs (#1) -> picks `recon/api` (`sub-pivot` spawned by DiscoverAgent!).
+    // Cycle 2: `recon/sub-pivot` & `recon/backup` are ready in pool -> SKIPS Planner, picks `recon/sub-pivot`!
+    // Cycle 3: `recon/sub-pivot` produced uncited `cred/admin` -> WAKES Planner (#2), which declares `exploit/admin-login`!
+    // Cycle 4: `recon/backup` still ready in pool -> SKIPS Planner again!
+    // Cycle 5: pool empty -> WAKES Planner (#3) which returns [] and terminates!
+    expect(dispatched).toEqual([
+      "recon/api",
+      "recon/sub-pivot",
+      "exploit/admin-login",
+      "recon/backup",
+    ]);
+    expect(plannerCalls).toBe(3);
+    expect(summary.subagentsDispatched).toBe(4);
   });
 });

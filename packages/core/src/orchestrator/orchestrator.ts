@@ -24,6 +24,7 @@ import {
   buildDiscoverySystemPrompt,
   buildInterruptedSummaryPrompt,
   hasInterruptedHistory,
+  renderBackgroundTasksSection,
   type InterruptedStopReason,
   type PromptAsset,
 } from "../agent/prompts.ts";
@@ -38,6 +39,8 @@ import { createAssetUpdateTool } from "../agent/asset-tool.ts";
 import {
   createBackgroundProcessTool,
   TaskBackgroundProcessManager,
+  type BackgroundProcessSummary,
+  type BackgroundTaskCostRecord,
 } from "../agent/background-process.ts";
 import {
   createInspectImageTool,
@@ -67,12 +70,11 @@ import {
   extractFlagTokens,
   extractJudgedFlags,
   goalsToSealFromAcceptedFlags,
-  inferExpectedFlagCount,
   selectCandidate,
 } from "./flag-candidates.ts";
 import {
   mergeAgentTranscripts,
-  serializeAgentTranscript,
+  serializeSessionTranscript,
   trackSessionTranscript,
 } from "../agent/transcript.ts";
 import { mergeTokenUsageSummaries } from "../agent/usage.ts";
@@ -151,6 +153,10 @@ interface ActiveSubagent {
   handle?: { abort(): Promise<void> };
   steer?: (text: string) => Promise<unknown>;
   activeBash?: { command: string; startedAtMs: number };
+  toolCalls?: number;
+  lastToolName?: string;
+  lastToolAtMs?: number;
+  committedFacts?: number;
   stopReason?: TaskStopReason;
   stopDetail?: string;
   wrapUpTimer?: NodeJS.Timeout;
@@ -366,7 +372,7 @@ export class Orchestrator {
     string,
     { timer?: NodeJS.Timeout; items: Array<{ fact: Fact; sourceLabel: string }> }
   >();
-  private readonly backgroundProcesses = new TaskBackgroundProcessManager();
+  private readonly backgroundProcesses: TaskBackgroundProcessManager;
   private readonly assetIntelSync: AssetIntelSync;
   private readonly assetEnricher: AssetAutoEnricher;
 
@@ -374,6 +380,9 @@ export class Orchestrator {
 
   constructor(options: OrchestratorOptions) {
     this.options = { ...options };
+    this.backgroundProcesses = new TaskBackgroundProcessManager({
+      resolveLogDir: (taskId) => options.workspaces.artifacts(taskId),
+    });
     this.limiter = new ConcurrencyLimiter(options.concurrency);
     this.log =
       options.log ??
@@ -444,6 +453,138 @@ export class Orchestrator {
   /** Terminate any Task-scoped background tunnel/relay processes spawned by Subagents. */
   stopTaskBackgroundProcesses(taskId: string): number {
     return this.backgroundProcesses.stopAllForTask(taskId);
+  }
+
+  /** List active and recently finished Task-scoped background tasks (`startup` + `agent`). */
+  listBackgroundTasks(taskId: string): BackgroundProcessSummary[] {
+    const all = this.backgroundProcesses.status(taskId);
+    return all.sort((a, b) => {
+      if (a.alive !== b.alive) return a.alive ? -1 : 1;
+      return b.startedAtMs - a.startedAtMs;
+    });
+  }
+
+  /** Fetch tail logs for a Task-scoped background task. */
+  getBackgroundTaskLogs(taskId: string, id: string, tailLines?: number) {
+    return this.backgroundProcesses.logs(taskId, id, tailLines);
+  }
+
+  /** Stop a running Task-scoped background task cleanly. */
+  stopBackgroundTask(taskId: string, id: string) {
+    return this.backgroundProcesses.stop(taskId, id);
+  }
+
+  /** List all running, finished, and archived background task intervals for cost accounting. */
+  listBackgroundTasksForCost(taskId: string): BackgroundTaskCostRecord[] {
+    return this.backgroundProcesses.listCostRecords(taskId);
+  }
+
+  /** Wait briefly (up to `maxWaitMs`) for a Task-scoped background task to settle. */
+  async waitBackgroundTaskMs(
+    taskId: string,
+    id: string,
+    maxWaitMs: number,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    await this.backgroundProcesses.waitMs(taskId, id, maxWaitMs, signal);
+  }
+
+  private steerActiveAgentForBackground(
+    taskId: string,
+    agentKey: string,
+    message: string,
+  ): boolean {
+    const sub = this.activeByTask.get(taskId)?.get(agentKey);
+    if (sub && !sub.stopReason && !sub.finalizing && !sub.controller.signal.aborted && sub.steer) {
+      void Promise.resolve(sub.steer(message)).catch(() => undefined);
+      return true;
+    }
+    const manual = this.activeManualById.get(agentKey);
+    if (
+      manual &&
+      manual.taskId === taskId &&
+      !manual.stopReason &&
+      !manual.controller.signal.aborted
+    ) {
+      const session = manual.handle?.session as
+        | { steer?: (text: string) => Promise<unknown> }
+        | undefined;
+      if (typeof session?.steer === "function") {
+        void Promise.resolve(session.steer(message)).catch(() => undefined);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private notifyBackgroundTaskCompleted(taskId: string, summary: BackgroundProcessSummary): void {
+    const durSec = Math.max(0, Math.round(summary.durationMs / 1000));
+    const tag = summary.label ? `${summary.id} (${summary.label})` : summary.id;
+    const msg =
+      `[后台任务通知] [${summary.kind}] ${tag} 已结束 (status=${summary.status}, exit=${summary.exitCode ?? "n/a"}, 耗时=${durSec}s)` +
+      `${summary.resultSummary ? ` · ${summary.resultSummary}` : ""}` +
+      ` · 日志: \`${summary.logPath}\`` +
+      `${summary.outputPath ? ` · 产物: \`${summary.outputPath}\`` : ""}`;
+
+    if (this.options.onTaskLog) {
+      this.options.onTaskLog(taskId, summary.status === "failed" ? "warn" : "info", msg);
+    } else {
+      this.log(summary.status === "failed" ? "warn" : "info", msg);
+    }
+
+    if (this.isTaskHalted(taskId)) return;
+
+    // `startup` tasks produce global task intel -> notify all active agents;
+    // `agent` tasks (e.g. local fuzz/brute) notify only the launching agent so
+    // unrelated sibling branches are not interrupted mid-exploration.
+    if (summary.kind === "startup") {
+      const taskAgents = this.activeByTask.get(taskId);
+      if (taskAgents) {
+        for (const agentKey of taskAgents.keys()) {
+          this.steerActiveAgentForBackground(taskId, agentKey, msg);
+        }
+      }
+      for (const [agentKey, manual] of this.activeManualById) {
+        if (manual.taskId === taskId) {
+          this.steerActiveAgentForBackground(taskId, agentKey, msg);
+        }
+      }
+      return;
+    }
+
+    if (summary.createdByAgentKey) {
+      this.steerActiveAgentForBackground(taskId, summary.createdByAgentKey, msg);
+    }
+  }
+
+  /**
+   * Launch initial asset probing + Nuclei CVE scan + Vollection lookup as a
+   * non-blocking Task-level `startup` task so Round 1 planning starts immediately.
+   */
+  startStartupAssetIntelTask(
+    taskId: string,
+    category?: string,
+    signal?: AbortSignal,
+  ): BackgroundProcessSummary {
+    const resolvedCategory = category ?? this.resolveTaskCategory(taskId);
+    const logDir = this.options.workspaces.artifacts(taskId);
+    return this.backgroundProcesses.startStartupTask({
+      taskId,
+      label: "asset-intel-scan",
+      commandDescription: "startup: asset_fingerprint + nuclei + vollection",
+      logDir,
+      dedupKey: `startup:asset-intel:${taskId}`,
+      ...(signal ? { externalSignal: signal } : {}),
+      onCompleted: (summary) => this.notifyBackgroundTaskCompleted(taskId, summary),
+      run: async ({ signal: startupSignal, log, setSummary }) => {
+        log(`starting asset enrichment & CVE intel sync (category=${resolvedCategory ?? "auto"})`);
+        const total = await this.syncAssetIntel(taskId, resolvedCategory, startupSignal);
+        const summaryText = `发现/关联 ${total} 条资产与 CVE 情报`;
+        setSummary(summaryText);
+        log(summaryText);
+        return summaryText;
+      },
+    });
   }
 
   /** Mark whether `taskId` is running under manual post-`finished` user control. */
@@ -654,6 +795,68 @@ export class Orchestrator {
       if (entry.possibilityId === possibilityId) return entry;
     }
     return undefined;
+  }
+
+  /** Inspect live execution telemetry for an active Possibility under supervisor review. */
+  getActiveExecutionStats(
+    taskId: string,
+    possibilityId: string,
+    nowMs = Date.now(),
+  ):
+    | {
+        isActive: boolean;
+        toolCalls: number;
+        committedFacts: number;
+        activeBashCmd?: string;
+        activeBashElapsedMs?: number;
+        lastToolName?: string;
+        lastToolAgoMs?: number;
+      }
+    | undefined {
+    const taskAgents = this.activeByTask.get(taskId);
+    if (!taskAgents) return undefined;
+    for (const entry of taskAgents.values()) {
+      if (entry.possibilityId !== possibilityId || entry.stopReason || entry.finalizing) {
+        continue;
+      }
+      const activeBashElapsedMs = entry.activeBash
+        ? Math.max(0, nowMs - entry.activeBash.startedAtMs)
+        : undefined;
+      const lastToolAgoMs =
+        entry.lastToolAtMs !== undefined ? Math.max(0, nowMs - entry.lastToolAtMs) : undefined;
+      const isActive = Boolean(
+        entry.activeBash || (lastToolAgoMs !== undefined && lastToolAgoMs <= 90_000),
+      );
+      return {
+        isActive,
+        toolCalls: entry.toolCalls ?? 0,
+        committedFacts: entry.committedFacts ?? 0,
+        ...(entry.activeBash ? { activeBashCmd: entry.activeBash.command } : {}),
+        ...(activeBashElapsedMs !== undefined ? { activeBashElapsedMs } : {}),
+        ...(entry.lastToolName ? { lastToolName: entry.lastToolName } : {}),
+        ...(lastToolAgoMs !== undefined ? { lastToolAgoMs } : {}),
+      };
+    }
+    return undefined;
+  }
+
+  /** Deliver a non-destructive steering hint to an active Subagent working on `possibilityId`. */
+  steerPossibilityAgent(taskId: string, possibilityId: string, message: string): boolean {
+    const taskAgents = this.activeByTask.get(taskId);
+    if (!taskAgents) return false;
+    for (const entry of taskAgents.values()) {
+      if (
+        entry.possibilityId === possibilityId &&
+        !entry.stopReason &&
+        !entry.finalizing &&
+        !entry.controller.signal.aborted &&
+        entry.steer
+      ) {
+        void Promise.resolve(entry.steer(message)).catch(() => undefined);
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Describe an active `bash` command running under `possibilityId` for supervisor inspection. */
@@ -1248,6 +1451,7 @@ export class Orchestrator {
         return false;
       }
       result.committed.push(fact);
+      entry.committedFacts = result.committed.length;
       toolCallsSinceLastFact = 0;
       consecutiveToolErrors = 0;
       repeatedBashStreak = 0;
@@ -1494,16 +1698,20 @@ export class Orchestrator {
           : {}),
         onBashActivity: (event) => {
           if (event.phase === "start") {
+            const nowMs = Date.now();
             entry.activeBash = {
               command: summarizeBashCommand(event.command),
-              startedAtMs: Date.now(),
+              startedAtMs: nowMs,
             };
+            entry.lastToolName = "bash";
+            entry.lastToolAtMs = nowMs;
           } else if (event.phase === "heartbeat") {
             if (!entry.stopReason && !entry.controller.signal.aborted && !entry.finalizing) {
               graph.touchPossibility(possibility.id);
             }
           } else if (event.phase === "end") {
             entry.activeBash = undefined;
+            entry.lastToolAtMs = Date.now();
             recordedBashInSandbox = true;
             lastCompletedBashCommand = event.command;
             updateBashRepeatStreak(event.command);
@@ -1514,18 +1722,8 @@ export class Orchestrator {
           this.areAllTaskGoalsCovered(possibility.taskId) ||
           this.isTaskHalted(possibility.taskId),
       };
-      const expectedFlagCount = inferExpectedFlagCount(
-        graph.listGoals(possibility.taskId),
-        taskFactsForScope,
-        taskRecord?.meta?.flagCount,
-      );
       const isKnownCveLine = /^vuln\/(?:known-cve|cve-)/i.test(possibility.path.trim());
-      const defaultMaxTotalToolCalls = isKnownCveLine
-        ? 32
-        : (expectedFlagCount ?? 1) > 1 || category === "pentest"
-          ? 100
-          : 64;
-      const maxTotalToolCalls = this.options.maxTotalToolCalls ?? defaultMaxTotalToolCalls;
+      const maxTotalToolCalls = this.options.maxTotalToolCalls ?? 0;
       const configuredVisionModel =
         this.options.resolveVisionModel?.(possibility.taskId)?.trim() ||
         this.options.visionModel?.trim() ||
@@ -1567,6 +1765,10 @@ export class Orchestrator {
             taskId: possibility.taskId,
             cwd: workspace,
             sandbox: sandboxOptions,
+            agentKey,
+            possibilityId: possibility.id,
+            onCompleted: (summary) =>
+              this.notifyBackgroundTaskCompleted(possibility.taskId, summary),
           }),
           // Incremental fact persistence: each verified finding enters the
           // graph and SSE stream immediately instead of waiting for completion.
@@ -1759,9 +1961,9 @@ export class Orchestrator {
       const validationFacts = graph
         .listFacts(possibility.taskId)
         .filter((fact) => fact.path.startsWith("validation/"));
-      const activeBackgroundProcesses = this.backgroundProcesses
-        .status(possibility.taskId)
-        .filter((proc) => proc.alive);
+      const activeBackgroundProcesses = this.listBackgroundTasks(possibility.taskId)
+        .filter((proc) => proc.alive || proc.status === "completed" || proc.status === "failed")
+        .slice(0, 10);
       const prompt = buildDiscoveryPrompt({
         possibility,
         taskId: possibility.taskId,
@@ -1852,7 +2054,7 @@ export class Orchestrator {
       let steeredForRepeatedFailure = false;
       let steeredForConvergence = false;
       let steeredForCapConvergence = false;
-      const maxToolCallsWithoutFact = this.options.maxToolCallsWithoutFact ?? 30;
+      const maxToolCallsWithoutFact = this.options.maxToolCallsWithoutFact ?? 0;
       const maxTotalTokens = this.options.maxTotalTokens ?? 1_500_000;
       const maybeSteerRepeatedFailure = (): void => {
         if (
@@ -1879,6 +2081,7 @@ export class Orchestrator {
         if (
           steeredForFact ||
           result.committed.length > 0 ||
+          Date.now() - dispatchStartedAtMs < Math.floor(agentTimeoutMs / 2) ||
           entry.stopReason ||
           entry.controller.signal.aborted ||
           this.areAllTaskGoalsCovered(possibility.taskId) ||
@@ -1958,7 +2161,11 @@ export class Orchestrator {
         const nearTokenCap = maxTotalTokens > 0 && totalTokens >= Math.floor(maxTotalTokens * 0.75);
         if (nearToolCap || nearTokenCap) {
           maybeSteerConvergence(true);
-        } else if (toolExecutionCount >= 25 && toolCallsSinceLastFact >= 10) {
+        } else if (
+          maxTotalToolCalls > 0 &&
+          toolExecutionCount >= 25 &&
+          toolCallsSinceLastFact >= 10
+        ) {
           maybeSteerConvergence(false);
         }
         if (maxToolCallsWithoutFact > 0 && toolCallsSinceLastFact >= maxToolCallsWithoutFact) {
@@ -2011,6 +2218,11 @@ export class Orchestrator {
                   toolName?: unknown;
                   args?: { command?: unknown };
                 };
+                const nowMs = Date.now();
+                if (typeof startEv.toolName === "string" && startEv.toolName.length > 0) {
+                  entry.lastToolName = startEv.toolName;
+                }
+                entry.lastToolAtMs = nowMs;
                 if (
                   startEv.toolName === "bash" &&
                   typeof startEv.toolCallId === "string" &&
@@ -2020,6 +2232,8 @@ export class Orchestrator {
                 }
               } else if (eventType === "tool_execution_end") {
                 toolExecutionCount += 1;
+                entry.toolCalls = toolExecutionCount;
+                entry.lastToolAtMs = Date.now();
                 toolCallsSinceLastFact += 1;
                 toolCallsSinceLastPositiveFact += 1;
                 const ev = event as {
@@ -2076,12 +2290,12 @@ export class Orchestrator {
                 if (consecutiveToolErrors >= 3 || repeatedBashStreak >= 3 || repeatedScriptStreak >= 4) {
                   maybeSteerRepeatedFailure();
                 }
-                if (toolExecutionCount >= 15) {
-                  maybeSteerFactReminder();
-                }
                 if (
-                  toolCallsSinceLastFact >= 20 ||
-                  (isKnownCveLine && consecutiveNegativeFacts >= 2 && toolCallsSinceLastPositiveFact >= 12) ||
+                  (maxToolCallsWithoutFact > 0 && toolCallsSinceLastFact >= 20) ||
+                  (maxToolCallsWithoutFact > 0 &&
+                    isKnownCveLine &&
+                    consecutiveNegativeFacts >= 2 &&
+                    toolCallsSinceLastPositiveFact >= 12) ||
                   consecutiveNegativeFacts >= 3
                 ) {
                   maybeSteerLoopReminder();
@@ -2092,11 +2306,30 @@ export class Orchestrator {
               }
             })
           : undefined;
-      const steerDelayMs = Math.floor(agentTimeoutMs * 0.65);
-      const steerTimer =
-        agentTimeoutMs >= 30_000 && steerDelayMs > 0
-          ? setTimeout(() => maybeSteerFactReminder(), steerDelayMs)
-          : undefined;
+      let steerTimer: ReturnType<typeof setTimeout> | undefined;
+      const scheduleHalfTimeFactReminder = (): void => {
+        const halfTimeoutMs = Math.floor(agentTimeoutMs / 2);
+        if (
+          halfTimeoutMs <= 0 ||
+          steeredForFact ||
+          result.committed.length > 0 ||
+          entry.stopReason ||
+          entry.controller.signal.aborted
+        ) {
+          return;
+        }
+        const remainingMs = halfTimeoutMs - (Date.now() - dispatchStartedAtMs);
+        if (remainingMs <= 0) {
+          maybeSteerFactReminder();
+          return;
+        }
+        steerTimer = setTimeout(() => {
+          scheduleHalfTimeFactReminder();
+        }, remainingMs);
+      };
+      if (agentTimeoutMs >= 1_000) {
+        scheduleHalfTimeFactReminder();
+      }
       let text: string;
       try {
         for (;;) {
@@ -2327,7 +2560,7 @@ export class Orchestrator {
       );
 
       if (runPersisted && graph.getTask(possibility.taskId)) {
-        const snapshot = serializeAgentTranscript(handle.session.messages, model);
+        const snapshot = serializeSessionTranscript(handle, model);
         repos.agentRuns.update(agentKey, {
           status: "completed",
           finishedAt: now(),
@@ -2392,9 +2625,7 @@ export class Orchestrator {
         );
       }
       if (runPersisted && graph.getTask(possibility.taskId)) {
-        const snapshot = handle
-          ? serializeAgentTranscript(handle.session.messages, model)
-          : undefined;
+        const snapshot = handle ? serializeSessionTranscript(handle, model) : undefined;
         repos.agentRuns.update(agentKey, {
           status: "failed",
           finishedAt: now(),
@@ -2567,6 +2798,12 @@ export class Orchestrator {
       ];
 
       const promptSections = ["## 用户指令", userPrompt];
+      const manualBgTasks = this.listBackgroundTasks(taskId)
+        .filter((proc) => proc.alive || proc.status === "completed" || proc.status === "failed")
+        .slice(0, 10);
+      if (manualBgTasks.length > 0) {
+        promptSections.push(renderBackgroundTasksSection(manualBgTasks));
+      }
       if (options.includeContext !== false) {
         const recentFacts = taskFacts.slice(-30);
         const goalLines = goals.map(
@@ -2616,6 +2853,9 @@ export class Orchestrator {
             taskId,
             cwd: workspace,
             sandbox: sandboxOptions,
+            agentKey,
+            possibilityId: null,
+            onCompleted: (summary) => this.notifyBackgroundTaskCompleted(taskId, summary),
           }),
           createFactTool({
             graph,
@@ -2708,7 +2948,7 @@ export class Orchestrator {
       if (entry.stopReason || entry.controller.signal.aborted) {
         throw new Error("已手动停止");
       }
-      const snapshot = serializeAgentTranscript(handle.session.messages, model);
+      const snapshot = serializeSessionTranscript(handle, model);
       repos.agentRuns.update(agentKey, {
         status: "completed",
         finishedAt: now(),
@@ -2727,7 +2967,7 @@ export class Orchestrator {
           ? "已手动停止"
           : msg;
       result.status = result.timedOut ? "timeout" : "failed";
-      const snapshot = handle ? serializeAgentTranscript(handle.session.messages, model) : undefined;
+      const snapshot = handle ? serializeSessionTranscript(handle, model) : undefined;
       if (runPersisted) {
         repos.agentRuns.update(agentKey, {
           status: result.status,
@@ -2946,7 +3186,7 @@ export class Orchestrator {
         throw new Error("恢复任务已停止");
       }
 
-      const snapshot = serializeAgentTranscript(handle.session.messages, model);
+      const snapshot = serializeSessionTranscript(handle, model);
       repos.agentRuns.update(agentKey, {
         status: "completed",
         finishedAt: now(),
@@ -2967,7 +3207,7 @@ export class Orchestrator {
       const msg = error instanceof Error ? error.message : String(error);
       const status: "failed" | "timeout" = promptState.timedOut ? "timeout" : "failed";
       const errText = promptState.timedOut ? "RecoverAgent 执行超时" : msg;
-      const snapshot = handle ? serializeAgentTranscript(handle.session.messages, model) : undefined;
+      const snapshot = handle ? serializeSessionTranscript(handle, model) : undefined;
       if (runPersisted) {
         repos.agentRuns.update(agentKey, {
           status,
@@ -3651,7 +3891,7 @@ export class Orchestrator {
     }
 
     const rawTranscript = options.handle
-      ? serializeAgentTranscript(options.handle.session.messages, options.model ?? null)
+      ? serializeSessionTranscript(options.handle, options.model ?? null)
       : undefined;
     const rawMessages = rawTranscript?.messages;
     let messages = rawMessages;
@@ -3922,8 +4162,8 @@ export class Orchestrator {
         return { text: "", summaryMessages: [] };
       }
 
-      const summaryTranscript = serializeAgentTranscript(
-        summaryHandle.session.messages,
+      const summaryTranscript = serializeSessionTranscript(
+        summaryHandle,
         summaryModel ?? null,
       );
       return {
@@ -3936,7 +4176,7 @@ export class Orchestrator {
       const prefix = isLlmApiError(error) ? "LLM API 异常" : msg;
       this.log("warn", `agent ${options.entry.agentKey} 中断总结失败 (${prefix})`);
       const summaryTranscript = summaryHandle
-        ? serializeAgentTranscript(summaryHandle.session.messages, summaryModel ?? null)
+        ? serializeSessionTranscript(summaryHandle, summaryModel ?? null)
         : undefined;
       return {
         text: fallbackSubmission(),

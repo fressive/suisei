@@ -425,7 +425,7 @@ describe("open-possibilities helpers and unbounded explore-and-mark-done lifecyc
         orchestrator,
         planner,
         supervisor: new SupervisorRuntime({ graph, orchestrator, repos, workspaces }),
-        maxRounds: 2,
+        maxSubagents: 4,
         maxDispatchPerRound: 3,
         watchdogIntervalMs: 0,
         log: () => undefined,

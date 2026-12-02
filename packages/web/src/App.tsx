@@ -2,6 +2,7 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } fro
 import {
   api,
   type AgentRunSummary,
+  type BackgroundProcessSummary,
   type FactSourceLink,
   type GraphEvent,
   type ImportProjectResult,
@@ -24,6 +25,17 @@ import { TaskPlatformBar } from "./components/TaskPlatformBar.tsx";
 
 const AgentsPanel = lazy(() =>
   import("./components/AgentsPanel.tsx").then((m) => ({ default: m.AgentsPanel })),
+);
+const AnalyticsView = lazy(() =>
+  import("./components/AnalyticsView.tsx").then((m) => ({ default: m.AnalyticsView })),
+);
+const BackgroundTasksPanel = lazy(() =>
+  import("./components/BackgroundTasksPanel.tsx").then((m) => ({
+    default: m.BackgroundTasksPanel,
+  })),
+);
+const ReportTab = lazy(() =>
+  import("./components/ReportTab.tsx").then((m) => ({ default: m.ReportTab })),
 );
 const ModelsModal = lazy(() =>
   import("./components/ModelsModal.tsx").then((m) => ({ default: m.ModelsModal })),
@@ -50,6 +62,9 @@ const SettingsModal = lazy(() =>
 const TaskModal = lazy(() =>
   import("./components/TaskModal.tsx").then((m) => ({ default: m.TaskModal })),
 );
+const TaskTimelinePanel = lazy(() =>
+  import("./components/TaskTimelinePanel.tsx").then((m) => ({ default: m.TaskTimelinePanel })),
+);
 import {
   EMPTY_TOKEN_SUMMARY,
   mergeTokenUsageSummaries,
@@ -60,6 +75,7 @@ import { Button, ConfirmModal, SectionTitle, StatusBadge } from "./components/ui
 import {
   BrandMark,
   IconAgents,
+  IconAnalytics,
   IconArrowDown,
   IconArrowUp,
   IconChevronDown,
@@ -71,9 +87,12 @@ import {
   IconPlay,
   IconPlus,
   IconRefresh,
+  IconReport,
   IconSearch,
   IconSettings,
   IconStop,
+  IconTasks,
+  IconTimeline,
   IconTrash,
   IconUpload,
   IconWrench,
@@ -86,7 +105,9 @@ import {
   loadUiPreferences,
   mergeProjectTasks,
   saveUiPreferences,
+  selectTaskSortField,
   sortTaskItems,
+  touchTaskActivityInList,
   type AutoRefreshInterval,
   type FocusedToolCall,
   type TaskSortConfig,
@@ -153,13 +174,17 @@ export function App(): React.ReactElement {
   const [sidebarTaskQuery, setSidebarTaskQuery] = useState("");
   const [sidebarStatusFilter, setSidebarStatusFilter] = useState<TaskStatusFilter>("all");
   const [sidebarCategoryFilter, setSidebarCategoryFilter] = useState("all");
-  const [mainView, setMainView] = useState<"project" | "task">("task");
+  const [mainView, setMainView] = useState<"project" | "task" | "analytics">("task");
   const [mobilePane, setMobilePane] = useState<"sidebar" | "main" | "inspector">("main");
-  const [taskCenterTab, setTaskCenterTab] = useState<"graph" | "agents">("graph");
+  const [taskCenterTab, setTaskCenterTab] = useState<
+    "graph" | "timeline" | "agents" | "tasks" | "report"
+  >("graph");
   const [taskRunning, setTaskRunning] = useState(false);
   const [taskRunInfo, setTaskRunInfo] = useState<TaskRunInfo | null>(null);
   const [taskPlatform, setTaskPlatform] = useState<TaskPlatformInfo | null>(null);
   const [taskTokenSnapshot, setTaskTokenSnapshot] = useState<TokenUsageSummary | null>(null);
+  const [taskBackgroundTasks, setTaskBackgroundTasks] = useState<BackgroundProcessSummary[]>([]);
+  const [backgroundTasksLoading, setBackgroundTasksLoading] = useState(false);
   const [taskReport, setTaskReport] = useState<TaskReport | null>(null);
   const [showTaskTokens, setShowTaskTokens] = useState(false);
   const [projectsCollapsed, setProjectsCollapsed] = useState(false);
@@ -223,6 +248,7 @@ export function App(): React.ReactElement {
   const taskRunningRef = useRef(taskRunning);
   taskRunningRef.current = taskRunning;
   const isProjectViewRef = useRef(false);
+  const isAnalyticsViewRef = useRef(false);
 
   const handleUpdateUiPrefs = useCallback((next: UiPreferences) => {
     setUiPrefs(next);
@@ -314,6 +340,7 @@ export function App(): React.ReactElement {
       setTaskRunning(Boolean(detail.running));
       setTaskRunInfo(detail.runInfo ?? null);
       setTaskTokenSnapshot(detail.tokenUsage ?? null);
+      setTaskBackgroundTasks(detail.backgroundTasks ?? []);
       setTaskPlatform(detail.platform ?? null);
       setGraph(snapshot);
       setFactSources(sourcesRes.sources);
@@ -361,7 +388,7 @@ export function App(): React.ReactElement {
 
       if (isProjectViewRef.current) {
         setProjectRefreshSignal((curr) => ({ seq: curr.seq + 1, includeContainers: manual }));
-      } else {
+      } else if (!isAnalyticsViewRef.current) {
         const taskId = selectedTaskIdRef.current;
         if (taskId && (manual || sseStatusRef.current !== "open")) {
           const [detail, snapshot, agentsRes, sourcesRes] = await Promise.all([
@@ -375,6 +402,7 @@ export function App(): React.ReactElement {
           setTaskRunning(Boolean(detail.running));
           setTaskRunInfo(detail.runInfo ?? null);
           setTaskTokenSnapshot(detail.tokenUsage ?? null);
+          setTaskBackgroundTasks(detail.backgroundTasks ?? []);
           setTaskPlatform(detail.platform ?? null);
           setGraph((prev) =>
             prev && JSON.stringify(prev) === JSON.stringify(snapshot) ? prev : snapshot,
@@ -477,6 +505,28 @@ export function App(): React.ReactElement {
     }
   }, []);
 
+  const refreshBackgroundTasks = useCallback(async (taskId: string, silent = false) => {
+    if (!silent) setBackgroundTasksLoading(true);
+    try {
+      const res = await api.taskBackgroundTasks(taskId);
+      if (selectedTaskIdRef.current !== taskId) return;
+      setTaskBackgroundTasks(res.tasks);
+    } catch {
+      // ignore transient background tasks fetch failure
+    } finally {
+      if (!silent) setBackgroundTasksLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!selectedTaskId || taskCenterTab !== "tasks") return;
+    void refreshBackgroundTasks(selectedTaskId, false);
+    const timer = window.setInterval(() => {
+      void refreshBackgroundTasks(selectedTaskId, true);
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [refreshBackgroundTasks, selectedTaskId, taskCenterTab]);
+
   const scheduleFactSourcesRefresh = useCallback((taskId: string) => {
     if (factSourcesRefreshTimerRef.current !== null) {
       window.clearTimeout(factSourcesRefreshTimerRef.current);
@@ -510,6 +560,7 @@ export function App(): React.ReactElement {
       setTaskRunning(false);
       setTaskRunInfo(null);
       setTaskTokenSnapshot(null);
+      setTaskBackgroundTasks([]);
       setTaskPlatform(null);
       setTaskReport(null);
       return;
@@ -520,6 +571,7 @@ export function App(): React.ReactElement {
     setSelectedAgentId(null);
     setFocusedToolCall(null);
     setTaskAgents([]);
+    setTaskBackgroundTasks([]);
     setFactSources({});
     setAgentDetailRevision(0);
     setPathFilter("");
@@ -537,6 +589,7 @@ export function App(): React.ReactElement {
             setTaskRunning(Boolean(detail.running));
             setTaskRunInfo(detail.runInfo ?? null);
             setTaskTokenSnapshot(detail.tokenUsage ?? null);
+            setTaskBackgroundTasks(detail.backgroundTasks ?? []);
             setTaskPlatform(detail.platform ?? null);
           })
           .catch((err) => {
@@ -591,6 +644,14 @@ export function App(): React.ReactElement {
         if (event.type === "task_run" && event.taskId === selectedTaskId) {
           setTaskRunning(event.running);
           setTaskRunInfo(event.running ? (event.runInfo ?? null) : null);
+          void refreshBackgroundTasks(selectedTaskId, true);
+        } else if (event.type === "task_status" && event.taskId === selectedTaskId) {
+          void refreshBackgroundTasks(selectedTaskId, true);
+        } else if (
+          event.type === "log" &&
+          (event.message.includes("[后台任务") || event.message.includes("Startup Task"))
+        ) {
+          void refreshBackgroundTasks(selectedTaskId, true);
         } else if (event.type === "agent_updated" && event.agent.taskId === selectedTaskId) {
           setTaskAgents((prev) => {
             const idx = prev.findIndex((item) => item.id === event.agent.id);
@@ -619,6 +680,22 @@ export function App(): React.ReactElement {
           scheduleFactSourcesRefresh(selectedTaskId);
         }
 
+        const activityAt =
+          event.type === "fact_added"
+            ? event.fact.createdAt
+            : event.type === "possibility_added"
+              ? event.possibility.createdAt
+              : event.type === "possibility_concluded"
+                ? (event.possibility.concludedAt ?? event.fact.createdAt)
+                : event.type === "goal_satisfied"
+                  ? (event.goal.satisfiedAt ?? event.fact.createdAt)
+                  : event.type === "agent_updated" && event.agent.taskId === selectedTaskId
+                    ? (event.agent.finishedAt ?? event.agent.startedAt)
+                    : null;
+        if (activityAt) {
+          setTasks((prev) => touchTaskActivityInList(prev, selectedTaskId, activityAt));
+        }
+
         const logEntry = formatEventLog(event);
         if (logEntry) {
           setLogs((prev) => [logEntry, ...prev].slice(0, 80));
@@ -635,7 +712,7 @@ export function App(): React.ReactElement {
       }
       unsubscribe();
     };
-  }, [scheduleFactSourcesRefresh, selectedTaskId]);
+  }, [refreshBackgroundTasks, scheduleFactSourcesRefresh, selectedTaskId]);
 
   const projectById = useMemo(() => {
     return new Map(projects.map((p) => [p.id, p]));
@@ -995,9 +1072,12 @@ export function App(): React.ReactElement {
   }, []);
 
   const isProjectView = mainView === "project" && Boolean(focusedProject);
+  const isAnalyticsView = mainView === "analytics";
+  const isWideCenterView = isProjectView || isAnalyticsView;
   isProjectViewRef.current = isProjectView;
-  const effectiveMobilePane = isProjectView && mobilePane === "inspector" ? "main" : mobilePane;
-  const effectiveSseStatus = selectedTaskId && !isProjectView ? sseStatus : globalSseStatus;
+  isAnalyticsViewRef.current = isAnalyticsView;
+  const effectiveMobilePane = isWideCenterView && mobilePane === "inspector" ? "main" : mobilePane;
+  const effectiveSseStatus = selectedTaskId && !isWideCenterView ? sseStatus : globalSseStatus;
 
   const sseIndicatorColor =
     effectiveSseStatus === "open"
@@ -1037,24 +1117,26 @@ export function App(): React.ReactElement {
             </span>
           </div>
 
-          {focusedProject && (
+          {(focusedProject || projects.length > 0) && (
             <div className="flex items-center gap-0.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/80 p-0.5 text-[11px]">
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedProjectId(focusedProject.id);
-                  setMainView("project");
-                  setMobilePane("main");
-                }}
-                className={`cursor-pointer rounded-md px-2 py-0.5 transition-all sm:px-2.5 sm:py-1 ${
-                  mainView === "project"
-                    ? "bg-[var(--color-panel-2)] font-medium text-[var(--color-accent)] shadow-xs"
-                    : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
-                }`}
-              >
-                <span className="sm:hidden">项目</span>
-                <span className="hidden sm:inline">项目概览</span>
-              </button>
+              {focusedProject && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedProjectId(focusedProject.id);
+                    setMainView("project");
+                    setMobilePane("main");
+                  }}
+                  className={`cursor-pointer rounded-md px-2 py-0.5 transition-all sm:px-2.5 sm:py-1 ${
+                    mainView === "project"
+                      ? "bg-[var(--color-panel-2)] font-medium text-[var(--color-accent)] shadow-xs"
+                      : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
+                  }`}
+                >
+                  <span className="sm:hidden">项目</span>
+                  <span className="hidden sm:inline">项目概览</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -1070,10 +1152,26 @@ export function App(): React.ReactElement {
                 <span className="sm:hidden">任务</span>
                 <span className="hidden sm:inline">任务工作台</span>
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMainView("analytics");
+                  setMobilePane("main");
+                }}
+                className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 transition-all sm:px-2.5 sm:py-1 ${
+                  mainView === "analytics"
+                    ? "bg-[var(--color-panel-2)] font-medium text-[var(--color-accent)] shadow-xs"
+                    : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
+                }`}
+              >
+                <IconAnalytics size={11} className="hidden sm:inline" />
+                <span className="sm:hidden">分析</span>
+                <span className="hidden sm:inline">调试分析</span>
+              </button>
             </div>
           )}
 
-          {!isProjectView && focusedProject && (
+          {!isWideCenterView && focusedProject && (
             <button
               type="button"
               onClick={() => setProjectModal({ open: true, project: focusedProject })}
@@ -1089,7 +1187,7 @@ export function App(): React.ReactElement {
         </div>
 
         <div className="contents sm:flex sm:flex-wrap sm:items-center sm:gap-2">
-          {!isProjectView && activeTask && (
+          {!isWideCenterView && activeTask && (
             <div className="order-last flex w-full items-center justify-between gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/85 px-2 py-1 sm:order-none sm:w-auto sm:justify-start">
               <div className="flex min-w-0 items-center gap-1.5">
                 <StatusBadge status={activeTask.status} />
@@ -1111,7 +1209,7 @@ export function App(): React.ReactElement {
                     {taskRunInfo?.manualControl
                       ? "人工接管"
                       : taskRunInfo
-                        ? `R${taskRunInfo.round}/${taskRunInfo.maxRounds}`
+                        ? `S${taskRunInfo.subagentsDispatched ?? 0}/${taskRunInfo.maxSubagents ?? taskRunInfo.maxRounds}`
                         : "运行中"}
                   </span>
                 )}
@@ -1315,7 +1413,7 @@ export function App(): React.ReactElement {
                       <IconPlus size={12} className="text-[var(--color-accent)]" />
                       <span>新建项目</span>
                     </button>
-                    {!isProjectView && focusedProject && (
+                    {!isWideCenterView && focusedProject && (
                       <button
                         type="button"
                         onClick={() => {
@@ -1375,7 +1473,7 @@ export function App(): React.ReactElement {
       {/* Main layout (single active pane on mobile, 2/3 columns on lg+) */}
       <div
         className={`grid min-h-0 flex-1 overflow-hidden ${
-          isProjectView
+          isWideCenterView
             ? "grid-cols-1 lg:grid-cols-[276px_minmax(0,1fr)] xl:grid-cols-[288px_minmax(0,1fr)]"
             : "grid-cols-1 lg:grid-cols-[276px_minmax(0,1fr)_360px] xl:grid-cols-[288px_minmax(0,1fr)_392px]"
         }`}
@@ -1652,14 +1750,14 @@ export function App(): React.ReactElement {
                       aria-label="侧边栏任务排序字段"
                       value={taskSort.field}
                       onChange={(e) =>
-                        handleUpdateTaskSort({
-                          ...taskSort,
-                          field: e.target.value as TaskSortField,
-                        })
+                        handleUpdateTaskSort(
+                          selectTaskSortField(taskSort, e.target.value as TaskSortField),
+                        )
                       }
                       className="h-6 min-w-0 flex-1 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-1.5 text-[10px] text-[var(--color-text)] focus:border-[var(--color-accent)] focus:outline-none"
                     >
                       <option value="default">排序: 默认</option>
+                      <option value="lastActive">排序: 最后活跃</option>
                       <option value="title">排序: 名称</option>
                       <option value="difficulty">排序: 难度</option>
                       <option value="score">排序: 分值</option>
@@ -1736,6 +1834,13 @@ export function App(): React.ReactElement {
                   {visibleTasks.map((task) => {
                     const selected = task.id === selectedTaskId;
                     const proj = projectById.get(task.projectId);
+                    const lastActIso = task.lastActivityAt ?? task.createdAt;
+                    const lastActText = (() => {
+                      const d = new Date(lastActIso);
+                      return Number.isFinite(d.getTime())
+                        ? d.toLocaleTimeString([], { hour12: false })
+                        : "";
+                    })();
                     const metaTags = [
                       selectedProjectId === null && proj ? proj.title : null,
                       task.meta?.category?.trim() || null,
@@ -1743,12 +1848,15 @@ export function App(): React.ReactElement {
                       typeof task.meta?.score === "number" && Number.isFinite(task.meta.score)
                         ? `${task.meta.score}分`
                         : null,
+                      taskSort.field === "lastActive" && lastActText ? `活跃 ${lastActText}` : null,
                     ].filter(Boolean);
                     return (
                       <li key={task.id}>
                         <button
                           type="button"
-                          title={task.id}
+                          title={
+                            lastActIso ? `${task.id} · 最后活跃 ${lastActIso}` : task.id
+                          }
                           onClick={() => handleSelectTask(task.id)}
                           className={`w-full cursor-pointer rounded-lg border px-2.5 py-1.5 text-left text-xs transition-all ${
                             selected
@@ -1814,13 +1922,30 @@ export function App(): React.ReactElement {
           </div>
         </aside>
 
-        {/* Center canvas: Project Overview or Task Graph */}
+        {/* Center canvas: Analytics, Project Overview, or Task Graph */}
         <main
           className={`${
             effectiveMobilePane === "main" ? "flex" : "hidden"
           } min-h-0 min-w-0 flex-col bg-[var(--color-bg)] lg:flex`}
         >
-          {isProjectView && focusedProject ? (
+          {isAnalyticsView ? (
+            <Suspense
+              fallback={
+                <div className="p-6 text-xs text-[var(--color-muted)]">正在加载调试分析…</div>
+              }
+            >
+              <AnalyticsView
+                projects={projects}
+                tasks={tasks}
+                focusedProjectId={focusedProject?.id ?? null}
+                onOpenTask={(projectId, taskId) => {
+                  setSelectedProjectId(projectId);
+                  handleSelectTask(taskId);
+                }}
+                onError={setError}
+              />
+            </Suspense>
+          ) : isProjectView && focusedProject ? (
             <Suspense
               fallback={
                 <div className="p-6 text-xs text-[var(--color-muted)]">正在加载项目概览…</div>
@@ -1847,106 +1972,201 @@ export function App(): React.ReactElement {
             </Suspense>
           ) : activeTask && graph ? (
             <div className="flex min-h-0 flex-1 flex-col gap-2 p-2 sm:gap-2.5 sm:p-3">
-              {/* Task summary strip */}
-              <div className="suisei-card flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--color-border)] px-2.5 py-1.5 text-xs sm:gap-2.5 sm:px-3.5 sm:py-2">
-                <div className="flex min-w-0 flex-1 items-center gap-2 sm:flex-initial">
-                  <div
-                    className="min-w-0 truncate text-[13px] font-semibold text-[var(--color-text)]"
-                    title={
-                      activeProject?.settings.scope
-                        ? `${activeTask.title} · Scope: ${activeProject.settings.scope}`
-                        : activeTask.title
-                    }
-                  >
-                    {activeTask.title}
-                  </div>
-                  {activeProject?.settings.scope && (
-                    <span className="hidden max-w-44 truncate rounded border border-[var(--color-border)]/80 bg-[var(--color-bg)]/60 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-muted)] xl:inline-block">
-                      {activeProject.settings.scope}
-                    </span>
-                  )}
-                </div>
-
-                {/* Sibling switcher: stays inline with title on mobile, moves right on sm+ */}
-                <div className="flex shrink-0 items-center rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/85 p-0.5 text-[11px] sm:order-3">
-                  <button
-                    type="button"
-                    onClick={() => setTaskCenterTab("graph")}
-                    className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 font-medium transition-all sm:gap-1.5 sm:px-2.5 sm:py-1 ${
-                      taskCenterTab === "graph"
-                        ? "bg-[var(--color-panel-2)] text-[var(--color-text)] shadow-xs"
-                        : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
-                    }`}
-                  >
-                    <IconGraph size={12} />
-                    <span className="sm:hidden">图谱</span>
-                    <span className="hidden sm:inline">探索图谱</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTaskCenterTab("agents")}
-                    className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 font-medium transition-all sm:gap-1.5 sm:px-2.5 sm:py-1 ${
-                      taskCenterTab === "agents"
-                        ? "bg-[var(--color-panel-2)] text-[var(--color-text)] shadow-xs"
-                        : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
-                    }`}
-                  >
-                    {taskAgents.some((a) => a.status === "running") ? (
-                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
-                    ) : (
-                      <IconAgents size={12} />
-                    )}
-                    <span className="sm:hidden">Agent</span>
-                    <span className="hidden sm:inline">Agent 面板</span>
-                    <span className="rounded bg-[var(--color-panel)] px-1 py-0.2 font-mono text-[10px] text-[var(--color-muted)] tabular-nums sm:px-1.5">
-                      {taskAgents.length}
-                    </span>
-                  </button>
-                </div>
-
-                <div className="flex w-full min-w-0 flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums sm:order-2 sm:w-auto sm:gap-2">
-                  <span className="inline-flex items-center gap-1.5 rounded-md border border-[var(--color-border)]/70 bg-[var(--color-bg)]/60 px-2 py-0.5">
-                    <span className="text-[10px] text-[var(--color-muted)]">Goal</span>
-                    <strong className="text-[var(--color-text)]">
-                      {satisfiedGoals}/{graph.goals.length}
-                    </strong>
-                    {graph.goals.length > 0 && (
-                      <span className="h-1.5 w-7 overflow-hidden rounded-full bg-[var(--color-panel-2)] sm:w-8">
-                        <span
-                          className="block h-full rounded-full bg-[var(--color-ok)] transition-all"
-                          style={{ width: `${goalPct}%` }}
-                        />
+              {/* Unified task header: title + metrics + workspace tabs + embedded platform bar */}
+              <div className="suisei-card flex shrink-0 flex-col gap-1.5 rounded-xl border border-[var(--color-border)] px-2.5 py-1.5 text-xs sm:px-3.5 sm:py-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-1 items-center gap-2 sm:flex-initial">
+                    <div
+                      className="min-w-0 truncate text-[13px] font-semibold text-[var(--color-text)]"
+                      title={
+                        activeProject?.settings.scope
+                          ? `${activeTask.title} · Scope: ${activeProject.settings.scope}`
+                          : activeTask.title
+                      }
+                    >
+                      {activeTask.title}
+                    </div>
+                    {activeProject?.settings.scope && (
+                      <span className="hidden max-w-44 truncate rounded border border-[var(--color-border)]/80 bg-[var(--color-bg)]/60 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-muted)] xl:inline-block">
+                        {activeProject.settings.scope}
                       </span>
                     )}
-                  </span>
+                  </div>
 
-                  <span className="inline-flex items-center gap-1 rounded-md border border-[var(--color-border)]/70 bg-[var(--color-bg)]/60 px-2 py-0.5">
-                    <span className="text-[10px] text-[var(--color-muted)]">Fact</span>
-                    <strong className="text-[var(--color-text)]">{graph.facts.length}</strong>
-                  </span>
+                  <div className="flex w-full min-w-0 flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums sm:w-auto sm:gap-2">
+                    <span className="inline-flex items-center gap-1.5 rounded-md border border-[var(--color-border)]/70 bg-[var(--color-bg)]/60 px-2 py-0.5">
+                      <span className="text-[10px] text-[var(--color-muted)]">Goal</span>
+                      <strong className="text-[var(--color-text)]">
+                        {satisfiedGoals}/{graph.goals.length}
+                      </strong>
+                      {graph.goals.length > 0 && (
+                        <span className="h-1.5 w-7 overflow-hidden rounded-full bg-[var(--color-panel-2)] sm:w-8">
+                          <span
+                            className="block h-full rounded-full bg-[var(--color-ok)] transition-all"
+                            style={{ width: `${goalPct}%` }}
+                          />
+                        </span>
+                      )}
+                    </span>
 
-                  {openPossibilities > 0 && (
-                    <span
-                      title="当前未结题 open possibility 数量（上限 3）"
-                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 ${
-                        openPossibilities >= 3
-                          ? "border-[var(--color-warn)]/45 bg-[var(--color-warn)]/12 text-[var(--color-warn)]"
-                          : "border-[var(--color-border)]/70 bg-[var(--color-bg)]/60 text-[var(--color-muted)]"
+                    <span className="inline-flex items-center gap-1 rounded-md border border-[var(--color-border)]/70 bg-[var(--color-bg)]/60 px-2 py-0.5">
+                      <span className="text-[10px] text-[var(--color-muted)]">Fact</span>
+                      <strong className="text-[var(--color-text)]">{graph.facts.length}</strong>
+                    </span>
+
+                    {openPossibilities > 0 && (
+                      <span
+                        title="当前未结题 open possibility 数量（上限 3）"
+                        className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 ${
+                          openPossibilities >= 3
+                            ? "border-[var(--color-warn)]/45 bg-[var(--color-warn)]/12 text-[var(--color-warn)]"
+                            : "border-[var(--color-border)]/70 bg-[var(--color-bg)]/60 text-[var(--color-muted)]"
+                        }`}
+                      >
+                        <span className="text-[10px]">待探</span>
+                        <strong className={openPossibilities >= 3 ? "" : "text-[var(--color-warn)]"}>
+                          {openPossibilities}/3
+                        </strong>
+                      </span>
+                    )}
+
+                    <TokenSummaryInline
+                      summary={taskTokenUsage}
+                      label="Tokens"
+                      active={showTaskTokens}
+                      onClick={() => setShowTaskTokens((open) => !open)}
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--color-border)]/50 pt-1.5">
+                  <div className="flex max-w-full flex-wrap items-center rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/85 p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setTaskCenterTab("graph")}
+                      className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 font-medium transition-all sm:gap-1.5 sm:px-2.5 sm:py-1 ${
+                        taskCenterTab === "graph"
+                          ? "bg-[var(--color-panel-2)] text-[var(--color-text)] shadow-xs"
+                          : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
                       }`}
                     >
-                      <span className="text-[10px]">待探</span>
-                      <strong className={openPossibilities >= 3 ? "" : "text-[var(--color-warn)]"}>
-                        {openPossibilities}/3
-                      </strong>
-                    </span>
-                  )}
+                      <IconGraph size={12} />
+                      <span className="sm:hidden">图谱</span>
+                      <span className="hidden sm:inline">探索图谱</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTaskCenterTab("timeline")}
+                      className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 font-medium transition-all sm:gap-1.5 sm:px-2.5 sm:py-1 ${
+                        taskCenterTab === "timeline"
+                          ? "bg-[var(--color-panel-2)] text-[var(--color-text)] shadow-xs"
+                          : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
+                      }`}
+                    >
+                      <IconTimeline size={12} />
+                      <span className="sm:hidden">时间线</span>
+                      <span className="hidden sm:inline">推导时间线</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTaskCenterTab("agents")}
+                      className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 font-medium transition-all sm:gap-1.5 sm:px-2.5 sm:py-1 ${
+                        taskCenterTab === "agents"
+                          ? "bg-[var(--color-panel-2)] text-[var(--color-text)] shadow-xs"
+                          : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
+                      }`}
+                    >
+                      {taskAgents.some((a) => a.status === "running") ? (
+                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
+                      ) : (
+                        <IconAgents size={12} />
+                      )}
+                      <span className="sm:hidden">Agent</span>
+                      <span className="hidden sm:inline">Agent 面板</span>
+                      <span className="rounded bg-[var(--color-panel)] px-1 py-0.2 font-mono text-[10px] text-[var(--color-muted)] tabular-nums sm:px-1.5">
+                        {taskAgents.length}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTaskCenterTab("tasks")}
+                      className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 font-medium transition-all sm:gap-1.5 sm:px-2.5 sm:py-1 ${
+                        taskCenterTab === "tasks"
+                          ? "bg-[var(--color-panel-2)] text-[var(--color-text)] shadow-xs"
+                          : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
+                      }`}
+                    >
+                      {taskBackgroundTasks.some((t) => t.alive || t.status === "running") ? (
+                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-ok)]" />
+                      ) : (
+                        <IconTasks size={12} />
+                      )}
+                      <span className="sm:hidden">任务</span>
+                      <span className="hidden sm:inline">后台任务</span>
+                      {taskBackgroundTasks.length > 0 && (
+                        <span className="rounded bg-[var(--color-panel)] px-1 py-0.2 font-mono text-[10px] text-[var(--color-muted)] tabular-nums sm:px-1.5">
+                          {taskBackgroundTasks.length}
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTaskCenterTab("report")}
+                      className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 font-medium transition-all sm:gap-1.5 sm:px-2.5 sm:py-1 ${
+                        taskCenterTab === "report"
+                          ? "bg-[var(--color-panel-2)] text-[var(--color-text)] shadow-xs"
+                          : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
+                      }`}
+                    >
+                      {taskReport &&
+                      taskReport.taskId === activeTask.id &&
+                      taskReport.status === "generating" ? (
+                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-accent)]" />
+                      ) : (
+                        <IconReport size={12} />
+                      )}
+                      <span>报告</span>
+                      {taskReport && taskReport.taskId === activeTask.id && (
+                        <span
+                          className={`rounded px-1 py-0.2 font-mono text-[10px] ${
+                            taskReport.status === "ready"
+                              ? "bg-[var(--color-ok)]/15 text-[var(--color-ok)]"
+                              : taskReport.status === "failed"
+                                ? "bg-[var(--color-danger)]/15 text-[var(--color-danger)]"
+                                : "bg-[var(--color-panel)] text-[var(--color-muted)]"
+                          }`}
+                        >
+                          {taskReport.status === "ready"
+                            ? "✓"
+                            : taskReport.status === "generating"
+                              ? "…"
+                              : taskReport.status === "failed"
+                                ? "!"
+                                : undefined}
+                        </span>
+                      )}
+                    </button>
+                  </div>
 
-                  <TokenSummaryInline
-                    summary={taskTokenUsage}
-                    label="Tokens"
-                    active={showTaskTokens}
-                    onClick={() => setShowTaskTokens((open) => !open)}
-                  />
+                  {taskPlatform && (
+                    <div className="min-w-0 flex-1 basis-full xl:basis-auto">
+                      <TaskPlatformBar
+                        embedded
+                        task={activeTask}
+                        platform={taskPlatform}
+                        assets={graph.assets}
+                        facts={graph.facts}
+                        onRefreshTask={() => refreshTaskDetail(activeTask.id)}
+                        onOpenProjectSettings={() => {
+                          if (activeProject) {
+                            setProjectModal({ open: true, project: activeProject });
+                          }
+                        }}
+                        onLog={appendLog}
+                        onError={setError}
+                      />
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -1956,23 +2176,6 @@ export function App(): React.ReactElement {
                   summary={taskTokenUsage}
                   compact
                   onClose={() => setShowTaskTokens(false)}
-                />
-              )}
-
-              {taskPlatform && (
-                <TaskPlatformBar
-                  task={activeTask}
-                  platform={taskPlatform}
-                  assets={graph.assets}
-                  facts={graph.facts}
-                  onRefreshTask={() => refreshTaskDetail(activeTask.id)}
-                  onOpenProjectSettings={() => {
-                    if (activeProject) {
-                      setProjectModal({ open: true, project: activeProject });
-                    }
-                  }}
-                  onLog={appendLog}
-                  onError={setError}
                 />
               )}
 
@@ -2010,6 +2213,96 @@ export function App(): React.ReactElement {
                     onError={setError}
                   />
                 </Suspense>
+              ) : taskCenterTab === "tasks" ? (
+                <Suspense
+                  fallback={
+                    <div className="p-6 text-xs text-[var(--color-muted)]">
+                      正在加载后台任务列表…
+                    </div>
+                  }
+                >
+                  <BackgroundTasksPanel
+                    taskId={activeTask.id}
+                    tasks={taskBackgroundTasks}
+                    loading={backgroundTasksLoading}
+                    possibilities={graph.possibilities}
+                    agents={taskAgents}
+                    onRefresh={() => void refreshBackgroundTasks(activeTask.id, false)}
+                    onJumpToAgentRun={(agentId) => {
+                      setSelectedAgentId(agentId);
+                      setTaskCenterTab("agents");
+                      setMobilePane("main");
+                    }}
+                    onLocateGraphNode={(node) => {
+                      setSelectedNode(node);
+                      setTaskCenterTab("graph");
+                      setMobilePane("main");
+                    }}
+                    onError={setError}
+                  />
+                </Suspense>
+              ) : taskCenterTab === "report" ? (
+                <div className="suisei-card min-h-0 flex-1 overflow-y-auto rounded-xl border border-[var(--color-border)] p-4">
+                  <div className="mx-auto max-w-4xl">
+                    <Suspense
+                      fallback={
+                        <div className="p-4 text-xs text-[var(--color-muted)]">
+                          正在加载报告面板…
+                        </div>
+                      }
+                    >
+                      <ReportTab
+                        task={activeTask}
+                        projectSettings={activeProject?.settings ?? null}
+                        liveReport={taskReport}
+                        onTaskUpdated={(updatedTask) => {
+                          setTasks((prev) =>
+                            prev.map((t) => (t.id === updatedTask.id ? updatedTask : t)),
+                          );
+                          void refreshTaskDetail(activeTask.id);
+                        }}
+                        onJumpToAgentRun={(agentId) => {
+                          setSelectedAgentId(agentId);
+                          setTaskCenterTab("agents");
+                          setMobilePane("main");
+                        }}
+                        onError={setError}
+                      />
+                    </Suspense>
+                  </div>
+                </div>
+              ) : taskCenterTab === "timeline" ? (
+                graph ? (
+                  <Suspense
+                    fallback={
+                      <div className="p-6 text-xs text-[var(--color-muted)]">
+                        正在加载推导时间线…
+                      </div>
+                    }
+                  >
+                    <TaskTimelinePanel
+                      task={activeTask}
+                      graph={graph}
+                      agents={taskAgents}
+                      factSources={factSources}
+                      selectedNode={selectedNode}
+                      onSelectNode={(node) => {
+                        setSelectedNode(node);
+                        setMobilePane("inspector");
+                      }}
+                      onJumpToAgentRun={(agentId) => {
+                        setSelectedAgentId(agentId);
+                        setTaskCenterTab("agents");
+                        setMobilePane("main");
+                      }}
+                      onJumpToToolCall={handleJumpToFactToolCall}
+                    />
+                  </Suspense>
+                ) : (
+                  <div className="flex flex-1 items-center justify-center p-6 text-xs text-[var(--color-muted)]">
+                    正在加载图谱数据以构建推导时间线…
+                  </div>
+                )
               ) : (
                 <GraphView
                   taskId={activeTask.id}
@@ -2120,7 +2413,7 @@ export function App(): React.ReactElement {
         </main>
 
         {/* Right sidebar: Inspector (task view only) */}
-        {!isProjectView && (
+        {!isWideCenterView && (
           <aside
             className={`${
               effectiveMobilePane === "inspector" ? "flex" : "hidden"
@@ -2128,20 +2421,15 @@ export function App(): React.ReactElement {
           >
             <InspectorPanel
               projectId={activeTask?.projectId ?? selectedProjectId}
-              projectSettings={activeProject?.settings ?? null}
               task={activeTask}
               graph={graph}
               agents={taskAgents}
               factSources={factSources}
-              liveReport={taskReport}
               onJumpToToolCall={handleJumpToFactToolCall}
               onJumpToAgentRun={(agentId) => {
                 setSelectedAgentId(agentId);
                 setTaskCenterTab("agents");
                 setMobilePane("main");
-              }}
-              onTaskUpdated={(updatedTask) => {
-                setTasks((prev) => prev.map((t) => (t.id === updatedTask.id ? updatedTask : t)));
               }}
               selectedNode={selectedNode}
               onSelectNode={setSelectedNode}
@@ -2160,7 +2448,7 @@ export function App(): React.ReactElement {
       <nav
         aria-label="移动端视图切换"
         className={`grid shrink-0 border-t border-[var(--color-border)] bg-[var(--color-panel)] px-2 pt-1 pb-[calc(0.25rem+env(safe-area-inset-bottom))] lg:hidden ${
-          isProjectView ? "grid-cols-2" : "grid-cols-3"
+          isWideCenterView ? "grid-cols-2" : "grid-cols-3"
         }`}
       >
         <button
@@ -2191,10 +2479,20 @@ export function App(): React.ReactElement {
           }`}
         >
           <IconGraph size={14} />
-          <span>{isProjectView ? "项目概览" : taskCenterTab === "agents" ? "Agent" : "图谱"}</span>
+          <span>
+            {isAnalyticsView
+              ? "调试分析"
+              : isProjectView
+                ? "项目概览"
+                : taskCenterTab === "agents"
+                  ? "Agent"
+                  : taskCenterTab === "timeline"
+                    ? "时间线"
+                    : "图谱"}
+          </span>
         </button>
 
-        {!isProjectView && (
+        {!isWideCenterView && (
           <button
             type="button"
             onClick={() => setMobilePane("inspector")}

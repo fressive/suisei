@@ -47,6 +47,7 @@ import {
   collectTaskCategories,
   filterTaskItems,
   loadUiPreferences,
+  selectTaskSortField,
   sortTaskItems,
   type TaskExecutionFilter,
   type TaskQueueFilter,
@@ -216,7 +217,7 @@ function eventToActivity(
         taskTitle: taskTitleMap.get(event.taskId) ?? null,
         summary: event.running
           ? event.runInfo
-            ? `第 ${event.runInfo.round}/${event.runInfo.maxRounds} 轮 · ${PHASE_LABELS[event.runInfo.phase]}`
+            ? `Subagent ${event.runInfo.subagentsDispatched ?? 0}/${event.runInfo.maxSubagents ?? event.runInfo.maxRounds} · ${PHASE_LABELS[event.runInfo.phase]}`
             : "后台编排运行已启动"
           : "后台编排运行已结束",
       };
@@ -784,7 +785,13 @@ export function ProjectView({
         queue: queueFilter,
       },
     );
-    return sortTaskItems(filtered, (summary) => summary.task, activeTaskSort, "preserve");
+    return sortTaskItems(
+      filtered,
+      (summary) => summary.task,
+      activeTaskSort,
+      "preserve",
+      (summary) => summary.lastActivityAt,
+    );
   }, [
     activeTaskSort,
     effectiveCategoryFilter,
@@ -1473,7 +1480,9 @@ export function ProjectView({
                                   {summary.task.title}
                                 </button>
                                 <span className="shrink-0 font-mono text-[10px] text-[var(--color-muted)]">
-                                  {info ? `R${info.round}/${info.maxRounds}` : "运行中"}
+                                  {info
+                                    ? `S${info.subagentsDispatched ?? 0}/${info.maxSubagents ?? info.maxRounds}`
+                                    : "运行中"}
                                   {info ? ` · ${PHASE_LABELS[info.phase]}` : ""}
                                   {info?.startedAt
                                     ? ` · ${formatDuration(info.startedAt, nowMs)}`
@@ -1616,14 +1625,14 @@ export function ProjectView({
                           aria-label="项目任务排序字段"
                           value={activeTaskSort.field}
                           onChange={(e) =>
-                            updateTaskSort({
-                              ...activeTaskSort,
-                              field: e.target.value as TaskSortField,
-                            })
+                            updateTaskSort(
+                              selectTaskSortField(activeTaskSort, e.target.value as TaskSortField),
+                            )
                           }
                           className="bg-transparent px-2 py-1 text-[11px] text-[var(--color-text)] focus:outline-none"
                         >
                           <option value="default">默认排序</option>
+                          <option value="lastActive">按最后活跃</option>
                           <option value="title">按名称</option>
                           <option value="difficulty">按难度</option>
                           <option value="score">按分值</option>

@@ -10,8 +10,10 @@ import {
   mergeProjectTasks,
   parseTaskDifficultyRank,
   resolveFactJumpTarget,
+  selectTaskSortField,
   sortSidebarTasks,
   sortTaskItems,
+  touchTaskActivityInList,
   UNCATEGORIZED_TASK_CATEGORY,
 } from "../state.ts";
 
@@ -579,5 +581,54 @@ describe("project task filtering", () => {
     expect(
       sortTaskItems(items, (t) => t, { field: "score", direction: "desc" }).map((t) => t.id),
     ).toEqual(["t5", "t10", "t3", "t2", "t4"]);
+  });
+
+  it("sorts by lastActive desc/asc using lastActivityAt or fallback to createdAt", () => {
+    const tOld: Task = {
+      ...makeTask("t-old", "p1", "finished", "old-task"),
+      createdAt: "2026-12-01T08:00:00Z",
+      lastActivityAt: "2026-12-01T09:00:00Z",
+    };
+    const tFreshFact: Task = {
+      ...makeTask("t-fresh", "p1", "running", "fresh-task"),
+      createdAt: "2026-12-01T07:00:00Z",
+      lastActivityAt: "2026-12-02T12:00:00Z",
+    };
+    const tCreatedFallback: Task = {
+      ...makeTask("t-fallback", "p1", "pending", "fallback-task"),
+      createdAt: "2026-12-02T10:00:00Z",
+    };
+    const items = [tOld, tFreshFact, tCreatedFallback];
+
+    expect(
+      sortTaskItems(items, (t) => t, { field: "lastActive", direction: "desc" }).map((t) => t.id),
+    ).toEqual(["t-fresh", "t-fallback", "t-old"]);
+
+    expect(
+      sortTaskItems(items, (t) => t, { field: "lastActive", direction: "asc" }).map((t) => t.id),
+    ).toEqual(["t-old", "t-fallback", "t-fresh"]);
+
+    // Custom last-activity accessor overrides Task.createdAt/lastActivityAt when provided.
+    const customSorted = sortTaskItems(
+      items,
+      (t) => t,
+      { field: "lastActive", direction: "desc" },
+      "preserve",
+      (t) => (t.id === "t-old" ? "2026-12-03T00:00:00Z" : t.lastActivityAt),
+    );
+    expect(customSorted.map((t) => t.id)).toEqual(["t-old", "t-fresh", "t-fallback"]);
+
+    expect(selectTaskSortField({ field: "default", direction: "asc" }, "lastActive")).toEqual({
+      field: "lastActive",
+      direction: "desc",
+    });
+    expect(selectTaskSortField({ field: "lastActive", direction: "asc" }, "lastActive")).toEqual({
+      field: "lastActive",
+      direction: "asc",
+    });
+
+    const touched = touchTaskActivityInList(items, "t-old", "2026-12-02T15:00:00Z");
+    expect(touched[0]?.lastActivityAt).toBe("2026-12-02T15:00:00Z");
+    expect(touchTaskActivityInList(touched, "t-old", "2026-12-02T14:00:00Z")).toBe(touched);
   });
 });

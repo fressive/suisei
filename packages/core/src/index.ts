@@ -156,9 +156,15 @@ export {
   type LlmErrorKind,
 } from "./agent/llm-errors.ts";
 export {
+  BACKGROUND_TASK_TOKENS_PER_SEC,
+  BACKGROUND_TASK_USD_PER_SEC,
+  computeBackgroundTaskCost,
   createBackgroundProcessTool,
   TaskBackgroundProcessManager,
   type BackgroundProcessSummary,
+  type BackgroundTaskCostRecord,
+  type BackgroundTaskKind,
+  type BackgroundTaskStatus,
 } from "./agent/background-process.ts";
 export {
   assertSandboxPathAllowed,
@@ -216,6 +222,7 @@ export {
 export {
   serializeAgentMessages,
   serializeAgentTranscript,
+  serializeSessionTranscript,
   trackSessionTranscript,
 } from "./agent/transcript.ts";
 export {
@@ -517,9 +524,15 @@ export {
 export {
   TASK_DIFFICULTY_RANK,
   parseDifficultyLabelRank,
+  resolveInitialDynamicMaxSubagents,
+  resolveRequeuedMaxSubagents,
   resolveInitialDynamicMaxRounds,
   resolveRequeuedMaxRounds,
   resolveRoundSubagentBudget,
+  type DynamicMaxSubagentsInput,
+  type DynamicMaxSubagentsPlan,
+  type RequeuedMaxSubagentsInput,
+  type RequeuedMaxSubagentsResult,
   type DynamicMaxRoundsInput,
   type DynamicMaxRoundsPlan,
   type DynamicSubagentBudgetDecision,

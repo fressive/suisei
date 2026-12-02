@@ -195,29 +195,29 @@ export function resolveRoundSubagentBudget(
   };
 }
 
-export interface DynamicMaxRoundsPlan {
+export interface DynamicMaxSubagentsPlan {
   enabled: boolean;
-  /** Initial round ceiling derived from static difficulty metadata and expected flags. */
-  initialMaxRounds: number;
-  /** Minimum allowable round limit — always >= 50% of `ceiling`. */
-  minRounds: number;
+  /** Initial total Subagent ceiling derived from static difficulty metadata and expected flags. */
+  initialMaxSubagents: number;
+  /** Minimum allowable Subagent limit — always >= 50% of `ceiling`. */
+  minSubagents: number;
   /** Escalation target when live complexity reaches elevated/hard depth. */
-  hardRounds: number;
-  /** Maximum dynamic round ceiling for high/expert or underestimated challenges. */
+  hardSubagents: number;
+  /** Maximum dynamic Subagent ceiling for high/expert or underestimated challenges. */
   ceiling: number;
   /** Normalized static difficulty rank (`0=trivial` .. `4=expert`), or `2` when unset. */
   difficultyRank: number;
   reason: string;
 }
 
-export interface DynamicMaxRoundsInput {
-  baseMaxRounds: number;
-  explicitMaxRounds?: number | undefined;
+export interface DynamicMaxSubagentsInput {
+  baseMaxSubagents: number;
+  explicitMaxSubagents?: number | undefined;
   expectedFlags: number;
   meta?: Pick<TaskMeta, "difficulty" | "level"> | undefined;
 }
 
-const DIFFICULTY_ROUND_MULTIPLIER: readonly number[] = [0.6, 0.85, 1.0, 1.3, 1.6];
+const DIFFICULTY_SUBAGENT_MULTIPLIER: readonly number[] = [0.6, 0.85, 1.0, 1.3, 1.6];
 
 function resolveStaticDifficultyRank(meta?: Pick<TaskMeta, "difficulty" | "level">): number {
   const fromLabel = parseDifficultyLabelRank(meta?.difficulty);
@@ -229,67 +229,67 @@ function resolveStaticDifficultyRank(meta?: Pick<TaskMeta, "difficulty" | "level
 }
 
 /**
- * Compute initial `maxRounds` and dynamic bounds from static challenge difficulty.
- * Enforces `minRounds >= ceil(ceiling * 0.5)` so easier labels still receive at
- * least half of the maximum round ceiling and can escalate if runtime signals
+ * Compute initial `maxSubagents` and dynamic bounds from static challenge difficulty.
+ * Enforces `minSubagents >= ceil(ceiling * 0.5)` so easier labels still receive at
+ * least half of the maximum Subagent ceiling and can escalate if runtime signals
  * reveal an underestimated ("扮猪吃老虎") challenge.
  */
-export function resolveInitialDynamicMaxRounds(
-  input: DynamicMaxRoundsInput,
-): DynamicMaxRoundsPlan {
-  const base = Math.max(1, Math.floor(input.baseMaxRounds));
+export function resolveInitialDynamicMaxSubagents(
+  input: DynamicMaxSubagentsInput,
+): DynamicMaxSubagentsPlan {
+  const base = Math.max(1, Math.floor(input.baseMaxSubagents));
   const flags = Math.max(1, Math.floor(input.expectedFlags || 1));
   const difficultyRank = resolveStaticDifficultyRank(input.meta);
 
-  if (input.explicitMaxRounds !== undefined) {
-    const pinned = Math.max(1, Math.floor(input.explicitMaxRounds));
+  if (input.explicitMaxSubagents !== undefined) {
+    const pinned = Math.max(0, Math.floor(input.explicitMaxSubagents));
     return {
       enabled: false,
-      initialMaxRounds: pinned,
-      minRounds: pinned,
-      hardRounds: pinned,
+      initialMaxSubagents: pinned,
+      minSubagents: pinned,
+      hardSubagents: pinned,
       ceiling: pinned,
       difficultyRank,
-      reason: "使用显式指定的轮数上限",
+      reason: "使用显式指定的 Subagent 总数上限",
     };
   }
 
-  // Respect tight test/operator ceilings (< 6 rounds) verbatim without scaling.
+  // Respect tight test/operator ceilings (< 6 subagents) verbatim without scaling.
   if (base < 6) {
     return {
       enabled: false,
-      initialMaxRounds: base,
-      minRounds: base,
-      hardRounds: base,
+      initialMaxSubagents: base,
+      minSubagents: base,
+      hardSubagents: base,
       ceiling: base,
       difficultyRank,
-      reason: "基准轮数低于动态调节阈值，保持固定轮数",
+      reason: "基准 Subagent 上限低于动态调节阈值，保持固定上限",
     };
   }
 
-  const multiFlagFloor = flags > 1 && base >= 10 ? Math.min(20, flags * 4) : 0;
-  const ceiling = Math.min(24, Math.max(base, Math.round(base * 1.6), multiFlagFloor));
-  const minRounds = Math.ceil(ceiling * 0.5);
-  const hardRounds = Math.min(ceiling, Math.max(minRounds, Math.round(base * 1.3), multiFlagFloor));
+  const multiFlagFloor = flags > 1 && base >= 10 ? Math.min(30, flags * 4) : 0;
+  const ceiling = Math.min(36, Math.max(base, Math.round(base * 1.6), multiFlagFloor));
+  const minSubagents = Math.ceil(ceiling * 0.5);
+  const hardSubagents = Math.min(ceiling, Math.max(minSubagents, Math.round(base * 1.3), multiFlagFloor));
 
-  const multiplier = DIFFICULTY_ROUND_MULTIPLIER[difficultyRank] ?? 1.0;
+  const multiplier = DIFFICULTY_SUBAGENT_MULTIPLIER[difficultyRank] ?? 1.0;
   const scaled = Math.round(base * multiplier);
-  const initialMaxRounds = Math.min(ceiling, Math.max(minRounds, scaled, multiFlagFloor));
+  const initialMaxSubagents = Math.min(ceiling, Math.max(minSubagents, scaled, multiFlagFloor));
 
   const label = input.meta?.difficulty?.trim() || (input.meta?.level !== undefined ? `level=${input.meta.level}` : "default");
   return {
     enabled: true,
-    initialMaxRounds,
-    minRounds,
-    hardRounds,
+    initialMaxSubagents,
+    minSubagents,
+    hardSubagents,
     ceiling,
     difficultyRank,
-    reason: `按先验难度 (${label}, rank=${difficultyRank}) 设为 ${initialMaxRounds} 轮（范围 ${minRounds}..${ceiling}）`,
+    reason: `按先验难度 (${label}, rank=${difficultyRank}) 设为 ${initialMaxSubagents} 个 Subagent（范围 ${minSubagents}..${ceiling}）`,
   };
 }
 
-export interface RequeuedMaxRoundsInput {
-  plan: DynamicMaxRoundsPlan;
+export interface RequeuedMaxSubagentsInput {
+  plan: DynamicMaxSubagentsPlan;
   hasPriorRun: boolean;
   priorAgentFactCount: number;
   priorCausal: Pick<
@@ -303,58 +303,140 @@ export interface RequeuedMaxRoundsInput {
   >;
 }
 
-export interface RequeuedMaxRoundsResult {
+export interface RequeuedMaxSubagentsResult {
   escalated: boolean;
-  maxRounds: number;
+  maxSubagents: number;
   reason?: string;
 }
 
 /**
- * Determine the round limit for a re-queued / subsequent run of a Task.
+ * Determine the total Subagent limit for a re-queued / subsequent run of a Task.
  *
- * First runs always stay capped at `plan.initialMaxRounds` so underestimated
+ * First runs always stay capped at `plan.initialMaxSubagents` so underestimated
  * ("扮猪吃老虎") easy tasks release their slot without starving downstream
  * tasks in the queue. Only when a task returns for a later run ("后一次入队")
  * and prior attempts left real findings or elevated causal complexity does it
- * scale up toward `hardRounds` / `ceiling`.
+ * scale up toward `hardSubagents` / `ceiling`.
  */
-export function resolveRequeuedMaxRounds(
-  input: RequeuedMaxRoundsInput,
-): RequeuedMaxRoundsResult {
+export function resolveRequeuedMaxSubagents(
+  input: RequeuedMaxSubagentsInput,
+): RequeuedMaxSubagentsResult {
   const { plan, hasPriorRun, priorAgentFactCount, priorCausal } = input;
-  if (!plan.enabled || !hasPriorRun || plan.initialMaxRounds >= plan.ceiling) {
-    return { escalated: false, maxRounds: plan.initialMaxRounds };
+  if (!plan.enabled || !hasPriorRun || plan.initialMaxSubagents >= plan.ceiling) {
+    return { escalated: false, maxSubagents: plan.initialMaxSubagents };
   }
 
-  let target = plan.initialMaxRounds;
+  let target = plan.initialMaxSubagents;
   if (priorCausal.tier === "high") {
     target = plan.ceiling;
   } else if (
     priorCausal.tier === "medium" &&
     (priorCausal.currentMaxCausalDepth >= 3 || priorCausal.independentOpenBranches >= 2)
   ) {
-    target = Math.max(target, plan.hardRounds);
+    target = Math.max(target, plan.hardSubagents);
   } else if (
     priorCausal.acceptedFlagCount > 0 &&
     priorCausal.acceptedFlagCount < priorCausal.expectedFlagCount
   ) {
     target = Math.max(
       target,
-      plan.hardRounds,
+      plan.hardSubagents,
       Math.min(plan.ceiling, priorCausal.expectedFlagCount * 4),
     );
   } else if (priorAgentFactCount > 0) {
-    target = Math.max(target, plan.hardRounds);
+    target = Math.max(target, plan.hardSubagents);
   }
 
-  if (target <= plan.initialMaxRounds) {
-    return { escalated: false, maxRounds: plan.initialMaxRounds };
+  if (target <= plan.initialMaxSubagents) {
+    return { escalated: false, maxSubagents: plan.initialMaxSubagents };
   }
 
   const nextMax = Math.min(plan.ceiling, target);
   return {
     escalated: true,
-    maxRounds: nextMax,
-    reason: `后一次入队重跑检测到历史有效进展与复杂度 (tier=${priorCausal.tier}, 深度=${priorCausal.currentMaxCausalDepth}, 分支=${priorCausal.independentOpenBranches}, 历史Fact=${priorAgentFactCount})，动态扩容最大轮数 ${plan.initialMaxRounds} → ${nextMax}`,
+    maxSubagents: nextMax,
+    reason: `后一次入队重跑检测到历史有效进展与复杂度 (tier=${priorCausal.tier}, 深度=${priorCausal.currentMaxCausalDepth}, 分支=${priorCausal.independentOpenBranches}, 历史Fact=${priorAgentFactCount})，动态扩容最大 Subagent 数 ${plan.initialMaxSubagents} → ${nextMax}`,
+  };
+}
+
+/** @deprecated Legacy alias of `DynamicMaxSubagentsPlan`. */
+export interface DynamicMaxRoundsPlan {
+  enabled: boolean;
+  initialMaxRounds: number;
+  minRounds: number;
+  hardRounds: number;
+  ceiling: number;
+  difficultyRank: number;
+  reason: string;
+}
+
+/** @deprecated Legacy alias of `DynamicMaxSubagentsInput`. */
+export interface DynamicMaxRoundsInput {
+  baseMaxRounds: number;
+  explicitMaxRounds?: number | undefined;
+  expectedFlags: number;
+  meta?: Pick<TaskMeta, "difficulty" | "level"> | undefined;
+}
+
+/** @deprecated Legacy wrapper delegating to `resolveInitialDynamicMaxSubagents`. */
+export function resolveInitialDynamicMaxRounds(
+  input: DynamicMaxRoundsInput,
+): DynamicMaxRoundsPlan {
+  const plan = resolveInitialDynamicMaxSubagents({
+    baseMaxSubagents: input.baseMaxRounds,
+    ...(input.explicitMaxRounds !== undefined
+      ? { explicitMaxSubagents: Math.max(1, Math.floor(input.explicitMaxRounds)) }
+      : {}),
+    expectedFlags: input.expectedFlags,
+    ...(input.meta !== undefined ? { meta: input.meta } : {}),
+  });
+  return {
+    enabled: plan.enabled,
+    initialMaxRounds: plan.initialMaxSubagents,
+    minRounds: plan.minSubagents,
+    hardRounds: plan.hardSubagents,
+    ceiling: plan.ceiling,
+    difficultyRank: plan.difficultyRank,
+    reason: plan.reason,
+  };
+}
+
+/** @deprecated Legacy alias of `RequeuedMaxSubagentsInput`. */
+export interface RequeuedMaxRoundsInput {
+  plan: DynamicMaxRoundsPlan;
+  hasPriorRun: boolean;
+  priorAgentFactCount: number;
+  priorCausal: RequeuedMaxSubagentsInput["priorCausal"];
+}
+
+/** @deprecated Legacy alias of `RequeuedMaxSubagentsResult`. */
+export interface RequeuedMaxRoundsResult {
+  escalated: boolean;
+  maxRounds: number;
+  reason?: string;
+}
+
+/** @deprecated Legacy wrapper delegating to `resolveRequeuedMaxSubagents`. */
+export function resolveRequeuedMaxRounds(
+  input: RequeuedMaxRoundsInput,
+): RequeuedMaxRoundsResult {
+  const res = resolveRequeuedMaxSubagents({
+    plan: {
+      enabled: input.plan.enabled,
+      initialMaxSubagents: input.plan.initialMaxRounds,
+      minSubagents: input.plan.minRounds,
+      hardSubagents: input.plan.hardRounds,
+      ceiling: input.plan.ceiling,
+      difficultyRank: input.plan.difficultyRank,
+      reason: input.plan.reason,
+    },
+    hasPriorRun: input.hasPriorRun,
+    priorAgentFactCount: input.priorAgentFactCount,
+    priorCausal: input.priorCausal,
+  });
+  return {
+    escalated: res.escalated,
+    maxRounds: res.maxSubagents,
+    ...(res.reason ? { reason: res.reason } : {}),
   };
 }

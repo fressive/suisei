@@ -773,14 +773,16 @@ export class TaskScheduler {
   private rotateTaskToQueueBack(
     taskId: string,
     message: (title: string) => string,
-    requireMaxRoundsToggle: boolean,
+    requireMaxSubagentsToggle: boolean,
   ): boolean {
     if (this.disposed) return false;
     const task = this.options.graph.getTask(taskId);
     const existing = this.options.repos.schedulerQueue.get(taskId);
     const settings = this.options.getSettings();
+    const allowMaxSubagentsRequeue =
+      settings.requeueOnMaxSubagents ?? settings.requeueOnMaxRounds ?? false;
     if (
-      (requireMaxRoundsToggle && !(settings.requeueOnMaxRounds ?? false)) ||
+      (requireMaxSubagentsToggle && !allowMaxSubagentsRequeue) ||
       !task ||
       !isRunnableTaskStatus(task.status) ||
       (!existing && !settings.autoScheduleEnabled)
@@ -810,6 +812,7 @@ export class TaskScheduler {
     taskId: string,
     options?: {
       deferToBack?: boolean;
+      requeueOnMaxSubagents?: boolean;
       requeueOnMaxRounds?: boolean;
       requeueOnTimeBudget?: boolean;
       llmQuotaExhausted?: boolean;
@@ -883,10 +886,10 @@ export class TaskScheduler {
     }
 
     if (
-      options?.requeueOnMaxRounds &&
+      (options?.requeueOnMaxSubagents || options?.requeueOnMaxRounds) &&
       this.rotateTaskToQueueBack(
         taskId,
-        (title) => `任务 "${title}" 已达最大轮数上限，已按配置重新移至调度队列末尾等待继续运行`,
+        (title) => `任务 "${title}" 已达最大 Subagent 数上限，已按配置重新移至调度队列末尾等待继续运行`,
         true,
       )
     ) {

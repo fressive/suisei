@@ -98,4 +98,36 @@ describe("transcript budget", () => {
     expect(snapshot.tokenUsage.total.reasoning).toBe(3_000);
     expect(snapshot.tokenUsage.total.totalTokens).toBe(26_000);
   });
+
+  it("extracts Pi structured system.sections and falls back to session.systemPrompt when content is empty", () => {
+    const messagesWithSections = [
+      {
+        role: "system",
+        content: "",
+        sections: {
+          preamble: "You are a helpful pentest subagent.",
+          guidelines: "Follow strict evidence discipline.",
+          unchanged: null,
+        },
+        timestamp: 1_700_000_000_000,
+      },
+      { role: "user", content: "Explore port 8080", timestamp: 1_700_000_000_001 },
+    ];
+
+    const fromSections = serializeAgentTranscript(messagesWithSections, "openai/gpt-5-mini");
+    expect(fromSections.messages[0]?.role).toBe("system");
+    expect(fromSections.messages[0]?.blocks[0]?.text).toContain("You are a helpful pentest subagent.");
+    expect(fromSections.messages[0]?.blocks[0]?.text).toContain("<guidelines>");
+
+    const messagesWithoutSystem = [
+      { role: "user", content: "Plan next round", timestamp: 1_700_000_000_001 },
+    ];
+    const fromFallback = serializeAgentTranscript(
+      messagesWithoutSystem,
+      "openai/gpt-5-mini",
+      "FIXED_PLANNER_SYSTEM_PROMPT",
+    );
+    expect(fromFallback.messages[0]?.role).toBe("system");
+    expect(fromFallback.messages[0]?.blocks[0]?.text).toBe("FIXED_PLANNER_SYSTEM_PROMPT");
+  });
 });

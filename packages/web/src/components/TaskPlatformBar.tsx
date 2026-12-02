@@ -22,6 +22,7 @@ interface TaskPlatformBarProps {
   platform: TaskPlatformInfo;
   assets: Asset[];
   facts?: Fact[];
+  embedded?: boolean;
   onRefreshTask: () => Promise<void>;
   onOpenProjectSettings: () => void;
   onLog: (level: "info" | "warn" | "error", message: string) => void;
@@ -33,6 +34,7 @@ export function TaskPlatformBar({
   platform,
   assets,
   facts = [],
+  embedded = false,
   onRefreshTask,
   onOpenProjectSettings,
   onLog,
@@ -182,15 +184,19 @@ export function TaskPlatformBar({
     }
   };
 
+  const wrapperClass = embedded
+    ? "flex flex-col gap-1.5 text-xs"
+    : "suisei-card flex shrink-0 flex-col gap-1.5 rounded-xl border border-[var(--color-border)] px-2.5 py-1.5 text-xs sm:px-3.5 sm:py-2";
+
   return (
     <>
-      <div className="suisei-card flex shrink-0 flex-col gap-1.5 rounded-xl border border-[var(--color-border)] px-2.5 py-1.5 text-xs sm:px-3.5 sm:py-2">
+      <div className={wrapperClass}>
         <div className="flex flex-wrap items-center justify-between gap-1.5 sm:gap-2">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 sm:gap-2">
             <span className="max-w-32 truncate rounded-md border border-[var(--color-accent)]/40 bg-[var(--color-accent)]/12 px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--color-accent)] sm:max-w-none sm:px-2">
               {platform.label}
             </span>
-            {platform.externalId && (
+            {platform.externalId && (!embedded || platform.externalId !== task.title) && (
               <span
                 className={`font-mono text-[11px] text-[var(--color-muted)] ${
                   platform.externalId === task.title ? "hidden sm:inline" : ""

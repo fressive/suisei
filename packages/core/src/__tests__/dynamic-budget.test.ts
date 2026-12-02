@@ -368,7 +368,7 @@ describe("dynamic subagent budget & per-task concurrency override", () => {
         orchestrator,
         planner: mockPlanner,
         supervisor: mockSupervisor,
-        maxRounds: 2,
+        maxSubagents: 3,
         maxDispatchPerRound: 3,
         dynamicSubagentBudget: true,
         watchdogIntervalMs: 0,

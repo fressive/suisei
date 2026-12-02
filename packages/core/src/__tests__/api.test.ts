@@ -944,11 +944,11 @@ describe("api server", () => {
           maxConcurrentPerTask: 5,
           maxConcurrentPerProvider: 4,
           timeoutMs: 600_000,
-          maxRounds: 15,
+          maxSubagents: 15,
           maxDispatchPerRound: 4,
           dynamicSubagentBudget: false,
           autoScheduleEnabled: false,
-          requeueOnMaxRounds: true,
+          requeueOnMaxSubagents: true,
           schedulePolicy: "difficulty_asc",
           platformMaxContainers: 6,
           maxConcurrentTasks: 5,
@@ -987,7 +987,7 @@ describe("api server", () => {
         maxConcurrentPerTask: 5,
         maxConcurrentPerProvider: 4,
         timeoutMs: 600_000,
-        maxRounds: 15,
+        maxSubagents: 15,
         maxDispatchPerRound: 4,
         taskTimeBudgetMinutes: 0,
         taskCostBudgetUsd: 0,
@@ -995,7 +995,7 @@ describe("api server", () => {
         possibilitySelectionMode: "llm",
         dynamicSubagentBudget: false,
         autoScheduleEnabled: false,
-        requeueOnMaxRounds: true,
+        requeueOnMaxSubagents: true,
         schedulePolicy: "difficulty_asc",
         platformMaxContainers: 6,
         maxConcurrentTasks: 5,
@@ -1263,6 +1263,13 @@ describe("api server", () => {
       expect(overview.stats.byStatus["pending"]).toBe(1);
       expect(overview.stats.byStatus["active"]).toBe(1);
       expect(overview.stats.activeContainers).toBe(1);
+
+      const listTasksRes = await fetch(`${base}/api/projects/${proj.id}/tasks`).then(
+        (r) => r.json() as Promise<Array<{ id: string; createdAt: string; lastActivityAt?: string }>>,
+      );
+      const syncedTaskSummary = listTasksRes.find((t) => t.id === syncedTaskId);
+      expect(syncedTaskSummary?.lastActivityAt).toBeTruthy();
+      expect(syncedTaskSummary!.lastActivityAt! >= syncedTaskSummary!.createdAt).toBe(true);
       expect(overview.containers).toHaveLength(1);
       expect(overview.containers[0]?.addresses).toEqual(["10.77.0.2:9000"]);
       const syncedSummary = overview.tasks.find((item) => item.task.id === syncedTaskId);
@@ -3035,7 +3042,7 @@ describe("api server", () => {
     }
   });
 
-  it("persists requeueOnMaxRounds via PATCH /api/scheduler/config", async () => {
+  it("persists requeueOnMaxSubagents (and legacy requeueOnMaxRounds alias) via PATCH /api/scheduler/config", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "suisei-requeue-cfg-"));
     const app = new Suisei({
       databasePath: join(tempDir, "suisei.db"),
@@ -3049,26 +3056,34 @@ describe("api server", () => {
       const initialRes = await fetch(`${base}/api/settings`);
       expect(initialRes.status).toBe(200);
       const initialJson = (await initialRes.json()) as {
-        runtime: { requeueOnMaxRounds?: boolean };
+        runtime: { requeueOnMaxSubagents?: boolean };
       };
-      expect(initialJson.runtime.requeueOnMaxRounds).toBe(false);
+      expect(initialJson.runtime.requeueOnMaxSubagents).toBe(false);
 
       const patchRes = await fetch(`${base}/api/scheduler/config`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ requeueOnMaxRounds: true }),
+        body: JSON.stringify({ requeueOnMaxSubagents: true }),
       });
       expect(patchRes.status).toBe(200);
       const patchJson = (await patchRes.json()) as {
-        runtime: { requeueOnMaxRounds?: boolean };
+        runtime: { requeueOnMaxSubagents?: boolean };
       };
-      expect(patchJson.runtime.requeueOnMaxRounds).toBe(true);
-      expect(app.getRuntimeSettings().requeueOnMaxRounds).toBe(true);
+      expect(patchJson.runtime.requeueOnMaxSubagents).toBe(true);
+      expect(app.getRuntimeSettings().requeueOnMaxSubagents).toBe(true);
+
+      const aliasRes = await fetch(`${base}/api/scheduler/config`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ requeueOnMaxRounds: false }),
+      });
+      expect(aliasRes.status).toBe(200);
+      expect(app.getRuntimeSettings().requeueOnMaxSubagents).toBe(false);
 
       const badRes = await fetch(`${base}/api/scheduler/config`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ requeueOnMaxRounds: "yes" }),
+        body: JSON.stringify({ requeueOnMaxSubagents: "yes" }),
       });
       expect(badRes.status).toBe(400);
     } finally {
@@ -3190,6 +3205,92 @@ describe("api server", () => {
     } finally {
       await app.close();
       rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("exposes background tasks list, logs, and stop routes", async () => {
+    const db = new Database(":memory:");
+    const repos = createSqliteRepositories(db);
+    const graph = new GraphService(repos);
+    const registry = new CheckerRegistry();
+    const checker = new CheckerService(graph, repos, registry);
+    const project = graph.createProject("BG");
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "BG-Task",
+      origin: "o",
+      goals: [{ description: "g", checkerKind: "manual" }],
+    });
+
+    const summary = {
+      id: "bgtask_1",
+      taskId: task.id,
+      kind: "agent" as const,
+      status: "running" as const,
+      label: "dir-fuzz",
+      command: "ffuf -u http://target/FUZZ",
+      pid: 4242,
+      alive: true,
+      exitCode: null,
+      signal: null,
+      logPath: "/tmp/bgtask_1.log",
+      createdByAgentKey: "agent_1",
+      possibilityId: null,
+      startedAtMs: 1_700_000_000_000,
+      durationMs: 3_000,
+      costUsd: 0.0003,
+      equivalentTokens: 4_500,
+    };
+
+    const apiServer = new ApiServer({
+      graph,
+      repos,
+      checker,
+      runtime: {
+        getSettings: () => ({}) as never,
+        updateSettings: () => ({}) as never,
+        getEnvironment: () => ({}),
+        getConcurrencyStats: () => ({ global: 0, perTask: {}, perProvider: {} }),
+        startTaskRun: () => undefined,
+        isTaskRunning: () => false,
+        listBackgroundTasks: (tid) => (tid === task.id ? [summary] : []),
+        getBackgroundTaskLogs: (tid, bgId) =>
+          tid === task.id && bgId === summary.id
+            ? { ok: true, summary, content: "[200] /admin\n" }
+            : { ok: false, error: "not found" },
+        stopBackgroundTask: (tid, bgId) =>
+          tid === task.id && bgId === summary.id
+            ? {
+                ok: true,
+                wasAlive: true,
+                summary: { ...summary, status: "stopped", alive: false },
+              }
+            : { ok: false, error: "not found" },
+      },
+    });
+    const { port } = await apiServer.listen({ port: 0, host: "127.0.0.1" });
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const listRes = await fetch(`${base}/api/tasks/${task.id}/background-tasks`).then((r) =>
+        r.json(),
+      );
+      expect(listRes.tasks).toHaveLength(1);
+      expect(listRes.tasks[0].id).toBe("bgtask_1");
+
+      const logRes = await fetch(
+        `${base}/api/tasks/${task.id}/background-tasks/bgtask_1/logs?tail=80`,
+      ).then((r) => r.json());
+      expect(logRes.content).toContain("/admin");
+
+      const stopRes = await fetch(
+        `${base}/api/tasks/${task.id}/background-tasks/bgtask_1/stop`,
+        { method: "POST" },
+      ).then((r) => r.json());
+      expect(stopRes.wasAlive).toBe(true);
+      expect(stopRes.summary.status).toBe("stopped");
+    } finally {
+      await apiServer.close();
+      db.close();
     }
   });
 });

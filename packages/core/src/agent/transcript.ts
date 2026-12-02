@@ -127,12 +127,53 @@ function extractUsage(raw: unknown): AgentTranscriptMessage["usage"] | undefined
   };
 }
 
+function formatSystemSections(sections: Record<string, unknown>): string {
+  const parts: string[] = [];
+  for (const [key, value] of Object.entries(sections)) {
+    if (typeof value !== "string") continue;
+    const trimmed = value.trim();
+    if (!trimmed) continue;
+    parts.push(key === "preamble" ? trimmed : `<${key}>\n${trimmed}\n</${key}>`);
+  }
+  return parts.join("\n\n");
+}
+
+function formatSystemMessageContent(msg: Record<string, unknown>): string {
+  const chunks: string[] = [];
+  if (isRecord(msg.sections)) {
+    const formatted = formatSystemSections(msg.sections);
+    if (formatted) chunks.push(formatted);
+  }
+  const added = Array.isArray(msg.toolsAdded)
+    ? msg.toolsAdded
+        .map((t) => (isRecord(t) && typeof t.name === "string" ? t.name : typeof t === "string" ? t : ""))
+        .filter(Boolean)
+    : [];
+  const removed = Array.isArray(msg.toolsRemoved)
+    ? msg.toolsRemoved
+        .map((t) => (isRecord(t) && typeof t.name === "string" ? t.name : typeof t === "string" ? t : ""))
+        .filter(Boolean)
+    : [];
+  if (added.length > 0 || removed.length > 0) {
+    const parts: string[] = [];
+    if (added.length > 0) parts.push(`+tools: ${added.join(", ")}`);
+    if (removed.length > 0) parts.push(`-tools: ${removed.join(", ")}`);
+    chunks.push(`[${parts.join(" | ")}]`);
+  }
+  return chunks.join("\n\n");
+}
+
 /**
  * Convert Pi SDK `AgentSession.messages` into Suisei's persisted transcript format
  * without applying the 128 KB storage trim, so cumulative usage accounting sees every turn.
  */
-function serializeAgentMessagesRaw(messages: readonly unknown[]): AgentTranscriptMessage[] {
+function serializeAgentMessagesRaw(
+  messages: readonly unknown[],
+  systemPromptFallback?: string | null,
+): AgentTranscriptMessage[] {
   const out: AgentTranscriptMessage[] = [];
+  const trimmedFallback = systemPromptFallback?.trim() || "";
+  let usedSystemFallback = false;
 
   for (const msg of messages) {
     if (!isRecord(msg)) continue;
@@ -140,6 +181,8 @@ function serializeAgentMessagesRaw(messages: readonly unknown[]): AgentTranscrip
     const timestamp = typeof msg.timestamp === "number" ? msg.timestamp : Date.now();
 
     let role: AgentTranscriptMessage["role"];
+    let blocks = extractBlocks(msg.content);
+
     if (
       rawRole === "system" ||
       rawRole === "user" ||
@@ -147,13 +190,43 @@ function serializeAgentMessagesRaw(messages: readonly unknown[]): AgentTranscrip
       rawRole === "toolResult"
     ) {
       role = rawRole;
+      if (role === "system" && blocks.length === 0) {
+        const extra = formatSystemMessageContent(msg);
+        if (extra) {
+          blocks = [{ type: "text", text: truncateText(extra) }];
+        } else if (!usedSystemFallback && trimmedFallback) {
+          blocks = [{ type: "text", text: truncateText(trimmedFallback) }];
+          usedSystemFallback = true;
+        }
+      }
+    } else if (rawRole === "bashExecution") {
+      role = "system";
+      const command = typeof msg.command === "string" ? msg.command : "";
+      const output = typeof msg.output === "string" ? msg.output : "";
+      const exitCode = typeof msg.exitCode === "number" ? msg.exitCode : undefined;
+      const rendered = [
+        command ? `$ ${command}` : "",
+        exitCode !== undefined ? `(exit=${exitCode})` : "",
+        output,
+      ]
+        .filter(Boolean)
+        .join("\n");
+      if (rendered) blocks = [{ type: "text", text: truncateText(rendered) }];
+    } else if (
+      (rawRole === "branchSummary" || rawRole === "compactionSummary") &&
+      typeof msg.summary === "string"
+    ) {
+      role = "system";
+      if (msg.summary.trim()) {
+        blocks = [{ type: "text", text: truncateText(msg.summary) }];
+      }
     } else if (typeof rawRole === "string" && "content" in msg) {
       role = "system";
+      if (blocks.length === 0) continue;
     } else {
       continue;
     }
 
-    const blocks = extractBlocks(msg.content);
     const usage = extractUsage(msg.usage);
 
     const entry: AgentTranscriptMessage = {
@@ -176,6 +249,19 @@ function serializeAgentMessagesRaw(messages: readonly unknown[]): AgentTranscrip
     out.push(entry);
   }
 
+  if (trimmedFallback && !usedSystemFallback) {
+    const hasNonEmptySystem = out.some(
+      (entry) => entry.role === "system" && entry.blocks.length > 0,
+    );
+    if (!hasNonEmptySystem) {
+      out.unshift({
+        role: "system",
+        timestamp: out[0]?.timestamp ?? Date.now(),
+        blocks: [{ type: "text", text: truncateText(trimmedFallback) }],
+      });
+    }
+  }
+
   return out;
 }
 
@@ -184,8 +270,11 @@ function serializeAgentMessagesRaw(messages: readonly unknown[]): AgentTranscrip
  * Preserves thinking blocks, tool calls, tool results, usage, timings, and errors
  * while capping oversized outputs so SQLite storage remains bounded.
  */
-export function serializeAgentMessages(messages: readonly unknown[]): AgentTranscriptMessage[] {
-  return trimToBudget(serializeAgentMessagesRaw(messages));
+export function serializeAgentMessages(
+  messages: readonly unknown[],
+  systemPrompt?: string | null,
+): AgentTranscriptMessage[] {
+  return trimToBudget(serializeAgentMessagesRaw(messages, systemPrompt));
 }
 
 /**
@@ -196,12 +285,32 @@ export function serializeAgentMessages(messages: readonly unknown[]): AgentTrans
 export function serializeAgentTranscript(
   messages: readonly unknown[],
   model?: string | null,
+  systemPrompt?: string | null,
 ): { messages: AgentTranscriptMessage[]; tokenUsage: TokenUsageSummary } {
-  const raw = serializeAgentMessagesRaw(messages);
+  const raw = serializeAgentMessagesRaw(messages, systemPrompt);
   return {
     messages: trimToBudget(raw),
     tokenUsage: summarizeMessagesTokenUsage(raw, model ?? null),
   };
+}
+
+/**
+ * Serialize an active `AgentSessionHandle` including its resolved `session.systemPrompt`
+ * fallback (Pi SDK stores structured prompts in `system.sections` or projects them via
+ * `session.systemPrompt` rather than placing plain text in `system.content`).
+ */
+export function serializeSessionTranscript(
+  handle: AgentSessionHandle,
+  model?: string | null,
+): { messages: AgentTranscriptMessage[]; tokenUsage: TokenUsageSummary } {
+  let systemPrompt: string | undefined;
+  try {
+    const raw = (handle.session as { systemPrompt?: unknown }).systemPrompt;
+    if (typeof raw === "string") systemPrompt = raw;
+  } catch {
+    // Some unit-test mock sessions omit or throw on `systemPrompt` getter.
+  }
+  return serializeAgentTranscript(handle.session.messages, model, systemPrompt);
 }
 
 /** Merge primary and follow-up transcripts while staying within the storage budget. */
@@ -228,7 +337,7 @@ export function trackSessionTranscript(
       event.type === "tool_execution_end" ||
       event.type === "agent_end"
     ) {
-      const snapshot = serializeAgentTranscript(handle.session.messages, model);
+      const snapshot = serializeSessionTranscript(handle, model);
       onMessages(snapshot.messages, snapshot.tokenUsage);
     }
   });

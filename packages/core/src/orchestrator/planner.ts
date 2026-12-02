@@ -4,13 +4,15 @@ import { extractJsonObject } from "../agent/parse-submission.ts";
 import {
   renderAcceptedFlagRecord,
   renderAsset,
+  renderBackgroundTasksSection,
   selectSteppedTail,
   sliceProgressTailStable,
   sortPromptAssets,
   summarizeValidationProgress,
   type PromptAsset,
+  type PromptBackgroundProcess,
 } from "../agent/prompts.ts";
-import { serializeAgentTranscript, trackSessionTranscript } from "../agent/transcript.ts";
+import { serializeSessionTranscript, trackSessionTranscript } from "../agent/transcript.ts";
 import { parsePossibilityCostProfile } from "../graph/possibility-cost.ts";
 import { newId, now } from "../ids.ts";
 import { listOpenPossibilities } from "../graph/open-possibilities.ts";
@@ -55,6 +57,8 @@ export interface PlanInput {
   coverageSection?: string;
   /** Prompt summaries of active vulnerability-intel plugins available to Subagents (e.g. Vollection). */
   intelHints?: string[];
+  /** Running or recently finished Task-scoped background tasks (`startup` scans / `agent` fuzz jobs). */
+  backgroundTasks?: PromptBackgroundProcess[];
   /** Container restart epoch (> 1 means prior dynamic state invalidated). */
   containerEpoch?: number;
   /** Tail of the Task's `progress.log` (shows excluded directions and recent progress). */
@@ -238,7 +242,7 @@ export class LlmPlanner implements Planner {
       }
 
       if (repos && shouldPersist) {
-        const snapshot = serializeAgentTranscript(handle.session.messages, model);
+        const snapshot = serializeSessionTranscript(handle, model);
         repos.agentRuns.update(agentId, {
           status: "completed",
           finishedAt: now(),
@@ -252,9 +256,7 @@ export class LlmPlanner implements Planner {
     } catch (error) {
       const aborted = Boolean(input.signal?.aborted || isAbortError(error));
       if (repos && shouldPersist) {
-        const snapshot = handle
-          ? serializeAgentTranscript(handle.session.messages, model)
-          : undefined;
+        const snapshot = handle ? serializeSessionTranscript(handle, model) : undefined;
         repos.agentRuns.update(agentId, {
           status: "failed",
           finishedAt: now(),
@@ -329,7 +331,7 @@ export function buildPlanPrompt(
       ? "1. `declare`：声明新方向（`from` 引用已存在 fact id）并填写 `cost_profile` 清单；历史未饱和/不重复方向将留在开放池统一按代价排序。"
       : "1. `declare`：声明代表当前意图的新方向（`from` 引用已存在 fact id）。未在 `declare`/`dispatch` 保留的未认领旧方向将被替换出队列。",
     dispatchGoalRule,
-    "3. **批量收敛与前置门禁**：同类变体合并为单个方向批测，禁止按单个尝试拆轮次；已有源码/配置线索先审计再发散；高开销低收益及已证伪方向及时止损，缺少前置条件时不派发后续阶段。",
+    "3. **批量收敛与前置门禁**：同类变体合并为单个方向批测，禁止按单个尝试拆轮次；已有源码/配置线索先审计再发散；高开销低收益及已证伪方向及时止损，前置未满足时在 `cost_profile.preconditions_met` 标为 `false`（程序化调度会严格延后至就绪方向之后，待前置条件满足后再解锁）。",
     "4. **代价清单 (`cost_profile`)**：为每条 `declare` 填写客观属性清单以便加权算分：`expected_cost`(easy/middle/hard)、`scope`(single_target/multi_step/broad_scan)、`need_bruteforce`(bool)、`need_heavy_analysis`(bool)、`estimated_turns`(few/moderate/many)、`preconditions_met`(bool)、`requires_state_mutation`(bool)、`requires_external_dependency`(bool)、`reproducibility`(high/medium/low)、`direct_signal_strength`(strong/medium/weak)、`goal_proximity`(direct_goal/pivot/discovery)。",
   ];
   const exampleJson = `{ "declare": [{ "description": "...", "from": ["fact_id"], "path": "${isBinary ? "binary/analysis" : "cred/ssh"}", "cost_profile": { "expected_cost": "easy", "scope": "single_target", "need_bruteforce": false, "need_heavy_analysis": false, "estimated_turns": "few", "preconditions_met": true, "requires_state_mutation": false, "requires_external_dependency": false, "reproducibility": "high", "direct_signal_strength": "strong", "goal_proximity": "pivot" } }], "dispatch": ["${isProgrammaticCost ? "" : "@new:0"}"], "reasoning": "..." }`;
@@ -430,6 +432,20 @@ export function buildPlanPrompt(
     );
   }
 
+  const activeInFlight = input.possibilities.filter(
+    (p) => !p.toFactId && !p.toGoalId && !p.supersededAt && Boolean(p.owner),
+  );
+  if (activeInFlight.length > 0) {
+    lines.push(
+      [
+        `## 当前并行探索中方向 (${activeInFlight.length}) — 其他 Subagent 正在执行，勿重复声明或派发`,
+        ...activeInFlight.map(
+          (p) => `- \`${p.id.slice(0, 8)}\` (${p.path || "general"}) ${p.description} (owner=${p.owner})`,
+        ),
+      ].join("\n"),
+    );
+  }
+
   lines.push(
     [
       `## 当前探索方向 (Possibility: ${open.length})`,
@@ -441,6 +457,15 @@ export function buildPlanPrompt(
         : ["（暂无）"]),
     ].join("\n"),
   );
+
+  if (input.backgroundTasks && input.backgroundTasks.length > 0) {
+    lines.push(
+      renderBackgroundTasksSection(
+        input.backgroundTasks,
+        "## 当前任务后台异步任务 (Task: 跨 Agent 运行；避免重复派发，已完成的扫描/Fuzz 可派发 Subagent 读取 log/out)",
+      ),
+    );
+  }
 
   if (
     input.supervisorFeedback &&

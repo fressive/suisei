@@ -52,6 +52,12 @@ export interface SupervisorRuntimeOptions {
   overlapThreshold?: number;
   /** Lower overlap bound for gray-zone semantic review. */
   grayZoneThreshold?: number;
+  /**
+   * Check already-running Subagents for duplicate overlap and terminate redundant ones.
+   * Disabled by default (`false`) since pre-dispatch deduplication + A* cost scheduling
+   * prevent overlapping picks without wasting running Subagents mid-flight.
+   */
+  checkActiveDuplicates?: boolean;
   onAgentUpdate?: (run: AgentRunRecord) => void;
   log?: (level: "info" | "warn" | "error", message: string) => void;
 }
@@ -97,10 +103,12 @@ export class SupervisorRuntime {
   private readonly noFactReviewAfterMs: number;
   private readonly overlapThreshold: number;
   private readonly grayZoneThreshold: number;
+  private readonly checkActiveDuplicates: boolean;
   private readonly onAgentUpdate: ((run: AgentRunRecord) => void) | undefined;
   private readonly log: (level: "info" | "warn" | "error", message: string) => void;
   private readonly lastLlmSignatureByTask = new Map<string, string>();
   private readonly suppressedDuplicatesByTask = new Map<string, Set<string>>();
+  private readonly steeredNoFactWarnedAt = new Map<string, number>();
 
   constructor(options: SupervisorRuntimeOptions) {
     this.graph = options.graph;
@@ -109,10 +117,11 @@ export class SupervisorRuntime {
     this.workspaces = options.workspaces;
     this.llmSupervisor = options.llmSupervisor;
     this.stallThresholdMs = options.stallThresholdMs;
-    this.progressReviewAfterMs = options.progressReviewAfterMs ?? 2 * 60 * 1000;
+    this.progressReviewAfterMs = options.progressReviewAfterMs ?? 5 * 60 * 1000;
     this.noFactReviewAfterMs = options.noFactReviewAfterMs ?? 8 * 60 * 1000;
     this.overlapThreshold = options.overlapThreshold ?? 0.5;
     this.grayZoneThreshold = options.grayZoneThreshold ?? 0.3;
+    this.checkActiveDuplicates = options.checkActiveDuplicates ?? false;
     this.onAgentUpdate = options.onAgentUpdate;
     this.log =
       options.log ??
@@ -142,6 +151,7 @@ export class SupervisorRuntime {
       goals,
       facts,
       grayZoneThreshold: this.grayZoneThreshold,
+      skipActiveOverlap: !this.checkActiveDuplicates,
       ...(this.stallThresholdMs !== undefined ? { stallThresholdMs: this.stallThresholdMs } : {}),
     };
 
@@ -186,6 +196,7 @@ export class SupervisorRuntime {
         facts,
         progressLog,
         grayZoneThreshold: this.grayZoneThreshold,
+        skipActiveOverlap: !this.checkActiveDuplicates,
         nowMs,
         ...(this.stallThresholdMs !== undefined ? { stallThresholdMs: this.stallThresholdMs } : {}),
       },
@@ -240,10 +251,20 @@ export class SupervisorRuntime {
     const needsNoFactReview =
       this.noFactReviewAfterMs > 0 && maxNoFactDurationMs > this.noFactReviewAfterMs;
 
+    const execStatsById = new Map<
+      string,
+      ReturnType<NonNullable<Orchestrator["getActiveExecutionStats"]>>
+    >();
+    for (const p of liveAfterRule) {
+      const stats = this.orchestrator.getActiveExecutionStats?.(taskId, p.id, nowMs);
+      if (stats) execStatsById.set(p.id, stats);
+    }
+
     const needsProgressReview =
       needsNoFactReview ||
       (Boolean(progressLog.trim()) &&
         liveAfterRule.some((p) => {
+          if (execStatsById.get(p.id)?.isActive) return false;
           const seen = p.lastSeenAt ? Date.parse(p.lastSeenAt) : Date.parse(p.createdAt);
           return !Number.isNaN(seen) && nowMs - seen > this.progressReviewAfterMs;
         }));
@@ -345,6 +366,18 @@ export class SupervisorRuntime {
           const hintParts: string[] = [];
           const cmdHint = this.orchestrator.getActiveExecutionHint?.(taskId, p.id, nowMs);
           if (cmdHint) hintParts.push(cmdHint);
+          const stats = execStatsById.get(p.id);
+          if (stats) {
+            if (
+              !cmdHint &&
+              stats.lastToolName &&
+              stats.lastToolAgoMs !== undefined &&
+              stats.lastToolAgoMs <= 120_000
+            ) {
+              hintParts.push(`recentTool=${stats.lastToolName}(${Math.round(stats.lastToolAgoMs / 1000)}s前)`);
+            }
+            hintParts.push(`tools=${stats.toolCalls}`, `facts=${stats.committedFacts}`);
+          }
           const noFactMs = noFactDurationByPossibility.get(p.id);
           if (noFactMs !== undefined && noFactMs > this.noFactReviewAfterMs) {
             hintParts.push(`noNewFactFor=${Math.round(noFactMs / 1000)}s`);
@@ -374,6 +407,16 @@ export class SupervisorRuntime {
           resolvedModel = verdict.model;
         }
         finalDecision = mergeDecisions(ruleDecision, verdict, active.length);
+        finalDecision = this.applyLlmGuardrails({
+          taskId,
+          active,
+          ruleDecision,
+          merged: finalDecision,
+          lastFactByOwnerMs,
+          noFactDurationByPossibility,
+          execStatsById,
+          nowMs,
+        });
       } catch (error) {
         if (!options.signal?.aborted) {
           this.log(
@@ -654,6 +697,126 @@ export class SupervisorRuntime {
         }
       }
     }
+  }
+
+  private applyLlmGuardrails(input: {
+    taskId: string;
+    active: PossibilityWithSources[];
+    ruleDecision: SupervisorDecision;
+    merged: SupervisorDecision;
+    lastFactByOwnerMs: ReadonlyMap<string, number>;
+    noFactDurationByPossibility: ReadonlyMap<string, number>;
+    execStatsById: ReadonlyMap<
+      string,
+      ReturnType<NonNullable<Orchestrator["getActiveExecutionStats"]>>
+    >;
+    nowMs: number;
+  }): SupervisorDecision {
+    const {
+      taskId,
+      active,
+      ruleDecision,
+      merged,
+      lastFactByOwnerMs,
+      noFactDurationByPossibility,
+      execStatsById,
+      nowMs,
+    } = input;
+    const activeById = new Map(active.map((p) => [p.id, p]));
+    const ruleTerminateSet = new Set(ruleDecision.terminate);
+    const ruleStalledSet = new Set(ruleDecision.stalled);
+    const ambiguousPairIds = new Set<string>();
+    for (const pair of ruleDecision.ambiguousPairs ?? []) {
+      ambiguousPairIds.add(pair.aId);
+      ambiguousPairIds.add(pair.bId);
+    }
+
+    const guardrailNotes: string[] = [];
+
+    // Guardrail 1: when runtime active-duplicate checking is disabled (default), never
+    // terminate running Subagents as duplicates. Even when enabled, require structural
+    // gray-zone pairing and never interrupt a line wrapping up after a recent Fact.
+    const filteredTerminate = merged.terminate.filter((id) => {
+      if (!this.checkActiveDuplicates) {
+        return false;
+      }
+      if (ruleTerminateSet.has(id)) return true;
+      const possibility = activeById.get(id);
+      if (!possibility) return false;
+      if (!ambiguousPairIds.has(id)) {
+        guardrailNotes.push(`放行非重叠线 ${id.slice(0, 8)}（未达灰色重叠阈值）`);
+        return false;
+      }
+      const lastFactMs = possibility.owner ? lastFactByOwnerMs.get(possibility.owner) : undefined;
+      if (lastFactMs !== undefined && nowMs - lastFactMs <= 90_000) {
+        guardrailNotes.push(`放行刚产出 Fact 收尾中的线 ${id.slice(0, 8)}`);
+        return false;
+      }
+      return true;
+    });
+
+    // Guardrail 2: protect actively executing Subagents from abrupt Watchdog stall kills.
+    // Steer once on prolonged no-new-fact streaks before allowing forced recycle.
+    const filteredStalled = merged.stalled.filter((id) => {
+      if (ruleStalledSet.has(id)) return true;
+      const stats = execStatsById.get(id);
+      if (!stats?.isActive) {
+        return true;
+      }
+      const noFactMs = noFactDurationByPossibility.get(id) ?? 0;
+      if (noFactMs <= this.noFactReviewAfterMs) {
+        guardrailNotes.push(`放行活跃执行中线 ${id.slice(0, 8)}（tools=${stats.toolCalls}）`);
+        return false;
+      }
+      const possibility = activeById.get(id);
+      const warnedAt = this.steeredNoFactWarnedAt.get(id);
+      const lastFactMs = possibility?.owner ? lastFactByOwnerMs.get(possibility.owner) : undefined;
+      if (warnedAt !== undefined && lastFactMs !== undefined && lastFactMs > warnedAt) {
+        this.steeredNoFactWarnedAt.delete(id);
+      }
+      if (!this.steeredNoFactWarnedAt.has(id)) {
+        this.steeredNoFactWarnedAt.set(id, nowMs);
+        this.orchestrator.steerPossibilityAgent?.(
+          taskId,
+          id,
+          "Supervisor 提醒：你已持续探索较长时间但尚未新增 Fact。请立即调用 `record_fact` 沉淀目前已确认的事实或排除边界并决定收敛；若继续长时间无新增产出将在后续巡检中被回收。",
+        );
+        guardrailNotes.push(`首次预警活跃线 ${id.slice(0, 8)}（暂不直接回收）`);
+        return false;
+      }
+      return true;
+    });
+
+    for (const id of filteredStalled) {
+      this.steeredNoFactWarnedAt.delete(id);
+    }
+
+    if (
+      filteredTerminate.length === merged.terminate.length &&
+      filteredStalled.length === merged.stalled.length
+    ) {
+      return merged;
+    }
+
+    const keptActiveCount = active.filter(
+      (p) => !filteredTerminate.includes(p.id) && !filteredStalled.includes(p.id),
+    ).length;
+    const replan =
+      keptActiveCount === 0 && active.length > 0
+        ? true
+        : ruleDecision.replan ||
+          (merged.replan &&
+            (filteredTerminate.length > 0 ||
+              filteredStalled.length > 0 ||
+              merged.unaddressedGoals.length > 0));
+    const note = guardrailNotes.length > 0 ? `；护栏: ${guardrailNotes.join(", ")}` : "";
+    return {
+      ...merged,
+      terminate: filteredTerminate,
+      stalled: filteredStalled,
+      replan,
+      reasoning: `${merged.reasoning}${note}`,
+    };
   }
 
   private readProgressLog(taskId: string): string {

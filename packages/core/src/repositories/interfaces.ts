@@ -11,6 +11,7 @@ import type {
   FactRetraction,
   Goal,
   Possibility,
+  PossibilityCostProfile,
   PossibilityWithSources,
   Project,
   ProjectSettings,
@@ -175,6 +176,8 @@ export interface PossibilityRepository {
   ): void;
   /** Attach or merge compact forward operations executed along a Possibility edge. */
   setOperations(id: string, operations: EdgeOperation[]): void;
+  /** Update the structured `cost_profile` on an unclaimed, unconcluded open Possibility. */
+  setCostProfile?(id: string, costProfile: PossibilityCostProfile): void;
   addSources(possibilityId: string, factIds: string[], taskId: string): void;
   addTargets(possibilityId: string, factIds: string[], taskId: string): void;
   listSources(possibilityId: string): string[];

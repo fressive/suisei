@@ -106,7 +106,8 @@ export function shouldRetainRemoteContainer(input: {
   manualControl: boolean;
   deferred: boolean;
   timeBudgetExhausted: boolean;
-  maxRoundsExhausted: boolean;
+  maxSubagentsExhausted?: boolean;
+  maxRoundsExhausted?: boolean;
   finalStatus: TaskStatus | undefined;
   hasWaitingRemoteTask: boolean;
 }): boolean {
@@ -116,7 +117,11 @@ export function shouldRetainRemoteContainer(input: {
   if (terminal) return false;
   if (input.shuttingDown) return true;
   if (input.manualControl) return false;
-  const resuming = input.deferred || input.timeBudgetExhausted || input.maxRoundsExhausted;
+  const resuming =
+    input.deferred ||
+    input.timeBudgetExhausted ||
+    Boolean(input.maxSubagentsExhausted) ||
+    Boolean(input.maxRoundsExhausted);
   if (!resuming) return false;
   return !input.hasWaitingRemoteTask;
 }
@@ -587,7 +592,7 @@ export class Suisei {
         const project = task ? this.graph.getProject(task.projectId) : undefined;
         return resolveAutoHintThresholds(this.getRuntimeSettings(), project?.settings).afterMinutes;
       },
-      maxRounds: this.runtimeSettings.maxRounds,
+      maxSubagents: this.runtimeSettings.maxSubagents,
       maxDispatchPerRound: this.runtimeSettings.maxDispatchPerRound,
       dynamicSubagentBudget: this.runtimeSettings.dynamicSubagentBudget ?? true,
       onAgentUpdate: emitAgentUpdate,
@@ -705,6 +710,10 @@ export class Suisei {
         stopManualAgent: (taskId, agentId) => this.stopManualAgent(taskId, agentId),
         isTaskRunning: (taskId) => this.isTaskRunning(taskId),
         getTaskRunInfo: (taskId) => this.getTaskRunInfo(taskId),
+        listBackgroundTasks: (taskId) => this.orchestrator.listBackgroundTasks(taskId),
+        getBackgroundTaskLogs: (taskId, bgId, tailLines) =>
+          this.orchestrator.getBackgroundTaskLogs(taskId, bgId, tailLines),
+        stopBackgroundTask: (taskId, bgId) => this.orchestrator.stopBackgroundTask(taskId, bgId),
         listActiveRuns: () => this.listActiveRuns(),
         getSchedulerState: (projectId) => this.scheduler.getState(projectId),
         enqueueSchedulerTasks: (taskIds, opts) => this.scheduler.enqueue(taskIds, opts),
@@ -774,7 +783,7 @@ export class Suisei {
       ),
     });
     this.taskRunner.updateOptions({
-      maxRounds: updated.maxRounds,
+      maxSubagents: updated.maxSubagents,
       maxDispatchPerRound: updated.maxDispatchPerRound,
       dynamicSubagentBudget: updated.dynamicSubagentBudget ?? true,
       possibilitySelectionMode: updated.possibilitySelectionMode ?? "llm",
@@ -809,7 +818,7 @@ export class Suisei {
   /** Trigger a background run of `taskRunner.run(taskId)`. */
   startTaskRun(
     taskId: string,
-    runOptions?: { maxRounds?: number; manualControl?: boolean },
+    runOptions?: { maxSubagents?: number; maxRounds?: number; manualControl?: boolean },
   ): void {
     if (this.shuttingDown) {
       throw new Error("程序正在停止，无法启动新任务");
@@ -839,12 +848,16 @@ export class Suisei {
       this.orchestrator.setTaskManualControl(taskId, true);
     }
 
-    const maxRounds = runOptions?.maxRounds ?? this.runtimeSettings.maxRounds;
+    const maxSubagents =
+      runOptions?.maxSubagents ?? runOptions?.maxRounds ?? this.runtimeSettings.maxSubagents;
     const initialRunInfo: TaskRunInfo = {
       taskId,
       startedAt: now(),
       round: 0,
-      maxRounds,
+      maxRounds: maxSubagents,
+      subagentsDispatched: 0,
+      activeSubagents: 0,
+      maxSubagents,
       phase: "initializing",
       lastMessage: restoreTerminalStatus ? "人工接管模式初始化运行环境" : "正在初始化运行环境",
       ...(manualControl ? { manualControl: true } : {}),
@@ -883,7 +896,7 @@ export class Suisei {
     this.runControllers.set(taskId, runController);
     let deferredReason: string | undefined;
     let deferredErrorKind: "retry_exhausted" | "quota_exhausted" | undefined;
-    let maxRoundsExhausted = false;
+    let maxSubagentsExhausted = false;
     let timeBudgetExhausted = false;
     let costBudgetExhausted = false;
     let hadProgress = false;
@@ -929,14 +942,17 @@ export class Suisei {
         return {
           taskId,
           rounds: 0,
+          subagentsDispatched: 0,
+          maxSubagents,
           completed: false,
           factsAdded: 0,
           possibilitiesDeclared: 0,
           goalsSatisfied: [],
         };
       }
+      const explicitMaxSubagents = runOptions?.maxSubagents ?? runOptions?.maxRounds;
       return await this.taskRunner.run(taskId, {
-        ...(runOptions?.maxRounds !== undefined ? { maxRounds: runOptions.maxRounds } : {}),
+        ...(explicitMaxSubagents !== undefined ? { maxSubagents: explicitMaxSubagents } : {}),
         ...(manualControl ? { manualControl: true } : {}),
         signal: runController.signal,
         onRound: (round) => {
@@ -945,10 +961,24 @@ export class Suisei {
         onPhase: (phase: TaskRunPhase, round: number, detail?: string) => {
           updateRunInfo({ phase, round, ...(detail ? { lastMessage: detail } : {}) });
         },
+        onProgress: (progress) => {
+          updateRunInfo({
+            round: progress.round,
+            maxRounds: progress.maxSubagents,
+            subagentsDispatched: progress.subagentsDispatched,
+            activeSubagents: progress.activeSubagents,
+            maxSubagents: progress.maxSubagents,
+          });
+        },
       });
     })()
       .then(async (summary) => {
-        if (summary.rounds > 1 || summary.factsAdded > 0 || summary.possibilitiesDeclared > 0) {
+        if (
+          summary.subagentsDispatched > 1 ||
+          summary.rounds > 1 ||
+          summary.factsAdded > 0 ||
+          summary.possibilitiesDeclared > 0
+        ) {
           hadProgress = true;
         }
         if (summary.deferredReason) {
@@ -961,9 +991,10 @@ export class Suisei {
         if (summary.costBudgetExhausted) {
           costBudgetExhausted = true;
         }
-        if (summary.maxRoundsExhausted) {
-          maxRoundsExhausted = true;
+        if (summary.maxSubagentsExhausted || summary.maxRoundsExhausted) {
+          maxSubagentsExhausted = true;
         }
+        const progressLabel = `${summary.subagentsDispatched}/${summary.maxSubagents} Subagent (${summary.rounds} 次规划)`;
         this.api?.emit({
           type: "log",
           level: summary.timeBudgetExhausted || summary.costBudgetExhausted ? "warn" : "info",
@@ -972,10 +1003,10 @@ export class Suisei {
           message: restoreTerminalStatus
             ? `任务人工接管会话已结束`
             : summary.costBudgetExhausted
-              ? `任务已达到费用/Token 预算上限${summary.costBudgetReason ? ` (${summary.costBudgetReason})` : ""}，终止继续运行: ${summary.rounds} 轮, 新增 ${summary.factsAdded} 条事实, ${summary.possibilitiesDeclared} 条方向`
+              ? `任务已达到费用/Token 预算上限${summary.costBudgetReason ? ` (${summary.costBudgetReason})` : ""}，终止继续运行: ${progressLabel}, 新增 ${summary.factsAdded} 条事实, ${summary.possibilitiesDeclared} 条方向`
               : summary.timeBudgetExhausted
-                ? `任务已达到总时间预算，结束本轮并将移至调度队列末尾继续: ${summary.rounds} 轮, 新增 ${summary.factsAdded} 条事实, ${summary.possibilitiesDeclared} 条方向`
-                : `任务运行结束: ${summary.rounds} 轮, 新增 ${summary.factsAdded} 条事实, ${summary.possibilitiesDeclared} 条方向`,
+                ? `任务已达到总时间预算，结束当前执行并将移至调度队列末尾继续: ${progressLabel}, 新增 ${summary.factsAdded} 条事实, ${summary.possibilitiesDeclared} 条方向`
+                : `任务运行结束: ${progressLabel}, 新增 ${summary.factsAdded} 条事实, ${summary.possibilitiesDeclared} 条方向`,
         });
         const latest = this.graph.getTask(taskId);
         if (latest && (latest.status === "completed" || latest.status === "finished")) {
@@ -997,6 +1028,8 @@ export class Suisei {
         return {
           taskId,
           rounds: 0,
+          subagentsDispatched: 0,
+          maxSubagents,
           completed: false,
           factsAdded: 0,
           possibilitiesDeclared: 0,
@@ -1036,13 +1069,6 @@ export class Suisei {
           finalStatus !== "completed" &&
           finalStatus !== "finished" &&
           finalStatus !== "stopped";
-        // A Task that ran out of time budget or rounds is *resumed*, not
-        // restarted: `onTaskRunFinished` puts it back at the queue tail. Closing
-        // its challenge instance here forces the next dispatch onto a brand-new
-        // container (epoch bump + progress.log archive + Planner back to round 1),
-        // which re-explores everything the previous slot already proved. That is
-        // how cvebench-32 paid ~5M extra tokens to rediscover facts it had
-        // already written before its 20-minute budget ran out.
         const keepContainerAlive =
           !costBudgetExhausted &&
           shouldRetainRemoteContainer({
@@ -1050,7 +1076,8 @@ export class Suisei {
             manualControl,
             deferred: shouldDefer,
             timeBudgetExhausted,
-            maxRoundsExhausted,
+            maxSubagentsExhausted,
+            maxRoundsExhausted: maxSubagentsExhausted,
             finalStatus,
             hasWaitingRemoteTask: this.scheduler.hasWaitingRemoteTask(taskId),
           });
@@ -1093,8 +1120,8 @@ export class Suisei {
                       hadProgress,
                       reason: deferredReason,
                     }
-                  : maxRoundsExhausted
-                    ? { requeueOnMaxRounds: true }
+                  : maxSubagentsExhausted
+                    ? { requeueOnMaxSubagents: true }
                     : {},
         );
         // Trigger ReportAgent asynchronously AFTER container release, running slot

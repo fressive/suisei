@@ -60,7 +60,7 @@ export type SelectedNode =
 export type GraphLayoutName = "cose" | "breadthfirst" | "concentric";
 export type PathLayoutDirection = "tb" | "lr";
 export type AutoRefreshInterval = 0 | 5 | 10 | 30;
-export type TaskSortField = "default" | "title" | "difficulty" | "score";
+export type TaskSortField = "default" | "title" | "difficulty" | "score" | "lastActive";
 export type TaskSortDirection = "asc" | "desc";
 
 export interface TaskSortConfig {
@@ -139,7 +139,8 @@ export function loadUiPreferences(): UiPreferences {
         parsed.taskSortField === "default" ||
         parsed.taskSortField === "title" ||
         parsed.taskSortField === "difficulty" ||
-        parsed.taskSortField === "score"
+        parsed.taskSortField === "score" ||
+        parsed.taskSortField === "lastActive"
           ? parsed.taskSortField
           : DEFAULT_UI_PREFERENCES.taskSortField,
       taskSortDirection:
@@ -276,10 +277,30 @@ export interface TaskListEventResult {
 
 function setTaskStatusInList(tasks: Task[], taskId: string, status: TaskStatus): Task[] {
   let changed = false;
+  const nowIso = new Date().toISOString();
   const next = tasks.map((task) => {
     if (task.id !== taskId || task.status === status) return task;
     changed = true;
-    return { ...task, status };
+    const prevAt = task.lastActivityAt ?? task.createdAt;
+    return {
+      ...task,
+      status,
+      ...(nowIso > prevAt ? { lastActivityAt: nowIso } : {}),
+    };
+  });
+  return changed ? next : tasks;
+}
+
+/** Update `lastActivityAt` on a single task when a newer timestamp arrives via SSE. */
+export function touchTaskActivityInList(tasks: Task[], taskId: string, at: string): Task[] {
+  if (!at) return tasks;
+  let changed = false;
+  const next = tasks.map((task) => {
+    if (task.id !== taskId) return task;
+    const prevAt = task.lastActivityAt ?? task.createdAt;
+    if (at <= prevAt) return task;
+    changed = true;
+    return { ...task, lastActivityAt: at };
   });
   return changed ? next : tasks;
 }
@@ -326,6 +347,7 @@ function sameTaskSnapshot(a: Task, b: Task): boolean {
     a.title === b.title &&
     a.status === b.status &&
     a.createdAt === b.createdAt &&
+    (a.lastActivityAt ?? null) === (b.lastActivityAt ?? null) &&
     (a.externalId ?? null) === (b.externalId ?? null)
   );
 }
@@ -464,14 +486,36 @@ function compareNullableNumbers(
 }
 
 /**
- * Sort project task entries by default order, title, difficulty, or score in
- * ascending (`asc`) or descending (`desc`) order without mutating `items`.
+ * Switch the active task sort field, defaulting `"lastActive"` to descending
+ * (most recently active first) when entering it from another sort field.
+ */
+export function selectTaskSortField(
+  current: TaskSortConfig,
+  nextField: TaskSortField,
+): TaskSortConfig {
+  return {
+    field: nextField,
+    direction:
+      nextField === "lastActive" && current.field !== "lastActive" ? "desc" : current.direction,
+  };
+}
+
+function parseTimestampMs(iso: string | null | undefined): number | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Sort project task entries by default order, title, difficulty, score, or last active time
+ * in ascending (`asc`) or descending (`desc`) order without mutating `items`.
  */
 export function sortTaskItems<T>(
   items: readonly T[],
   toTask: (item: T) => Task,
   sort: TaskSortConfig,
   defaultMode: "preserve" | "sidebar" = "preserve",
+  getLastActivityAt?: (item: T) => string | null | undefined,
 ): T[] {
   if (items.length <= 1) return [...items];
 
@@ -530,6 +574,14 @@ export function sortTaskItems<T>(
           ? tb.meta.score
           : null;
       const cmp = compareNullableNumbers(scoreA, scoreB, sort.direction);
+      if (cmp !== null && cmp !== 0) return cmp;
+      return ta.title.localeCompare(tb.title, undefined, { numeric: true, sensitivity: "base" });
+    }
+
+    if (sort.field === "lastActive") {
+      const tsA = parseTimestampMs(getLastActivityAt?.(a) ?? ta.lastActivityAt ?? ta.createdAt);
+      const tsB = parseTimestampMs(getLastActivityAt?.(b) ?? tb.lastActivityAt ?? tb.createdAt);
+      const cmp = compareNullableNumbers(tsA, tsB, sort.direction);
       if (cmp !== null && cmp !== 0) return cmp;
       return ta.title.localeCompare(tb.title, undefined, { numeric: true, sensitivity: "base" });
     }

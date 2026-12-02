@@ -16,6 +16,7 @@ import { TaskRunner } from "../orchestrator/task-runner.ts";
 import { WorkspaceManager } from "../orchestrator/workspace.ts";
 import { createSqliteRepositories } from "../repositories/sqlite/index.ts";
 import { LlmSupervisor } from "../supervisor/llm-supervisor.ts";
+import { decide } from "../supervisor/supervisor.ts";
 import { Suisei } from "../suisei.ts";
 import type { PlatformProvider } from "../plugins/types.ts";
 import type { AgentRunRecord, TaskRunPhase } from "../types.ts";
@@ -242,7 +243,7 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
         orchestrator,
         planner,
         supervisor,
-        maxRounds: 1,
+        maxSubagents: 2,
         maxDispatchPerRound: 3,
         watchdogIntervalMs: 0,
         onPhase: (phase) => phases.push(phase),
@@ -338,7 +339,7 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
         orchestrator,
         planner,
         supervisor,
-        maxRounds: 1,
+        maxSubagents: 2,
         maxDispatchPerRound: 2,
         watchdogIntervalMs: 20,
       });
@@ -445,6 +446,7 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
         repos,
         workspaces,
         llmSupervisor,
+        checkActiveDuplicates: true,
       });
 
       const runner = new TaskRunner({
@@ -454,7 +456,7 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
         orchestrator,
         planner,
         supervisor,
-        maxRounds: 2,
+        maxSubagents: 4,
         maxDispatchPerRound: 3,
         watchdogIntervalMs: 25,
       });
@@ -471,8 +473,8 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
       expect(p2Run?.error).toContain("重复");
       expect(llmSupRuns.length).toBeGreaterThanOrEqual(1);
 
-      // Round 2 planner received supervisor feedback from round 1 watchdog.
-      expect(receivedInputs).toHaveLength(2);
+      // Replenishment planner received supervisor feedback immediately after watchdog aborted p2.
+      expect(receivedInputs.length).toBeGreaterThanOrEqual(2);
       expect(receivedInputs[1]?.supervisorFeedback?.terminate).toContain(p2.id);
       expect(receivedInputs[1]?.supervisorFeedback?.replan).toBe(true);
     } finally {
@@ -1190,7 +1192,7 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
           repos,
           workspaces,
         }),
-        maxRounds: 1,
+        maxSubagents: 2,
         maxDispatchPerRound: 3,
         watchdogIntervalMs: 0,
       });
@@ -1420,7 +1422,7 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
         orchestrator,
         planner,
         supervisor,
-        maxRounds: 1,
+        maxSubagents: 3,
         maxDispatchPerRound: 3,
         watchdogIntervalMs: 0,
         log: (level, message) => logs.push({ level, message }),
@@ -1496,7 +1498,7 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
           workspaces,
           log: (level, message) => logs.push({ level, message }),
         }),
-        maxRounds: 1,
+        maxSubagents: 2,
         maxDispatchPerRound: 3,
         watchdogIntervalMs: 0,
         log: (level, message) => logs.push({ level, message }),
@@ -1635,6 +1637,221 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
       expect(updated.owner).toBeNull();
       expect(updated.supersededAt).toBeTruthy();
       expect(graph.listOpenPossibilities(task.id).some((p) => p.id === pRepeat.id)).toBe(false);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks false Watchdog LLM terminate on non-overlapping/recently-productive lines and steers active tools before stall recycle", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-sup-guardrails-"));
+    try {
+      const { repos, graph, workspaces, task, orchestrator } = setupEnv(tempDir);
+      const origin = graph.listFacts(task.id)[0]!;
+
+      // Two disjoint directions sharing only `web/` prefix and `origin` -> must NOT trigger gray-zone overlap.
+      const pDisjointA = graph.declarePossibility({
+        taskId: task.id,
+        description: "Enumerate WordPress REST API plugins readme and asset manifests cleanly",
+        from: [origin.id],
+        path: "web/wp-enum",
+      });
+      const pDisjointB = graph.declarePossibility({
+        taskId: task.id,
+        description: "Test TSecBench HTTP flag bridge upload JSON schema contract boundaries",
+        from: [origin.id],
+        path: "web/bridge-probe",
+      });
+
+      graph.claimPossibility(pDisjointA.id, "agent_a");
+      graph.claimPossibility(pDisjointB.id, "agent_b");
+
+      // Simulate agent_a just committed a recent Fact and both agents are actively running tools.
+      const freshFact = graph.addFact({
+        taskId: task.id,
+        content: "Identified plugin FooBar 1.2.3 via readme",
+        path: "web/wp-enum",
+        origin: "agent",
+        discoveredBy: "agent_a",
+        from: [origin.id],
+        possibilityId: pDisjointA.id,
+      })!;
+      expect(freshFact.id).toBeTruthy();
+
+      const steeredMessages: string[] = [];
+      (
+        orchestrator as unknown as {
+          getActiveExecutionStats: () => { isActive: boolean; toolCalls: number; committedFacts: number };
+          steerPossibilityAgent: (_tid: string, _pid: string, msg: string) => boolean;
+        }
+      ).getActiveExecutionStats = () => ({ isActive: true, toolCalls: 14, committedFacts: 0 });
+      (
+        orchestrator as unknown as {
+          steerPossibilityAgent: (_tid: string, _pid: string, msg: string) => boolean;
+        }
+      ).steerPossibilityAgent = (_tid, _pid, msg) => {
+        steeredMessages.push(msg);
+        return true;
+      };
+
+      const decideRes = decide(
+        {
+          taskId: task.id,
+          active: graph
+            .listPossibilities(task.id)
+            .filter((p) => p.owner && !p.toFactId && !p.toGoalId),
+          facts: graph.listFacts(task.id),
+          goals: graph.listGoals(task.id),
+          nowMs: Date.now(),
+        },
+        0.5,
+      );
+      expect(decideRes.ambiguousPairs ?? []).toHaveLength(0);
+
+      // Even if an aggressive LLM Watchdog suggests terminating pDisjointB and stalling pDisjointA:
+      let reviewCall = 0;
+      runPromptHook = async (_tools, prompt) => {
+        if (prompt.includes("你是 Suisei 的 supervisor-agent")) {
+          reviewCall += 1;
+          return JSON.stringify({
+            terminate: [pDisjointB.id],
+            stalled: [pDisjointA.id],
+            replan: true,
+            unaddressedGoals: [],
+            reasoning: "aggressive llm kill attempt",
+          });
+        }
+        return JSON.stringify({ facts: [], possibilities: [] });
+      };
+
+      const supervisor = new SupervisorRuntime({
+        graph,
+        orchestrator,
+        repos,
+        workspaces,
+        llmSupervisor: new LlmSupervisor({ repos }),
+        stallThresholdMs: 10 * 60 * 1000,
+        progressReviewAfterMs: 60_000,
+        noFactReviewAfterMs: 300_000,
+        log: () => undefined,
+      });
+
+      const factTs = Date.parse(freshFact.createdAt);
+      // 1) At +6m (> noFactReviewAfterMs 5m): non-paired terminate MUST be blocked, AND active tool
+      // agent_a must receive a steer warning instead of being killed immediately on first tick.
+      const firstWatchdog = await supervisor.inspect(task.id, {
+        trigger: "watchdog",
+        round: 1,
+        nowMs: factTs + 360_000,
+      });
+      expect(reviewCall).toBe(1);
+      expect(firstWatchdog.decision.terminate).toEqual([]);
+      expect(firstWatchdog.decision.stalled).toEqual([]);
+      expect(steeredMessages).toHaveLength(1);
+      expect(graph.getPossibility(pDisjointA.id)?.owner).toBe("agent_a");
+      expect(graph.getPossibility(pDisjointB.id)?.owner).toBe("agent_b");
+
+      // 2) After warning + another bucket (+8m) with still zero new Facts: stall recycle is allowed.
+      const secondWatchdog = await supervisor.inspect(task.id, {
+        trigger: "watchdog",
+        round: 1,
+        nowMs: factTs + 480_000,
+      });
+      expect(reviewCall).toBe(2);
+      expect(secondWatchdog.decision.terminate).toEqual([]);
+      expect(secondWatchdog.decision.stalled).toEqual([pDisjointA.id]);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips active duplicate overlap checks and LLM supervisor wakeups by default while preserving pre-dispatch dedup", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-sup-no-active-dup-"));
+    try {
+      const { repos, graph, workspaces, task, orchestrator } = setupEnv(tempDir);
+      const origin = graph.listFacts(task.id)[0]!;
+
+      // Two close gray-zone directions that would overlap under structuralOverlap (>= 0.5 / ambiguousPairs).
+      const pActiveA = graph.declarePossibility({
+        taskId: task.id,
+        description: "探测目标 Web 8080 端口后台登录入口与表单认证逻辑",
+        from: [origin.id],
+        path: "recon/web",
+      });
+      const pActiveB = graph.declarePossibility({
+        taskId: task.id,
+        description: "测试目标 HTTP 8080 端口后台管理面板与登录页面",
+        from: [origin.id],
+        path: "recon/http",
+      });
+
+      graph.claimPossibility(pActiveA.id, "agent_active_a");
+      graph.claimPossibility(pActiveB.id, "agent_active_b");
+
+      let llmCalls = 0;
+      runPromptHook = async (_tools, prompt) => {
+        if (prompt.includes("你是 Suisei 的 supervisor-agent")) {
+          llmCalls += 1;
+          return JSON.stringify({
+            terminate: [pActiveB.id],
+            stalled: [],
+            replan: false,
+            unaddressedGoals: [],
+            reasoning: "should never be called for active overlap by default",
+          });
+        }
+        return JSON.stringify({ facts: [], possibilities: [] });
+      };
+
+      // Default checkActiveDuplicates (= false): must skip active overlap and not wake LLM supervisor.
+      const supervisor = new SupervisorRuntime({
+        graph,
+        orchestrator,
+        repos,
+        workspaces,
+        llmSupervisor: new LlmSupervisor({ repos }),
+        stallThresholdMs: 10 * 60 * 1000,
+        log: () => undefined,
+      });
+
+      const inspectRes = await supervisor.inspect(task.id, {
+        trigger: "watchdog",
+        round: 1,
+        nowMs: Date.now() + 10_000,
+      });
+      expect(llmCalls).toBe(0);
+      expect(inspectRes.escalatedToLlm).toBe(false);
+      expect(inspectRes.decision.ambiguousPairs ?? []).toEqual([]);
+      expect(inspectRes.decision.terminate).toEqual([]);
+      expect(graph.getPossibility(pActiveA.id)?.owner).toBe("agent_active_a");
+      expect(graph.getPossibility(pActiveB.id)?.owner).toBe("agent_active_b");
+      expect(graph.getPossibility(pActiveB.id)?.supersededAt).toBeNull();
+
+      // Pre-dispatch deterministic dedup (selectDistinctForDispatch) must still filter duplicates vs active lines.
+      const pCandidateDup = graph.declarePossibility({
+        taskId: task.id,
+        description: "探测目标 Web 8080 端口后台登录入口与表单认证机制",
+        from: [origin.id],
+        path: "recon/web",
+      });
+      const pCandidateFresh = graph.declarePossibility({
+        taskId: task.id,
+        description: "Inspect PostgreSQL database port 5432 weak credentials",
+        from: [origin.id],
+        path: "service/postgres",
+      });
+
+      const roundRes = await supervisor.inspect(task.id, {
+        trigger: "round",
+        round: 1,
+        preferredDispatch: [pCandidateDup.id, pCandidateFresh.id],
+        maxDispatch: 2,
+        nowMs: Date.now() + 20_000,
+      });
+      expect(llmCalls).toBe(0);
+      expect(roundRes.escalatedToLlm).toBe(false);
+      expect(roundRes.decision.terminate).toEqual([]);
+      expect(roundRes.droppedDuplicates.map((d) => d.id)).toEqual([pCandidateDup.id]);
+      expect(roundRes.candidates.map((p) => p.id)).toEqual([pCandidateFresh.id]);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

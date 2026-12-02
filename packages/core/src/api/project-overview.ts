@@ -466,7 +466,7 @@ export async function buildProjectOverview(
       latestProgress = progressEntries[progressEntries.length - 1] ?? null;
     }
 
-    let lastActivityAt = task.createdAt;
+    let lastActivityAt = task.lastActivityAt ?? task.createdAt;
     const bumpActivityAt = (at: string | null | undefined): void => {
       if (at && at > lastActivityAt) {
         lastActivityAt = at;

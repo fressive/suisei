@@ -16,6 +16,7 @@ import type {
   FactRetraction,
   Goal,
   Possibility,
+  PossibilityCostProfile,
   PossibilityWithSources,
   Project,
   ProjectSettings,
@@ -189,17 +190,68 @@ class SqliteTaskRepository implements TaskRepository {
 
   get(id: string): Task | undefined {
     const row = this.db.get("SELECT * FROM tasks WHERE id = ?", id);
-    return row ? toTask(row) : undefined;
+    if (!row) return undefined;
+    return this.attachLastActivity([toTask(row)], "WHERE task_id = ?", [id])[0];
   }
 
   listByProject(projectId: string): Task[] {
-    return this.db
+    const tasks = this.db
       .all("SELECT * FROM tasks WHERE project_id = ? ORDER BY created_at ASC", projectId)
       .map(toTask);
+    return this.attachLastActivity(
+      tasks,
+      "WHERE task_id IN (SELECT id FROM tasks WHERE project_id = ?)",
+      [projectId],
+    );
   }
 
   list(): Task[] {
-    return this.db.all("SELECT * FROM tasks ORDER BY created_at ASC").map(toTask);
+    const tasks = this.db.all("SELECT * FROM tasks ORDER BY created_at ASC").map(toTask);
+    return this.attachLastActivity(tasks, "", []);
+  }
+
+  private attachLastActivity(
+    tasks: Task[],
+    whereClause: string,
+    params: readonly string[],
+  ): Task[] {
+    if (tasks.length === 0) return tasks;
+    const activity = this.loadLastActivityMap(whereClause, params);
+    return tasks.map((task) => {
+      const latest = activity.get(task.id);
+      return {
+        ...task,
+        lastActivityAt: latest && latest > task.createdAt ? latest : task.createdAt,
+      };
+    });
+  }
+
+  private loadLastActivityMap(whereClause: string, params: readonly string[]): Map<string, string> {
+    const sql = `
+      SELECT task_id, MAX(ts) AS last_ts
+      FROM (
+        SELECT task_id, created_at AS ts FROM facts ${whereClause}
+        UNION ALL
+        SELECT task_id, MAX(created_at, COALESCE(claimed_at, ''), COALESCE(last_seen_at, ''), COALESCE(concluded_at, ''), COALESCE(superseded_at, '')) AS ts FROM possibilities ${whereClause}
+        UNION ALL
+        SELECT task_id, MAX(created_at, COALESCE(satisfied_at, '')) AS ts FROM goals ${whereClause}
+        UNION ALL
+        SELECT task_id, at AS ts FROM reflog ${whereClause}
+        UNION ALL
+        SELECT task_id, MAX(started_at, COALESCE(finished_at, '')) AS ts FROM agent_runs ${whereClause}
+      )
+      GROUP BY task_id
+    `;
+    const repeatedParams =
+      params.length > 0 ? [...params, ...params, ...params, ...params, ...params] : [];
+    const rows = this.db.all<{ task_id: string; last_ts: string | null }>(sql, ...repeatedParams);
+    const map = new Map<string, string>();
+    for (const row of rows) {
+      if (row.last_ts) {
+        map.set(row.task_id, row.last_ts);
+      }
+    }
+    return map;
   }
 
   updateStatus(id: string, status: TaskStatus): void {
@@ -737,6 +789,16 @@ class SqlitePossibilityRepository implements PossibilityRepository {
   setOperations(id: string, operations: EdgeOperation[]): void {
     const serializedOps = serializeEdgeOperations(operations);
     this.db.run("UPDATE possibilities SET operations_json = ? WHERE id = ?", serializedOps, id);
+  }
+
+  setCostProfile(id: string, costProfile: PossibilityCostProfile): void {
+    const serialized = serializePossibilityCostProfile(costProfile);
+    if (!serialized) return;
+    this.db.run(
+      "UPDATE possibilities SET cost_profile_json = ? WHERE id = ? AND owner IS NULL AND to_fact_id IS NULL AND to_goal_id IS NULL AND superseded_at IS NULL",
+      serialized,
+      id,
+    );
   }
 
   private addEdgeFacts(

@@ -1,4 +1,8 @@
 import type { GraphService } from "../graph/graph-service.ts";
+import {
+  computeBackgroundTaskCost,
+  type BackgroundTaskCostRecord,
+} from "../agent/background-process.ts";
 import { summarizeAgentRun } from "../repositories/sqlite/mappers.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import type {
@@ -239,7 +243,12 @@ function countPriorRounds(
 
 function collectMergedElapsedMs(
   runs: readonly AgentRunSummary[],
-  options: { currentRunStartedAtMs?: number; nowMs?: number; sinceMs?: number } = {},
+  options: {
+    currentRunStartedAtMs?: number;
+    nowMs?: number;
+    sinceMs?: number;
+    backgroundTasks?: readonly BackgroundTaskCostRecord[];
+  } = {},
 ): number {
   const nowMs = options.nowMs ?? Date.now();
   const sinceMs =
@@ -260,6 +269,16 @@ function collectMergedElapsedMs(
     }
   }
 
+  for (const task of options.backgroundTasks ?? []) {
+    if (!Number.isFinite(task.startedAtMs)) continue;
+    const endMs =
+      task.endedAtMs !== undefined && Number.isFinite(task.endedAtMs) ? task.endedAtMs : nowMs;
+    const clampedStart = sinceMs !== undefined ? Math.max(task.startedAtMs, sinceMs) : task.startedAtMs;
+    if (endMs > clampedStart) {
+      intervals.push([clampedStart, endMs]);
+    }
+  }
+
   if (options.currentRunStartedAtMs !== undefined && Number.isFinite(options.currentRunStartedAtMs)) {
     const curStart =
       sinceMs !== undefined
@@ -274,44 +293,68 @@ function collectMergedElapsedMs(
 }
 
 /**
- * Measure cumulative USD cost and total tokens for a Task across all Agent runs.
+ * Measure cumulative USD cost and total tokens (plus background task compute equivalents)
+ * for a Task across all Agent runs and Task-scoped background tasks.
  */
 export function measureTaskCostUsage(
   repos: Repositories,
   taskId: string,
-): { totalCostUsd: number; totalTokens: number; totalTokensM: number } {
+  options: {
+    backgroundTasks?: readonly BackgroundTaskCostRecord[];
+    nowMs?: number;
+  } = {},
+): {
+  totalCostUsd: number;
+  totalTokens: number;
+  totalTokensM: number;
+  agentTokens: number;
+  backgroundTaskCount: number;
+  backgroundTaskDurationMs: number;
+  backgroundTaskCostUsd: number;
+  backgroundTaskEquivalentTokens: number;
+} {
   const runs: AgentRunSummary[] =
     repos.agentRuns.listSummariesByTask?.(taskId) ??
     repos.agentRuns.listByTask(taskId).map(summarizeAgentRun);
 
-  let totalCostUsd = 0;
-  let totalTokens = 0;
+  let agentCostUsd = 0;
+  let agentTokens = 0;
   for (const run of runs) {
     const runCost = run.tokenUsage?.total.cost ?? 0;
     if (Number.isFinite(runCost) && runCost > 0) {
-      totalCostUsd += runCost;
+      agentCostUsd += runCost;
     }
     const runTokens = run.tokenUsage?.total.totalTokens ?? run.totalTokens ?? 0;
     if (Number.isFinite(runTokens) && runTokens > 0) {
-      totalTokens += runTokens;
+      agentTokens += runTokens;
     }
   }
+
+  const bg = computeBackgroundTaskCost(options.backgroundTasks ?? [], options.nowMs);
+  const totalCostUsd = agentCostUsd + bg.costUsd;
+  const totalTokens = agentTokens + bg.equivalentTokens;
   return {
     totalCostUsd,
     totalTokens,
     totalTokensM: totalTokens / 1_000_000,
+    agentTokens,
+    backgroundTaskCount: bg.count,
+    backgroundTaskDurationMs: bg.durationMs,
+    backgroundTaskCostUsd: bg.costUsd,
+    backgroundTaskEquivalentTokens: bg.equivalentTokens,
   };
 }
 
 /**
  * Measure cumulative active execution time (in ms) for a Task across persisted
- * non-reporter Agent runs plus the optional current session window, excluding
- * paused/queued idle gaps between runs.
+ * non-reporter Agent runs, active background tasks, and the optional current session window.
  */
 export function measureTaskActiveElapsedMs(
   repos: Repositories,
   taskId: string,
-  options: Pick<MeasureAutoHintUsageOptions, "currentRunStartedAtMs" | "nowMs" | "sinceMs"> = {},
+  options: Pick<MeasureAutoHintUsageOptions, "currentRunStartedAtMs" | "nowMs" | "sinceMs"> & {
+    backgroundTasks?: readonly BackgroundTaskCostRecord[];
+  } = {},
 ): number {
   const runs: AgentRunSummary[] =
     repos.agentRuns.listSummariesByTask?.(taskId) ??

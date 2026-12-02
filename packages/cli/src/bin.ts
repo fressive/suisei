@@ -105,7 +105,7 @@ function usage(): void {
   suisei task create <project-id> <title> [--goal "<描述>" ...] [--kind programmatic|llm|manual] [--checker <name>] [--criteria "<标准>"]
   suisei task list [project-id]
   suisei task show <task-id>
-  suisei task run <task-id> [--rounds N]
+  suisei task run <task-id> [--subagents N] [--rounds N]
   suisei goal check <task-id> <goal-id> [--result "<结果>"] [--detail "<复现细节>"]
   suisei vollection status [--check]
   suisei vollection download [--url <VollectionURL>] [--year YYYY]
@@ -675,19 +675,21 @@ async function main(): Promise<number> {
             usage();
             return 1;
           }
-          const rounds = Number(flag("rounds") ?? "5");
+          const maxSubagentsRaw = Number(flag("subagents") ?? flag("rounds") ?? "15");
+          const maxSubagents =
+            Number.isFinite(maxSubagentsRaw) && maxSubagentsRaw >= 1
+              ? Math.floor(maxSubagentsRaw)
+              : undefined;
           app.recoverStaleState();
-          console.log(`开始运行任务 ${taskId} (最多 ${rounds} 轮)`);
-          // `--rounds` used to be parsed and then dropped on the floor: the
-          // banner promised a budget the runner never received, so a run
-          // could not be shortened for a quick probe or lengthened for a
-          // hard target.
+          console.log(
+            `开始运行任务 ${taskId}${maxSubagents !== undefined ? ` (最多 ${maxSubagents} 个 Subagent)` : ""}`,
+          );
           const summary = await app.taskRunner.run(
             taskId,
-            Number.isFinite(rounds) && rounds >= 1 ? { maxRounds: rounds } : undefined,
+            maxSubagents !== undefined ? { maxSubagents } : undefined,
           );
           console.log(
-            `\n完成: ${summary.rounds} 轮, 新增 ${summary.factsAdded} 条事实, ` +
+            `\n完成: 共 ${summary.subagentsDispatched}/${summary.maxSubagents} Subagent (${summary.rounds} 次规划), 新增 ${summary.factsAdded} 条事实, ` +
               `${summary.possibilitiesDeclared} 条新方向, ` +
               `已满足 goal: ${summary.goalsSatisfied.join(", ") || "无"}`,
           );

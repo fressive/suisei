@@ -307,11 +307,40 @@ export interface FactSourceLink {
 
 export type TaskRunPhase = "initializing" | "planning" | "supervising" | "dispatching" | "checking";
 
+export type BackgroundTaskKind = "startup" | "agent";
+export type BackgroundTaskStatus = "running" | "completed" | "failed" | "stopped";
+
+export interface BackgroundProcessSummary {
+  id: string;
+  taskId: string;
+  kind: BackgroundTaskKind;
+  status: BackgroundTaskStatus;
+  label?: string;
+  command: string;
+  pid: number | null;
+  alive: boolean;
+  exitCode: number | null;
+  signal: string | null;
+  logPath: string;
+  outputPath?: string;
+  resultSummary?: string;
+  createdByAgentKey?: string;
+  possibilityId?: string | null;
+  startedAtMs: number;
+  endedAtMs?: number;
+  durationMs: number;
+  costUsd: number;
+  equivalentTokens: number;
+}
+
 export interface TaskRunInfo {
   taskId: string;
   startedAt: string;
   round: number;
   maxRounds: number;
+  subagentsDispatched?: number;
+  activeSubagents?: number;
+  maxSubagents?: number;
   phase: TaskRunPhase;
   lastMessage?: string;
   manualControl?: boolean;
@@ -323,6 +352,7 @@ export interface Task {
   title: string;
   status: TaskStatus;
   createdAt: string;
+  lastActivityAt?: string;
   externalId?: string | null;
   meta?: TaskMeta;
 }
@@ -523,6 +553,20 @@ export interface Fact {
   seq: number;
 }
 
+export interface PossibilityCostProfile {
+  expectedCost?: "easy" | "middle" | "hard";
+  scope?: "single_target" | "multi_step" | "broad_scan";
+  needBruteforce?: boolean;
+  needHeavyAnalysis?: boolean;
+  estimatedTurns?: "few" | "moderate" | "many";
+  preconditionsMet?: boolean;
+  requiresStateMutation?: boolean;
+  requiresExternalDependency?: boolean;
+  reproducibility?: "high" | "medium" | "low";
+  directSignalStrength?: "strong" | "medium" | "weak";
+  goalProximity?: "direct_goal" | "pivot" | "discovery";
+}
+
 export interface Possibility {
   id: string;
   taskId: string;
@@ -540,6 +584,7 @@ export interface Possibility {
   seq: number;
   sources?: string[];
   targets?: string[];
+  costProfile?: PossibilityCostProfile;
 }
 
 export interface Branch {
@@ -590,13 +635,15 @@ export interface RuntimeSettings {
   maxConcurrentPerTask: number;
   maxConcurrentPerProvider: number;
   timeoutMs: number;
-  maxRounds: number;
+  maxSubagents: number;
+  maxRounds?: number;
   maxDispatchPerRound: number;
   taskTimeBudgetMinutes?: number;
   taskCostBudgetUsd?: number;
   taskTokenBudgetM?: number;
   possibilitySelectionMode?: PossibilitySelectionMode;
   autoScheduleEnabled: boolean;
+  requeueOnMaxSubagents?: boolean;
   requeueOnMaxRounds?: boolean;
   factDedupEnabled: boolean;
   webAccessEnabled?: boolean;
@@ -1574,8 +1621,28 @@ export const api = {
       running?: boolean;
       runInfo?: TaskRunInfo | null;
       tokenUsage?: TokenUsageSummary;
+      backgroundTasks?: BackgroundProcessSummary[];
       platform?: TaskPlatformInfo | null;
     }>(`/api/tasks/${taskId}`),
+
+  taskBackgroundTasks: (taskId: string) =>
+    request<{ tasks: BackgroundProcessSummary[] }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/background-tasks`,
+    ),
+
+  taskBackgroundTaskLogs: (taskId: string, bgId: string, tail = 120) =>
+    request<{ summary: BackgroundProcessSummary; content: string }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/background-tasks/${encodeURIComponent(bgId)}/logs?tail=${tail}`,
+    ),
+
+  stopTaskBackgroundTask: (taskId: string, bgId: string) =>
+    request<{ summary: BackgroundProcessSummary; wasAlive: boolean }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/background-tasks/${encodeURIComponent(bgId)}/stop`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      },
+    ),
 
   projectTokens: (projectId: string) =>
     request<{
@@ -1734,14 +1801,18 @@ export const api = {
 
   runTask: (
     taskId: string,
-    options?: number | { maxRounds?: number; manualControl?: boolean },
+    options?: number | { maxSubagents?: number; maxRounds?: number; manualControl?: boolean },
   ) => {
     const payload =
       typeof options === "number"
-        ? { maxRounds: options }
+        ? { maxSubagents: options }
         : options
           ? {
-              ...(options.maxRounds !== undefined ? { maxRounds: options.maxRounds } : {}),
+              ...(options.maxSubagents !== undefined
+                ? { maxSubagents: options.maxSubagents }
+                : options.maxRounds !== undefined
+                  ? { maxSubagents: options.maxRounds }
+                  : {}),
               ...(options.manualControl !== undefined
                 ? { manualControl: options.manualControl }
                 : {}),
@@ -2130,7 +2201,8 @@ export const api = {
       stoppedTaskIds: string[];
       stoppedCount: number;
       autoScheduleEnabled: boolean;
-  requeueOnMaxRounds?: boolean;
+      requeueOnMaxSubagents?: boolean;
+      requeueOnMaxRounds?: boolean;
       state: SchedulerState;
     }>(`/api/projects/${encodeURIComponent(projectId)}/stop-all`, {
       method: "POST",

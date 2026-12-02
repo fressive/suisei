@@ -1,3 +1,7 @@
+import {
+  computeBackgroundTaskCost,
+  type BackgroundTaskCostRecord,
+} from "../agent/background-process.ts";
 import { summarizeMessagesTokenUsage } from "../agent/usage.ts";
 import { isOpenPossibility } from "../graph/open-possibilities.ts";
 import {
@@ -76,11 +80,13 @@ export interface PossibilityScoreBreakdown {
   hChecklist: number;
   hGraph: number;
   failureCount: number;
+  preconditionsUnmet: boolean;
   saturated: boolean;
   unfrozenByNewFact: boolean;
   ancestorDepth: number;
   ancestorCostUsd: number;
   ancestorTokens: number;
+  ancestorBackgroundDurationMs: number;
   checklist: ChecklistCostBreakdown;
   normalizedProfile: Required<PossibilityCostProfile>;
 }
@@ -98,14 +104,17 @@ export interface RankOpenPossibilitiesInput {
   goals?: readonly Goal[];
   retractedFactIds?: ReadonlySet<string>;
   agentRuns?: readonly SelectorAgentRunLike[];
+  backgroundTasks?: readonly BackgroundTaskCostRecord[];
   category?: string;
   expectedFlagCount?: number;
   config?: Partial<AStarSelectorConfig>;
 }
 
 export interface RankedPossibilitiesResult {
-  /** Ordered open Possibility IDs sorted from lowest `f(p)` to highest. */
+  /** Ordered open Possibility IDs sorted by readiness tier then ascending `f(p)` (ready -> unmet preconditions -> saturated). */
   orderedIds: string[];
+  /** Subset of `orderedIds` that are neither saturated nor marked `preconditionsMet === false`. */
+  readyOrderedIds: string[];
   /** Detailed breakdown aligned with `orderedIds`. */
   ranked: PossibilityScoreBreakdown[];
 }
@@ -250,8 +259,11 @@ function traceAncestorCost(input: {
   possibility: PossibilityWithSources;
   factProducer: ReadonlyMap<string, PossibilityWithSources>;
   runsByPossibilityId: ReadonlyMap<string, SelectorAgentRunLike[]>;
-}): { depth: number; costUsd: number; totalTokens: number } {
+  backgroundTasks?: readonly BackgroundTaskCostRecord[];
+}): { depth: number; costUsd: number; totalTokens: number; backgroundDurationMs: number } {
   const visitedPossibilities = new Set<string>([input.possibility.id]);
+  const ancestorPossibilityIds = new Set<string>();
+  const ancestorAgentKeys = new Set<string>();
   const queue: Array<{ sources: readonly string[]; depth: number }> = [
     { sources: input.possibility.sources, depth: 0 },
   ];
@@ -265,10 +277,12 @@ function traceAncestorCost(input: {
       const producer = input.factProducer.get(factId);
       if (!producer || visitedPossibilities.has(producer.id)) continue;
       visitedPossibilities.add(producer.id);
+      ancestorPossibilityIds.add(producer.id);
       const nextDepth = item.depth + 1;
       if (nextDepth > maxDepth) maxDepth = nextDepth;
 
       for (const run of input.runsByPossibilityId.get(producer.id) ?? []) {
+        ancestorAgentKeys.add(run.id);
         const usage = resolveRunUsage(run);
         totalCostUsd += usage.costUsd;
         totalTokens += usage.totalTokens;
@@ -280,10 +294,20 @@ function traceAncestorCost(input: {
     }
   }
 
+  const matchedBg = (input.backgroundTasks ?? []).filter(
+    (bg) =>
+      (bg.possibilityId && ancestorPossibilityIds.has(bg.possibilityId)) ||
+      (bg.createdByAgentKey && ancestorAgentKeys.has(bg.createdByAgentKey)),
+  );
+  const bgCost = computeBackgroundTaskCost(matchedBg);
+  totalCostUsd += bgCost.costUsd;
+  totalTokens += bgCost.equivalentTokens;
+
   return {
     depth: maxDepth,
     costUsd: totalCostUsd,
     totalTokens,
+    backgroundDurationMs: bgCost.durationMs,
   };
 }
 
@@ -297,6 +321,7 @@ export function scorePossibilityForAStar(input: {
   goals?: readonly Goal[];
   retractedFactIds?: ReadonlySet<string>;
   agentRuns?: readonly SelectorAgentRunLike[];
+  backgroundTasks?: readonly BackgroundTaskCostRecord[];
   category?: string;
   expectedFlagCount?: number;
   config?: Partial<AStarSelectorConfig>;
@@ -309,6 +334,7 @@ export function scorePossibilityForAStar(input: {
     goals: input.goals,
     retractedFactIds: input.retractedFactIds,
     agentRuns: input.agentRuns,
+    ...(input.backgroundTasks ? { backgroundTasks: input.backgroundTasks } : {}),
     category: input.category,
     expectedFlagCount: input.expectedFlagCount,
     config: input.config,
@@ -387,6 +413,7 @@ export function rankOpenPossibilitiesByCost(
       possibility: candidate,
       factProducer,
       runsByPossibilityId,
+      ...(input.backgroundTasks ? { backgroundTasks: input.backgroundTasks } : {}),
     });
     const rawUsdOrTokenCost =
       ancestor.costUsd > 0
@@ -415,6 +442,7 @@ export function rankOpenPossibilitiesByCost(
     const saturated = k >= cfg.saturationThreshold && !hasPostFailurePositiveClue;
     const unfrozenByNewFact = k >= cfg.saturationThreshold && hasPostFailurePositiveClue;
     const gSaturation = saturated ? cfg.saturationPenalty : 0;
+    const preconditionsUnmet = !checklist.normalizedProfile.preconditionsMet;
 
     // Graph-based heuristic reductions on top of checklist signal/goal proximity.
     let hGraph = 0;
@@ -469,11 +497,13 @@ export function rankOpenPossibilitiesByCost(
         hChecklist: roundScore(checklist.checklistHAdjustment),
         hGraph: roundScore(hGraph),
         failureCount: k,
+        preconditionsUnmet,
         saturated,
         unfrozenByNewFact,
         ancestorDepth: ancestor.depth,
         ancestorCostUsd: roundScore(ancestor.costUsd),
         ancestorTokens: ancestor.totalTokens,
+        ancestorBackgroundDurationMs: ancestor.backgroundDurationMs,
         checklist,
         normalizedProfile: checklist.normalizedProfile,
       },
@@ -484,6 +514,9 @@ export function rankOpenPossibilitiesByCost(
     if (a.breakdown.saturated !== b.breakdown.saturated) {
       return a.breakdown.saturated ? 1 : -1;
     }
+    if (a.breakdown.preconditionsUnmet !== b.breakdown.preconditionsUnmet) {
+      return a.breakdown.preconditionsUnmet ? 1 : -1;
+    }
     if (Math.abs(a.breakdown.totalScore - b.breakdown.totalScore) > 1e-9) {
       return a.breakdown.totalScore - b.breakdown.totalScore;
     }
@@ -492,6 +525,9 @@ export function rankOpenPossibilitiesByCost(
 
   return {
     orderedIds: scored.map((entry) => entry.breakdown.possibilityId),
+    readyOrderedIds: scored
+      .filter((entry) => !entry.breakdown.saturated && !entry.breakdown.preconditionsUnmet)
+      .map((entry) => entry.breakdown.possibilityId),
     ranked: scored.map((entry) => entry.breakdown),
   };
 }

@@ -2090,7 +2090,7 @@ describe("causal graph connectivity & multi-target integration", () => {
     }
   });
 
-  it("steers once after 15 tool calls without facts and disables thinking during summary extraction", async () => {
+  it("steers once only after half of agent timeout elapses (without tool-count trigger) and disables thinking during summary extraction", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "suisei-orch-steer-summary-"));
     try {
       const db = new Database(":memory:");
@@ -2105,7 +2105,7 @@ describe("causal graph connectivity & multi-target integration", () => {
         workspaces,
         agentModel: "main/reasoning-model",
         summaryModel: "fast/summary-mini",
-        timeoutMs: 80,
+        timeoutMs: 1_000,
         summaryTimeoutMs: 1_000,
         log: () => undefined,
       });
@@ -2120,25 +2120,31 @@ describe("causal graph connectivity & multi-target integration", () => {
       const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
       const p1 = graph.declarePossibility({
         taskId: task.id,
-        description: "run 16 tool calls then timeout",
+        description: "run 25 tool calls early then hit half timeout",
         from: [origin.id],
         path: "recon/steer",
       });
 
-      let steeredCountAfter15 = 0;
-      let steeredCountAfter18 = 0;
+      let steeredEarlyBeforeHalf = -1;
+      let steeredCountAfterHalf = 0;
+      let steeredCountAfterMoreTools = 0;
       let summarySessionCtx: MockPromptCtx | undefined;
 
       runPromptHook = async (_tools, _prompt, ctx) => {
         if (ctx.sessionTools === undefined) {
-          for (let i = 0; i < 15; i += 1) {
+          for (let i = 0; i < 25; i += 1) {
             ctx.emitEvent?.({ type: "tool_execution_end" });
           }
-          steeredCountAfter15 = ctx.steeredMessages?.length ?? 0;
-          for (let i = 0; i < 3; i += 1) {
+          // Before agentTimeoutMs / 2 (500ms), high initial tool count must NOT trigger steer.
+          steeredEarlyBeforeHalf = ctx.steeredMessages?.length ?? 0;
+
+          // Wait past agentTimeoutMs / 2 (500ms); timer fires half-time reminder without needing tool calls.
+          await new Promise((r) => setTimeout(r, 560));
+          steeredCountAfterHalf = ctx.steeredMessages?.length ?? 0;
+          for (let i = 0; i < 5; i += 1) {
             ctx.emitEvent?.({ type: "tool_execution_end" });
           }
-          steeredCountAfter18 = ctx.steeredMessages?.length ?? 0;
+          steeredCountAfterMoreTools = ctx.steeredMessages?.length ?? 0;
           expect(ctx.steeredMessages?.[0]).toContain("record_fact");
           ctx.messages.push({
             role: "toolResult",
@@ -2163,12 +2169,14 @@ describe("causal graph connectivity & multi-target integration", () => {
       });
 
       expect(res.timedOut).toBe(true);
-      expect(steeredCountAfter15).toBe(1);
-      expect(steeredCountAfter18).toBe(1);
+      expect(steeredEarlyBeforeHalf).toBe(0);
+      expect(steeredCountAfterHalf).toBe(1);
+      expect(steeredCountAfterMoreTools).toBe(1);
       expect(summarySessionCtx?.thinkingLevel).toBe("off");
       expect(summarySessionCtx?.model).toBe("fast/summary-mini");
 
-      // Also verify steer does NOT fire once record_fact has already committed a Fact.
+      // Also verify half-time steer does NOT fire once record_fact has already committed a Fact,
+      // and default orchestrator does not fire tool-count loop reminder.
       const p2 = graph.declarePossibility({
         taskId: task.id,
         description: "record_fact early avoids steer",
@@ -2177,7 +2185,6 @@ describe("causal graph connectivity & multi-target integration", () => {
       });
       let earlySteeredCount = -1;
       let spinSteeredCount = -1;
-      let spinMessages: string[] = [];
       runPromptHook = async (tools, _prompt, ctx) => {
         if (ctx.sessionTools === undefined) {
           const factTool = tools.find((t) => t.name === "record_fact")!;
@@ -2188,15 +2195,12 @@ describe("causal graph connectivity & multi-target integration", () => {
             undefined,
             undefined as never,
           );
-          for (let i = 0; i < 16; i += 1) {
+          for (let i = 0; i < 30; i += 1) {
             ctx.emitEvent?.({ type: "tool_execution_end" });
           }
           earlySteeredCount = ctx.steeredMessages?.length ?? -1;
-          for (let i = 0; i < 8; i += 1) {
-            ctx.emitEvent?.({ type: "tool_execution_end" });
-          }
+          await new Promise((r) => setTimeout(r, 560));
           spinSteeredCount = ctx.steeredMessages?.length ?? -1;
-          spinMessages = [...(ctx.steeredMessages ?? [])];
           return JSON.stringify({ facts: [], possibilities: [] });
         }
         return JSON.stringify({ facts: [], possibilities: [] });
@@ -2208,8 +2212,42 @@ describe("causal graph connectivity & multi-target integration", () => {
         agentKey: "agent-early-fact",
       });
       expect(earlySteeredCount).toBe(0);
-      expect(spinSteeredCount).toBe(1);
-      expect(spinMessages[0]).toContain("收敛提醒");
+      expect(spinSteeredCount).toBe(0);
+
+      // Explicit maxToolCallsWithoutFact opt-in still emits loop reminder at >= 20 calls without Fact.
+      const spinOrchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        maxToolCallsWithoutFact: 30,
+        timeoutMs: 1_000,
+        log: () => undefined,
+      });
+      const p3 = graph.declarePossibility({
+        taskId: task.id,
+        description: "explicit maxToolCallsWithoutFact emits loop steer",
+        from: [origin.id],
+        path: "recon/explicit-nofact",
+      });
+      let explicitSpinMessages: string[] = [];
+      runPromptHook = async (_tools, _prompt, ctx) => {
+        if (ctx.sessionTools === undefined) {
+          for (let i = 0; i < 24; i += 1) {
+            ctx.emitEvent?.({ type: "tool_execution_end" });
+          }
+          explicitSpinMessages = [...(ctx.steeredMessages ?? [])];
+          return JSON.stringify({ facts: [], possibilities: [] });
+        }
+        return JSON.stringify({ facts: [], possibilities: [] });
+      };
+      await spinOrchestrator.dispatch({
+        taskId: task.id,
+        possibility: p3,
+        agentKey: "agent-explicit-spin",
+      });
+      expect(explicitSpinMessages).toHaveLength(1);
+      expect(explicitSpinMessages[0]).toContain("收敛提醒");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -2748,7 +2786,7 @@ describe("causal graph connectivity & multi-target integration", () => {
       expect(resTokenCap.error).toContain("总 Token 硬上限");
       expect(repos.agentRuns.get("agent-token-cap")?.status).toBe("failed");
 
-      // Case 3: Default convergence caps (without overrides) trigger at 64 total tool calls on single-flag tasks.
+      // Case 3: Default orchestrator does NOT impose tool-call count caps even after 120 calls.
       const defaultOrchestrator = new Orchestrator({
         graph,
         repos,
@@ -2760,36 +2798,27 @@ describe("causal graph connectivity & multi-target integration", () => {
       });
       const pDefaultCap = graph.declarePossibility({
         taskId: task.id,
-        description: "Default 64-call cap probe",
+        description: "High initial tool call count allowed by default",
         from: [origin.id],
-        path: "recon/default-cap",
+        path: "recon/default-nocap",
       });
-      runPromptHook = async (tools, _prompt, ctx) => {
+      runPromptHook = async (_tools, _prompt, ctx) => {
         if (ctx.sessionTools !== undefined) {
           return JSON.stringify({ facts: [], possibilities: [] });
         }
-        const recordFact = tools.find((t) => t.name === "record_fact")!;
-        for (let i = 0; i < 64; i += 1) {
-          if (i === 20 || i === 42) {
-            await recordFact.execute(
-              `call_fact_mid_${i}`,
-              { content: `default cap mid finding ${i}`, path: "recon/mid2" },
-              new AbortController().signal,
-            );
-          }
+        for (let i = 0; i < 120; i += 1) {
           ctx.emitEvent?.({ type: "tool_execution_end" });
         }
-        await ctx.aborted;
-        return "";
+        return JSON.stringify({ facts: [], possibilities: [] });
       };
       const resDefaultCap = await defaultOrchestrator.dispatch({
         taskId: task.id,
         possibility: pDefaultCap,
         round: 1,
-        agentKey: "agent-default-cap",
+        agentKey: "agent-default-nocap",
       });
-      expect(resDefaultCap.stopReason).toBe("turn_budget_exhausted");
-      expect(resDefaultCap.error).toContain("(64/64)");
+      expect(resDefaultCap.stopReason).toBeUndefined();
+      expect(resDefaultCap.error).toBeUndefined();
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -3018,6 +3047,7 @@ describe("causal graph connectivity & multi-target integration", () => {
         repos,
         checker,
         workspaces,
+        maxTotalToolCalls: 32,
         maxToolCallsWithoutFact: 12,
         timeoutMs: 10_000,
         summaryTimeoutMs: 1_000,

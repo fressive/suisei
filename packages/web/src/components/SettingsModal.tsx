@@ -133,7 +133,7 @@ export function SettingsModal({
               maxConcurrentPerTask: r.maxConcurrentPerTask,
               maxConcurrentPerProvider: r.maxConcurrentPerProvider,
               timeoutMs: r.timeoutMs,
-              maxRounds: r.maxRounds,
+              maxSubagents: r.maxSubagents,
               maxDispatchPerRound: r.maxDispatchPerRound,
               taskTimeBudgetMinutes: r.taskTimeBudgetMinutes,
               taskCostBudgetUsd: r.taskCostBudgetUsd,
@@ -141,7 +141,7 @@ export function SettingsModal({
               possibilitySelectionMode: r.possibilitySelectionMode,
               dynamicSubagentBudget: r.dynamicSubagentBudget,
               autoScheduleEnabled: r.autoScheduleEnabled,
-              requeueOnMaxRounds: r.requeueOnMaxRounds,
+              requeueOnMaxSubagents: r.requeueOnMaxSubagents,
               schedulePolicy: r.schedulePolicy,
               platformMaxContainers: r.platformMaxContainers,
               maxConcurrentTasks: r.maxConcurrentTasks,
@@ -191,12 +191,12 @@ export function SettingsModal({
       form.maxConcurrentSubagents < 1 ||
       form.maxConcurrentPerTask < 1 ||
       form.maxConcurrentPerProvider < 1 ||
-      form.maxRounds < 1 ||
+      form.maxSubagents < 1 ||
       form.maxDispatchPerRound < 1 ||
       form.platformMaxContainers < 1 ||
       form.maxConcurrentTasks < 1
     ) {
-      setError("并发上限、平台最大容器数、轮数与派发数量均需 >= 1");
+      setError("并发上限、平台最大容器数与 Subagent 上限均需 >= 1");
       return;
     }
     if (form.maxConcurrentRemoteTasks < 0 || form.maxConcurrentLocalTasks < 0) {
@@ -822,17 +822,17 @@ export function SettingsModal({
                     onChange={(e) => setTimeoutSeconds(e.target.value)}
                   />
                 </Field>
-                <Field label="单次运行最大轮数" hint="Planner 最多规划推进轮次">
+                <Field label="单次运行最大 Subagent 数" hint="单次运行累计最多派发的 Subagent 总数">
                   <TextInput
                     type="number"
                     min={1}
-                    value={form.maxRounds}
+                    value={form.maxSubagents}
                     onChange={(e) =>
-                      setForm({ ...form, maxRounds: Math.max(1, Number(e.target.value) || 1) })
+                      setForm({ ...form, maxSubagents: Math.max(1, Number(e.target.value) || 1) })
                     }
                   />
                 </Field>
-                <Field label="每轮最大派发数" hint="每轮最高并发 Possibility 数">
+                <Field label="单任务调度并发上限" hint="同任务内同时执行的最大 Subagent 数">
                   <TextInput
                     type="number"
                     min={1}
@@ -861,10 +861,10 @@ export function SettingsModal({
                   onChange={(checked) => setForm({ ...form, autoScheduleEnabled: checked })}
                 />
                 <ToggleRow
-                  label="超过最大轮数后自动重排至队尾"
-                  description="任务跑满 maxRounds 仍未完成时（未手动停止或触发熔断），自动排至队列末尾等待续跑"
-                  checked={form.requeueOnMaxRounds ?? false}
-                  onChange={(checked) => setForm({ ...form, requeueOnMaxRounds: checked })}
+                  label="超过最大 Subagent 数后自动重排至队尾"
+                  description="任务耗尽 maxSubagents 仍未完成时（未手动停止或触发熔断），自动排至队列末尾等待续跑"
+                  checked={form.requeueOnMaxSubagents ?? false}
+                  onChange={(checked) => setForm({ ...form, requeueOnMaxSubagents: checked })}
                 />
               </div>
 

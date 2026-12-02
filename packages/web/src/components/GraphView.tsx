@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type cytoscape from "cytoscape";
 import type { Core } from "cytoscape";
-import { getAssetDetails, type Asset, type TaskGraph } from "../api.ts";
+import { getAssetDetails, type Asset, type PossibilityCostProfile, type TaskGraph } from "../api.ts";
 import type {
   GraphLayoutName,
   PathLayoutDirection,
@@ -72,6 +72,7 @@ export interface PossibilityLike {
   path: string;
   sources?: string[];
   targets?: string[];
+  costProfile?: PossibilityCostProfile;
 }
 
 export function buildAssetElements(assets: readonly Asset[]): GraphNode[] {
@@ -228,17 +229,20 @@ export function buildPossibilityElements(params: {
     }
     const posId = `pos:${possibility.id}`;
     nodeIds.add(posId);
-    nodes.push({
-      group: "nodes",
-      data: {
-        id: posId,
-        label: truncateLabel(possibility.description),
-        kind: "possibility",
-        path: possibility.path,
-        detail: possibility.owner ? `进行中: ${possibility.owner}` : "未认领",
-        claimed: Boolean(possibility.owner),
-      },
-    });
+      const costHint = possibility.costProfile?.expectedCost
+        ? ` · cost:${possibility.costProfile.expectedCost}`
+        : "";
+      nodes.push({
+        group: "nodes",
+        data: {
+          id: posId,
+          label: truncateLabel(possibility.description),
+          kind: "possibility",
+          path: possibility.path,
+          detail: `${possibility.owner ? `进行中: ${possibility.owner}` : "未认领"}${costHint}`,
+          claimed: Boolean(possibility.owner),
+        },
+      });
     for (const sourceCy of visibleSources) {
       edges.push({
         group: "edges",
@@ -1390,6 +1394,11 @@ export function GraphView({
       }
       const id = `fact:${fact.id}`;
       nodeIds.add(id);
+      const dynamicSuffix = fact.dynamic
+        ? fact.containerEpoch
+          ? ` · dynamic (Epoch #${fact.containerEpoch})`
+          : " · dynamic"
+        : "";
       nodes.push({
         group: "nodes",
         data: {
@@ -1397,7 +1406,7 @@ export function GraphView({
           label: truncateLabel(fact.content),
           kind: "fact",
           path: fact.path,
-          detail: fact.path,
+          detail: `${fact.path}${dynamicSuffix}`,
         },
         ...(reserved ? { classes: "reserved" } : {}),
       });

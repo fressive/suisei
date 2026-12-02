@@ -155,9 +155,10 @@ export function AgentsPanel({
 }: AgentsPanelProps): React.ReactElement {
   const [statusFilter, setStatusFilter] = useState<AgentStatusFilter>("all");
   const [transcriptFilter, setTranscriptFilter] = useState<TranscriptFilter>("all");
-  const [expandThinking, setExpandThinking] = useState(true);
-  const [expandTools, setExpandTools] = useState(true);
+  const [expandThinking, setExpandThinking] = useState(false);
+  const [expandTools, setExpandTools] = useState(false);
   const [expandPrompts, setExpandPrompts] = useState(false);
+  const [expandContext, setExpandContext] = useState(false);
   const [detail, setDetail] = useState<AgentRunDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
@@ -257,6 +258,7 @@ export function AgentsPanel({
 
   useEffect(() => {
     setMissingTargetNotice(null);
+    setExpandContext(false);
   }, [selectedAgentId]);
 
   useEffect(() => {
@@ -729,10 +731,10 @@ export function AgentsPanel({
           </div>
         ) : activeAgent ? (
           <>
-            {/* Agent detail header & lineage card */}
-            <div className="shrink-0 space-y-2.5 border-b border-[var(--color-border)] bg-[var(--color-panel)]/70 p-3">
+            {/* Agent detail header & compact collapsible lineage strip */}
+            <div className="shrink-0 space-y-2 border-b border-[var(--color-border)] bg-[var(--color-panel)]/70 px-3 py-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                   <Button
                     size="xs"
                     variant="secondary"
@@ -781,78 +783,139 @@ export function AgentsPanel({
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-[var(--color-muted)]">
-                  <span>开始 {formatClock(activeAgent.startedAt)}</span>
-                  {activeAgent.finishedAt && (
-                    <span>结束 {formatClock(activeAgent.finishedAt)}</span>
-                  )}
-                  <span>消息 {activeAgent.messages.length}</span>
-                  <TokenSummaryInline
-                    summary={
-                      agentSummaryById.get(activeAgent.id)?.tokenUsage ?? EMPTY_TOKEN_SUMMARY
-                    }
-                    label="Tokens"
-                  />
-                </div>
+                {(() => {
+                  const summary = agentSummaryById.get(activeAgent.id);
+                  const usage = summary?.tokenUsage ?? EMPTY_TOKEN_SUMMARY;
+                  const totalTok = usage.total.totalTokens;
+                  const durationMs = summary?.durationMs ?? null;
+                  return (
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-[var(--color-muted)] tabular-nums">
+                      <span>{formatClock(activeAgent.startedAt)}</span>
+                      {durationMs !== null && <span>{formatDuration(durationMs)}</span>}
+                      <span>消息 {activeAgent.messages.length}</span>
+                      {totalTok > 0 && (
+                        <span
+                          className="inline-flex items-center gap-0.5 text-[var(--color-text)]"
+                          title={`I ${usage.total.input} / O ${usage.total.output} / C ${usage.total.cached}`}
+                        >
+                          <IconBolt size={10} className="text-[var(--color-accent)]" />
+                          {formatTokensCompact(totalTok)}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
 
               {activeAgent.error && activeAgent.status !== "completed" && (
-                <div className="rounded border border-[var(--color-danger)]/50 bg-[var(--color-danger)]/10 px-2.5 py-1.5 font-mono text-[11px] text-[var(--color-danger)]">
-                  错误: {activeAgent.error}
+                <div className="rounded border border-[var(--color-danger)]/50 bg-[var(--color-danger)]/10 px-2.5 py-1 font-mono text-[11px] text-[var(--color-danger)]">
+                  <div className={expandContext ? "" : "line-clamp-2"}>
+                    错误: {activeAgent.error}
+                  </div>
                 </div>
               )}
 
-              {/* Lineage links: Parent, Possibility, Produced Facts, Child Agents */}
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                {detail?.parentAgent && (
-                  <button
-                    type="button"
-                    onClick={() => onSelectAgent(detail.parentAgent!.id)}
-                    className="cursor-pointer rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-2 py-0.5 font-mono text-[10px] text-[var(--color-accent)] hover:border-[var(--color-accent)]"
-                  >
-                    ↑ 派生自 {detail.parentAgent.kind}:{detail.parentAgent.id.slice(0, 12)}
-                  </button>
-                )}
+              {/* Lineage & Possibility summary: compact single-line preview by default so transcript stays tall */}
+              {(detail?.parentAgent ||
+                detail?.possibility ||
+                (detail?.producedFacts.length ?? 0) > 0 ||
+                (detail?.childAgents.length ?? 0) > 0) && (
+                <div className="space-y-1.5 text-[11px]">
+                  <div className="flex items-center gap-1.5">
+                    {detail?.parentAgent && (
+                      <button
+                        type="button"
+                        onClick={() => onSelectAgent(detail.parentAgent!.id)}
+                        className="shrink-0 cursor-pointer rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-accent)] hover:border-[var(--color-accent)]"
+                      >
+                        ↑ {detail.parentAgent.kind}:{detail.parentAgent.id.slice(0, 10)}
+                      </button>
+                    )}
 
-                {detail?.possibility && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onLocateGraphNode?.({ kind: "possibility", id: detail.possibility!.id })
-                    }
-                    className="cursor-pointer rounded border border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 px-2 py-0.5 text-[10px] text-[var(--color-warn)] hover:bg-[var(--color-warn)]/20"
-                    title="在探索图谱中定位此方向"
-                  >
-                    方向 [{detail.possibility.path}]: {detail.possibility.description}
-                  </button>
-                )}
+                    {detail?.possibility && !expandContext && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onLocateGraphNode?.({ kind: "possibility", id: detail.possibility!.id })
+                        }
+                        className="min-w-0 flex-1 cursor-pointer truncate rounded border border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 px-2 py-0.5 text-left text-[10px] text-[var(--color-warn)] hover:bg-[var(--color-warn)]/20"
+                        title={`${detail.possibility.description}\n\n（点击在探索图谱中定位此方向）`}
+                      >
+                        方向 [{detail.possibility.path}]: {detail.possibility.description}
+                      </button>
+                    )}
 
-                {detail?.producedFacts.map((fact) => (
-                  <button
-                    key={fact.id}
-                    type="button"
-                    onClick={() => onLocateGraphNode?.({ kind: "fact", id: fact.id })}
-                    className="cursor-pointer rounded border border-[var(--color-ok)]/40 bg-[var(--color-ok)]/10 px-2 py-0.5 font-mono text-[10px] text-[var(--color-ok)] hover:bg-[var(--color-ok)]/20"
-                    title={fact.content}
-                  >
-                    +Fact [{fact.path}]
-                  </button>
-                ))}
+                    {!expandContext && (detail?.producedFacts.length ?? 0) > 0 && (
+                      <span className="shrink-0 rounded border border-[var(--color-ok)]/35 bg-[var(--color-ok)]/10 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-ok)]">
+                        +{detail!.producedFacts.length} Fact
+                      </span>
+                    )}
+                    {!expandContext && (detail?.childAgents.length ?? 0) > 0 && (
+                      <span className="shrink-0 rounded border border-[var(--color-accent)]/35 bg-[var(--color-accent)]/10 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-accent)]">
+                        ↓ {detail!.childAgents.length} 子Agent
+                      </span>
+                    )}
 
-                {detail?.childAgents.map((child) => (
-                  <button
-                    key={child.id}
-                    type="button"
-                    onClick={() => onSelectAgent(child.id)}
-                    className="cursor-pointer rounded border border-[var(--color-accent)]/40 bg-[var(--color-accent)]/10 px-2 py-0.5 font-mono text-[10px] text-[var(--color-accent)] hover:bg-[var(--color-accent)]/20"
-                  >
-                    ↓ 派生子 Agent {child.id.slice(0, 12)}
-                  </button>
-                ))}
-              </div>
+                    {(detail?.possibility ||
+                      (detail?.producedFacts.length ?? 0) > 0 ||
+                      (detail?.childAgents.length ?? 0) > 0) && (
+                      <button
+                        type="button"
+                        onClick={() => setExpandContext((prev) => !prev)}
+                        className="ml-auto shrink-0 cursor-pointer rounded border border-[var(--color-border)] bg-[var(--color-bg)]/70 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-muted)] hover:text-[var(--color-text)]"
+                      >
+                        {expandContext ? "收起详情" : "展开方向/血缘"}
+                      </button>
+                    )}
+                  </div>
+
+                  {expandContext && (
+                    <div className="flex max-h-40 flex-wrap items-start gap-1.5 overflow-y-auto rounded-lg border border-[var(--color-border)]/70 bg-[var(--color-bg)]/50 p-2">
+                      {detail?.possibility && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onLocateGraphNode?.({
+                              kind: "possibility",
+                              id: detail.possibility!.id,
+                            })
+                          }
+                          className="w-full cursor-pointer rounded border border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 px-2 py-1 text-left text-[10px] leading-relaxed text-[var(--color-warn)] hover:bg-[var(--color-warn)]/20"
+                          title="在探索图谱中定位此方向"
+                        >
+                          方向 [{detail.possibility.path}]: {detail.possibility.description}
+                        </button>
+                      )}
+
+                      {detail?.producedFacts.map((fact) => (
+                        <button
+                          key={fact.id}
+                          type="button"
+                          onClick={() => onLocateGraphNode?.({ kind: "fact", id: fact.id })}
+                          className="cursor-pointer rounded border border-[var(--color-ok)]/40 bg-[var(--color-ok)]/10 px-2 py-0.5 font-mono text-[10px] text-[var(--color-ok)] hover:bg-[var(--color-ok)]/20"
+                          title={fact.content}
+                        >
+                          +Fact [{fact.path}]
+                        </button>
+                      ))}
+
+                      {detail?.childAgents.map((child) => (
+                        <button
+                          key={child.id}
+                          type="button"
+                          onClick={() => onSelectAgent(child.id)}
+                          className="cursor-pointer rounded border border-[var(--color-accent)]/40 bg-[var(--color-accent)]/10 px-2 py-0.5 font-mono text-[10px] text-[var(--color-accent)] hover:bg-[var(--color-accent)]/20"
+                        >
+                          ↓ 派生子 Agent {child.id.slice(0, 12)}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Transcript filter bar */}
-              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--color-border)]/60 pt-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--color-border)]/60 pt-1.5">
                 <div className="flex flex-wrap items-center gap-1">
                   {(
                     [
@@ -1077,7 +1140,14 @@ function MessageCard({
       )}
 
       <div className="space-y-2">
-        {blocks.map(({ block, originalIndex }) => {
+        {blocks.length === 0 ? (
+          <div className="rounded border border-dashed border-[var(--color-border)]/60 bg-[var(--color-bg)]/40 px-2.5 py-1.5 font-mono text-[10px] text-[var(--color-muted)]">
+            {message.role === "system"
+              ? "系统提示词未在历史会话中保存文本内容（旧版本运行记录或空增量片段）。"
+              : "(无文本块)"}
+          </div>
+        ) : (
+          blocks.map(({ block, originalIndex }) => {
           if (block.type === "thinking") {
             return (
               <details
@@ -1249,7 +1319,8 @@ function MessageCard({
               {block.text}
             </pre>
           );
-        })}
+        })
+        )}
       </div>
     </div>
   );

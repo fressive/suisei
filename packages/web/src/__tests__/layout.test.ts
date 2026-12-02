@@ -44,7 +44,7 @@ describe("layout classes", () => {
     expect(app).toContain("flex h-full flex-col overflow-hidden");
   });
 
-  it("hides the rightmost task inspector panel and expands center column on lg+ in project view", () => {
+  it("hides the rightmost task inspector panel and expands center column on lg+ in project and analytics views", () => {
     expect(app).toContain(
       '"grid-cols-1 lg:grid-cols-[276px_minmax(0,1fr)] xl:grid-cols-[288px_minmax(0,1fr)]"',
     );
@@ -52,7 +52,12 @@ describe("layout classes", () => {
       '"grid-cols-1 lg:grid-cols-[276px_minmax(0,1fr)_360px] xl:grid-cols-[288px_minmax(0,1fr)_392px]"',
     );
     expect(app).toContain("max-h-[34vh] space-y-1 overflow-y-auto");
-    expect(app).toMatch(/\{!isProjectView && \(\s*<aside/);
+    expect(app).toMatch(/\{!isWideCenterView && \(\s*<aside/);
+  });
+
+  it("wires top-level AnalyticsView switcher into the console shell", () => {
+    expect(app).toContain('setMainView("analytics")');
+    expect(app).toContain("<AnalyticsView");
   });
 
   it("provides mobile single-pane switching and bottom navigation below lg", () => {
@@ -68,5 +73,14 @@ describe("layout classes", () => {
     expect(app).toContain('aria-label="主页自动刷新间隔"');
     expect(app).toContain("refreshSignal={projectRefreshSignal}");
     expect(projectView).toContain("lastRefreshSeqRef");
+  });
+
+  it("wires background task list and report tab into the main workspace tab bar", () => {
+    const inspector = read("../components/InspectorPanel.tsx");
+    expect(app).toContain('setTaskCenterTab("tasks")');
+    expect(app).toContain('setTaskCenterTab("report")');
+    expect(app).toContain("<BackgroundTasksPanel");
+    expect(app).toContain("<ReportTab");
+    expect(inspector).not.toContain('label="报告"');
   });
 });

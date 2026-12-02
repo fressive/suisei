@@ -29,6 +29,7 @@ import {
   type RemoveTasksResult,
 } from "../orchestrator/scheduler.ts";
 import { ProgressLog } from "../agent/progress-log.ts";
+import type { BackgroundProcessSummary } from "../agent/background-process.ts";
 import { resolveFactSourceLink, resolveTaskFactSources } from "../agent/fact-tool-link.ts";
 import { probeIsolationLayer, supportsBwrap } from "../agent/sandbox-tools.ts";
 import { supportsLandlock } from "../agent/landlock/binary.ts";
@@ -124,7 +125,7 @@ export interface ApiRuntimeHooks {
   };
   startTaskRun: (
     taskId: string,
-    options?: { maxRounds?: number; manualControl?: boolean },
+    options?: { maxSubagents?: number; maxRounds?: number; manualControl?: boolean },
   ) => void;
   startManualAgent?: (
     taskId: string,
@@ -138,6 +139,20 @@ export interface ApiRuntimeHooks {
   stopManualAgent?: (taskId: string, agentId: string) => boolean;
   isTaskRunning: (taskId: string) => boolean;
   getTaskRunInfo?: (taskId: string) => TaskRunInfo | undefined;
+  listBackgroundTasks?: (taskId: string) => BackgroundProcessSummary[];
+  getBackgroundTaskLogs?: (
+    taskId: string,
+    bgId: string,
+    tailLines?: number,
+  ) =>
+    | { ok: true; summary: BackgroundProcessSummary; content: string }
+    | { ok: false; error: string };
+  stopBackgroundTask?: (
+    taskId: string,
+    bgId: string,
+  ) =>
+    | { ok: true; summary: BackgroundProcessSummary; wasAlive: boolean }
+    | { ok: false; error: string };
   listActiveRuns?: () => TaskRunInfo[];
   getSchedulerState?: (projectId?: string) => SchedulerState;
   enqueueSchedulerTasks?: (taskIds: string[], options?: { front?: boolean }) => EnqueueTasksResult;
@@ -1229,6 +1244,7 @@ export class ApiServer {
         running: this.options.runtime?.isTaskRunning(taskId) ?? false,
         runInfo: this.options.runtime?.getTaskRunInfo?.(taskId) ?? null,
         tokenUsage: this.options.repos.agentRuns.summarizeTokenUsageByTask(taskId),
+        backgroundTasks: this.options.runtime?.listBackgroundTasks?.(taskId) ?? [],
         platform: resolved
           ? {
               kind: resolved.provider.kind,
@@ -1240,6 +1256,41 @@ export class ApiServer {
             }
           : null,
       };
+    });
+
+    this.route("GET", "/api/tasks/:tid/background-tasks", (ctx) => {
+      const taskId = ctx.params["tid"] as string;
+      const task = this.options.graph.getTask(taskId);
+      if (!task) throw new HttpError(404, "task not found");
+      return {
+        tasks: this.options.runtime?.listBackgroundTasks?.(taskId) ?? [],
+      };
+    });
+
+    this.route("GET", "/api/tasks/:tid/background-tasks/:bgId/logs", (ctx) => {
+      const taskId = ctx.params["tid"] as string;
+      const bgId = ctx.params["bgId"] as string;
+      if (!this.options.graph.getTask(taskId)) throw new HttpError(404, "task not found");
+      const rawTail = ctx.query.get("tail");
+      const parsedTail = rawTail ? Number.parseInt(rawTail, 10) : undefined;
+      const tailLines =
+        parsedTail !== undefined && Number.isFinite(parsedTail)
+          ? Math.max(10, Math.min(500, parsedTail))
+          : undefined;
+      const res = this.options.runtime?.getBackgroundTaskLogs?.(taskId, bgId, tailLines);
+      if (!res) throw new HttpError(404, "background task logs unavailable");
+      if (!res.ok) throw new HttpError(404, res.error);
+      return { summary: res.summary, content: res.content };
+    });
+
+    this.route("POST", "/api/tasks/:tid/background-tasks/:bgId/stop", (ctx) => {
+      const taskId = ctx.params["tid"] as string;
+      const bgId = ctx.params["bgId"] as string;
+      if (!this.options.graph.getTask(taskId)) throw new HttpError(404, "task not found");
+      const res = this.options.runtime?.stopBackgroundTask?.(taskId, bgId);
+      if (!res) throw new HttpError(404, "background task stop unavailable");
+      if (!res.ok) throw new HttpError(404, res.error);
+      return { summary: res.summary, wasAlive: res.wasAlive };
     });
 
     this.route("GET", "/api/tasks/:tid/metrics", (ctx) => {
@@ -1640,17 +1691,18 @@ export class ApiServer {
       if (this.options.runtime.isTaskRunning(taskId)) {
         throw new HttpError(409, "task is already running");
       }
-      const body = ctx.body as { maxRounds?: number; manualControl?: boolean } | undefined;
-      const maxRounds =
-        typeof body?.maxRounds === "number" && body.maxRounds >= 1
-          ? Math.floor(body.maxRounds)
-          : undefined;
+      const body = ctx.body as
+        | { maxSubagents?: number; maxRounds?: number; manualControl?: boolean }
+        | undefined;
+      const rawLimit = body?.maxSubagents ?? body?.maxRounds;
+      const maxSubagents =
+        typeof rawLimit === "number" && rawLimit >= 1 ? Math.floor(rawLimit) : undefined;
       const manualControl =
         typeof body?.manualControl === "boolean"
           ? body.manualControl
           : task.status === "finished" || task.status === "completed";
       const runOptions = {
-        ...(maxRounds !== undefined ? { maxRounds } : {}),
+        ...(maxSubagents !== undefined ? { maxSubagents } : {}),
         ...(manualControl ? { manualControl: true } : {}),
       };
       try {
@@ -2501,8 +2553,10 @@ export class ApiServer {
       if (body.autoScheduleEnabled !== undefined) {
         patch.autoScheduleEnabled = body.autoScheduleEnabled;
       }
-      if (body.requeueOnMaxRounds !== undefined) {
-        patch.requeueOnMaxRounds = body.requeueOnMaxRounds;
+      if (body.requeueOnMaxSubagents !== undefined) {
+        patch.requeueOnMaxSubagents = body.requeueOnMaxSubagents;
+      } else if (body.requeueOnMaxRounds !== undefined) {
+        patch.requeueOnMaxSubagents = body.requeueOnMaxRounds;
       }
       if (body.schedulePolicy !== undefined) {
         patch.schedulePolicy = body.schedulePolicy;

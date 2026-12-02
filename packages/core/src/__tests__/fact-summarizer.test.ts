@@ -180,7 +180,7 @@ describe("LlmFactSummarizer & Planner/TaskRunner integration", () => {
     runPromptHook = undefined;
   });
 
-  it("skips summarization when facts count is below minFactsToSummarize", async () => {
+  it("skips summarization below minFactsToSummarize (default 12) and throttles small incremental deltas (< 5) to reuse cached summary", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "suisei-fact-sum-skip-"));
     try {
       const { repos, task, updates } = setupEnv(tempDir);
@@ -188,16 +188,15 @@ describe("LlmFactSummarizer & Planner/TaskRunner integration", () => {
         repos,
         cwd: tempDir,
         onAgentUpdate: (run) => updates.push(run),
-        minFactsToSummarize: 8,
       });
 
-      const facts = Array.from({ length: 5 }, (_, idx) =>
+      const smallFacts = Array.from({ length: 11 }, (_, idx) =>
         makeFact(idx + 1, `port ${80 + idx} open`, "recon/port", task.id),
       );
       const res = await summarizer.summarize({
         taskId: task.id,
         taskTitle: task.title,
-        facts,
+        facts: smallFacts,
         goals: [],
         round: 1,
       });
@@ -207,6 +206,60 @@ describe("LlmFactSummarizer & Planner/TaskRunner integration", () => {
       expect(
         repos.agentRuns.listByTask(task.id).filter((r) => r.kind === "summarizer"),
       ).toHaveLength(0);
+
+      // Once >= 12 facts exist, initial summarization runs once.
+      const twelveFacts = [
+        ...smallFacts,
+        makeFact(12, "robots.txt exposes /admin", "recon/web", task.id),
+      ];
+      runPromptHook = async () => "### 已确立入口与利用链\n- `fact0012` /admin found";
+      const first = await summarizer.summarize({
+        taskId: task.id,
+        taskTitle: task.title,
+        facts: twelveFacts,
+        goals: [],
+        round: 2,
+      });
+      expect(first?.coveredUpToSeq).toBe(12);
+      expect(capturedPrompts).toHaveLength(1);
+
+      // Adding 1..4 new facts reuses cached summary so Planner appends them raw without LLM call.
+      const fifteenFacts = [
+        ...twelveFacts,
+        makeFact(13, "delta 1", "recon/web", task.id),
+        makeFact(14, "delta 2", "recon/web", task.id),
+        makeFact(15, "delta 3", "recon/web", task.id),
+        makeFact(16, "delta 4", "recon/web", task.id),
+      ];
+      const throttled = await summarizer.summarize({
+        taskId: task.id,
+        taskTitle: task.title,
+        facts: fifteenFacts,
+        goals: [],
+        round: 3,
+        previousSummary: first,
+      });
+      expect(throttled?.cached).toBe(true);
+      expect(throttled?.coveredUpToSeq).toBe(12);
+      expect(capturedPrompts).toHaveLength(1);
+
+      // Adding a 5th uncovered fact (>= 5) triggers incremental re-summarization.
+      const seventeenFacts = [
+        ...fifteenFacts,
+        makeFact(17, "delta 5", "exploit/web", task.id),
+      ];
+      runPromptHook = async () => "### 已确立入口与利用链\n- `fact0017` exploit path";
+      const second = await summarizer.summarize({
+        taskId: task.id,
+        taskTitle: task.title,
+        facts: seventeenFacts,
+        goals: [],
+        round: 4,
+        previousSummary: throttled,
+      });
+      expect(second?.cached).toBeUndefined();
+      expect(second?.coveredUpToSeq).toBe(17);
+      expect(capturedPrompts).toHaveLength(2);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -221,6 +274,7 @@ describe("LlmFactSummarizer & Planner/TaskRunner integration", () => {
         cwd: tempDir,
         onAgentUpdate: (run) => updates.push(run),
         minFactsToSummarize: 3,
+        minDeltaFactsToSummarize: 2,
       });
 
       const facts1 = [
@@ -496,7 +550,11 @@ describe("LlmFactSummarizer & Planner/TaskRunner integration", () => {
       });
 
     try {
-      const summarizer = new LlmFactSummarizer({ repos, timeoutMs: 30 });
+      const summarizer = new LlmFactSummarizer({
+        repos,
+        timeoutMs: 30,
+        minFactsToSummarize: 8,
+      });
       const prev: FactSummaryResult = { summary: "Prev digest", coveredUpToSeq: 2, coveredCount: 2 };
       const result = await summarizer.summarize({
         taskId: task.id,

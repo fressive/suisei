@@ -171,7 +171,14 @@ export interface TaskRunInfo {
   taskId: string;
   startedAt: string;
   round: number;
+  /** @deprecated Legacy mirror of `maxSubagents`. */
   maxRounds: number;
+  /** Total Subagents dispatched so far in this run. */
+  subagentsDispatched?: number;
+  /** Currently active in-flight Subagents for this run. */
+  activeSubagents?: number;
+  /** Maximum total Subagents allowed for this run. */
+  maxSubagents?: number;
   phase: TaskRunPhase;
   lastMessage?: string;
   /** True when the run was manually started by the operator (e.g. after `finished`). */
@@ -392,7 +399,10 @@ export interface RuntimeSettings {
   maxConcurrentPerTask: number;
   maxConcurrentPerProvider: number;
   timeoutMs: number;
-  maxRounds: number;
+  /** Maximum total Subagents dispatched per Task run. */
+  maxSubagents: number;
+  /** @deprecated Legacy alias for `maxSubagents` (accepted on patch/import). */
+  maxRounds?: number;
   maxDispatchPerRound: number;
   /** Automatically dispatch queued Tasks within concurrency limits. */
   autoScheduleEnabled: boolean;
@@ -404,7 +414,9 @@ export interface RuntimeSettings {
   taskTokenBudgetM?: number;
   /** Possibility selection policy: `"llm"` (default, uses `plan.dispatch`) or `"programmatic_cost"` (A* minimum-cost). */
   possibilitySelectionMode?: PossibilitySelectionMode;
-  /** Re-queue an unfinished Task to the tail of the scheduler queue when it exhausts `maxRounds`. */
+  /** Re-queue an unfinished Task to the tail of the scheduler queue when it exhausts `maxSubagents`. */
+  requeueOnMaxSubagents?: boolean;
+  /** @deprecated Legacy alias for `requeueOnMaxSubagents` (accepted on patch/import). */
   requeueOnMaxRounds?: boolean;
   /** Enable pure-LLM semantic deduplication for non-reserved Facts. */
   factDedupEnabled: boolean;
@@ -470,6 +482,8 @@ export interface Task {
   title: string;
   status: TaskStatus;
   createdAt: string;
+  /** Latest ISO activity timestamp across facts, possibilities, goals, reflog, and agent runs. */
+  lastActivityAt?: string;
   /**
    * The Task's identifier on the platform it came from, e.g. a CTF's
    * `unique_code`.

@@ -31,10 +31,43 @@ export interface PromptAsset {
 
 export interface PromptBackgroundProcess {
   id: string;
+  kind?: "startup" | "agent";
+  status?: "running" | "completed" | "failed" | "stopped";
   label?: string;
   command: string;
   pid: number | null;
   logPath: string;
+  outputPath?: string;
+  resultSummary?: string;
+  exitCode?: number | null;
+  durationMs?: number;
+}
+
+/**
+ * Render active and recently completed Task-scoped background tasks (`startup`
+ * scans and `agent` fuzz/scan/relay jobs) for Subagent or Planner prompts.
+ */
+export function renderBackgroundTasksSection(
+  processes: readonly PromptBackgroundProcess[],
+  header = "## 当前任务已存活后台进程（或异步任务，跨 Agent 持久运行；可用 `background_process` 查看/读取）",
+): string {
+  const lines = processes.map((proc) => {
+    const kindTag = proc.kind ? `${proc.kind}, ` : "";
+    const statusTag = proc.status ?? "running";
+    const durTag =
+      typeof proc.durationMs === "number" && proc.durationMs >= 0
+        ? `, ${(proc.durationMs / 1000).toFixed(0)}s`
+        : "";
+    const exitTag =
+      proc.status && proc.status !== "running" && proc.exitCode !== null && proc.exitCode !== undefined
+        ? `, exit=${proc.exitCode}`
+        : "";
+    const meta = `pid=${proc.pid ?? "n/a"} | ${kindTag}${statusTag}${exitTag}${durTag}`;
+    const outPart = proc.outputPath ? ` | out: \`${proc.outputPath}\`` : "";
+    const sumPart = proc.resultSummary ? ` | summary: ${proc.resultSummary}` : "";
+    return `- [${proc.id}]${proc.label ? ` (${proc.label})` : ""} ${meta} | cmd: \`${proc.command}\` | log: \`${proc.logPath}\`${outPart}${sumPart}`;
+  });
+  return [header, ...lines].join("\n");
 }
 
 export interface AcceptedFlagRecord {
@@ -136,7 +169,7 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
     // so every Task and Subagent shares the static system prefix in KV cache.
     "- 严禁读写或执行框架自身源码、配置及数据库。",
     "- 围绕当前分支开展探索，不越权发散无关高耗时试错；脚本保持有限并发、显式超时与精简输出，报错或超时须先排查原因再下结论。",
-    "- 需跨命令保持长驻后台进程或中继时使用 `background_process` 管理；高负载试错避免拖垮跳板与共享节点。",
+    "- 仅对长期耗时任务（如大词表 Fuzz/爆破、全量模板扫描、耗时编译或长驻中继/监听）使用 `background_process(action=\"start\", ...)` 挂起（相当于 `nohup` 跨 Agent 运行，计入任务成本）以免阻塞当前 Agent；挂起后勿死等，继续其他检查或结束交由后续 Agent 读取日志与产物；快速命令直接用 `bash`，高负载试错避免拖垮跳板与共享节点。",
     "- 未经实测证实服务端真正拦截前，严禁在本地预过滤候选输入；外层网关/限流拦截（`blocked/edge`、`infra/rate-limit`）须与目标本体否定结论（`negative/*`）严格区分。",
     "- 目标行为突变或失联时优先核查实例变更与漂移，勿反复消耗基础设施/网关节点。",
     `- 仅将经输出明确证实的新结论通过 \`record_fact\` 逐条落库（含准确组件/版本指纹，禁写猜测或重复前情）；大文件先检索定位再局部读取，大输出存 \`artifacts/\`。`,
@@ -433,15 +466,7 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
   }
 
   if (input.activeBackgroundProcesses && input.activeBackgroundProcesses.length > 0) {
-    parts.push(
-      [
-        "## 当前任务已存活后台进程（可直接复用；可用 `background_process` 查看状态/日志）",
-        ...input.activeBackgroundProcesses.map(
-          (proc) =>
-            `- [${proc.id}]${proc.label ? ` (${proc.label})` : ""} pid=${proc.pid ?? "n/a"} | cmd: \`${proc.command}\` | log: \`${proc.logPath}\``,
-        ),
-      ].join("\n"),
-    );
+    parts.push(renderBackgroundTasksSection(input.activeBackgroundProcesses));
   }
 
   const seeds = input.context.contextSeeds;

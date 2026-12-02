@@ -1,7 +1,7 @@
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createSubagentSession, isAbortError, runAbortablePrompt } from "../agent/pi-runtime.ts";
 import { extractJsonObject } from "../agent/parse-submission.ts";
-import { serializeAgentTranscript, trackSessionTranscript } from "../agent/transcript.ts";
+import { serializeSessionTranscript, trackSessionTranscript } from "../agent/transcript.ts";
 import { newId, now } from "../ids.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import type {
@@ -187,7 +187,7 @@ export class LlmSupervisor {
       // that looks like a real "no action" conclusion — while still honoring
       // the abort signal.
       const text = await runAbortablePrompt(handle, prompt, input.signal);
-      let snapshot = serializeAgentTranscript(handle.session.messages, model);
+      let snapshot = serializeSessionTranscript(handle, model);
       let parsed = parseSupervisorOutput(text, input);
       const rawFirst = extractJsonObject(text, isSupervisorCandidate);
       if ((!rawFirst || typeof rawFirst !== "object") && !input.signal?.aborted) {
@@ -196,7 +196,7 @@ export class LlmSupervisor {
           buildSupervisorRepairPrompt(),
           input.signal,
         );
-        snapshot = serializeAgentTranscript(handle.session.messages, model);
+        snapshot = serializeSessionTranscript(handle, model);
         const rawRepaired = extractJsonObject(repaired, isSupervisorCandidate);
         if (rawRepaired && typeof rawRepaired === "object") {
           parsed = parseSupervisorOutput(repaired, input);
@@ -220,9 +220,7 @@ export class LlmSupervisor {
     } catch (error) {
       const aborted = Boolean(input.signal?.aborted || isAbortError(error));
       if (repos && shouldPersist && createdHere) {
-        const snapshot = handle
-          ? serializeAgentTranscript(handle.session.messages, model)
-          : undefined;
+        const snapshot = handle ? serializeSessionTranscript(handle, model) : undefined;
         repos.agentRuns.update(agentId, {
           status: "failed",
           finishedAt: now(),
@@ -254,13 +252,16 @@ export function buildSupervisorPrompt(
   // Put static instructions and JSON schema first, followed by stepped Facts,
   // and place volatile per-tick active status (`lastSeen`, `activeCmd`, `ruleDecision`)
   // at the end so watchdog inspections share a stable prefix across ticks.
+  const hasAmbiguousOverlap = (input.ruleDecision.ambiguousPairs?.length ?? 0) > 0;
   parts.push(
     [
-      "你是 Suisei 的 supervisor-agent，负责判定活跃探索线是否重复、停滞或有未覆盖 Goal（不做具体图规划）。",
-      "## 判定要求",
-      "1. 两条活跃线实质重复且攻同一目标时，保留信息更充分者，其余 id 放入 `terminate`。",
-      "2. 结合 `lastSeen`/`activeCmd`/`progress.log`，原地打转无推进才放入 `stalled`；若带有 `activeCmd=...` 且 `lastSeen` 较新说明脚本正阻塞运行，勿误杀。",
-      "3. 仅当活跃线全停或未满足 Goal 长期无人推进时设 `replan: true`。所有 id 须精确来自下方列表；无问题返回空数组。",
+      "你是 Suisei 的 supervisor-agent，负责判定活跃探索线是否停滞或有未覆盖 Goal（不做具体图规划）。",
+      "## 判定要求（宁漏勿误杀，避免打断正常推进）",
+      hasAmbiguousOverlap
+        ? "1. `terminate`（严格去重）：仅当灰色重叠列表中两条活跃线攻打同一组件、同一端点且采用相同利用向量时，保留信息更充分者、将其余 id 放入 `terminate`；不同攻击面、互补阶段或刚产出 Fact 收尾中的线严禁终止。"
+        : "1. `terminate`：本次无待复核重复对，固定输出空数组 `[]`，禁止以“重复”为由终止已在运行的探索线。",
+      "2. `stalled`（严格停滞）：结合 `lastSeen`/`activeCmd`/`recentTool`/`progress.log` 判断；凡带有 `activeCmd=` 或 `recentTool=` 且工具持续推进、或 `lastSeen` 较新，均为正常执行中，严禁放入 `stalled`；仅当长时间无任何进展、进程僵死或已证伪前提后持续死循环空转时才放入 `stalled`。",
+      "3. `replan`：仅当活跃线全停或未满足 Goal 长期无人推进时设为 `true`。所有 id 须精确来自下方列表；无问题返回空数组。",
       "",
       "只输出 JSON:",
       "```json",

@@ -37,14 +37,14 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   maxConcurrentPerTask: DEFAULT_CONCURRENCY.maxConcurrentPerTask,
   maxConcurrentPerProvider: DEFAULT_CONCURRENCY.maxConcurrentPerProvider,
   timeoutMs: DEFAULT_SUBAGENT_TIMEOUT_MS,
-  maxRounds: 10,
+  maxSubagents: 15,
   maxDispatchPerRound: 3,
   taskTimeBudgetMinutes: 0,
   taskCostBudgetUsd: 0,
   taskTokenBudgetM: 0,
   possibilitySelectionMode: "llm",
   autoScheduleEnabled: true,
-  requeueOnMaxRounds: false,
+  requeueOnMaxSubagents: false,
   factDedupEnabled: true,
   webAccessEnabled: true,
   dynamicSubagentBudget: true,
@@ -122,7 +122,16 @@ export function loadRuntimeSettings(
   initial: Partial<RuntimeSettings> = {},
 ): RuntimeSettings {
   const stored = repo.getAll();
-  const base: RuntimeSettings = { ...DEFAULT_RUNTIME_SETTINGS, ...initial };
+  const base: RuntimeSettings = {
+    ...DEFAULT_RUNTIME_SETTINGS,
+    ...initial,
+    ...(initial.maxSubagents === undefined && initial.maxRounds !== undefined
+      ? { maxSubagents: initial.maxRounds }
+      : {}),
+    ...(initial.requeueOnMaxSubagents === undefined && initial.requeueOnMaxRounds !== undefined
+      ? { requeueOnMaxSubagents: initial.requeueOnMaxRounds }
+      : {}),
+  };
 
   const stringField = (
     field:
@@ -208,7 +217,11 @@ export function loadRuntimeSettings(
       MAX_SUBAGENT_TIMEOUT_MS,
       readPositiveInt(stored[keyFor("timeoutMs")], base.timeoutMs, 1000),
     ),
-    maxRounds: readPositiveInt(stored[keyFor("maxRounds")], base.maxRounds, 1),
+    maxSubagents: readPositiveInt(
+      stored[keyFor("maxSubagents")] ?? stored[keyFor("maxRounds")],
+      base.maxSubagents,
+      1,
+    ),
     maxDispatchPerRound: readPositiveInt(
       stored[keyFor("maxDispatchPerRound")],
       base.maxDispatchPerRound,
@@ -218,9 +231,9 @@ export function loadRuntimeSettings(
       stored[keyFor("autoScheduleEnabled")],
       base.autoScheduleEnabled,
     ),
-    requeueOnMaxRounds: readBoolean(
-      stored[keyFor("requeueOnMaxRounds")],
-      base.requeueOnMaxRounds ?? false,
+    requeueOnMaxSubagents: readBoolean(
+      stored[keyFor("requeueOnMaxSubagents")] ?? stored[keyFor("requeueOnMaxRounds")],
+      base.requeueOnMaxSubagents ?? false,
     ),
     factDedupEnabled: readBoolean(stored[keyFor("factDedupEnabled")], base.factDedupEnabled),
     webAccessEnabled: readBoolean(
@@ -320,7 +333,7 @@ export function saveRuntimeSettings(
       | "maxConcurrentPerTask"
       | "maxConcurrentPerProvider"
       | "timeoutMs"
-      | "maxRounds"
+      | "maxSubagents"
       | "maxDispatchPerRound"
       | "platformMaxContainers"
       | "maxConcurrentTasks"
@@ -383,7 +396,7 @@ export function saveRuntimeSettings(
   const checkBoolean = (
     field:
       | "autoScheduleEnabled"
-      | "requeueOnMaxRounds"
+      | "requeueOnMaxSubagents"
       | "factDedupEnabled"
       | "webAccessEnabled"
       | "dynamicSubagentBudget",
@@ -398,7 +411,7 @@ export function saveRuntimeSettings(
   };
 
   checkBoolean("autoScheduleEnabled", patch.autoScheduleEnabled);
-  checkBoolean("requeueOnMaxRounds", patch.requeueOnMaxRounds);
+  checkBoolean("requeueOnMaxSubagents", patch.requeueOnMaxSubagents ?? patch.requeueOnMaxRounds);
   checkBoolean("factDedupEnabled", patch.factDedupEnabled);
   checkBoolean("webAccessEnabled", patch.webAccessEnabled);
   checkBoolean("dynamicSubagentBudget", patch.dynamicSubagentBudget);
@@ -481,7 +494,7 @@ export function saveRuntimeSettings(
   checkInt("maxConcurrentPerTask", patch.maxConcurrentPerTask, 1);
   checkInt("maxConcurrentPerProvider", patch.maxConcurrentPerProvider, 1);
   checkInt("timeoutMs", patch.timeoutMs, 1000, MAX_SUBAGENT_TIMEOUT_MS);
-  checkInt("maxRounds", patch.maxRounds, 1);
+  checkInt("maxSubagents", patch.maxSubagents ?? patch.maxRounds, 1);
   checkInt("maxDispatchPerRound", patch.maxDispatchPerRound, 1);
   checkInt("platformMaxContainers", patch.platformMaxContainers, 1);
   checkInt("maxConcurrentTasks", patch.maxConcurrentTasks, 1);
@@ -509,7 +522,7 @@ export const CONCURRENCY_SETTING_KEYS = [
   "maxConcurrentPerTask",
   "maxConcurrentPerProvider",
   "timeoutMs",
-  "maxRounds",
+  "maxSubagents",
   "maxDispatchPerRound",
   "taskTimeBudgetMinutes",
   "taskCostBudgetUsd",
@@ -517,7 +530,7 @@ export const CONCURRENCY_SETTING_KEYS = [
   "possibilitySelectionMode",
   "dynamicSubagentBudget",
   "autoScheduleEnabled",
-  "requeueOnMaxRounds",
+  "requeueOnMaxSubagents",
   "schedulePolicy",
   "platformMaxContainers",
   "maxConcurrentTasks",
@@ -551,7 +564,7 @@ export function exportConcurrencyConfig(
       maxConcurrentPerTask: runtime.maxConcurrentPerTask,
       maxConcurrentPerProvider: runtime.maxConcurrentPerProvider,
       timeoutMs: runtime.timeoutMs,
-      maxRounds: runtime.maxRounds,
+      maxSubagents: runtime.maxSubagents,
       maxDispatchPerRound: runtime.maxDispatchPerRound,
       taskTimeBudgetMinutes: runtime.taskTimeBudgetMinutes ?? 0,
       taskCostBudgetUsd: runtime.taskCostBudgetUsd ?? 0,
@@ -559,7 +572,7 @@ export function exportConcurrencyConfig(
       possibilitySelectionMode: runtime.possibilitySelectionMode ?? "llm",
       dynamicSubagentBudget: runtime.dynamicSubagentBudget ?? true,
       autoScheduleEnabled: runtime.autoScheduleEnabled,
-      requeueOnMaxRounds: runtime.requeueOnMaxRounds ?? false,
+      requeueOnMaxSubagents: runtime.requeueOnMaxSubagents ?? false,
       schedulePolicy: runtime.schedulePolicy,
       platformMaxContainers: runtime.platformMaxContainers,
       maxConcurrentTasks: runtime.maxConcurrentTasks,
@@ -664,6 +677,12 @@ export function parseConcurrencyConfigImport(payload: unknown): Partial<RuntimeS
     if (srcObj[key] !== undefined) {
       patchRecord[key] = srcObj[key];
     }
+  }
+  if (patch.maxSubagents === undefined && srcObj["maxRounds"] !== undefined) {
+    patchRecord["maxSubagents"] = srcObj["maxRounds"];
+  }
+  if (patch.requeueOnMaxSubagents === undefined && srcObj["requeueOnMaxRounds"] !== undefined) {
+    patchRecord["requeueOnMaxSubagents"] = srcObj["requeueOnMaxRounds"];
   }
   if (Object.keys(patch).length === 0) {
     throw new Error("并发配置中未包含任何有效的并发参数");

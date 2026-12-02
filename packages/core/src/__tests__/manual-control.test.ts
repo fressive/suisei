@@ -383,9 +383,10 @@ describe("manual control & manual agent", () => {
       };
     });
 
-    // Normal TaskRunner run exits at round 1 without invoking planner when all goals are satisfied.
-    const normalSummary = await app.taskRunner.run(task.id, { maxRounds: 1 });
-    expect(normalSummary.rounds).toBe(1);
+    // Normal TaskRunner run exits immediately without invoking planner when all goals are satisfied.
+    const normalSummary = await app.taskRunner.run(task.id, { maxSubagents: 1 });
+    expect(normalSummary.rounds).toBe(0);
+    expect(normalSummary.subagentsDispatched).toBe(0);
     expect(normalSummary.completed).toBe(true);
     expect(planSpy).not.toHaveBeenCalled();
 

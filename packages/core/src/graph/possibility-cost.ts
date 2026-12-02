@@ -33,7 +33,7 @@ export const COST_PROFILE_WEIGHTS = {
     moderate: 1.5,
     many: 3.5,
   } satisfies Record<PossibilityEstimatedTurns, number>,
-  preconditionsMissing: 4.5,
+  preconditionsMissing: 18.0,
   requiresStateMutation: 2.0,
   requiresExternalDependency: 2.0,
   reproducibility: {

@@ -1,7 +1,7 @@
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createSubagentSession, runPrompt } from "../agent/pi-runtime.ts";
 import { extractJsonObject } from "../agent/parse-submission.ts";
-import { serializeAgentTranscript, trackSessionTranscript } from "../agent/transcript.ts";
+import { serializeSessionTranscript, trackSessionTranscript } from "../agent/transcript.ts";
 import { selectSteppedTail } from "../agent/prompts.ts";
 import { newId, now } from "../ids.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
@@ -168,7 +168,7 @@ export class LlmJudgeChecker implements GoalChecker {
       const text = await runPrompt(handle, prompt);
       const parsed = parseJudgeOutput(text);
       if (repos && shouldPersist) {
-        const snapshot = serializeAgentTranscript(handle.session.messages, model);
+        const snapshot = serializeSessionTranscript(handle, model);
         repos.agentRuns.update(agentId, {
           status: "completed",
           finishedAt: now(),
@@ -191,9 +191,7 @@ export class LlmJudgeChecker implements GoalChecker {
       };
     } catch (error) {
       if (repos && shouldPersist) {
-        const snapshot = handle
-          ? serializeAgentTranscript(handle.session.messages, model)
-          : undefined;
+        const snapshot = handle ? serializeSessionTranscript(handle, model) : undefined;
         repos.agentRuns.update(agentId, {
           status: "failed",
           finishedAt: now(),

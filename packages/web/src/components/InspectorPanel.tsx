@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   api,
   formatAssetComponent,
@@ -14,17 +14,18 @@ import {
   type FactSourceLink,
   type Goal,
   type Possibility,
-  type ProjectSettings,
+  type PossibilityCostProfile,
   type ReflogEntry,
   type SettingsResponse,
   type Task,
   type TaskGraph,
-  type TaskReport,
 } from "../api.ts";
-const ReportTab = lazy(() =>
-  import("./ReportTab.tsx").then((m) => ({ default: m.ReportTab })),
-);
 import { resolveFactJumpTarget, type SelectedNode } from "../state.ts";
+import {
+  computeChecklistEstimate,
+  getPathToneColor,
+  isTimelineNegativeFactPath as isNegativeOrBlockedFactPath,
+} from "./timeline.ts";
 import { Button, SectionTitle, Select, TextArea, TextInput } from "./ui.tsx";
 import {
   IconAgents,
@@ -44,15 +45,12 @@ export interface LogEntry {
 
 interface InspectorPanelProps {
   projectId: string | null;
-  projectSettings?: ProjectSettings | null;
   task: Task | null;
   graph: TaskGraph | null;
   agents?: AgentRunSummary[];
   factSources?: Record<string, FactSourceLink>;
-  liveReport?: TaskReport | null;
   onJumpToToolCall?: (source: FactSourceLink) => void;
   onJumpToAgentRun?: (agentId: string) => void;
-  onTaskUpdated?: (updatedTask: Task) => void;
   selectedNode: SelectedNode;
   onSelectNode: (node: SelectedNode) => void;
   pathFilter: string;
@@ -87,7 +85,7 @@ function formatAgentSourceLabel(source: FactSourceLink): string {
   return `${kindLabel}${roundSuffix} · ${source.agentId.slice(0, 12)}`;
 }
 
-type InspectorTab = "goals" | "facts" | "possibilities" | "assets" | "report" | "trace";
+type InspectorTab = "goals" | "facts" | "possibilities" | "assets" | "trace";
 
 const ASSET_STATES: AssetState[] = ["unknown", "alive", "suspicious", "compromised"];
 const ASSET_KINDS: AssetKind[] = ["host", "domain", "url", "service", "credential"];
@@ -121,15 +119,12 @@ function parseComponentsInput(raw: string): AssetComponent[] {
 
 export function InspectorPanel({
   projectId,
-  projectSettings = null,
   task,
   graph,
   agents = EMPTY_AGENTS,
   factSources = EMPTY_FACT_SOURCES,
-  liveReport = null,
   onJumpToToolCall,
   onJumpToAgentRun,
-  onTaskUpdated,
   selectedNode,
   onSelectNode,
   pathFilter,
@@ -167,24 +162,40 @@ export function InspectorPanel({
   const handleJumpDeclareFromFact = (factId: string): void => {
     setDeclarePresetFactId(factId);
     setTab("possibilities");
+    onSelectNode(null);
   };
 
-  return (
-    <div className="flex h-full min-h-0 flex-col overflow-hidden">
-      {selectedNode && (
+  if (selectedNode) {
+    return (
+      <div className="flex h-full min-h-0 flex-col overflow-hidden">
+        {actionError && (
+          <div className="shrink-0 border-b border-[var(--color-danger)]/30 bg-[var(--color-danger)]/10 px-3 py-1.5 text-[11px] text-[var(--color-danger)]">
+            {actionError}
+          </div>
+        )}
         <SelectedNodeCard
           graph={graph}
           agents={agents}
           factSources={factSources}
           onJumpToToolCall={onJumpToToolCall}
+          onJumpToAgentRun={onJumpToAgentRun}
           selectedNode={selectedNode}
           onSelectNode={onSelectNode}
+          onFilterPathAndBack={(nextPath) => {
+            onChangePathFilter(nextPath);
+            setTab(selectedNode.kind === "possibility" ? "possibilities" : "facts");
+            onSelectNode(null);
+          }}
           onDeclareFromFact={handleJumpDeclareFromFact}
           onGraphMutated={onGraphMutated}
           onError={setActionError}
         />
-      )}
+      </div>
+    );
+  }
 
+  return (
+    <div className="flex h-full min-h-0 flex-col overflow-hidden">
       {/* Tab bar */}
       <div className="flex shrink-0 items-stretch overflow-x-auto border-b border-[var(--color-border)] bg-[var(--color-panel)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         <TabButton
@@ -217,22 +228,6 @@ export function InspectorPanel({
             graph.assets.length > taskAssetCount
               ? `${taskAssetCount}/${graph.assets.length}`
               : String(taskAssetCount)
-          }
-        />
-        <TabButton
-          active={tab === "report"}
-          onClick={() => setTab("report")}
-          label="报告"
-          badge={
-            liveReport && liveReport.taskId === task.id
-              ? liveReport.status === "generating"
-                ? "…"
-                : liveReport.status === "ready"
-                  ? "✓"
-                  : liveReport.status === "failed"
-                    ? "!"
-                    : undefined
-              : undefined
           }
         />
         <TabButton
@@ -302,25 +297,6 @@ export function InspectorPanel({
             onError={setActionError}
           />
         )}
-        {tab === "report" && (
-          <Suspense
-            fallback={
-              <div className="p-4 text-xs text-[var(--color-muted)]">正在加载报告面板…</div>
-            }
-          >
-            <ReportTab
-              task={task}
-              projectSettings={projectSettings}
-              liveReport={liveReport}
-              onTaskUpdated={(updatedTask) => {
-                onTaskUpdated?.(updatedTask);
-                void onRefreshAll();
-              }}
-              onJumpToAgentRun={onJumpToAgentRun}
-              onError={setActionError}
-            />
-          </Suspense>
-        )}
         {tab === "trace" && (
           <TraceTab task={task} graph={graph} logs={logs} onError={setActionError} />
         )}
@@ -366,13 +342,28 @@ function TabButton({
   );
 }
 
+function formatLocalDateTime(iso: string | null | undefined): string {
+  if (!iso) return "-";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return iso;
+  return new Date(ts).toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
 function SelectedNodeCard({
   graph,
   agents,
   factSources,
   onJumpToToolCall,
+  onJumpToAgentRun,
   selectedNode,
   onSelectNode,
+  onFilterPathAndBack,
   onDeclareFromFact,
   onGraphMutated,
   onError,
@@ -381,13 +372,16 @@ function SelectedNodeCard({
   agents: AgentRunSummary[];
   factSources: Record<string, FactSourceLink>;
   onJumpToToolCall?: (source: FactSourceLink) => void;
+  onJumpToAgentRun?: (agentId: string) => void;
   selectedNode: NonNullable<SelectedNode>;
   onSelectNode: (node: SelectedNode) => void;
+  onFilterPathAndBack?: (path: string) => void;
   onDeclareFromFact: (factId: string) => void;
   onGraphMutated: (nextGraph: TaskGraph) => void;
   onError: (msg: string | null) => void;
 }): React.ReactElement | null {
   const [copied, setCopied] = useState(false);
+  const [copiedBody, setCopiedBody] = useState(false);
   const [editingAsset, setEditingAsset] = useState(false);
   const [productInput, setProductInput] = useState("");
   const [versionInput, setVersionInput] = useState("");
@@ -401,6 +395,8 @@ function SelectedNodeCard({
       : null;
 
   useEffect(() => {
+    setCopied(false);
+    setCopiedBody(false);
     setEditingAsset(false);
     if (selectedAsset) {
       const fp = getAssetDetails(selectedAsset);
@@ -414,12 +410,18 @@ function SelectedNodeCard({
       setBannerInput("");
       setComponentsInput("");
     }
-  }, [selectedAsset?.id]);
+  }, [selectedAsset, selectedNode.id, selectedNode.kind]);
 
   const handleCopyId = (id: string): void => {
     void navigator.clipboard?.writeText(id);
     setCopied(true);
     setTimeout(() => setCopied(false), 1200);
+  };
+
+  const handleCopyBody = (text: string): void => {
+    void navigator.clipboard?.writeText(text);
+    setCopiedBody(true);
+    setTimeout(() => setCopiedBody(false), 1200);
   };
 
   let body: React.ReactNode = null;
@@ -433,126 +435,465 @@ function SelectedNodeCard({
     const hasToolCallTarget = Boolean(
       factSource && (factSource.toolCallId !== null || factSource.messageIndex !== null),
     );
-    badge = "FACT";
+    const linkedAsset = fact.assetId
+      ? graph.assets.find((a) => a.id === fact.assetId)
+      : undefined;
+    const producingPossibilities = graph.possibilities.filter(
+      (p) => p.toFactId === fact.id || p.targets?.includes(fact.id),
+    );
+    const downstreamPossibilities = graph.possibilities.filter((p) =>
+      p.sources?.includes(fact.id),
+    );
+    const pathTone = getPathToneColor(fact.path);
+    badge = fact.dynamic
+      ? fact.containerEpoch
+        ? `FACT · DYNAMIC (E${fact.containerEpoch})`
+        : "FACT · DYNAMIC"
+      : "FACT 详情";
+    badgeColor = fact.dynamic ? "var(--color-warn)" : pathTone;
     body = (
-      <>
-        <p className="mt-1 whitespace-pre-wrap break-words text-xs leading-relaxed text-[var(--color-text)]">
-          {fact.content}
-        </p>
-        <div className="mt-2 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10px] text-[var(--color-muted)]">
-          <span className="break-all">path: {fact.path}</span>
-          <span>origin: {fact.origin}</span>
-          <span>seq: #{fact.seq}</span>
-          {fact.discoveredBy && <span className="break-all">by: {fact.discoveredBy}</span>}
-        </div>
-        {factSource && (
-          <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[10px] text-[var(--color-muted)]">
-            <span className="shrink-0">来源 Agent: {formatAgentSourceLabel(factSource)}</span>
-            {factSource.toolCallId && (
-              <span
-                className="min-w-0 max-w-full truncate text-[var(--color-warn)]"
-                title={factSource.toolCallId}
+      <div className="space-y-3">
+        {/* Main content card */}
+        <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/70 p-3">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => onFilterPathAndBack?.(fact.path)}
+                title="返回列表并按此 path 筛选"
+                className="cursor-pointer rounded px-1.5 py-0.5 font-mono text-[10px] hover:underline"
+                style={{
+                  color: pathTone,
+                  border: `1px solid color-mix(in srgb, ${pathTone} 35%, transparent)`,
+                  backgroundColor: `color-mix(in srgb, ${pathTone} 10%, transparent)`,
+                }}
               >
-                call: {factSource.toolCallId}
+                {fact.path}
+              </button>
+              <span className="rounded border border-[var(--color-border)] bg-[var(--color-panel-2)]/60 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-muted)]">
+                #{fact.seq}
               </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleCopyBody(fact.content)}
+              className="inline-flex cursor-pointer items-center gap-1 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)]/50 px-1.5 py-0.5 text-[10px] text-[var(--color-muted)] transition-colors hover:text-[var(--color-text)]"
+            >
+              {copiedBody ? (
+                <>
+                  <IconCheck size={10} className="text-[var(--color-ok)]" />
+                  <span>已复制正文</span>
+                </>
+              ) : (
+                <>
+                  <IconCopy size={10} />
+                  <span>复制正文</span>
+                </>
+              )}
+            </button>
+          </div>
+          <p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-[var(--color-text)]">
+            {fact.content}
+          </p>
+        </div>
+
+        {/* Metadata 2x2 grid */}
+        <div className="grid grid-cols-2 gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/45 p-2.5 text-[10px]">
+          <div>
+            <div className="text-[var(--color-muted)]">来源类型 (Origin)</div>
+            <div className="mt-0.5 font-mono text-[11px] text-[var(--color-text)]">
+              {fact.origin}
+              {fact.discoveredBy ? ` · ${fact.discoveredBy}` : ""}
+            </div>
+          </div>
+          <div>
+            <div className="text-[var(--color-muted)]">状态生命周期</div>
+            <div className="mt-0.5 font-mono text-[11px]">
+              {fact.dynamic ? (
+                <span className="text-[var(--color-warn)]">
+                  动态易失{fact.containerEpoch ? ` (Epoch #${fact.containerEpoch})` : ""}
+                </span>
+              ) : (
+                <span className="text-[var(--color-text)]">静态持久事实</span>
+              )}
+            </div>
+          </div>
+          <div>
+            <div className="text-[var(--color-muted)]">记录时间</div>
+            <div className="mt-0.5 font-mono text-[11px] text-[var(--color-text)]">
+              {formatLocalDateTime(fact.createdAt)}
+            </div>
+          </div>
+          <div>
+            <div className="text-[var(--color-muted)]">关联资产</div>
+            <div className="mt-0.5 font-mono text-[11px]">
+              {fact.assetId ? (
+                <button
+                  type="button"
+                  onClick={() => onSelectNode({ kind: "asset", id: fact.assetId! })}
+                  className="cursor-pointer truncate text-left text-[var(--color-accent)] hover:underline"
+                >
+                  {linkedAsset ? linkedAsset.name : fact.assetId.slice(0, 8)} →
+                </button>
+              ) : (
+                <span className="text-[var(--color-muted)]">无</span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Execution provenance */}
+        <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/45 p-2.5">
+          {factSource && (
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5 font-mono text-[10px] text-[var(--color-muted)]">
+              <span>执行来源: {formatAgentSourceLabel(factSource)}</span>
+              {factSource.toolCallId && (
+                <span className="truncate text-[var(--color-warn)]" title={factSource.toolCallId}>
+                  {factSource.toolName ?? "tool"} · {factSource.toolCallId.slice(0, 14)}
+                </span>
+              )}
+            </div>
+          )}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {factSource && onJumpToToolCall && (
+              <Button
+                size="xs"
+                variant="secondary"
+                onClick={() => onJumpToToolCall(factSource)}
+                title={
+                  hasToolCallTarget
+                    ? `跳转到 ${formatAgentSourceLabel(factSource)} 的 ${sourceNameOrTool(factSource)}`
+                    : `查看来源 ${formatAgentSourceLabel(factSource)}（该 Fact 来自 Agent 结论汇总或早期对话已截断）`
+                }
+              >
+                {hasToolCallTarget ? (
+                  <IconWrench size={11} className="text-[var(--color-warn)]" />
+                ) : (
+                  <IconAgents size={11} className="text-[var(--color-accent)]" />
+                )}
+                <span>
+                  {hasToolCallTarget
+                    ? `查看 Tool Call · ${factSource.toolName ?? "tool"}`
+                    : `查看来源 Agent (${factSource.agentId.slice(0, 12)})`}
+                </span>
+              </Button>
             )}
+            <Button size="xs" variant="primary" onClick={() => onDeclareFromFact(fact.id)}>
+              + 基于此 Fact 声明方向
+            </Button>
+          </div>
+        </div>
+
+        {/* Producing possibilities */}
+        {producingPossibilities.length > 0 && (
+          <div className="space-y-1.5">
+            <SectionTitle>来自探索方向 ({producingPossibilities.length})</SectionTitle>
+            <ul className="space-y-1">
+              {producingPossibilities.map((p) => (
+                <li key={p.id}>
+                  <button
+                    type="button"
+                    onClick={() => onSelectNode({ kind: "possibility", id: p.id })}
+                    className="w-full cursor-pointer rounded-md border border-[var(--color-border)] bg-[var(--color-panel-2)]/35 px-2.5 py-1.5 text-left transition-colors hover:border-[var(--color-warn)]/60 hover:bg-[var(--color-panel-2)]/65"
+                  >
+                    <div className="flex items-center justify-between gap-2 font-mono text-[10px]">
+                      <span className="text-[var(--color-warn)]">
+                        #{p.seq} · {p.path || "general"}
+                      </span>
+                      <span className="text-[var(--color-muted)]">查看 →</span>
+                    </div>
+                    <p className="mt-0.5 line-clamp-2 text-[11px] text-[var(--color-text)]">
+                      {p.description}
+                    </p>
+                  </button>
+                </li>
+              ))}
+            </ul>
           </div>
         )}
-        {fact.assetId && (
-          <button
-            type="button"
-            onClick={() => onSelectNode({ kind: "asset", id: fact.assetId! })}
-            className="mt-1.5 cursor-pointer font-mono text-[10px] text-[var(--color-accent)] hover:underline"
-          >
-            关联资产: {fact.assetId.slice(0, 8)} →
-          </button>
+
+        {/* Downstream possibilities */}
+        {downstreamPossibilities.length > 0 && (
+          <div className="space-y-1.5">
+            <SectionTitle>衍生探索方向 ({downstreamPossibilities.length})</SectionTitle>
+            <ul className="space-y-1">
+              {downstreamPossibilities.map((p) => {
+                const concluded = Boolean(
+                  p.toFactId || p.toGoalId || (p.targets?.length ?? 0) > 0,
+                );
+                const statusText = concluded
+                  ? "已结题"
+                  : p.supersededAt
+                    ? "已替代"
+                    : p.owner
+                      ? "执行中"
+                      : "待派发";
+                return (
+                  <li key={p.id}>
+                    <button
+                      type="button"
+                      onClick={() => onSelectNode({ kind: "possibility", id: p.id })}
+                      className="w-full cursor-pointer rounded-md border border-[var(--color-border)] bg-[var(--color-panel-2)]/35 px-2.5 py-1.5 text-left transition-colors hover:border-[var(--color-accent)]/60 hover:bg-[var(--color-panel-2)]/65"
+                    >
+                      <div className="flex items-center justify-between gap-2 font-mono text-[10px]">
+                        <span className="text-[var(--color-accent)]">
+                          #{p.seq} · {p.path || "general"}
+                        </span>
+                        <span className="text-[var(--color-muted)]">{statusText} →</span>
+                      </div>
+                      <p className="mt-0.5 line-clamp-2 text-[11px] text-[var(--color-text)]">
+                        {p.description}
+                      </p>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
         )}
-        <div className="mt-2 flex flex-wrap items-center gap-1.5">
-          {factSource && onJumpToToolCall && (
-            <Button
-              size="xs"
-              variant="secondary"
-              onClick={() => onJumpToToolCall(factSource)}
-              title={
-                hasToolCallTarget
-                  ? `跳转到 ${formatAgentSourceLabel(factSource)} 的 ${factSource.toolName ?? "tool"} (${factSource.toolCallId ?? "locator"})`
-                  : `查看来源 ${formatAgentSourceLabel(factSource)}（该 Fact 来自 Agent 结论汇总或早期对话已截断）`
-              }
-            >
-              {hasToolCallTarget ? (
-                <IconWrench size={11} className="text-[var(--color-warn)]" />
-              ) : (
-                <IconAgents size={11} className="text-[var(--color-accent)]" />
-              )}
-              <span>
-                {hasToolCallTarget
-                  ? `跳转 Tool Call · ${factSource.toolName ?? "tool"}`
-                  : `查看来源 Agent (${factSource.agentId.slice(0, 12)})`}
-              </span>
-            </Button>
-          )}
-          <Button size="xs" onClick={() => onDeclareFromFact(fact.id)}>
-            + 基于此 Fact 声明方向
-          </Button>
-        </div>
-      </>
+      </div>
     );
   } else if (selectedNode.kind === "possibility") {
     const p = graph.possibilities.find((item) => item.id === selectedNode.id);
     if (!p) return null;
     const targetFactIds =
       p.targets && p.targets.length > 0 ? p.targets : p.toFactId ? [p.toFactId] : [];
-    badge =
-      targetFactIds.length > 0 || p.toGoalId ? "POSSIBILITY · CONCLUDED" : "POSSIBILITY · OPEN";
-    badgeColor = "var(--color-warn)";
+    const concluded = targetFactIds.length > 0 || Boolean(p.toGoalId);
+    const superseded = Boolean(!concluded && p.supersededAt);
+    const pathTone = getPathToneColor(p.path || "");
+    const checklistTags = describeCostProfileBadges(p.costProfile);
+    const checklistEst = computeChecklistEstimate(p.costProfile);
+    const ownerAgent = p.owner ? agents.find((a) => a.id === p.owner) : undefined;
+    badge = concluded
+      ? "POSSIBILITY · 已结题"
+      : superseded
+        ? "POSSIBILITY · 已替代"
+        : p.owner
+          ? "POSSIBILITY · 执行中"
+          : "POSSIBILITY · 待派发";
+    badgeColor = concluded
+      ? "var(--color-ok)"
+      : superseded
+        ? "var(--color-muted)"
+        : p.owner
+          ? "var(--color-warn)"
+          : "var(--color-accent)";
     body = (
-      <>
-        <p className="mt-1 text-xs leading-relaxed text-[var(--color-text)]">{p.description}</p>
-        <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[10px] text-[var(--color-muted)]">
-          <span>path: {p.path || "-"}</span>
-          <span>owner: {p.owner ?? "未认领"}</span>
-          <span>creator: {p.creator}</span>
+      <div className="space-y-3">
+        {/* Description card */}
+        <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/70 p-3">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => onFilterPathAndBack?.(p.path || "")}
+                title="返回列表并按此 path 筛选"
+                className="cursor-pointer rounded px-1.5 py-0.5 font-mono text-[10px] hover:underline"
+                style={{
+                  color: pathTone,
+                  border: `1px solid color-mix(in srgb, ${pathTone} 35%, transparent)`,
+                  backgroundColor: `color-mix(in srgb, ${pathTone} 10%, transparent)`,
+                }}
+              >
+                {p.path || "general"}
+              </button>
+              <span className="rounded border border-[var(--color-border)] bg-[var(--color-panel-2)]/60 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-muted)]">
+                #{p.seq}
+              </span>
+              {checklistEst !== null && (
+                <span className="rounded border border-[var(--color-accent)]/35 bg-[var(--color-accent)]/12 px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-accent)]">
+                  预估 Cost ≈ {checklistEst.toFixed(1)}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => handleCopyBody(p.description)}
+              className="inline-flex cursor-pointer items-center gap-1 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)]/50 px-1.5 py-0.5 text-[10px] text-[var(--color-muted)] transition-colors hover:text-[var(--color-text)]"
+            >
+              {copiedBody ? (
+                <>
+                  <IconCheck size={10} className="text-[var(--color-ok)]" />
+                  <span>已复制</span>
+                </>
+              ) : (
+                <>
+                  <IconCopy size={10} />
+                  <span>复制</span>
+                </>
+              )}
+            </button>
+          </div>
+          <p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-[var(--color-text)]">
+            {p.description}
+          </p>
         </div>
+
+        {/* Metadata 2x2 grid */}
+        <div className="grid grid-cols-2 gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/45 p-2.5 text-[10px]">
+          <div>
+            <div className="text-[var(--color-muted)]">认领执行者 (Owner)</div>
+            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+              <span className={p.owner ? "text-[var(--color-text)]" : "text-[var(--color-muted)]"}>
+                {p.owner ?? "未认领"}
+              </span>
+              {p.owner && ownerAgent && onJumpToAgentRun && (
+                <button
+                  type="button"
+                  onClick={() => onJumpToAgentRun(ownerAgent.id)}
+                  className="cursor-pointer rounded border border-[var(--color-accent)]/35 bg-[var(--color-accent)]/10 px-1 py-0.2 text-[9px] text-[var(--color-accent)] hover:bg-[var(--color-accent)]/20"
+                >
+                  看 Agent 日志 →
+                </button>
+              )}
+            </div>
+          </div>
+          <div>
+            <div className="text-[var(--color-muted)]">提出者 (Creator)</div>
+            <div className="mt-0.5 font-mono text-[11px] text-[var(--color-text)]">
+              {p.creator}
+            </div>
+          </div>
+          <div>
+            <div className="text-[var(--color-muted)]">创建时间</div>
+            <div className="mt-0.5 font-mono text-[11px] text-[var(--color-text)]">
+              {formatLocalDateTime(p.createdAt)}
+            </div>
+          </div>
+          <div>
+            <div className="text-[var(--color-muted)]">
+              {concluded ? "收敛时间" : superseded ? "替代时间" : "认领时间"}
+            </div>
+            <div className="mt-0.5 font-mono text-[11px] text-[var(--color-text)]">
+              {concluded
+                ? formatLocalDateTime(p.concludedAt)
+                : superseded
+                  ? formatLocalDateTime(p.supersededAt)
+                  : formatLocalDateTime(p.claimedAt)}
+            </div>
+          </div>
+        </div>
+
+        {/* Cost profile checklist */}
+        {checklistTags.length > 0 && (
+          <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/45 p-2.5">
+            <div className="mb-1.5 flex items-center justify-between text-[10px] text-[var(--color-muted)]">
+              <span className="font-medium text-[var(--color-text)]">Cost 清单评估属性</span>
+              {checklistEst !== null && (
+                <span className="font-mono text-[var(--color-accent)]">
+                  checklist ≈ {checklistEst.toFixed(1)}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {checklistTags.map((tag) => (
+                <span
+                  key={tag.label}
+                  className="rounded px-1.5 py-0.5 font-mono text-[10px]"
+                  style={{
+                    color: tag.color,
+                    border: `1px solid color-mix(in srgb, ${tag.color} 35%, transparent)`,
+                    backgroundColor: `color-mix(in srgb, ${tag.color} 10%, transparent)`,
+                  }}
+                >
+                  {tag.label}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Source facts */}
         {(p.sources?.length ?? 0) > 0 && (
-          <div className="mt-1.5 flex flex-wrap items-center gap-1 text-[10px] text-[var(--color-muted)]">
-            <span>来源:</span>
-            {p.sources?.map((srcId) => (
-              <button
-                key={srcId}
-                type="button"
-                onClick={() => onSelectNode({ kind: "fact", id: srcId })}
-                className="cursor-pointer rounded bg-[var(--color-panel-2)] px-1 font-mono text-[10px] text-[var(--color-accent)] hover:underline"
-              >
-                fact:{srcId.slice(0, 6)}
-              </button>
-            ))}
+          <div className="space-y-1.5">
+            <SectionTitle>前提来源 Fact ({p.sources?.length ?? 0})</SectionTitle>
+            <ul className="space-y-1">
+              {p.sources?.map((srcId) => {
+                const srcFact = graph.facts.find((f) => f.id === srcId);
+                return (
+                  <li key={srcId}>
+                    <button
+                      type="button"
+                      onClick={() => onSelectNode({ kind: "fact", id: srcId })}
+                      className="w-full cursor-pointer rounded-md border border-[var(--color-border)] bg-[var(--color-panel-2)]/35 px-2.5 py-1.5 text-left transition-colors hover:border-[var(--color-accent)]/60 hover:bg-[var(--color-panel-2)]/65"
+                    >
+                      <div className="flex items-center justify-between gap-2 font-mono text-[10px]">
+                        <span className="text-[var(--color-accent)]">
+                          {srcFact ? `#${srcFact.seq} · ${srcFact.path}` : `fact:${srcId.slice(0, 8)}`}
+                        </span>
+                        <span className="text-[var(--color-muted)]">查看 →</span>
+                      </div>
+                      {srcFact && (
+                        <p className="mt-0.5 line-clamp-2 text-[11px] text-[var(--color-text)]">
+                          {srcFact.content}
+                        </p>
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
           </div>
         )}
+
+        {/* Produced targets / goal */}
         {(targetFactIds.length > 0 || p.toGoalId) && (
-          <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px] text-[var(--color-muted)]">
-            <span>产出:</span>
-            {targetFactIds.map((tgtId) => (
-              <button
-                key={tgtId}
-                type="button"
-                onClick={() => onSelectNode({ kind: "fact", id: tgtId })}
-                className="cursor-pointer rounded bg-[var(--color-panel-2)] px-1 font-mono text-[10px] text-[var(--color-accent)] hover:underline"
-              >
-                fact:{tgtId.slice(0, 6)}
-              </button>
-            ))}
-            {p.toGoalId && (
-              <button
-                type="button"
-                onClick={() => onSelectNode({ kind: "goal", id: p.toGoalId! })}
-                className="cursor-pointer rounded bg-[var(--color-panel-2)] px-1 font-mono text-[10px] text-[var(--color-accent)] hover:underline"
-              >
-                goal:{p.toGoalId.slice(0, 6)}
-              </button>
-            )}
+          <div className="space-y-1.5">
+            <SectionTitle>
+              产出结论 ({targetFactIds.length + (p.toGoalId ? 1 : 0)})
+            </SectionTitle>
+            <ul className="space-y-1">
+              {targetFactIds.map((tgtId) => {
+                const tgtFact = graph.facts.find((f) => f.id === tgtId);
+                return (
+                  <li key={tgtId}>
+                    <button
+                      type="button"
+                      onClick={() => onSelectNode({ kind: "fact", id: tgtId })}
+                      className="w-full cursor-pointer rounded-md border border-[var(--color-ok)]/35 bg-[var(--color-ok)]/8 px-2.5 py-1.5 text-left transition-colors hover:border-[var(--color-ok)]/65"
+                    >
+                      <div className="flex items-center justify-between gap-2 font-mono text-[10px]">
+                        <span className="text-[var(--color-ok)]">
+                          {tgtFact ? `#${tgtFact.seq} · ${tgtFact.path}` : `fact:${tgtId.slice(0, 8)}`}
+                        </span>
+                        <span className="text-[var(--color-muted)]">查看 →</span>
+                      </div>
+                      {tgtFact && (
+                        <p className="mt-0.5 line-clamp-2 text-[11px] text-[var(--color-text)]">
+                          {tgtFact.content}
+                        </p>
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
+              {p.toGoalId && (
+                <li>
+                  {(() => {
+                    const goal = graph.goals.find((g) => g.id === p.toGoalId);
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => onSelectNode({ kind: "goal", id: p.toGoalId! })}
+                        className="w-full cursor-pointer rounded-md border border-[var(--color-ok)]/45 bg-[var(--color-ok)]/12 px-2.5 py-1.5 text-left"
+                      >
+                        <div className="font-mono text-[10px] text-[var(--color-ok)]">
+                          ★ 达成 Goal · {p.toGoalId.slice(0, 8)} →
+                        </div>
+                        {goal && (
+                          <p className="mt-0.5 line-clamp-2 text-[11px] text-[var(--color-text)]">
+                            {goal.description}
+                          </p>
+                        )}
+                      </button>
+                    );
+                  })()}
+                </li>
+              )}
+            </ul>
           </div>
         )}
-      </>
+      </div>
     );
   } else if (selectedNode.kind === "goal") {
     const goal = graph.goals.find((g) => g.id === selectedNode.id);
@@ -726,26 +1067,37 @@ function SelectedNodeCard({
   }
 
   return (
-    <div className="max-h-[38vh] shrink-0 overflow-y-auto overflow-x-hidden border-b border-[var(--color-border)] bg-[var(--color-panel-2)]/55 px-3 py-2.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] sm:px-3.5 sm:py-3">
-      <div className="flex items-center justify-between gap-2">
-        <span
-          className="rounded-full px-2 py-0.5 font-mono text-[9px] font-semibold tracking-wide"
-          style={{
-            color: badgeColor,
-            border: `1px solid color-mix(in srgb, ${badgeColor} 38%, transparent)`,
-            backgroundColor: `color-mix(in srgb, ${badgeColor} 12%, transparent)`,
-          }}
-        >
-          {badge}
-        </span>
-        <div className="flex items-center gap-1.5">
+    <div className="flex h-full min-h-0 flex-col overflow-hidden">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--color-border)] bg-[var(--color-panel)] px-3 py-2 sm:px-3.5">
+        <div className="flex min-w-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={() => onSelectNode(null)}
+            className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)]/60 px-2 py-0.5 text-[11px] text-[var(--color-text)] transition-colors hover:border-[var(--color-muted)]/60 hover:bg-[var(--color-panel-2)]"
+            title="返回列表"
+          >
+            <span>←</span>
+            <span>返回</span>
+          </button>
+          <span
+            className="truncate rounded-full px-2 py-0.5 font-mono text-[9px] font-semibold tracking-wide"
+            style={{
+              color: badgeColor,
+              border: `1px solid color-mix(in srgb, ${badgeColor} 38%, transparent)`,
+              backgroundColor: `color-mix(in srgb, ${badgeColor} 12%, transparent)`,
+            }}
+          >
+            {badge}
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
           <button
             type="button"
             onClick={() => handleCopyId(selectedNode.id)}
             className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-muted)] transition-colors hover:bg-[var(--color-panel-2)] hover:text-[var(--color-text)]"
             title={`复制 ID: ${selectedNode.id}`}
           >
-            <span>{copied ? "已复制" : selectedNode.id.slice(0, 8)}</span>
+            <span>{copied ? "已复制 ID" : selectedNode.id.slice(0, 8)}</span>
             {copied ? (
               <IconCheck size={10} className="text-[var(--color-ok)]" />
             ) : (
@@ -756,13 +1108,13 @@ function SelectedNodeCard({
             type="button"
             onClick={() => onSelectNode(null)}
             className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded text-[var(--color-muted)] transition-colors hover:bg-[var(--color-panel-2)] hover:text-[var(--color-text)]"
-            title="取消选中"
+            title="关闭详情"
           >
             <IconClose size={12} />
           </button>
         </div>
       </div>
-      {body}
+      <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden p-3 sm:p-3.5">{body}</div>
     </div>
   );
 }
@@ -1227,6 +1579,8 @@ function CheckerNameInput({
   );
 }
 
+type FactFilter = "all" | "positive" | "dynamic" | "negative" | "reserved";
+
 function FactsTab({
   task,
   graph,
@@ -1253,6 +1607,7 @@ function FactsTab({
   onError: (msg: string | null) => void;
 }): React.ReactElement {
   const [search, setSearch] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState<FactFilter>("all");
   const [formOpen, setFormOpen] = useState(false);
 
   const [factContent, setFactContent] = useState("");
@@ -1262,16 +1617,53 @@ function FactsTab({
 
   const query = search.trim().toLowerCase();
 
+  const assetsById = useMemo(() => {
+    const map = new Map<string, Asset>();
+    for (const a of graph.assets) map.set(a.id, a);
+    return map;
+  }, [graph.assets]);
+
+  const branchCountByFactId = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const p of graph.possibilities) {
+      for (const sid of p.sources ?? []) {
+        map.set(sid, (map.get(sid) ?? 0) + 1);
+      }
+    }
+    return map;
+  }, [graph.possibilities]);
+
+  const factCounts = useMemo(() => {
+    let dynamic = 0;
+    let negative = 0;
+    let reserved = 0;
+    let positive = 0;
+    for (const f of graph.facts) {
+      if (f.dynamic) dynamic += 1;
+      if (f.path.startsWith("__")) reserved += 1;
+      else if (isNegativeOrBlockedFactPath(f.path)) negative += 1;
+      else positive += 1;
+    }
+    return { all: graph.facts.length, positive, dynamic, negative, reserved };
+  }, [graph.facts]);
+
   const filteredFacts = useMemo(() => {
     return [...graph.facts]
       .filter((f) => (!pathFilter ? true : f.path === pathFilter))
+      .filter((f) => {
+        if (categoryFilter === "all") return true;
+        if (categoryFilter === "dynamic") return Boolean(f.dynamic);
+        if (categoryFilter === "reserved") return f.path.startsWith("__");
+        if (categoryFilter === "negative") return isNegativeOrBlockedFactPath(f.path);
+        return !f.path.startsWith("__") && !isNegativeOrBlockedFactPath(f.path);
+      })
       .filter((f) =>
         !query
           ? true
           : f.content.toLowerCase().includes(query) || f.path.toLowerCase().includes(query),
       )
       .sort((a, b) => b.seq - a.seq);
-  }, [graph.facts, pathFilter, query]);
+  }, [categoryFilter, graph.facts, pathFilter, query]);
 
   const handleAddFact = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault();
@@ -1360,25 +1752,54 @@ function FactsTab({
         </form>
       )}
 
-      <TextInput
-        value={search}
-        onChange={(e) => setSearch(e.target.value)}
-        placeholder="搜索 Fact…"
-      />
+      <div className="space-y-1.5">
+        <TextInput
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="搜索 Fact 内容或 path…"
+        />
+        <div className="flex flex-wrap gap-1">
+          {(
+            [
+              { key: "all", label: `全部 (${factCounts.all})` },
+              { key: "positive", label: `正向 (${factCounts.positive})` },
+              { key: "dynamic", label: `动态 (${factCounts.dynamic})` },
+              { key: "negative", label: `排除/拦截 (${factCounts.negative})` },
+              { key: "reserved", label: `保留 (${factCounts.reserved})` },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              onClick={() => setCategoryFilter(item.key)}
+              className={`cursor-pointer rounded border px-2 py-0.5 text-[10px] transition-colors ${
+                categoryFilter === item.key
+                  ? "border-[var(--color-accent)]/60 bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
+                  : "border-[var(--color-border)] bg-[var(--color-bg)]/60 text-[var(--color-muted)] hover:text-[var(--color-text)]"
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      </div>
 
       <div className="space-y-1.5">
         <SectionTitle>Facts ({filteredFacts.length})</SectionTitle>
         {filteredFacts.length === 0 ? (
           <p className="text-[11px] text-[var(--color-muted)]">暂无匹配的 Fact。</p>
         ) : (
-          <ul className="space-y-1">
+          <ul className="space-y-1.5">
             {filteredFacts.map((fact) => (
               <FactRow
                 key={fact.id}
                 fact={fact}
+                asset={fact.assetId ? assetsById.get(fact.assetId) : undefined}
+                branchCount={branchCountByFactId.get(fact.id) ?? 0}
                 source={resolveFactJumpTarget(fact, factSources, agents)}
                 selected={selectedNode?.kind === "fact" && selectedNode.id === fact.id}
                 onSelect={() => onSelectNode({ kind: "fact", id: fact.id })}
+                onFilterPath={(path) => onChangePathFilter(pathFilter === path ? "" : path)}
                 onJumpToToolCall={onJumpToToolCall}
               />
             ))}
@@ -1390,6 +1811,7 @@ function FactsTab({
 }
 
 type PossibilityFilter = "all" | "open" | "concluded" | "superseded";
+type PossibilitySort = "seq_desc" | "cost_asc";
 
 function PossibilitiesTab({
   task,
@@ -1416,6 +1838,7 @@ function PossibilitiesTab({
 }): React.ReactElement {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<PossibilityFilter>("all");
+  const [sortMode, setSortMode] = useState<PossibilitySort>("seq_desc");
   const [formOpen, setFormOpen] = useState(false);
 
   const [posDesc, setPosDesc] = useState("");
@@ -1438,12 +1861,25 @@ function PossibilitiesTab({
 
   const query = search.trim().toLowerCase();
 
+  const statusCounts = useMemo(() => {
+    let open = 0;
+    let concluded = 0;
+    let superseded = 0;
+    for (const p of graph.possibilities) {
+      const done = Boolean(p.toFactId || p.toGoalId || (p.targets?.length ?? 0) > 0);
+      if (done) concluded += 1;
+      else if (p.supersededAt) superseded += 1;
+      else open += 1;
+    }
+    return { all: graph.possibilities.length, open, concluded, superseded };
+  }, [graph.possibilities]);
+
   const filteredPossibilities = useMemo(() => {
     return [...graph.possibilities]
       .filter((p) => (!pathFilter ? true : p.path === pathFilter))
       .filter((p) => {
         if (statusFilter === "all") return true;
-        const concluded = Boolean(p.toFactId || p.toGoalId);
+        const concluded = Boolean(p.toFactId || p.toGoalId || (p.targets?.length ?? 0) > 0);
         const superseded = Boolean(p.supersededAt);
         if (statusFilter === "concluded") return concluded;
         if (statusFilter === "superseded") return !concluded && superseded;
@@ -1454,8 +1890,15 @@ function PossibilitiesTab({
           ? true
           : p.description.toLowerCase().includes(query) || p.path.toLowerCase().includes(query),
       )
-      .sort((a, b) => b.seq - a.seq);
-  }, [graph.possibilities, pathFilter, query, statusFilter]);
+      .sort((a, b) => {
+        if (sortMode === "cost_asc") {
+          const estA = computeChecklistEstimate(a.costProfile) ?? 999;
+          const estB = computeChecklistEstimate(b.costProfile) ?? 999;
+          if (Math.abs(estA - estB) > 1e-6) return estA - estB;
+        }
+        return b.seq - a.seq;
+      });
+  }, [graph.possibilities, pathFilter, query, sortMode, statusFilter]);
 
   const handleDeclarePos = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault();
@@ -1570,30 +2013,57 @@ function PossibilitiesTab({
         <TextInput
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="搜索 Possibility…"
+          placeholder="搜索 Possibility 描述或 path…"
         />
-        <div className="flex flex-wrap gap-1">
-          {(
-            [
-              { key: "all", label: "全部" },
-              { key: "open", label: "活跃/待探" },
-              { key: "concluded", label: "已结题" },
-              { key: "superseded", label: "已替代" },
-            ] as const
-          ).map((item) => (
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
+          <div className="flex flex-wrap gap-1">
+            {(
+              [
+                { key: "all", label: `全部 (${statusCounts.all})` },
+                { key: "open", label: `活跃 (${statusCounts.open})` },
+                { key: "concluded", label: `已结题 (${statusCounts.concluded})` },
+                { key: "superseded", label: `已替代 (${statusCounts.superseded})` },
+              ] as const
+            ).map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => setStatusFilter(item.key)}
+                className={`cursor-pointer rounded border px-2 py-0.5 text-[10px] transition-colors ${
+                  statusFilter === item.key
+                    ? "border-[var(--color-accent)]/60 bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
+                    : "border-[var(--color-border)] bg-[var(--color-bg)]/60 text-[var(--color-muted)] hover:text-[var(--color-text)]"
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center rounded border border-[var(--color-border)] bg-[var(--color-bg)]/60 p-0.5 text-[10px]">
             <button
-              key={item.key}
               type="button"
-              onClick={() => setStatusFilter(item.key)}
-              className={`cursor-pointer rounded border px-2 py-0.5 text-[10px] transition-colors ${
-                statusFilter === item.key
-                  ? "border-[var(--color-accent)]/60 bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
-                  : "border-[var(--color-border)] bg-[var(--color-bg)]/60 text-[var(--color-muted)] hover:text-[var(--color-text)]"
+              onClick={() => setSortMode("seq_desc")}
+              className={`cursor-pointer rounded px-1.5 py-0.5 transition-colors ${
+                sortMode === "seq_desc"
+                  ? "bg-[var(--color-panel-2)] text-[var(--color-text)]"
+                  : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
               }`}
             >
-              {item.label}
+              最新
             </button>
-          ))}
+            <button
+              type="button"
+              onClick={() => setSortMode("cost_asc")}
+              className={`cursor-pointer rounded px-1.5 py-0.5 transition-colors ${
+                sortMode === "cost_asc"
+                  ? "bg-[var(--color-panel-2)] text-[var(--color-accent)]"
+                  : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
+              }`}
+              title="按 cost_profile 清单预估成本从低到高排序"
+            >
+              预估 Cost ↑
+            </button>
+          </div>
         </div>
       </div>
 
@@ -1602,13 +2072,14 @@ function PossibilitiesTab({
         {filteredPossibilities.length === 0 ? (
           <p className="text-[11px] text-[var(--color-muted)]">暂无匹配的探索方向。</p>
         ) : (
-          <ul className="space-y-1">
+          <ul className="space-y-1.5">
             {filteredPossibilities.map((p) => (
               <PossibilityRow
                 key={p.id}
                 possibility={p}
                 selected={selectedNode?.kind === "possibility" && selectedNode.id === p.id}
                 onSelect={() => onSelectNode({ kind: "possibility", id: p.id })}
+                onFilterPath={(path) => onChangePathFilter(pathFilter === path ? "" : path)}
               />
             ))}
           </ul>
@@ -1618,24 +2089,89 @@ function PossibilitiesTab({
   );
 }
 
+function sourceNameOrTool(source: FactSourceLink): string {
+  return `${source.toolName ?? "tool"} (${source.toolCallId ?? "locator"})`;
+}
+
+function describeCostProfileBadges(
+  profile?: PossibilityCostProfile,
+  compact = false,
+): Array<{ label: string; color: string }> {
+  if (!profile) return [];
+  const tags: Array<{ label: string; color: string }> = [];
+  if (profile.expectedCost) {
+    tags.push({
+      label: compact ? profile.expectedCost : `代价:${profile.expectedCost}`,
+      color:
+        profile.expectedCost === "easy"
+          ? "var(--color-ok)"
+          : profile.expectedCost === "hard"
+            ? "var(--color-danger, #ef4444)"
+            : "var(--color-warn)",
+    });
+  }
+  if (profile.needBruteforce) {
+    tags.push({ label: "爆破/枚举", color: "var(--color-danger, #ef4444)" });
+  }
+  if (profile.preconditionsMet === false) {
+    tags.push({ label: "缺前置条件", color: "var(--color-warn)" });
+  } else if (!compact && profile.preconditionsMet === true) {
+    tags.push({ label: "前置就绪", color: "var(--color-ok)" });
+  }
+  if (profile.directSignalStrength === "strong") {
+    tags.push({ label: "强线索", color: "var(--color-accent)" });
+  } else if (!compact && profile.directSignalStrength) {
+    tags.push({ label: `线索:${profile.directSignalStrength}`, color: "var(--color-muted)" });
+  }
+  if (profile.goalProximity === "direct_goal") {
+    tags.push({ label: "直达目标", color: "var(--color-ok)" });
+  } else if (!compact && profile.goalProximity) {
+    tags.push({ label: `距离:${profile.goalProximity}`, color: "var(--color-muted)" });
+  }
+  if (!compact) {
+    if (profile.scope) {
+      tags.push({ label: `范围:${profile.scope}`, color: "var(--color-muted)" });
+    }
+    if (profile.estimatedTurns) {
+      tags.push({ label: `轮次:${profile.estimatedTurns}`, color: "var(--color-muted)" });
+    }
+    if (profile.needHeavyAnalysis) {
+      tags.push({ label: "重度分析", color: "var(--color-warn)" });
+    }
+    if (profile.requiresStateMutation) {
+      tags.push({ label: "修改状态", color: "var(--color-warn)" });
+    }
+    if (profile.requiresExternalDependency) {
+      tags.push({ label: "外部依赖", color: "var(--color-muted)" });
+    }
+    if (profile.reproducibility) {
+      tags.push({ label: `复现:${profile.reproducibility}`, color: "var(--color-muted)" });
+    }
+  }
+  return tags;
+}
+
 function PossibilityRow({
   possibility,
   selected,
   onSelect,
+  onFilterPath,
 }: {
   possibility: Possibility;
   selected: boolean;
   onSelect: () => void;
+  onFilterPath?: (path: string) => void;
 }): React.ReactElement {
-  const concluded = Boolean(possibility.toFactId || possibility.toGoalId);
+  const targetCount = possibility.targets?.length || (possibility.toFactId ? 1 : 0);
+  const concluded = Boolean(possibility.toFactId || possibility.toGoalId || targetCount > 0);
   const superseded = Boolean(!concluded && possibility.supersededAt);
   const stateLabel = concluded
-    ? "done"
+    ? "已结题"
     : superseded
-      ? "replaced"
+      ? "已替代"
       : possibility.owner
-        ? "claimed"
-        : "open";
+        ? "执行中"
+        : "待派发";
   const stateColor = concluded
     ? "var(--color-ok)"
     : superseded
@@ -1643,24 +2179,27 @@ function PossibilityRow({
       : possibility.owner
         ? "var(--color-warn)"
         : "var(--color-accent)";
+  const pathTone = getPathToneColor(possibility.path || "");
+  const checklistEst = computeChecklistEstimate(possibility.costProfile);
+  const compactTags = describeCostProfileBadges(possibility.costProfile, true);
 
   return (
     <li>
-      <button
-        type="button"
-        onClick={onSelect}
-        className={`w-full cursor-pointer rounded-lg border px-2.5 py-2 text-left transition-all ${
+      <div
+        className={`w-full rounded-lg border px-2.5 py-2 text-left transition-all ${
           selected
             ? "border-[var(--color-accent)] bg-[var(--color-panel-2)] shadow-xs"
             : "border-[var(--color-border)] bg-[var(--color-panel-2)]/25 hover:border-[var(--color-muted)]/50 hover:bg-[var(--color-panel-2)]/60"
         } ${superseded ? "opacity-60" : ""}`}
       >
-        <div className="flex items-center justify-between gap-2">
-          <span className="truncate text-[11px] font-medium text-[var(--color-text)]">
-            {possibility.description}
-          </span>
+        <div className="flex items-start justify-between gap-2">
+          <button type="button" onClick={onSelect} className="min-w-0 flex-1 cursor-pointer text-left">
+            <p className="line-clamp-2 text-[11px] font-medium leading-snug text-[var(--color-text)]">
+              {possibility.description}
+            </p>
+          </button>
           <span
-            className="shrink-0 rounded-full px-1.5 py-0.2 font-mono text-[9px] uppercase"
+            className="shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[9px]"
             style={{
               color: stateColor,
               border: `1px solid color-mix(in srgb, ${stateColor} 35%, transparent)`,
@@ -1670,31 +2209,88 @@ function PossibilityRow({
             {stateLabel}
           </span>
         </div>
-        <div className="mt-1 flex items-center justify-between font-mono text-[10px] text-[var(--color-muted)] tabular-nums">
-          <span>#{possibility.seq}</span>
-          <span className="truncate">{possibility.path || "-"}</span>
+
+        {(compactTags.length > 0 || checklistEst !== null) && (
+          <div className="mt-1.5 flex flex-wrap items-center gap-1">
+            {checklistEst !== null && (
+              <span className="rounded border border-[var(--color-accent)]/35 bg-[var(--color-accent)]/10 px-1 py-0.2 font-mono text-[9px] text-[var(--color-accent)]">
+                cost≈{checklistEst.toFixed(1)}
+              </span>
+            )}
+            {compactTags.map((tag) => (
+              <span
+                key={tag.label}
+                className="rounded px-1 py-0.2 font-mono text-[9px]"
+                style={{
+                  color: tag.color,
+                  border: `1px solid color-mix(in srgb, ${tag.color} 32%, transparent)`,
+                  backgroundColor: `color-mix(in srgb, ${tag.color} 8%, transparent)`,
+                }}
+              >
+                {tag.label}
+              </span>
+            ))}
+          </div>
+        )}
+
+        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5 font-mono text-[10px] text-[var(--color-muted)] tabular-nums">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span>#{possibility.seq}</span>
+            {possibility.path && (
+              <button
+                type="button"
+                onClick={() => onFilterPath?.(possibility.path)}
+                title="点击按此 path 筛选"
+                className="cursor-pointer truncate rounded px-1 py-0.2 hover:underline"
+                style={{
+                  color: pathTone,
+                  border: `1px solid color-mix(in srgb, ${pathTone} 30%, transparent)`,
+                  backgroundColor: `color-mix(in srgb, ${pathTone} 8%, transparent)`,
+                }}
+              >
+                {possibility.path}
+              </button>
+            )}
+            {possibility.owner && <span className="truncate">@{possibility.owner}</span>}
+          </div>
+          {concluded && (
+            <span className="shrink-0 text-[9px] text-[var(--color-ok)]">
+              {possibility.toGoalId
+                ? "★ 达成 Goal"
+                : targetCount > 0
+                  ? `✓ +${targetCount} Fact`
+                  : "✓ 已收敛"}
+            </span>
+          )}
         </div>
-      </button>
+      </div>
     </li>
   );
 }
 
 function FactRow({
   fact,
+  asset,
+  branchCount,
   source,
   selected,
   onSelect,
+  onFilterPath,
   onJumpToToolCall,
 }: {
   fact: Fact;
+  asset?: Asset;
+  branchCount: number;
   source: FactSourceLink | null;
   selected: boolean;
   onSelect: () => void;
+  onFilterPath?: (path: string) => void;
   onJumpToToolCall?: (source: FactSourceLink) => void;
 }): React.ReactElement {
   const hasToolCallTarget = Boolean(
     source && (source.toolCallId !== null || source.messageIndex !== null),
   );
+  const pathTone = getPathToneColor(fact.path);
   return (
     <li>
       <div
@@ -1704,39 +2300,70 @@ function FactRow({
             : "border-[var(--color-border)] bg-[var(--color-panel-2)]/25 hover:border-[var(--color-muted)]/50 hover:bg-[var(--color-panel-2)]/60"
         }`}
       >
+        <div className="mb-1 flex flex-wrap items-center justify-between gap-1">
+          <div className="flex min-w-0 flex-wrap items-center gap-1">
+            <button
+              type="button"
+              onClick={() => onFilterPath?.(fact.path)}
+              title="点击按此 path 筛选"
+              className="cursor-pointer truncate rounded px-1.5 py-0.2 font-mono text-[9px] hover:underline"
+              style={{
+                color: pathTone,
+                border: `1px solid color-mix(in srgb, ${pathTone} 35%, transparent)`,
+                backgroundColor: `color-mix(in srgb, ${pathTone} 10%, transparent)`,
+              }}
+            >
+              {fact.path}
+            </button>
+            {fact.dynamic && (
+              <span className="rounded border border-[var(--color-warn)]/40 bg-[var(--color-warn)]/12 px-1 py-0.2 font-mono text-[9px] text-[var(--color-warn)]">
+                dynamic{fact.containerEpoch ? ` E${fact.containerEpoch}` : ""}
+              </span>
+            )}
+            {asset && (
+              <span
+                className="max-w-36 truncate rounded border border-[var(--color-border)] bg-[var(--color-bg)]/70 px-1 py-0.2 font-mono text-[9px] text-[var(--color-muted)]"
+                title={asset.name}
+              >
+                {asset.name}
+              </span>
+            )}
+          </div>
+          <span className="shrink-0 font-mono text-[9px] text-[var(--color-muted)] tabular-nums">
+            #{fact.seq} · {fact.origin}
+          </span>
+        </div>
+
         <button type="button" onClick={onSelect} className="w-full cursor-pointer text-left">
-          <p className="line-clamp-2 text-[11px] leading-snug text-[var(--color-text)]">
+          <p className="line-clamp-3 text-[11px] leading-relaxed text-[var(--color-text)]">
             {fact.content}
           </p>
         </button>
-        <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[10px] text-[var(--color-muted)] tabular-nums">
-          <button
-            type="button"
-            onClick={onSelect}
-            className="min-w-0 flex-1 cursor-pointer truncate text-left"
-          >
-            #{fact.seq} · {fact.origin} · {fact.path}
-          </button>
-          {source && onJumpToToolCall && (
-            <button
-              type="button"
-              onClick={() => onJumpToToolCall(source)}
-              title={
-                hasToolCallTarget
-                  ? `跳转到 ${formatAgentSourceLabel(source)} 的 ${source.toolName ?? "tool"} (${source.toolCallId ?? "locator"})`
-                  : `查看来源 ${formatAgentSourceLabel(source)}`
-              }
-              className={`inline-flex shrink-0 cursor-pointer items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[9px] transition-colors ${
-                hasToolCallTarget
-                  ? "border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 text-[var(--color-warn)] hover:border-[var(--color-warn)]/70 hover:bg-[var(--color-warn)]/20"
-                  : "border-[var(--color-accent)]/35 bg-[var(--color-accent)]/10 text-[var(--color-accent)] hover:border-[var(--color-accent)]/65 hover:bg-[var(--color-accent)]/20"
-              }`}
-            >
-              {hasToolCallTarget ? <IconWrench size={9} /> : <IconAgents size={9} />}
-              <span>{hasToolCallTarget ? `${source.toolName ?? "tool"} →` : "Agent →"}</span>
-            </button>
-          )}
-        </div>
+
+        {(branchCount > 0 || (source && onJumpToToolCall)) && (
+          <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[9px] text-[var(--color-muted)]">
+            <span>{branchCount > 0 ? `延伸 ${branchCount} 条方向` : ""}</span>
+            {source && onJumpToToolCall && (
+              <button
+                type="button"
+                onClick={() => onJumpToToolCall(source)}
+                title={
+                  hasToolCallTarget
+                    ? `跳转到 ${formatAgentSourceLabel(source)} 的 ${source.toolName ?? "tool"} (${source.toolCallId ?? "locator"})`
+                    : `查看来源 ${formatAgentSourceLabel(source)}`
+                }
+                className={`inline-flex shrink-0 cursor-pointer items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[9px] transition-colors ${
+                  hasToolCallTarget
+                    ? "border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 text-[var(--color-warn)] hover:border-[var(--color-warn)]/70 hover:bg-[var(--color-warn)]/20"
+                    : "border-[var(--color-accent)]/35 bg-[var(--color-accent)]/10 text-[var(--color-accent)] hover:border-[var(--color-accent)]/65 hover:bg-[var(--color-accent)]/20"
+                }`}
+              >
+                {hasToolCallTarget ? <IconWrench size={9} /> : <IconAgents size={9} />}
+                <span>{hasToolCallTarget ? `${source.toolName ?? "tool"} →` : "Agent →"}</span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
     </li>
   );

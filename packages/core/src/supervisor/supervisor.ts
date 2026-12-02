@@ -37,6 +37,8 @@ export interface SupervisorInput {
   stallThresholdMs?: number;
   /** Lower bound of structural overlap score that warrants LLM semantic review. */
   grayZoneThreshold?: number;
+  /** Skip checking overlaps/duplicates among already-active lines (`terminate` stays empty). */
+  skipActiveOverlap?: boolean;
   /** Optional reference timestamp (ms) for deterministic stall testing. */
   nowMs?: number;
 }
@@ -199,6 +201,16 @@ export function detectOverlaps(
         detail.set(a.id, [...(detail.get(a.id) ?? []), ...signals]);
         detail.set(b.id, [...(detail.get(b.id) ?? []), ...signals]);
       } else if (score >= grayThreshold) {
+        const onlyPrefix =
+          signals.length > 0 &&
+          signals.every((s) => s.startsWith("same-path-prefix:")) &&
+          (a.path ?? "") !== (b.path ?? "");
+        if (onlyPrefix) {
+          const sim = descriptionSimilarity(a.description, b.description);
+          if (sim.minSize >= 6 && sim.jaccard < 0.08) {
+            continue;
+          }
+        }
         ambiguousPairs.push({ aId: a.id, bId: b.id, score, signals });
       }
     }
@@ -224,12 +236,18 @@ export function detectOverlaps(
  */
 export function decide(input: SupervisorInput, overlapThreshold = 0.5): SupervisorDecision {
   const ignoredSourceIds = originFactIds(input.facts);
-  const { groups, detail, ambiguousPairs } = detectOverlaps(input.active, overlapThreshold, {
-    ignoredSourceIds,
-    ...(input.grayZoneThreshold !== undefined
-      ? { grayZoneThreshold: input.grayZoneThreshold }
-      : {}),
-  });
+  const { groups, detail, ambiguousPairs } = input.skipActiveOverlap
+    ? {
+        groups: [] as PossibilityWithSources[][],
+        detail: new Map<string, string[]>(),
+        ambiguousPairs: [] as AmbiguousOverlapPair[],
+      }
+    : detectOverlaps(input.active, overlapThreshold, {
+        ignoredSourceIds,
+        ...(input.grayZoneThreshold !== undefined
+          ? { grayZoneThreshold: input.grayZoneThreshold }
+          : {}),
+      });
 
   const terminate: string[] = [];
   const keep: string[] = [];

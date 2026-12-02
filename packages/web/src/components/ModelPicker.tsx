@@ -1,6 +1,31 @@
-import { useId } from "react";
+import { useId, useState } from "react";
 import type { ModelCatalogEntry, ModelCatalogResponse } from "../api.ts";
-import { Select, TextInput } from "./ui.tsx";
+import { Button, Select, TextInput } from "./ui.tsx";
+
+export const FIVE_ROLE_MODEL_KEYS = [
+  "agentModel",
+  "plannerModel",
+  "supervisorModel",
+  "judgeModel",
+  "visionModel",
+] as const;
+
+export type RoleModelKey = (typeof FIVE_ROLE_MODEL_KEYS)[number];
+
+/** Return a shallow copy with all five agent/orchestration role models set to `model`. */
+export function applyUnifiedModelToRoles<
+  T extends Partial<Record<RoleModelKey, string>>,
+>(target: T, model: string): T {
+  const normalized = model.trim();
+  return {
+    ...target,
+    agentModel: normalized,
+    plannerModel: normalized,
+    supervisorModel: normalized,
+    judgeModel: normalized,
+    visionModel: normalized,
+  };
+}
 
 export function extractProviderFromModelRef(
   ref: string,
@@ -120,4 +145,78 @@ export function sortCatalogModels(models: readonly ModelCatalogEntry[]): ModelCa
     if (a.isCustom !== b.isCustom) return a.isCustom ? -1 : 1;
     return a.ref.localeCompare(b.ref);
   });
+}
+
+interface UnifiedModelBarProps {
+  catalog: ModelCatalogResponse | null;
+  onApplyAll: (model: string) => void;
+  onClearAll?: () => void;
+  disabled?: boolean;
+  title?: string;
+  hint?: string;
+}
+
+/**
+ * One-click picker that assigns a single chosen model across all 5 role fields
+ * (agent, planner, supervisor, judge, vision).
+ */
+export function UnifiedModelBar({
+  catalog,
+  onApplyAll,
+  onClearAll,
+  disabled,
+  title = "一键设置全部 5 个角色模型",
+  hint = "选择一个模型后，一键同步填充 agent / planner / supervisor / judge / vision",
+}: UnifiedModelBarProps): React.ReactElement {
+  const [selectedModel, setSelectedModel] = useState("");
+
+  const trimmed = selectedModel.trim();
+
+  return (
+    <div className="mb-3 rounded-lg border border-[var(--color-accent)]/30 bg-[var(--color-accent)]/6 p-2.5">
+      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="text-[11px] font-medium text-[var(--color-text)]">{title}</div>
+        <div className="text-[10px] text-[var(--color-muted)]">{hint}</div>
+      </div>
+      <div className="flex flex-col gap-1.5 sm:flex-row sm:items-start">
+        <div className="min-w-0 flex-1">
+          <ModelInput
+            value={selectedModel}
+            onChange={setSelectedModel}
+            catalog={catalog}
+            disabled={disabled}
+            placeholder="输入或从右侧目录选择统一模型…"
+          />
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={disabled || !trimmed}
+            onClick={() => {
+              if (!trimmed) return;
+              onApplyAll(trimmed);
+            }}
+            title="将下方 5 个角色模型字段全部设为所选模型"
+          >
+            一键应用到全部 5 个
+          </Button>
+          {onClearAll && (
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={disabled}
+              onClick={() => {
+                setSelectedModel("");
+                onClearAll();
+              }}
+              title="清空全部 5 个模型覆盖，恢复继承全局设置"
+            >
+              全部清空
+            </Button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
 }

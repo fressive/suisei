@@ -9,7 +9,7 @@ import {
   type ProjectSettings,
   type SettingsResponse,
 } from "../api.ts";
-import { ModelInput } from "./ModelPicker.tsx";
+import { ModelInput, UnifiedModelBar } from "./ModelPicker.tsx";
 import { Button, ConfirmModal, Field, Modal, Select, TextArea, TextInput } from "./ui.tsx";
 
 interface ProjectModalProps {
@@ -923,6 +923,26 @@ export function ProjectModal({
                 <div className="mb-2.5 text-xs font-medium text-[var(--color-text)]">
                   项目级模型覆盖（留空则继承全局系统设置）
                 </div>
+                <UnifiedModelBar
+                  catalog={modelCatalog}
+                  disabled={saving}
+                  title="一键设置项目 5 个角色模型"
+                  hint="选择一个模型一键填充本项目全部 5 个角色覆盖"
+                  onApplyAll={(model) => {
+                    setAgentModel(model);
+                    setPlannerModel(model);
+                    setSupervisorModel(model);
+                    setJudgeModel(model);
+                    setVisionModel(model);
+                  }}
+                  onClearAll={() => {
+                    setAgentModel("");
+                    setPlannerModel("");
+                    setSupervisorModel("");
+                    setJudgeModel("");
+                    setVisionModel("");
+                  }}
+                />
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                   <Field label="探索 Agent 模型 (agentModel)">
                     <ModelInput

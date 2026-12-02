@@ -17,7 +17,12 @@ import {
   type ConfigTransferMode,
 } from "./ConfigTransferModal.tsx";
 import { IconDownload, IconUpload } from "./icons.tsx";
-import { extractProviderFromModelRef, ModelInput } from "./ModelPicker.tsx";
+import {
+  applyUnifiedModelToRoles,
+  extractProviderFromModelRef,
+  ModelInput,
+  UnifiedModelBar,
+} from "./ModelPicker.tsx";
 import { VollectionSettingsTab } from "./VollectionSettingsTab.tsx";
 import { NekozukiSettingsTab } from "./NekozukiSettingsTab.tsx";
 import { WebAccessSettingsTab } from "./WebAccessSettingsTab.tsx";
@@ -47,6 +52,58 @@ type SettingsTab =
   | "checkers"
   | "env";
 
+type RuntimeIntFieldKey =
+  | "maxConcurrentSubagents"
+  | "maxConcurrentPerTask"
+  | "maxConcurrentPerProvider"
+  | "maxSubagents"
+  | "maxDispatchPerRound"
+  | "platformMaxContainers"
+  | "maxConcurrentTasks"
+  | "maxConcurrentRemoteTasks"
+  | "maxConcurrentLocalTasks";
+
+export const RUNTIME_INT_FIELDS: ReadonlyArray<{
+  key: RuntimeIntFieldKey;
+  label: string;
+  min: number;
+}> = [
+  { key: "maxConcurrentSubagents", label: "全局并发上限", min: 1 },
+  { key: "maxConcurrentPerTask", label: "单任务并发上限", min: 1 },
+  { key: "maxConcurrentPerProvider", label: "单 Provider 上限", min: 1 },
+  { key: "maxSubagents", label: "单次运行最大 Subagent 数", min: 1 },
+  { key: "maxDispatchPerRound", label: "单任务调度并发上限", min: 1 },
+  { key: "platformMaxContainers", label: "平台最大容器数", min: 1 },
+  { key: "maxConcurrentTasks", label: "同时调度任务总量上限", min: 1 },
+  { key: "maxConcurrentRemoteTasks", label: "含远程并发上限", min: 0 },
+  { key: "maxConcurrentLocalTasks", label: "不含远程并发上限", min: 0 },
+];
+
+export function validateRuntimeIntDrafts(
+  form: RuntimeSettings,
+  drafts: Readonly<Partial<Record<RuntimeIntFieldKey, string>>>,
+): { ok: true; values: Record<RuntimeIntFieldKey, number> } | { ok: false; error: string } {
+  const values = {} as Record<RuntimeIntFieldKey, number>;
+  for (const field of RUNTIME_INT_FIELDS) {
+    const raw = (drafts[field.key] ?? String(form[field.key])).trim();
+    if (raw === "") {
+      return {
+        ok: false,
+        error: `请填写「${field.label}」（须为 >= ${field.min} 的整数）`,
+      };
+    }
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < field.min) {
+      return {
+        ok: false,
+        error: `「${field.label}」必须为 >= ${field.min} 的整数`,
+      };
+    }
+    values[field.key] = parsed;
+  }
+  return { ok: true, values };
+}
+
 export function SettingsModal({
   open,
   settingsMeta,
@@ -68,6 +125,9 @@ export function SettingsModal({
   const [autoHintMinutesInput, setAutoHintMinutesInput] = useState("0");
   const [autoHintRoundsInput, setAutoHintRoundsInput] = useState("0");
   const [autoHintTokensMInput, setAutoHintTokensMInput] = useState("0");
+  const [numericDrafts, setNumericDrafts] = useState<Partial<Record<RuntimeIntFieldKey, string>>>(
+    {},
+  );
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [transferDialog, setTransferDialog] = useState<{
@@ -160,6 +220,7 @@ export function SettingsModal({
       setAutoHintMinutesInput(String(r.autoHintAfterMinutes ?? 0));
       setAutoHintRoundsInput(String(r.autoHintAfterRounds ?? 0));
       setAutoHintTokensMInput(String(r.autoHintAfterTokensM ?? 0));
+      setNumericDrafts({});
     });
     setNotice(`已导入并应用 ${result.importedKeys.length} 项并发与调度配置参数`);
   };
@@ -168,6 +229,7 @@ export function SettingsModal({
     if (!open) return;
     setError(null);
     setNotice(null);
+    setNumericDrafts({});
     if (settingsMeta) {
       setForm({ ...settingsMeta.runtime });
       setTimeoutSeconds(String(Math.round(settingsMeta.runtime.timeoutMs / 1000)));
@@ -180,6 +242,20 @@ export function SettingsModal({
     }
   }, [open, settingsMeta]);
 
+  const getIntDraftValue = (key: RuntimeIntFieldKey): string =>
+    form ? (numericDrafts[key] ?? String(form[key])) : "";
+
+  const handleIntDraftChange = (key: RuntimeIntFieldKey, raw: string, min: number): void => {
+    // Allow clearing or intermediate edits (including "") without immediately snapping back to min.
+    setNumericDrafts((prev) => ({ ...prev, [key]: raw }));
+    const trimmed = raw.trim();
+    if (trimmed === "") return;
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed) && Number.isInteger(parsed) && parsed >= min) {
+      setForm((prev) => (prev ? { ...prev, [key]: parsed } : prev));
+    }
+  };
+
   const handleSaveRuntime = async (): Promise<void> => {
     if (!form) return;
     const timeoutSecNum = Number(timeoutSeconds);
@@ -187,37 +263,27 @@ export function SettingsModal({
       setError("Subagent 超时时间必须在 1 ~ 900 秒（15 分钟）之间");
       return;
     }
-    if (
-      form.maxConcurrentSubagents < 1 ||
-      form.maxConcurrentPerTask < 1 ||
-      form.maxConcurrentPerProvider < 1 ||
-      form.maxSubagents < 1 ||
-      form.maxDispatchPerRound < 1 ||
-      form.platformMaxContainers < 1 ||
-      form.maxConcurrentTasks < 1
-    ) {
-      setError("并发上限、平台最大容器数与 Subagent 上限均需 >= 1");
+    const intValidation = validateRuntimeIntDrafts(form, numericDrafts);
+    if (!intValidation.ok) {
+      setError(intValidation.error);
       return;
     }
-    if (form.maxConcurrentRemoteTasks < 0 || form.maxConcurrentLocalTasks < 0) {
-      setError("含远程/不含远程任务并发上限不能小于 0");
-      return;
-    }
-    if (form.maxConcurrentRemoteTasks > form.platformMaxContainers) {
+    const intValues = intValidation.values;
+    if (intValues.maxConcurrentRemoteTasks > intValues.platformMaxContainers) {
       setError(
-        `含远程环境任务并发上限 (${form.maxConcurrentRemoteTasks}) 不能超过平台最大容器数 (${form.platformMaxContainers})`,
+        `含远程环境任务并发上限 (${intValues.maxConcurrentRemoteTasks}) 不能超过平台最大容器数 (${intValues.platformMaxContainers})`,
       );
       return;
     }
-    if (form.maxConcurrentRemoteTasks > form.maxConcurrentTasks) {
+    if (intValues.maxConcurrentRemoteTasks > intValues.maxConcurrentTasks) {
       setError(
-        `含远程环境任务并发上限 (${form.maxConcurrentRemoteTasks}) 不能超过调度总并发上限 (${form.maxConcurrentTasks})`,
+        `含远程环境任务并发上限 (${intValues.maxConcurrentRemoteTasks}) 不能超过调度总并发上限 (${intValues.maxConcurrentTasks})`,
       );
       return;
     }
-    if (form.maxConcurrentLocalTasks > form.maxConcurrentTasks) {
+    if (intValues.maxConcurrentLocalTasks > intValues.maxConcurrentTasks) {
       setError(
-        `不含远程环境任务并发上限 (${form.maxConcurrentLocalTasks}) 不能超过调度总并发上限 (${form.maxConcurrentTasks})`,
+        `不含远程环境任务并发上限 (${intValues.maxConcurrentLocalTasks}) 不能超过调度总并发上限 (${intValues.maxConcurrentTasks})`,
       );
       return;
     }
@@ -269,6 +335,7 @@ export function SettingsModal({
     try {
       const payload: Partial<RuntimeSettings> = {
         ...form,
+        ...intValues,
         timeoutMs: Math.round(timeoutSecNum * 1000),
         taskTimeBudgetMinutes: parsedTaskTimeBudgetMinutes,
         taskCostBudgetUsd: parsedTaskCostBudgetUsd,
@@ -289,6 +356,7 @@ export function SettingsModal({
           };
       onSettingsSaved(nextMeta);
       setForm({ ...result.runtime });
+      setNumericDrafts({});
       setTimeoutSeconds(String(Math.round(result.runtime.timeoutMs / 1000)));
       setTaskTimeBudgetMinutesInput(String(result.runtime.taskTimeBudgetMinutes ?? 0));
       setTaskCostBudgetUsdInput(String(result.runtime.taskCostBudgetUsd ?? 0));
@@ -465,6 +533,16 @@ export function SettingsModal({
                   )}
                 </div>
               </div>
+
+              <UnifiedModelBar
+                catalog={modelCatalog}
+                disabled={saving}
+                onApplyAll={(model) => {
+                  setForm((prev) => (prev ? applyUnifiedModelToRoles(prev, model) : prev));
+                  setError(null);
+                  setNotice(`已将全部 5 个角色模型设为 ${model}（请点击「保存并生效」提交）`);
+                }}
+              />
 
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 <Field
@@ -778,12 +856,10 @@ export function SettingsModal({
                   <TextInput
                     type="number"
                     min={1}
-                    value={form.maxConcurrentSubagents}
+                    step={1}
+                    value={getIntDraftValue("maxConcurrentSubagents")}
                     onChange={(e) =>
-                      setForm({
-                        ...form,
-                        maxConcurrentSubagents: Math.max(1, Number(e.target.value) || 1),
-                      })
+                      handleIntDraftChange("maxConcurrentSubagents", e.target.value, 1)
                     }
                   />
                 </Field>
@@ -791,12 +867,10 @@ export function SettingsModal({
                   <TextInput
                     type="number"
                     min={1}
-                    value={form.maxConcurrentPerTask}
+                    step={1}
+                    value={getIntDraftValue("maxConcurrentPerTask")}
                     onChange={(e) =>
-                      setForm({
-                        ...form,
-                        maxConcurrentPerTask: Math.max(1, Number(e.target.value) || 1),
-                      })
+                      handleIntDraftChange("maxConcurrentPerTask", e.target.value, 1)
                     }
                   />
                 </Field>
@@ -804,12 +878,10 @@ export function SettingsModal({
                   <TextInput
                     type="number"
                     min={1}
-                    value={form.maxConcurrentPerProvider}
+                    step={1}
+                    value={getIntDraftValue("maxConcurrentPerProvider")}
                     onChange={(e) =>
-                      setForm({
-                        ...form,
-                        maxConcurrentPerProvider: Math.max(1, Number(e.target.value) || 1),
-                      })
+                      handleIntDraftChange("maxConcurrentPerProvider", e.target.value, 1)
                     }
                   />
                 </Field>
@@ -826,23 +898,18 @@ export function SettingsModal({
                   <TextInput
                     type="number"
                     min={1}
-                    value={form.maxSubagents}
-                    onChange={(e) =>
-                      setForm({ ...form, maxSubagents: Math.max(1, Number(e.target.value) || 1) })
-                    }
+                    step={1}
+                    value={getIntDraftValue("maxSubagents")}
+                    onChange={(e) => handleIntDraftChange("maxSubagents", e.target.value, 1)}
                   />
                 </Field>
                 <Field label="单任务调度并发上限" hint="同任务内同时执行的最大 Subagent 数">
                   <TextInput
                     type="number"
                     min={1}
-                    value={form.maxDispatchPerRound}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        maxDispatchPerRound: Math.max(1, Number(e.target.value) || 1),
-                      })
-                    }
+                    step={1}
+                    value={getIntDraftValue("maxDispatchPerRound")}
+                    onChange={(e) => handleIntDraftChange("maxDispatchPerRound", e.target.value, 1)}
                   />
                 </Field>
               </div>
@@ -888,12 +955,10 @@ export function SettingsModal({
                   <TextInput
                     type="number"
                     min={1}
-                    value={form.platformMaxContainers}
+                    step={1}
+                    value={getIntDraftValue("platformMaxContainers")}
                     onChange={(e) =>
-                      setForm({
-                        ...form,
-                        platformMaxContainers: Math.max(1, Number(e.target.value) || 1),
-                      })
+                      handleIntDraftChange("platformMaxContainers", e.target.value, 1)
                     }
                   />
                 </Field>
@@ -902,13 +967,9 @@ export function SettingsModal({
                   <TextInput
                     type="number"
                     min={1}
-                    value={form.maxConcurrentTasks}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        maxConcurrentTasks: Math.max(1, Number(e.target.value) || 1),
-                      })
-                    }
+                    step={1}
+                    value={getIntDraftValue("maxConcurrentTasks")}
+                    onChange={(e) => handleIntDraftChange("maxConcurrentTasks", e.target.value, 1)}
                   />
                 </Field>
 
@@ -920,34 +981,24 @@ export function SettingsModal({
                     <TextInput
                       type="number"
                       min={0}
+                      step={1}
                       max={Math.min(form.platformMaxContainers, form.maxConcurrentTasks)}
-                      value={form.maxConcurrentRemoteTasks}
-                      onChange={(e) => {
-                        const raw = Number(e.target.value);
-                        setForm({
-                          ...form,
-                          maxConcurrentRemoteTasks: Number.isFinite(raw)
-                            ? Math.max(0, Math.floor(raw))
-                            : 0,
-                        });
-                      }}
+                      value={getIntDraftValue("maxConcurrentRemoteTasks")}
+                      onChange={(e) =>
+                        handleIntDraftChange("maxConcurrentRemoteTasks", e.target.value, 0)
+                      }
                     />
                   </Field>
                   <Field label="不含远程并发上限" hint={`<= ${form.maxConcurrentTasks}`}>
                     <TextInput
                       type="number"
                       min={0}
+                      step={1}
                       max={form.maxConcurrentTasks}
-                      value={form.maxConcurrentLocalTasks}
-                      onChange={(e) => {
-                        const raw = Number(e.target.value);
-                        setForm({
-                          ...form,
-                          maxConcurrentLocalTasks: Number.isFinite(raw)
-                            ? Math.max(0, Math.floor(raw))
-                            : 0,
-                        });
-                      }}
+                      value={getIntDraftValue("maxConcurrentLocalTasks")}
+                      onChange={(e) =>
+                        handleIntDraftChange("maxConcurrentLocalTasks", e.target.value, 0)
+                      }
                     />
                   </Field>
                 </div>

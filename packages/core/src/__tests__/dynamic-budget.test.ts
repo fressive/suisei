@@ -93,15 +93,15 @@ function makeBaseMetrics(overrides?: {
 }
 
 describe("dynamic subagent budget & per-task concurrency override", () => {
-  it("starts conservatively with 1 on simple Round 1 tasks and 2 on prior multi-flag/pentest tasks", () => {
-    const simple = resolveRoundSubagentBudget({
+  it("fans out parallel BFS scouts on Round 1 for non-binary tasks while keeping single-flag binary tasks at 1", () => {
+    const simpleWeb = resolveRoundSubagentBudget({
       round: 1,
       baseMaxDispatch: 4,
       taskCategory: "web",
       initialServiceAssetsCount: 1,
       taskMetrics: makeBaseMetrics({ expectedFlagCount: 1 }),
     });
-    expect(simple.maxDispatch).toBe(1);
+    expect(simpleWeb.maxDispatch).toBe(3);
 
     const multiFlag = resolveRoundSubagentBudget({
       round: 1,
@@ -110,7 +110,16 @@ describe("dynamic subagent budget & per-task concurrency override", () => {
       initialServiceAssetsCount: 1,
       taskMetrics: makeBaseMetrics({ expectedFlagCount: 4 }),
     });
-    expect(multiFlag.maxDispatch).toBe(2);
+    expect(multiFlag.maxDispatch).toBe(3);
+
+    const twoFlagSingleEntry = resolveRoundSubagentBudget({
+      round: 1,
+      baseMaxDispatch: 3,
+      taskCategory: "web",
+      initialServiceAssetsCount: 1,
+      taskMetrics: makeBaseMetrics({ expectedFlagCount: 2 }),
+    });
+    expect(twoFlagSingleEntry.maxDispatch).toBe(2);
 
     const pentest = resolveRoundSubagentBudget({
       round: 1,
@@ -119,20 +128,20 @@ describe("dynamic subagent budget & per-task concurrency override", () => {
       initialServiceAssetsCount: 1,
       taskMetrics: makeBaseMetrics({ expectedFlagCount: 1 }),
     });
-    expect(pentest.maxDispatch).toBe(2);
+    expect(pentest.maxDispatch).toBe(3);
 
-    const hardSingleEntry = resolveRoundSubagentBudget({
+    const binarySingle = resolveRoundSubagentBudget({
       round: 1,
       baseMaxDispatch: 4,
-      taskCategory: "web",
+      taskCategory: "binary",
       taskDifficulty: "hard",
       taskScore: 500,
       initialServiceAssetsCount: 1,
       taskMetrics: makeBaseMetrics({ expectedFlagCount: 1 }),
     });
-    expect(hardSingleEntry.maxDispatch).toBe(1);
+    expect(binarySingle.maxDispatch).toBe(1);
 
-    const mediumScored = resolveRoundSubagentBudget({
+    const mediumWeb = resolveRoundSubagentBudget({
       round: 1,
       baseMaxDispatch: 4,
       taskCategory: "web",
@@ -141,7 +150,7 @@ describe("dynamic subagent budget & per-task concurrency override", () => {
       initialServiceAssetsCount: 1,
       taskMetrics: makeBaseMetrics({ expectedFlagCount: 1 }),
     });
-    expect(mediumScored.maxDispatch).toBe(1);
+    expect(mediumWeb.maxDispatch).toBe(3);
   });
 
   it("scales up on independent open branches and shrinks on zero-yield stalls, waste, convergence, or restarts", () => {

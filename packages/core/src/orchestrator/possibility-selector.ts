@@ -6,6 +6,7 @@ import { summarizeMessagesTokenUsage } from "../agent/usage.ts";
 import { isOpenPossibility } from "../graph/open-possibilities.ts";
 import {
   computeChecklistCostBreakdown,
+  resolvePossibilitySearchMode,
   type ChecklistCostBreakdown,
 } from "../graph/possibility-cost.ts";
 import type {
@@ -13,6 +14,7 @@ import type {
   Fact,
   Goal,
   PossibilityCostProfile,
+  PossibilitySearchMode,
   PossibilityWithSources,
 } from "../types.ts";
 import { computeCoverage, resolveSurfaceFamilyId } from "./coverage.ts";
@@ -68,6 +70,7 @@ export interface PossibilityScoreBreakdown {
   description: string;
   assetKey: string;
   familyId: string;
+  searchMode: PossibilitySearchMode;
   /** Total Weighted A* score `f(p) = g(p) + omega * h(p)` (lower = better). */
   totalScore: number;
   g: number;
@@ -464,6 +467,14 @@ export function rankOpenPossibilitiesByCost(
     }
 
     const candPath = candidate.path.trim().toLowerCase();
+    const searchMode = resolvePossibilitySearchMode(
+      {
+        path: candidate.path,
+        description: candidate.description,
+        costProfile: checklist.normalizedProfile,
+      },
+      input.category,
+    );
     if (
       candPath.startsWith("exploit/") ||
       candPath.startsWith("privesc/") ||
@@ -472,6 +483,8 @@ export function rankOpenPossibilitiesByCost(
       candPath.startsWith("vuln/")
     ) {
       hGraph -= 0.8;
+    } else if (searchMode === "bfs" && candPath.startsWith("surface/") && k === 0) {
+      hGraph -= 0.6;
     }
 
     const g = checklist.checklistG + gAncestors + gRetry + gSaturation;
@@ -486,6 +499,7 @@ export function rankOpenPossibilitiesByCost(
         description: candidate.description,
         assetKey,
         familyId,
+        searchMode,
         totalScore: roundScore(totalScore),
         g: roundScore(g),
         h: roundScore(h),

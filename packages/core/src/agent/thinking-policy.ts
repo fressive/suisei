@@ -1,4 +1,4 @@
-import type { ThinkingLevel } from "../types.ts";
+import type { PossibilitySearchMode, ThinkingLevel } from "../types.ts";
 
 /** Logical agent role used to calibrate thinking depth. */
 export type AgentThinkingRole = "planner" | "supervisor" | "judge" | "recover" | "subagent" | "summary";
@@ -33,7 +33,7 @@ export function capThinkingLevel(configured: string, cap: ThinkingLevel): Thinki
 export function resolveRoleThinkingLevel(
   configured: ThinkingLevel | "" | undefined,
   role: AgentThinkingRole,
-  _context?: { round?: number },
+  context?: { round?: number; searchMode?: PossibilitySearchMode },
 ): ThinkingLevel | undefined {
   if (role === "summary") return "off";
   if (!configured) return undefined;
@@ -43,7 +43,11 @@ export function resolveRoleThinkingLevel(
     case "recover":
       return capThinkingLevel(configured, "low");
     case "planner":
+      return configured;
     case "subagent":
+      if (context?.searchMode === "bfs") {
+        return capThinkingLevel(configured, "medium");
+      }
       return configured;
   }
 }

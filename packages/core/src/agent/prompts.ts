@@ -1,4 +1,10 @@
-import type { AgentTranscriptMessage, Fact, Goal, Possibility } from "../types.ts";
+import type {
+  AgentTranscriptMessage,
+  Fact,
+  Goal,
+  Possibility,
+  PossibilitySearchMode,
+} from "../types.ts";
 import type { AssembledContext } from "../context/context.ts";
 import type { ProgressEntry } from "./progress-log.ts";
 import {
@@ -174,8 +180,10 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
     "- 未经实测证实服务端真正拦截前，严禁在本地预过滤候选输入；外层网关/限流拦截（`blocked/edge`、`infra/rate-limit`）须与目标本体否定结论（`negative/*`）严格区分。",
     "- 目标行为突变或失联时优先核查实例变更与漂移，勿反复消耗基础设施/网关节点。",
     `- 仅将经输出明确证实的新结论通过 \`record_fact\` 逐条落库（含准确组件/版本指纹，禁写猜测或重复前情）；大文件先检索定位再局部读取，大输出存 \`artifacts/\`。`,
+    `- 图谱与路径结构：围绕独立功能/接口/点位按 \`surface/<功能或接口>/<假设或Sink>\` 组织路径（如接口侧面测绘 \`surface/<接口>\`、具体假设/点位 \`surface/<接口>/<假设>\`、确认利用 \`vuln/*\` / \`exploit/*\`），新 Fact 通过 \`basedOn\` 指向其直接前置事实，形成清晰的分层路径树。`,
     `- 静态真值（如 \`cred/*\` 硬凭据、源码泄露、接口路径与漏洞原理）保持默认静态记录；仅容器重启即失效的运行态前置（已登录 Cookie/Session/JWT、临时注册账号、运行期写入状态）传 \`dynamic: true\`，并将易失 Cookie/Token 原文存入共享 \`artifacts/\` 后在 Fact 写明文件路径与刷新方式（禁硬编码长 Token 原文）。`,
     "- 验证失败或前置条件冲突的方向最多尝试有限次适配即记录 `negative/*` 并止损，避免破坏有状态服务。",
+    "- 先验条件与正负对照即时止损：执行任何漏洞验证或批量探针前，必须先核实（1）必备前置物件已实际存在（如签名密钥测试须已取得真实 Cookie/Token 样本，鉴权内接口须已取得有效会话），且（2）正负对照基线（Oracle）能明确区分有效与无效响应；若缺少前置样本、入口恒定报错（如全方法 500）致对照失效、或小样本初探零差异命中，立即停止并调用 `record_fact` 写入 `negative/<原路径>`（注明缺失的前置或失效基线），严禁升级为成千上万次无 Oracle 在线字典盲猜；通用框架指纹仅作栈上下文参考，不无征兆盲打框架套路。",
     "- 区分本地沙盒与远端靶机：`bash` / `write` 均运行在隔离本地沙盒（非目标靶机本身），切勿将沙盒本地文件/进程误判为靶机状态。",
   ];
 
@@ -289,6 +297,8 @@ export interface PromptInput {
   intelHints?: string[];
   /** Currently running task-scoped background processes (tunnels, relays, listeners) reusable across subagents. */
   activeBackgroundProcesses?: PromptBackgroundProcess[];
+  /** Exploration mode ("bfs" shallow multi-hypothesis sweep vs "dfs" deep verification/exploitation). */
+  searchMode?: PossibilitySearchMode;
 }
 
 /**
@@ -508,6 +518,26 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
       ...(seeds.usernames.length > 0 ? [`- 已发现用户名: ${seeds.usernames.join(", ")}`] : []),
     ];
     parts.push(seedLines.join("\n"));
+  }
+
+  if (input.searchMode === "bfs") {
+    parts.push(
+      [
+        "## 探索策略 (BFS 广度快筛)",
+        "- **小深度、多方向并行快筛**：本轮只对当前新发现的功能/接口做浅层横向测绘，严禁在单一假设上死磕复杂载荷或长链爆破。",
+        "- 先梳理该接口上 3~5 个正交风险维度（如认证绕过/弱凭据、输入解析/注入、文件或对象访问、状态/业务逻辑、敏感信息暴露等），**每个方向仅做 1~2 次低成本轻量探针**观察差异（状态码、报错签名、参数回显、权限行为）。",
+        "- 每项有价值的征兆、Sink 线索或已排除点位，立即用 `record_fact` 按 `surface/<功能或接口>/<假设或Sink>`（无果用 `negative/surface/<功能或接口>/<假设或Sink>`）分条落库，并用 `basedOn` 指向当前接口事实，供调度器后续并行指派独立的 DFS 深度利用。",
+        "- **快速收敛**：横向探明主要方向并记录清晰结论后即可收束总结，不要耗尽时间预算。",
+      ].join("\n"),
+    );
+  } else if (input.searchMode === "dfs") {
+    parts.push(
+      [
+        "## 探索策略 (DFS 深度攻坚)",
+        "- **单主线深挖验证与利用**：基于当前高信号事实或已定位的漏洞/Sink，沿单一可行攻击路径完成精细验证、绕过构造、利用链闭环或权限/凭据获取。",
+        "- 若深挖途中附带发现全新的未测绘功能或接口，只需将其作为独立 `surface/<功能或接口>` 事实落库（`basedOn` 指向发现依据）并简要说明特征；调度器会为新接口另行派生 BFS Subagent 并行快筛，本 Agent 继续专注当前 DFS 主线。",
+      ].join("\n"),
+    );
   }
 
   parts.push(

@@ -366,6 +366,7 @@ export type PossibilityEstimatedTurns = "few" | "moderate" | "many";
 export type PossibilityReproducibility = "high" | "medium" | "low";
 export type PossibilitySignalStrength = "strong" | "medium" | "weak";
 export type PossibilityGoalProximity = "direct_goal" | "pivot" | "discovery";
+export type PossibilitySearchMode = "bfs" | "dfs";
 
 /**
  * Structured, domain-agnostic cost & readiness checklist emitted by the LLM
@@ -384,6 +385,7 @@ export interface PossibilityCostProfile {
   reproducibility?: PossibilityReproducibility;
   directSignalStrength?: PossibilitySignalStrength;
   goalProximity?: PossibilityGoalProximity;
+  searchMode?: PossibilitySearchMode;
 }
 
 /** Global runtime and execution settings, editable via API/WebUI. */

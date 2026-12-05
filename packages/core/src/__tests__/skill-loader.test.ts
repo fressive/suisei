@@ -43,11 +43,12 @@ const ALL_BUILTIN_SKILL_NAMES = readdirSync(join(REPO_ROOT, "skills"), { withFil
 
 describe("unified Pi native skill loading (available_skills)", () => {
   it("mounts all built-in skills cleanly into additionalSkillPaths for non-binary tasks and keeps extraReadOnlyPaths complete", () => {
-    expect(ALL_BUILTIN_SKILL_NAMES).toHaveLength(8);
+    expect(ALL_BUILTIN_SKILL_NAMES).toHaveLength(6);
     expect(ALL_BUILTIN_SKILL_NAMES).toContain("asset-discovery");
     expect(ALL_BUILTIN_SKILL_NAMES).toContain("ghost-bits-cast-attack");
     expect(ALL_BUILTIN_SKILL_NAMES).toContain("linux-exploit-suggester");
-    expect(ALL_BUILTIN_SKILL_NAMES).toContain("solve-kb");
+    expect(ALL_BUILTIN_SKILL_NAMES).not.toContain("captcha-solver");
+    expect(ALL_BUILTIN_SKILL_NAMES).not.toContain("solve-kb");
     expect(ALL_BUILTIN_SKILL_NAMES).not.toContain("hack");
     expect(ALL_BUILTIN_SKILL_NAMES).not.toContain("api-sec");
     expect(ALL_BUILTIN_SKILL_NAMES).not.toContain("business-logic-vulnerabilities");
@@ -151,7 +152,6 @@ describe("unified Pi native skill loading (available_skills)", () => {
     });
     expect(binaryPrivesc.mountedBuiltinNames).toEqual([
       "linux-exploit-suggester",
-      "solve-kb",
     ]);
   });
 

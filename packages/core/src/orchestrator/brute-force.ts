@@ -60,7 +60,6 @@ export function isBruteForceSuccess(content: string): boolean {
 }
 
 let cachedDefaultPasswordSpraySkillDir: string | null | undefined;
-let cachedDefaultCaptchaSkillDir: string | null | undefined;
 let cachedDefaultLinuxPrivescSkillDir: string | null | undefined;
 let cachedDefaultTokenUsageFuzzSkillDir: string | null | undefined;
 let cachedDefaultAssetDiscoverySkillDir: string | null | undefined;
@@ -91,20 +90,6 @@ export function resolvePasswordSpraySkillDir(repoRoot?: string): string | undefi
   }
   const found = resolveBuiltinSkillDir("password-spray-fuzz", repoRoot);
   if (!repoRoot) cachedDefaultPasswordSpraySkillDir = found ?? null;
-  return found;
-}
-
-/**
- * Resolve the built-in `captcha-solver` Pi Skill directory (`SKILL.md` +
- * `scripts/preprocess_captcha.py`) from the runtime container (`/opt/suisei-skills`)
- * or the repository root (`<repoRoot>/skills/captcha-solver`).
- */
-export function resolveCaptchaSkillDir(repoRoot?: string): string | undefined {
-  if (!repoRoot && cachedDefaultCaptchaSkillDir !== undefined) {
-    return cachedDefaultCaptchaSkillDir ?? undefined;
-  }
-  const found = resolveBuiltinSkillDir("captcha-solver", repoRoot);
-  if (!repoRoot) cachedDefaultCaptchaSkillDir = found ?? null;
   return found;
 }
 

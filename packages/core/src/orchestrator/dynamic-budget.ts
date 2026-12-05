@@ -111,24 +111,45 @@ export function resolveRoundSubagentBudget(
   const clamp = (value: number, ceiling = hardMax): number =>
     Math.max(hardMin, Math.min(ceiling, Math.floor(value)));
 
-  // Round 1: conservative baseline unless true multi-target/multi-stage signals exist.
-  // Keeping single-flag, single-entrypoint tasks (even medium/hard) at 1 scout avoids
-  // running two blind subagents before any recon facts exist.
+  // Round 1: dispatch multiple parallel BFS scouts up front for non-binary tasks
+  // so route/exposure discovery, auth/session checks, and distinct business surfaces
+  // explore concurrently; keep binary/reverse/pwn conservative at 1 unless multi-flag.
   if (round <= 1) {
+    const cat = input.taskCategory?.trim().toLowerCase();
+    const isBinary = cat === "binary" || cat === "reverse" || cat === "pwn";
     const hasPriorComplexity =
       taskMetrics.expectedFlagCount > 1 ||
       (input.initialServiceAssetsCount ?? 0) >= 2 ||
-      input.taskCategory === "pentest";
-    if (hasPriorComplexity && hardMax >= 2) {
+      cat === "pentest";
+    if (isBinary) {
+      if (hasPriorComplexity && hardMax >= 2) {
+        return {
+          maxDispatch: clamp(2),
+          reason: "第 1 轮二进制多目标/多阶段任务，起步并发设为 2",
+          signals,
+        };
+      }
       return {
-        maxDispatch: clamp(2),
-        reason: "第 1 轮先验多目标/多阶段任务，起步并发设为 2",
+        maxDispatch: hardMin,
+        reason: "第 1 轮二进制任务单线聚焦分析",
+        signals,
+      };
+    }
+    if (hardMax >= 2) {
+      const twoFlagFocused =
+        taskMetrics.expectedFlagCount === 2 &&
+        (input.initialServiceAssetsCount ?? 0) < 2 &&
+        cat !== "pentest";
+      const initialBfs = twoFlagFocused ? 2 : Math.min(hardMax, 3);
+      return {
+        maxDispatch: clamp(initialBfs),
+        reason: `第 1 轮启动 ${clamp(initialBfs)} 个并行 BFS Scout 覆盖多入口与功能面`,
         signals,
       };
     }
     return {
       maxDispatch: hardMin,
-      reason: "第 1 轮保守单线探路，避免单入口题目并发空跑",
+      reason: "第 1 轮受单并发上限限制，单线启动 BFS",
       signals,
     };
   }

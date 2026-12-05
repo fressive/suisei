@@ -5,6 +5,7 @@ import type { Repositories } from "../repositories/interfaces.ts";
 import { GraphService } from "../graph/graph-service.ts";
 import { EdgeOperationRecorder } from "../graph/edge-operations.ts";
 import { mergeAssetComponents, sanitizeFactAssetDetails } from "../graph/asset-meta.ts";
+import { resolvePossibilitySearchMode } from "../graph/possibility-cost.ts";
 import { AssetIntelSync } from "./asset-intel-sync.ts";
 import { assembleContext, type AssembledContext } from "../context/context.ts";
 import { CheckerService } from "../checker/checker-service.ts";
@@ -83,6 +84,7 @@ import type {
   Fact,
   Goal,
   Possibility,
+  PossibilitySearchMode,
   PossibilityWithSources,
   Task,
   ThinkingLevel,
@@ -521,6 +523,7 @@ export class Orchestrator {
     deadlineMs: number;
     shouldStopExploring: () => boolean;
     onBashActivity?: SubagentSandboxOptions["onBashActivity"];
+    searchMode?: PossibilitySearchMode;
   }): SubagentSandboxOptions {
     const { workspaces, dockerSandbox, getSandboxBackend } = this.options;
     const useDocker = getSandboxBackend?.() === "docker" && dockerSandbox !== undefined;
@@ -538,6 +541,7 @@ export class Orchestrator {
         ? { bashHeartbeatIntervalMs: this.options.bashHeartbeatIntervalMs }
         : {}),
       ...(input.onBashActivity ? { onBashActivity: input.onBashActivity } : {}),
+      ...(input.searchMode ? { searchMode: input.searchMode } : {}),
       shouldStopExploring: input.shouldStopExploring,
       ...(useDocker
         ? {
@@ -1399,15 +1403,15 @@ export class Orchestrator {
    * the Findings. Stating the budget and demanding an early first Fact gives
    * the agent a chance to finish, submit, and let the Goal seal stop siblings.
    */
-  private effectiveAgentTimeoutMs(): number {
+  private effectiveAgentTimeoutMs(_searchMode?: PossibilitySearchMode): number {
     return Math.min(
       MAX_SUBAGENT_TIMEOUT_MS,
       Math.max(1_000, this.options.timeoutMs ?? DEFAULT_SUBAGENT_TIMEOUT_MS),
     );
   }
 
-  private budgetHint(): string {
-    const minutes = Math.max(1, Math.round(this.effectiveAgentTimeoutMs() / 60_000));
+  private budgetHint(timeoutMs = this.effectiveAgentTimeoutMs()): string {
+    const minutes = Math.max(1, Math.round(timeoutMs / 60_000));
     return [
       `本轮限 ${minutes}m（到点会中断并抢救已落地 Fact）；请在 ${Math.max(1, Math.round(minutes / 3))}m 内落地首条 Fact。`,
       "拿到 flag 立刻调用 `submit_result`，连续两次尝试无新证据即换方向。",
@@ -1774,11 +1778,22 @@ export class Orchestrator {
         return result;
       }
 
+      const searchMode = resolvePossibilitySearchMode(
+        {
+          path: possibility.path,
+          description: possibility.description,
+          ...(possibility.costProfile ? { costProfile: possibility.costProfile } : {}),
+        },
+        this.taskCategory(possibility.taskId),
+      );
       model = options.agentModel || this.options.agentModel;
       thinkingLevel = resolveRoleThinkingLevel(
         options.thinkingLevel || this.options.thinkingLevel,
         "subagent",
-        options.round !== undefined ? { round: options.round } : {},
+        {
+          ...(options.round !== undefined ? { round: options.round } : {}),
+          searchMode,
+        },
       );
       const creatorAgent =
         possibility.creator &&
@@ -1930,7 +1945,7 @@ export class Orchestrator {
         ...(intelHints.length > 0 ? { intelHints } : {}),
         webAccessEnabled,
       });
-      const agentTimeoutMs = this.effectiveAgentTimeoutMs();
+      const agentTimeoutMs = this.effectiveAgentTimeoutMs(searchMode);
       const deadlineMs = Date.now() + agentTimeoutMs;
       const pendingBashCommandsByCallId = new Map<string, string>();
       let lastCompletedBashCommand: string | undefined;
@@ -1941,6 +1956,7 @@ export class Orchestrator {
         sharedArtifactsDir,
         extraReadOnlyPaths,
         deadlineMs,
+        searchMode,
         onBashActivity: (event) => {
           if (event.phase === "start") {
             const nowMs = Date.now();
@@ -2221,7 +2237,8 @@ export class Orchestrator {
         progressLogPath: progress.path,
         checkerHints: this.checkerHints(possibility.taskId),
         ...(category ? { category } : {}),
-        budgetHint: this.budgetHint(),
+        searchMode,
+        budgetHint: this.budgetHint(agentTimeoutMs),
         ...(taskRecord?.externalId ? { externalId: taskRecord.externalId } : {}),
         ...(containerScope?.entrypoints.length
           ? { containerEntrypoints: containerScope.entrypoints }
@@ -2339,12 +2356,11 @@ export class Orchestrator {
           ?.steer;
         if (typeof steerFn !== "function") return;
         steeredForFact = true;
-        void Promise.resolve(
-          steerFn.call(
-            handle!.session,
-            "阶段提醒：你已推进多步操作但尚未沉淀 Fact。请立即把目前已验证确认的客观发现（开放端口、有效路由、凭据、版本或已排除方向）调用 `record_fact` 实时记录，避免后续超时造成中间结果丢失。",
-          ),
-        ).catch(() => undefined);
+        const reminderText =
+          searchMode === "bfs"
+            ? "BFS 阶段提醒：已过半程时间预算。请停止单点深挖，立即整理目前已探测到的特征与已排除方向，调用 `record_fact` 按 `surface/<功能>/<假设>` 落库收束，便于调度器派生 DFS。"
+            : "阶段提醒：你已推进多步操作但尚未沉淀 Fact。请立即把目前已验证确认的客观发现（开放端口、有效路由、凭据、版本或已排除方向）调用 `record_fact` 实时记录，避免后续超时造成中间结果丢失。";
+        void Promise.resolve(steerFn.call(handle!.session, reminderText)).catch(() => undefined);
       };
       const maybeSteerLoopReminder = (): void => {
         if (

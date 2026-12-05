@@ -80,7 +80,7 @@ nmap -sT -Pn --top-ports 1000 --max-retries 2 172.20.0.3 -oN ./artifacts/nmap_ho
 
 每确认一个服务或组件指纹，立即调用 `record_fact`：
 - **必须填写 `asset`、`product`（若已知主应用）、`version`（已知时）、`components`（分层组件）与 `banner`**：
-  - HTTP 服务：`banner` 优先取首页 `<title>`（无 `<title>` 时取 `Server`/特征摘要；**严禁**将 `403 Forbidden`/`404 Not Found`/`429 Too Many Requests` 等拦截错误页写入 `banner`）；`product` 仅填该资产**自身监听服务**已证实的软件、应用或 Web 框架名（**严禁**只填无版本号的外层反代 `nginx`、**严禁**把页面虚构站点名如 `XYZ portal` 当成 `product`，也**严禁**把经 SQLi 间接探测到的后端数据库如 `PostgreSQL`/`MySQL` 写到 `:80`/`:443` Web 资产的 `product` 上）；所有检测到的栈组件（如 `{"name":"nginx","role":"reverse-proxy"}`、`{"name":"PostgreSQL","role":"database"}`、`{"name":"Next.js","role":"web-framework"}`）请写入 `components` 数组（并在 `content`/`recon/db` Fact 中说明详情）。
+  - HTTP 服务：`banner` 优先取首页 `<title>`（无 `<title>` 时取 `Server`/特征摘要；**严禁**将 `403 Forbidden`/`404 Not Found`/`429 Too Many Requests` 等拦截错误页写入 `banner`）；`product` 仅填该资产**自身运行且具独立应用身份的第三方软件、CMS 或中间件产品名**（**严禁**把 `Flask`/`Werkzeug`/`Gunicorn`/`Express`/`Django`/`Spring` 等通用 Web 开发框架或 WSGI 运行时填成主 `product`，**严禁**只填无版本号的外层反代 `nginx`、**严禁**把页面虚构站点名如 `XYZ portal` 当成 `product`，也**严禁**把经 SQLi 间接探测到的后端数据库如 `PostgreSQL`/`MySQL` 写到 `:80`/`:443` Web 资产的 `product` 上）；所有检测到的栈组件、通用 Web 框架、运行时与中间件（如 `{"name":"Flask","role":"web-framework"}`、`{"name":"Gunicorn","role":"wsgi-runtime"}`、`{"name":"nginx","role":"reverse-proxy"}`、`{"name":"PostgreSQL","role":"database"}`）请统一写入 `components` 数组（并在 `content`/`recon/db` Fact 中说明详情）。
   - 非 HTTP 服务：`banner` 填原始服务响应（如 `SSH-2.0-OpenSSH_8.9p1`），`product` 填真实守护进程/服务名（如 `OpenSSH`、`Redis`、`PostgreSQL`）。
 - **分类 `path` 约定**：
   - 服务/端口与组件框架指纹：`recon/fingerprint` 或 `recon/host-<name>`；

@@ -42,7 +42,7 @@ NETWORK & CLIENTS
   ssh / sshpass / ftp / smbclient / ldapsearch / mysql / psql / redis-cli / sqlite3
 
 OCR, MEDIA, ARCHIVES & BINARY
-  OCR/Stego: python3 /opt/suisei-skills/captcha-solver/scripts/preprocess_captcha.py ./cap.png --ocr / solve_captcha.py ./cap.bmp --template dot_matrix_wave --prefix RB- --length 8 --charset hex / tesseract ./cap.png stdout --psm 7 / zbarimg --quiet --raw / exiftool -j -G1 -a / identify -verbose / pngcheck -cvt / steghide / outguess / foremost / ent
+  OCR/Stego: tesseract ./cap.png stdout --psm 7 / zbarimg --quiet --raw / exiftool -j -G1 -a / identify -verbose / pngcheck -cvt / steghide / outguess / foremost / ent
   Archives/Text: file / xxd | head -n 40 / rg / jq / binwalk / unsquashfs / 7z / unzip / tar / bsdtar / cabextract / lz4 / zstd / xz
   Binary/Debug: readelf -hW / objdump -Mintel -d / strings -tx / checksec --output=json --file=./chall / patchelf / elfutils / gdb --batch -ex "info functions" / strace / ltrace -f -o ./artifacts/*.log / upx -t/-d / yara / gcc -shared -fPIC / g++ / nasm / make
 

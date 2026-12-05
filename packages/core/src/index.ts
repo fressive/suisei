@@ -71,6 +71,7 @@ export {
   computeChecklistCostBreakdown,
   inferFallbackCostProfile,
   parsePossibilityCostProfile,
+  resolvePossibilitySearchMode,
   serializePossibilityCostProfile,
   type ChecklistCostBreakdown,
 } from "./graph/possibility-cost.ts";

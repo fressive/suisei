@@ -233,7 +233,7 @@ img.save(${JSON.stringify(outsidePngPath)}, format="PNG")
         .map((c) => c.text)
         .join("\n");
       expect(bmpText).toContain("model=openai/gpt-4.1");
-      expect(bmpText).toContain("mode=raw_3x+clean_3x_png");
+      expect(bmpText).toContain("mode=upscaled_3x_png");
       expect(bmpText).toContain("Exact characters: AB12");
       expect(capturedCalls[0]?.prompt).toBe("Transcribe the 4 characters.");
       expect(capturedCalls[0]?.mimeType).toBe("image/png");

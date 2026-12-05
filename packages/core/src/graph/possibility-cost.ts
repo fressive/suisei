@@ -5,6 +5,7 @@ import type {
   PossibilityGoalProximity,
   PossibilityReproducibility,
   PossibilityScope,
+  PossibilitySearchMode,
   PossibilitySignalStrength,
 } from "../types.ts";
 
@@ -145,6 +146,18 @@ const PROXIMITY_ALIASES: Record<string, PossibilityGoalProximity> = {
   recon: "discovery",
 };
 
+const VALID_SEARCH_MODE = new Set<PossibilitySearchMode>(["bfs", "dfs"]);
+const SEARCH_MODE_ALIASES: Record<string, PossibilitySearchMode> = {
+  breadth: "bfs",
+  breadth_first: "bfs",
+  shallow: "bfs",
+  smoke: "bfs",
+  depth: "dfs",
+  depth_first: "dfs",
+  deep: "dfs",
+  exploit: "dfs",
+};
+
 /**
  * Parse and validate an arbitrary object or JSON string (from SQLite / LLM output)
  * into a canonical `PossibilityCostProfile`. Accepts both `snake_case` and `camelCase`
@@ -205,6 +218,12 @@ export function parsePossibilityCostProfile(raw: unknown): PossibilityCostProfil
     VALID_PROXIMITY,
     PROXIMITY_ALIASES,
   );
+  const searchMode = readEnumField(
+    obj,
+    ["searchMode", "search_mode"],
+    VALID_SEARCH_MODE,
+    SEARCH_MODE_ALIASES,
+  );
 
   const result: PossibilityCostProfile = {
     ...(expectedCost !== undefined ? { expectedCost } : {}),
@@ -218,6 +237,7 @@ export function parsePossibilityCostProfile(raw: unknown): PossibilityCostProfil
     ...(reproducibility !== undefined ? { reproducibility } : {}),
     ...(directSignalStrength !== undefined ? { directSignalStrength } : {}),
     ...(goalProximity !== undefined ? { goalProximity } : {}),
+    ...(searchMode !== undefined ? { searchMode } : {}),
   };
 
   return Object.keys(result).length > 0 ? result : undefined;
@@ -261,10 +281,14 @@ export function inferFallbackCostProfile(hint?: {
     path.startsWith("privesc/") ||
     path.startsWith("cred/") ||
     path.startsWith("goal/") ||
-    path.startsWith("harvest/");
+    path.startsWith("harvest/") ||
+    (path.startsWith("surface/") && path.split("/").filter(Boolean).length >= 3);
 
   const looksBroadRecon =
-    path.startsWith("recon") || /\b(discover|inventory|spider|crawl)\b/i.test(desc);
+    path.startsWith("recon") ||
+    path.startsWith("enum/") ||
+    (path.startsWith("surface/") && path.split("/").filter(Boolean).length <= 2) ||
+    /\b(discover|inventory|spider|crawl)\b/i.test(desc);
 
   const expectedCost: PossibilityExpectedCost = looksBruteforce
     ? "hard"
@@ -312,7 +336,60 @@ export function inferFallbackCostProfile(hint?: {
     reproducibility: looksBruteforce ? "low" : "medium",
     directSignalStrength,
     goalProximity,
+    searchMode: looksBroadRecon ? "bfs" : "dfs",
   };
+}
+
+const BFS_PATH_RE = /^(?:(?:enum|discover)(?:\/|$)|surface\/[^/]+$)/i;
+const DFS_PATH_RE = /^(?:exploit|vuln|privesc|goal|harvest|lateral|binary|reverse|pwn|crypto|misc)(?:\/|$)/i;
+
+/**
+ * Resolve whether an exploration branch should run as a shallow, broad `"bfs"`
+ * smoke-probe or a focused `"dfs"` deep exploitation line.
+ */
+export function resolvePossibilitySearchMode(
+  hint?: {
+    path?: string;
+    description?: string;
+    costProfile?: PossibilityCostProfile;
+  },
+  category?: string,
+): PossibilitySearchMode {
+  const cat = category?.trim().toLowerCase();
+  const isBinary = cat === "binary" || cat === "reverse" || cat === "pwn";
+  const profile = hint?.costProfile;
+  // Never allow speculative non-strong brute-force guessing to escalate into long un-capped DFS.
+  if (!isBinary && profile?.needBruteforce && profile.directSignalStrength !== "strong") {
+    return "bfs";
+  }
+  if (profile?.searchMode) {
+    return profile.searchMode;
+  }
+  if (isBinary) {
+    return "dfs";
+  }
+  const path = (hint?.path ?? "").trim().toLowerCase();
+  if (DFS_PATH_RE.test(path)) {
+    return "dfs";
+  }
+  if (profile?.goalProximity === "direct_goal" || profile?.directSignalStrength === "strong") {
+    return "dfs";
+  }
+  if (
+    BFS_PATH_RE.test(path) ||
+    profile?.goalProximity === "discovery" ||
+    profile?.scope === "broad_scan"
+  ) {
+    return "bfs";
+  }
+  if (
+    /(?:横向快筛|多方向|烟雾|浅层|枚举|侦察|bfs|smoke|enumerate|surface)/i.test(
+      hint?.description ?? "",
+    )
+  ) {
+    return "bfs";
+  }
+  return "dfs";
 }
 
 /**
@@ -346,6 +423,7 @@ export function computeChecklistCostBreakdown(
     reproducibility: pick("reproducibility"),
     directSignalStrength: pick("directSignalStrength"),
     goalProximity: pick("goalProximity"),
+    searchMode: pick("searchMode"),
   };
 
   let checklistG = 0;

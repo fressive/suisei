@@ -434,9 +434,8 @@ COPY --from=deps /app/packages/cli/node_modules ./packages/cli/node_modules
 # Concise single-file tool reference injected directly into Subagent system prompts.
 COPY tools.txt /tools.txt
 
-# Built-in Subagent Pi Skills, eval script, and container startup scripts.
+# Built-in Subagent Pi Skills and container startup scripts.
 COPY skills /opt/suisei-skills
-COPY scripts/eval-skill.mjs ./scripts/eval-skill.mjs
 COPY scripts/tsec-bench-bootstrap.mjs ./scripts/tsec-bench-bootstrap.mjs
 COPY scripts/docker-entrypoint.sh /usr/local/bin/suisei-entrypoint.sh
 RUN chmod 0755 /opt/suisei-skills/password-spray-fuzz/scripts/cred_fuzz_gen.py \
@@ -459,7 +458,6 @@ RUN install -d -m 700 /data /root/.pi/agent \
     && node --version \
     && node -e 'import("node:sqlite")' \
     && node -e 'import("./packages/core/src/index.ts").then(() => console.log("core ok"))' \
-    && node scripts/eval-skill.mjs --help > /dev/null \
     && node scripts/tsec-bench-bootstrap.mjs --help > /dev/null \
     && test -f /app/packages/web/dist/index.html
 

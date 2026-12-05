@@ -25,7 +25,7 @@ const factSchema = Type.Object({
   }),
   path: Type.String({
     description:
-      "事实分类标签，例如 recon/host-a、cred/db、vuln/sqli、exploit/rce；若为已排除/均失败/已打补丁/无果的负结论，请使用 negative/<原路径>（如 negative/vuln/sqli 或 negative/vuln/cve-2024-38856）；仅命中外层网关/限流（nginx/envoy 403/429、未到后端应用）请用 blocked/edge 或 infra/rate-limit，勿写入 negative/*。必须显式指定。",
+      "事实分类标签，建议按功能/接口/点位组织，例如 surface/<接口>、surface/<接口>/<假设或Sink>、recon/service、cred/db、vuln/sqli、exploit/rce；若为已排除/均失败/已打补丁/无果的负结论，请使用 negative/<原路径>（如 negative/surface/api/auth 或 negative/vuln/sqli）；仅命中外层网关/限流（nginx/envoy 403/429、未到后端应用）请用 blocked/edge 或 infra/rate-limit，勿写入 negative/*。必须显式指定。",
   }),
   asset: Type.Optional(
     Type.String({

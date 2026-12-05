@@ -349,11 +349,12 @@ def probe_http_target(target_url: str, timeout: float, deep: bool) -> dict[str, 
     decoy = _is_gateway_decoy(host, status, body, deep_results)
     body_sha = hashlib.sha256(body.encode("utf-8", errors="ignore")).hexdigest()[:12]
 
-    # Pick primary non-proxy product if detected; never treat an outer reverse proxy as the backend product
+    # Pick primary third-party application/CMS if detected; keep generic web frameworks
+    # and runtimes strictly in `components` so custom apps aren't mislabeled as product.
     non_proxy = [c for c in comps if c.get("category") != "reverse-proxy"]
     primary_app = next(
-        (c for c in non_proxy if c["category"] in ("application", "cms", "web-framework")),
-        non_proxy[0] if non_proxy else None,
+        (c for c in non_proxy if c["category"] in ("application", "cms")),
+        None,
     )
     rec_components = [
         {

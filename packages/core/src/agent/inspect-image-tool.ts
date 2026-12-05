@@ -7,7 +7,6 @@ import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import {
   assertSandboxPathAllowed,
-  detectRepoRoot,
   type SubagentSandboxOptions,
 } from "./sandbox-tools.ts";
 
@@ -88,13 +87,30 @@ function detectMimeFromBuffer(buf: Buffer): string | undefined {
   return undefined;
 }
 
-function resolveDefaultPrepScriptPath(repoRoot?: string): string | undefined {
-  const candidates = ["/opt/suisei-skills/captcha-solver/scripts/preprocess_captcha.py"];
-  const root = repoRoot ?? detectRepoRoot();
-  if (root) {
-    candidates.push(join(root, "skills", "captcha-solver", "scripts", "preprocess_captcha.py"));
+async function runInlineUpscaleToPng(imagePath: string): Promise<VisionImageInput[] | undefined> {
+  const tempDir = mkdtempSync(join(tmpdir(), "suisei-vision-prep-"));
+  const outPng = join(tempDir, "upscaled_3x.png");
+  try {
+    const py = [
+      "import sys",
+      "from PIL import Image",
+      "img = Image.open(sys.argv[1]).convert('RGB')",
+      "resampling = getattr(Image, 'Resampling', Image).NEAREST",
+      "img.resize((img.width * 3, img.height * 3), resampling).save(sys.argv[2], format='PNG')",
+    ].join("\n");
+    await execFileAsync("python3", ["-c", py, imagePath, outPng], { timeout: 15_000 });
+    if (!existsSync(outPng)) return undefined;
+    return [
+      {
+        data: readFileSync(outPng).toString("base64"),
+        mimeType: "image/png",
+      },
+    ];
+  } catch {
+    return undefined;
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
   }
-  return candidates.find((p) => existsSync(p));
 }
 
 async function runPreprocessToPngs(
@@ -132,8 +148,7 @@ async function runPreprocessToPngs(
  * and returning concise text back to the main Subagent.
  */
 export function createInspectImageTool(options: CreateInspectImageToolOptions): ToolDefinition {
-  const prepScriptPath =
-    options.prepScriptPath ?? resolveDefaultPrepScriptPath(options.sandbox?.repoRoot);
+  const prepScriptPath = options.prepScriptPath;
 
   return {
     name: "inspect_image",
@@ -232,6 +247,12 @@ export function createInspectImageTool(options: CreateInspectImageToolOptions): 
               : prepped.length > 1
                 ? "raw_3x+clean_3x_png"
                 : "png";
+        }
+      } else if (shouldPreprocess) {
+        const upscaled = await runInlineUpscaleToPng(targetPath);
+        if (upscaled && upscaled.length > 0) {
+          images = upscaled;
+          usedPreprocess = "upscaled_3x_png";
         }
       }
 

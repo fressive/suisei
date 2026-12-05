@@ -31,6 +31,7 @@ import {
 import { buildDockerExecShellCommand } from "./docker-sandbox.ts";
 import { buildLandlockArgs, supportsLandlock } from "./landlock/binary.ts";
 import { DEFAULT_MAX_OUTPUT_CHARS, truncateToolOutput } from "./output-truncation.ts";
+import type { PossibilitySearchMode } from "../types.ts";
 
 /**
  * Sandboxed built-in tools (`read`, `write`, `edit`, `bash`) for Subagents.
@@ -125,6 +126,8 @@ export interface SubagentSandboxOptions {
   isolationLayer?: IsolationLayer;
   /** Optional per-Task Docker container sandbox binding (used when `isolationLayer === "docker"` or `sandboxBackend === "docker"`). */
   docker?: DockerSandboxBinding;
+  /** Exploration mode (`bfs` tightens repeated-command loop detection to 2 streaks). */
+  searchMode?: PossibilitySearchMode;
 }
 
 let cachedBwrapSupport: boolean | undefined;
@@ -999,7 +1002,8 @@ export function createSandboxedBuiltinTools(
   cwd: string,
   sandbox: SubagentSandboxOptions,
 ): ToolDefinition[] {
-  const loopDetector = new BashLoopDetector();
+  const loopDetector =
+    sandbox.searchMode === "bfs" ? new BashLoopDetector(2) : new BashLoopDetector();
   const checkRead = (absolutePath: string) => {
     assertSandboxPathAllowed(absolutePath, "read", cwd, sandbox);
   };

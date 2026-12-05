@@ -802,7 +802,18 @@ describe("interrupted summary prompt", () => {
     expect(prompt1).toContain("按优先级选 <=1 个立即派发（写已有 id 前 8 位或 `@new:0`");
   });
 
-  it("renders dedicated negative boundaries and active background processes in discovery prompt", () => {
+  it("renders dedicated manual/negative boundaries and active background processes in discovery prompt", () => {
+    const manualFact: Fact = {
+      id: "fact_manual_001",
+      taskId: "task_1",
+      content: "目标容器不允许访问外部互联网",
+      path: "manual/external",
+      assetId: null,
+      origin: "external",
+      discoveredBy: "operator",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      seq: 2,
+    };
     const negFact: Fact = {
       id: "fact_neg_001",
       taskId: "task_1",
@@ -818,10 +829,10 @@ describe("interrupted summary prompt", () => {
       possibility,
       taskId: "task_1",
       context: {
-        scope: [negFact],
+        scope: [manualFact, negFact],
         delta: [],
         pruned: emptyContext.pruned,
-        seenFactIds: [negFact.id],
+        seenFactIds: [manualFact.id, negFact.id],
       },
       goals: [goal],
       assets: [],
@@ -837,11 +848,27 @@ describe("interrupted summary prompt", () => {
       ],
     });
 
+    expect(prompt).toContain("## 人工确认环境边界");
+    expect(prompt).toContain("目标容器不允许访问外部互联网");
     expect(prompt).toContain("## 已排除方向与负结论边界");
     expect(prompt).toContain("common-1k.txt 测试 admin 弱口令全部 401");
     expect(prompt).toContain("## 当前任务已存活后台进程");
     expect(prompt).toContain("[bg_tunnel_1] (socks5-relay) pid=4321");
     expect(prompt).toContain("chisel client 10.0.0.1:9000 R:1080:socks");
+
+    const planWithManual = buildPlanPrompt(
+      {
+        taskId: "task_1",
+        taskTitle: "manual-boundary-test",
+        goals: [goal],
+        facts: [manualFact, negFact],
+        possibilities: [],
+      },
+      40,
+    );
+    expect(planWithManual).toContain("## 人工确认环境边界");
+    expect(planWithManual).toContain("目标容器不允许访问外部互联网");
+    expect(planWithManual).toContain("普通 `negative/*` 在前置条件变化后仍可复测");
 
     const sysPrompt = buildDiscoverySystemPrompt({ taskId: "task_1" });
     expect(sysPrompt).toContain("negative/*");

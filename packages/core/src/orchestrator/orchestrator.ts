@@ -22,10 +22,8 @@ import {
 import {
   buildDiscoveryPrompt,
   buildDiscoverySystemPrompt,
-  buildInterruptedSummaryPrompt,
   hasInterruptedHistory,
   renderBackgroundTasksSection,
-  type InterruptedStopReason,
   type PromptAsset,
 } from "../agent/prompts.ts";
 import { resolveToolReferenceBlock } from "../agent/tool-reference.ts";
@@ -33,7 +31,6 @@ import {
   detectCrossContainerViolation,
   extractTaskContainerScope,
 } from "../agent/network-scope.ts";
-import { parseSubmission } from "../agent/parse-submission.ts";
 import { createFactTool, type AssetResolveDetails } from "../agent/fact-tool.ts";
 import { createAssetUpdateTool } from "../agent/asset-tool.ts";
 import {
@@ -46,6 +43,7 @@ import {
   createInspectImageTool,
   type CompleteVisionPromptFn,
 } from "../agent/inspect-image-tool.ts";
+import type { DockerSandboxManager, SandboxBackend } from "../agent/docker-sandbox.ts";
 import type { SubagentSandboxOptions } from "../agent/sandbox-tools.ts";
 import { isSameProgressEntry, ProgressLog, type ProgressEntry } from "../agent/progress-log.ts";
 import { createSubmitResultTool } from "../checker/submit-result-tool.ts";
@@ -73,11 +71,9 @@ import {
   selectCandidate,
 } from "./flag-candidates.ts";
 import {
-  mergeAgentTranscripts,
   serializeSessionTranscript,
   trackSessionTranscript,
 } from "../agent/transcript.ts";
-import { mergeTokenUsageSummaries } from "../agent/usage.ts";
 import { newId, now } from "../ids.ts";
 import type {
   AgentRunRecord,
@@ -163,7 +159,6 @@ interface ActiveSubagent {
   forceStopTimer?: NodeJS.Timeout;
   wrapUpTimer?: NodeJS.Timeout;
   finalizing?: boolean;
-  summaryAbort?: () => void;
   operationRecorder?: EdgeOperationRecorder;
 }
 
@@ -183,11 +178,11 @@ export interface OrchestratorOptions {
   timeoutMs?: number;
   /** Interval (ms) for bash execution heartbeat ticks updating `lastSeenAt` (default 30s). */
   bashHeartbeatIntervalMs?: number;
-  /** Timeout budget (ms) for post-timeout/interruption Fact summarization. */
+  /** @deprecated No longer used; post-interruption summarization is disabled. */
   summaryTimeoutMs?: number;
-  /** Timeout budget (ms) for `RecoverAgent` after a container epoch reset (default: 90_000). */
+  /** Timeout budget (ms) for `RecoverAgent` after a container epoch reset (default: 150_000). */
   recoverTimeoutMs?: number;
-  /** Optional model override specifically for post-interruption Fact summarization. */
+  /** @deprecated No longer used; post-interruption summarization is disabled. */
   summaryModel?: string;
   /**
    * How many times a Subagent turn is resumed after a transient provider fault
@@ -281,6 +276,10 @@ export interface OrchestratorOptions {
   log?: (level: "info" | "warn" | "error", message: string) => void;
   /** Optional task-scoped logger so automated background intel updates appear in task UI logs. */
   onTaskLog?: (taskId: string, level: "info" | "warn" | "error", message: string) => void;
+  /** Optional per-task Docker container sandbox manager (used when `getSandboxBackend() === "docker"`). */
+  dockerSandbox?: DockerSandboxManager;
+  /** Resolve the active sandbox execution backend (`"local"` | `"docker"`). */
+  getSandboxBackend?: () => SandboxBackend;
 }
 
 export interface DispatchOptions {
@@ -504,9 +503,60 @@ export class Orchestrator {
    *
    * Returns the number of newly signalled Subagents.
    */
-  /** Terminate any Task-scoped background tunnel/relay processes spawned by Subagents. */
+  /** Terminate any Task-scoped background tunnel/relay processes spawned by Subagents
+   * and destroy the Task's Docker sandbox container if active. */
   stopTaskBackgroundProcesses(taskId: string): number {
-    return this.backgroundProcesses.stopAllForTask(taskId);
+    const stopped = this.backgroundProcesses.stopAllForTask(taskId);
+    void this.options.dockerSandbox?.destroyTaskContainer(taskId);
+    return stopped;
+  }
+
+  /** Build unified sandbox options (local bwrap/landlock OR per-task Docker container). */
+  private buildTaskSandboxOptions(input: {
+    taskId: string;
+    cwd: string;
+    taskRoot: string;
+    sharedArtifactsDir: string;
+    extraReadOnlyPaths?: readonly string[];
+    deadlineMs: number;
+    shouldStopExploring: () => boolean;
+    onBashActivity?: SubagentSandboxOptions["onBashActivity"];
+  }): SubagentSandboxOptions {
+    const { workspaces, dockerSandbox, getSandboxBackend } = this.options;
+    const useDocker = getSandboxBackend?.() === "docker" && dockerSandbox !== undefined;
+    return {
+      dataRoot: workspaces.getDataRoot(),
+      taskRoot: input.taskRoot,
+      sharedArtifactsDir: input.sharedArtifactsDir,
+      ...(input.extraReadOnlyPaths && input.extraReadOnlyPaths.length > 0
+        ? { extraReadOnlyPaths: [...input.extraReadOnlyPaths] }
+        : {}),
+      ...(this.options.databasePath ? { databasePath: this.options.databasePath } : {}),
+      ...(this.options.repoRoot ? { repoRoot: this.options.repoRoot } : {}),
+      deadlineMs: input.deadlineMs,
+      ...(this.options.bashHeartbeatIntervalMs !== undefined
+        ? { bashHeartbeatIntervalMs: this.options.bashHeartbeatIntervalMs }
+        : {}),
+      ...(input.onBashActivity ? { onBashActivity: input.onBashActivity } : {}),
+      shouldStopExploring: input.shouldStopExploring,
+      ...(useDocker
+        ? {
+            docker: {
+              ensureContainer: () =>
+                dockerSandbox.ensureTaskContainer({
+                  taskId: input.taskId,
+                  cwd: input.cwd,
+                  taskRoot: input.taskRoot,
+                  sharedArtifactsDir: input.sharedArtifactsDir,
+                  dataRoot: workspaces.getDataRoot(),
+                  ...(input.extraReadOnlyPaths
+                    ? { extraReadOnlyPaths: input.extraReadOnlyPaths }
+                    : {}),
+                }),
+            },
+          }
+        : {}),
+    };
   }
 
   /** List active and recently finished Task-scoped background tasks (`startup` + `agent`). */
@@ -640,8 +690,30 @@ export class Orchestrator {
       onCompleted: (summary) => this.notifyBackgroundTaskCompleted(taskId, summary),
       run: async ({ signal: startupSignal, log, setSummary }) => {
         log(`starting asset enrichment & CVE intel sync (category=${resolvedCategory ?? "auto"})`);
-        const total = await this.syncAssetIntel(taskId, resolvedCategory, startupSignal);
-        const summaryText = `发现/关联 ${total} 条资产与 CVE 情报`;
+        const beforeFactIds = new Set(
+          this.options.graph.listFacts(taskId).map((fact) => fact.id),
+        );
+        await this.syncAssetIntel(taskId, resolvedCategory, startupSignal);
+        const newFacts = this.options.graph
+          .listFacts(taskId)
+          .filter(
+            (fact) =>
+              !beforeFactIds.has(fact.id) &&
+              (fact.path.startsWith("asset/enrich-") || fact.path.startsWith("intel/")),
+          );
+        const enrichFactCount = newFacts.filter((fact) =>
+          fact.path.startsWith("asset/enrich-"),
+        ).length;
+        const intelFactCount = newFacts.filter((fact) =>
+          fact.path.startsWith("intel/"),
+        ).length;
+        const summaryParts: string[] = [];
+        if (enrichFactCount > 0) summaryParts.push(`${enrichFactCount} 条资产指纹`);
+        if (intelFactCount > 0) summaryParts.push(`${intelFactCount} 条 CVE 情报`);
+        const summaryText =
+          newFacts.length > 0
+            ? `新增 ${newFacts.length} 条图谱 Fact（${summaryParts.join("，")}）`
+            : "未发现新的高置信资产指纹或 CVE 情报（0 条 Fact 写入）";
         setSummary(summaryText);
         log(summaryText);
         return summaryText;
@@ -883,21 +955,7 @@ export class Orchestrator {
     let stopped = 0;
     for (const [key, entry] of active) {
       if (options?.excludeAgentKey === key) continue;
-      if (entry.finalizing) {
-        if (
-          reason === "goal_satisfied" ||
-          reason === "task_stopped" ||
-          reason === "task_paused" ||
-          reason === "task_time_budget_exhausted" ||
-          reason === "llm_retry_exhausted" ||
-          reason === "llm_quota_exhausted" ||
-          reason === "llm_auth_error" ||
-          reason === "llm_error"
-        ) {
-          entry.summaryAbort?.();
-        }
-        continue;
-      }
+      if (entry.finalizing) continue;
       if (entry.stopReason) continue;
       if (
         this.requestEntryForceStop(
@@ -1784,7 +1842,9 @@ export class Orchestrator {
       // Build scoped context and durable guardrails before launching session.
       const taskFactsForScope = graph.listActiveFacts(possibility.taskId);
       const pinnedFactIds = [
-        ...taskFactsForScope.filter((fact) => fact.path.startsWith("validation/")).map((f) => f.id),
+        ...taskFactsForScope
+          .filter((fact) => fact.path.startsWith("validation/") || fact.path.startsWith("manual/"))
+          .map((f) => f.id),
         ...taskFactsForScope
           .filter(
             (fact) =>
@@ -1874,17 +1934,13 @@ export class Orchestrator {
       const deadlineMs = Date.now() + agentTimeoutMs;
       const pendingBashCommandsByCallId = new Map<string, string>();
       let lastCompletedBashCommand: string | undefined;
-      const sandboxOptions: SubagentSandboxOptions = {
-        dataRoot: workspaces.getDataRoot(),
+      const sandboxOptions = this.buildTaskSandboxOptions({
+        taskId: possibility.taskId,
+        cwd: workspace,
         taskRoot: progressDir,
         sharedArtifactsDir,
-        ...(extraReadOnlyPaths.length > 0 ? { extraReadOnlyPaths } : {}),
-        ...(this.options.databasePath ? { databasePath: this.options.databasePath } : {}),
-        ...(this.options.repoRoot ? { repoRoot: this.options.repoRoot } : {}),
+        extraReadOnlyPaths,
         deadlineMs,
-        ...(this.options.bashHeartbeatIntervalMs !== undefined
-          ? { bashHeartbeatIntervalMs: this.options.bashHeartbeatIntervalMs }
-          : {}),
         onBashActivity: (event) => {
           if (event.phase === "start") {
             const nowMs = Date.now();
@@ -1911,7 +1967,7 @@ export class Orchestrator {
           Boolean(entry.pendingForceStopReason) ||
           this.areAllTaskGoalsCovered(possibility.taskId) ||
           this.isTaskHalted(possibility.taskId),
-      };
+      });
       const isKnownCveLine = /^vuln\/(?:known-cve|cve-)/i.test(possibility.path.trim());
       const maxTotalToolCalls = this.options.maxTotalToolCalls ?? 0;
       const configuredVisionModel =
@@ -2992,19 +3048,16 @@ export class Orchestrator {
       });
       const agentTimeoutMs = Math.max(this.effectiveAgentTimeoutMs(), 10 * 60_000);
       const deadlineMs = Date.now() + agentTimeoutMs;
-      const sandboxOptions: SubagentSandboxOptions = {
-        dataRoot: workspaces.getDataRoot(),
+      const sandboxOptions = this.buildTaskSandboxOptions({
+        taskId,
+        cwd: workspace,
         taskRoot: progressDir,
         sharedArtifactsDir,
-        ...(skillSelection.extraReadOnlyPaths.length > 0
-          ? { extraReadOnlyPaths: skillSelection.extraReadOnlyPaths }
-          : {}),
-        ...(this.options.databasePath ? { databasePath: this.options.databasePath } : {}),
-        ...(this.options.repoRoot ? { repoRoot: this.options.repoRoot } : {}),
+        extraReadOnlyPaths: skillSelection.extraReadOnlyPaths,
         deadlineMs,
         shouldStopExploring: () =>
           Boolean(entry.stopReason) || entry.controller.signal.aborted,
-      };
+      });
 
       const modelRuntime = this.options.getModelRuntime
         ? await this.options.getModelRuntime()
@@ -3357,22 +3410,19 @@ export class Orchestrator {
       });
       const prompt = buildRecoverUserPrompt(plan);
 
-      const sandboxOptions: SubagentSandboxOptions = {
-        dataRoot: workspaces.getDataRoot(),
+      const sandboxOptions = this.buildTaskSandboxOptions({
+        taskId,
+        cwd: workspace,
         taskRoot: progressDir,
         sharedArtifactsDir,
-        ...(plan.sourceWorkspaces.length > 0
-          ? { extraReadOnlyPaths: plan.sourceWorkspaces }
-          : {}),
-        ...(this.options.databasePath ? { databasePath: this.options.databasePath } : {}),
-        ...(this.options.repoRoot ? { repoRoot: this.options.repoRoot } : {}),
+        extraReadOnlyPaths: plan.sourceWorkspaces,
         deadlineMs: Date.now() + recoverTimeoutMs,
         shouldStopExploring: () =>
           Boolean(entry.stopReason) ||
           Boolean(entry.pendingForceStopReason) ||
           entry.controller.signal.aborted ||
           this.isTaskHalted(taskId),
-      };
+      });
       const modelRuntime = this.options.getModelRuntime
         ? await this.options.getModelRuntime()
         : undefined;
@@ -4165,7 +4215,7 @@ export class Orchestrator {
     let tokenUsage: TokenUsageSummary | undefined = rawTranscript?.tokenUsage;
 
     // If the session wrapped up cleanly during the pre-stop Fact grace window without aborting,
-    // commit any final JSON submission in `lastText` before deciding whether read-only summary is needed.
+    // commit any final JSON submission in `lastText` before concluding or releasing.
     const completedGraceCleanly =
       Boolean(options.entry.pendingForceStopReason) && !options.entry.controller.signal.aborted;
     if (completedGraceCleanly && options.lastText?.trim()) {
@@ -4177,83 +4227,6 @@ export class Orchestrator {
         options.possibility,
         options.lastText,
         options.fallbackConfirmedFactIds ?? [],
-      );
-    }
-
-    const shouldSummarize =
-      !(completedGraceCleanly && options.result.committed.length > 0) &&
-      options.reason !== "goal_satisfied" &&
-      options.reason !== "task_paused" &&
-      options.reason !== "task_time_budget_exhausted" &&
-      options.reason !== "task_cost_budget_exhausted" &&
-      options.reason !== "llm_retry_exhausted" &&
-      options.reason !== "llm_quota_exhausted" &&
-      options.reason !== "llm_auth_error" &&
-      options.reason !== "llm_error" &&
-      options.reason !== "target_unavailable" &&
-      options.runStarted &&
-      options.workspace !== undefined &&
-      !this.areAllTaskGoalsCovered(options.possibility.taskId) &&
-      hasInterruptedHistory({
-        messages: rawMessages ?? [],
-        progressEntries: options.progressEntries,
-        lastText: options.lastText,
-      });
-
-    const preSummaryCount = options.result.committed.length;
-    let summarizedNow = false;
-    if (shouldSummarize && options.workspace) {
-      const summary = await this.summarizeInterruptedRun({
-        reason: options.reason as InterruptedStopReason,
-        entry: options.entry,
-        possibility: options.possibility,
-        taskId: options.possibility.taskId,
-        rawMessages: rawMessages ?? [],
-        progressEntries: options.progressEntries,
-        lastText: options.lastText,
-        goals: options.goals,
-        assets: options.assets,
-        workspace: options.workspace,
-        model: options.model,
-        modelRuntime: options.modelRuntime,
-        thinkingLevel: options.thinkingLevel,
-      });
-      if (summary.summaryMessages.length > 0) {
-        messages = mergeAgentTranscripts(rawMessages ?? [], summary.summaryMessages);
-      }
-      if (summary.summaryTokenUsage) {
-        tokenUsage = tokenUsage
-          ? mergeTokenUsageSummaries([tokenUsage, summary.summaryTokenUsage])
-          : summary.summaryTokenUsage;
-      }
-      if (summary.text.trim().length > 0) {
-        if (options.context) {
-          graph.markSeen(options.agentKey, options.context.seenFactIds);
-        }
-        await this.commitCandidates(
-          options.result,
-          options.possibility,
-          summary.text,
-          options.fallbackConfirmedFactIds ?? [],
-        );
-        summarizedNow = options.result.committed.length > preSummaryCount;
-      }
-    }
-
-    const concludedBeforeJudgment = this.concludeOrReleasePossibility(
-      options.possibility.id,
-      options.result,
-      options.fallbackConfirmedFactIds ?? [],
-      { releaseWhenEmpty: false },
-    );
-    if (concludedBeforeJudgment && summarizedNow) {
-      this.log(
-        "info",
-        `agent ${options.agentKey} 在 ${options.reason} 后总结沉淀 ${options.result.committed.length} 条 Fact${
-          options.result.newPossibilities.length > 0
-            ? `、${options.result.newPossibilities.length} 个后续方向`
-            : ""
-        }`,
       );
     }
 
@@ -4353,125 +4326,6 @@ export class Orchestrator {
       options.emitAgentUpdate();
     }
     return options.result;
-  }
-
-  /**
-   * Run a bounded, read-only summarization session over an interrupted Subagent's
-   * history so verified intermediate discoveries still enter the Fact graph.
-   */
-  private async summarizeInterruptedRun(options: {
-    reason: InterruptedStopReason;
-    entry: ActiveSubagent;
-    possibility: Possibility;
-    taskId: string;
-    rawMessages: AgentTranscriptMessage[];
-    progressEntries: ProgressEntry[];
-    lastText?: string;
-    goals: Goal[];
-    assets: PromptAsset[];
-    workspace: string;
-    model?: string;
-    modelRuntime?: ModelRuntime;
-    thinkingLevel?: ThinkingLevel;
-  }): Promise<{
-    text: string;
-    summaryMessages: AgentTranscriptMessage[];
-    summaryTokenUsage?: TokenUsageSummary;
-  }> {
-    const knownFacts = this.options.graph
-      .listFacts(options.taskId)
-      .filter((fact) => fact.path !== "__goal__");
-    const summaryPrompt = buildInterruptedSummaryPrompt({
-      possibility: options.possibility,
-      taskId: options.taskId,
-      stopReason: options.reason,
-      knownFacts,
-      assets: options.assets,
-      goals: options.goals,
-      messages: options.rawMessages,
-      progressEntries: options.progressEntries,
-      lastText: options.lastText,
-    });
-
-    if (!options.entry.stopReason) {
-      this.options.graph.touchPossibility(options.possibility.id);
-    }
-
-    let summaryHandle: AgentSessionHandle | undefined;
-    let timer: NodeJS.Timeout | undefined;
-    let abortedForGoal = false;
-    const summaryTimeoutMs = Math.max(10, this.options.summaryTimeoutMs ?? 120_000);
-    const summaryModel = this.options.summaryModel || options.model;
-    const fallbackSubmission = (): string => {
-      const parsed = parseSubmission(options.lastText ?? "");
-      return parsed && (parsed.facts.length > 0 || parsed.possibilities.length > 0)
-        ? (options.lastText ?? "")
-        : "";
-    };
-
-    try {
-      summaryHandle = await createSubagentSession({
-        cwd: this.options.workspaces.taskRoot(options.taskId),
-        systemPrompt:
-          "你是 Suisei 的安全探索总结 Agent，从被中断的探索历史中提炼客观事实与后续方向，不使用任何工具，只输出严格 JSON。",
-        tools: [],
-        ...(summaryModel ? { model: summaryModel } : {}),
-        ...(options.modelRuntime ? { modelRuntime: options.modelRuntime } : {}),
-        // Disable deep reasoning tokens during JSON summary extraction so it completes well within timeout.
-        thinkingLevel: "off",
-      });
-
-      const abortPromise = new Promise<string>((resolve) => {
-        options.entry.summaryAbort = () => {
-          abortedForGoal = true;
-          void summaryHandle
-            ?.abort()
-            .catch(() => undefined)
-            .finally(() => resolve(""));
-        };
-      });
-
-      const timeoutPromise = new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => {
-          void summaryHandle?.abort().catch(() => undefined);
-          reject(new Error("summary timeout"));
-        }, summaryTimeoutMs);
-      });
-
-      const promptPromise = runPrompt(summaryHandle, summaryPrompt);
-      promptPromise.catch(() => undefined);
-
-      const text = await Promise.race([promptPromise, abortPromise, timeoutPromise]);
-      if (abortedForGoal) {
-        return { text: "", summaryMessages: [] };
-      }
-
-      const summaryTranscript = serializeSessionTranscript(
-        summaryHandle,
-        summaryModel ?? null,
-      );
-      return {
-        text: text.trim().length > 0 ? text : fallbackSubmission(),
-        summaryMessages: summaryTranscript.messages,
-        summaryTokenUsage: summaryTranscript.tokenUsage,
-      };
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      const prefix = isLlmApiError(error) ? "LLM API 异常" : msg;
-      this.log("warn", `agent ${options.entry.agentKey} 中断总结失败 (${prefix})`);
-      const summaryTranscript = summaryHandle
-        ? serializeSessionTranscript(summaryHandle, summaryModel ?? null)
-        : undefined;
-      return {
-        text: fallbackSubmission(),
-        summaryMessages: summaryTranscript?.messages ?? [],
-        ...(summaryTranscript ? { summaryTokenUsage: summaryTranscript.tokenUsage } : {}),
-      };
-    } finally {
-      options.entry.summaryAbort = undefined;
-      if (timer) clearTimeout(timer);
-      summaryHandle?.dispose();
-    }
   }
 
   /** Run a prompt with timeout and cooperative abort handling. */

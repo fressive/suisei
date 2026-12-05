@@ -122,6 +122,7 @@ export interface VollectionOnlineStats {
 }
 
 export interface VollectionStatus {
+  enabled: boolean;
   baseUrl: string;
   mode: VollectionLookupMode;
   effectiveActive: boolean;
@@ -137,7 +138,7 @@ export interface VollectionStatus {
 
 export interface VollectionServiceOptions {
   dataRoot: string;
-  getConfig: () => { baseUrl: string; mode: VollectionLookupMode };
+  getConfig: () => { baseUrl: string; mode: VollectionLookupMode; enabled?: boolean };
   /** Optional read-only prebuilt offline bundle root (e.g. baked into container image). */
   bundledDir?: string;
   /** Override HTTP fetch (used in tests). */
@@ -855,7 +856,7 @@ export class VollectionService {
   readonly metaPath: string;
   readonly bundledDir: string | undefined;
 
-  private readonly getConfig: () => { baseUrl: string; mode: VollectionLookupMode };
+  private readonly getConfig: () => { baseUrl: string; mode: VollectionLookupMode; enabled?: boolean };
   private readonly fetchFn: typeof fetch;
   private readonly pythonBin: string;
   private readonly unzipBin: string;
@@ -908,6 +909,10 @@ export class VollectionService {
     return this.getConfig().mode;
   }
 
+  get enabled(): boolean {
+    return this.getConfig().enabled ?? true;
+  }
+
   private hasBundleIndex(dir: string): boolean {
     return (
       existsSync(join(dir, "collected_vulnerabilities.db")) ||
@@ -955,6 +960,7 @@ export class VollectionService {
   }
 
   isEffectiveActive(): boolean {
+    if (!this.enabled) return false;
     const mode = this.mode;
     if (mode === "offline") return this.isOfflineBundleInstalled();
     if (mode === "online") return Boolean(this.baseUrl);
@@ -1149,6 +1155,7 @@ export class VollectionService {
       this.ensureSkillFile();
     }
     return {
+      enabled: this.enabled,
       baseUrl: this.baseUrl,
       mode: this.mode,
       effectiveActive: active,
@@ -2094,7 +2101,10 @@ export function createVollectionPlugin(service: VollectionService): Vulnerabilit
     // A scoped agent tool (`search` / `detail` / `extract_poc`) is exposed again, but the
     // raw offline corpus path stays sandboxed: LLM-driven narrowing (short tokens, CVE-ID
     // lookups, selective PoC extraction) is far more precise than the programmatic sync.
-    createAgentTool: ({ workspace }) => createVollectionTool({ service, workspace }),
+    createAgentTool: ({ workspace }) => {
+      if (!service.isEffectiveActive()) return undefined;
+      return createVollectionTool({ service, workspace });
+    },
     getPromptSummary: () => {
       if (!service.isEffectiveActive()) return undefined;
       const status = service.getStatus();

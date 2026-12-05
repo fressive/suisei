@@ -28,6 +28,7 @@ import {
   type ToolDefinition,
   type WriteOperations,
 } from "@earendil-works/pi-coding-agent";
+import { buildDockerExecShellCommand } from "./docker-sandbox.ts";
 import { buildLandlockArgs, supportsLandlock } from "./landlock/binary.ts";
 import { DEFAULT_MAX_OUTPUT_CHARS, truncateToolOutput } from "./output-truncation.ts";
 
@@ -64,7 +65,16 @@ export const MAX_BASH_TIMEOUT_SEC = 600;
  *   subset of commands may run, and only against the agent's own workspace.
  * - `none` — nothing usable; shell commands are refused outright.
  */
-export type IsolationLayer = "bwrap" | "landlock" | "restricted-fallback" | "none";
+export type IsolationLayer = "docker" | "bwrap" | "landlock" | "restricted-fallback" | "none";
+
+export interface DockerSandboxBinding {
+  /** Lazily ensure the per-task Docker container is running and return its name. */
+  ensureContainer: () => Promise<string>;
+  /** Pre-resolved container name (used when wrapping synchronously). */
+  containerName?: string;
+  /** Docker CLI binary (default `"docker"`). */
+  dockerBin?: string;
+}
 
 export interface SubagentSandboxOptions {
   /** Root data directory (`<data_root>`). Protected except inside `taskRoot`. */
@@ -113,6 +123,8 @@ export interface SubagentSandboxOptions {
    * whitelist without kernel isolation.
    */
   isolationLayer?: IsolationLayer;
+  /** Optional per-Task Docker container sandbox binding (used when `isolationLayer === "docker"` or `sandboxBackend === "docker"`). */
+  docker?: DockerSandboxBinding;
 }
 
 let cachedBwrapSupport: boolean | undefined;
@@ -413,12 +425,15 @@ function referencesProtectedCredentialFile(
   return false;
 }
 
-/** Reject obviously unsafe shell invocations before spawning. */
+/** Reject obviously unsafe shell invocations before spawning (local modes only; Docker containers isolate the filesystem directly). */
 export function detectUnsafeBashCommand(
   command: string,
   cwd: string,
   sandbox: SubagentSandboxOptions,
 ): string | null {
+  if (resolveActiveIsolationLayer(sandbox) === "docker") {
+    return null;
+  }
   if (
     /(?:^|[;&|(\s])(?:docker|podman)(?:\s+(?:ps|images|inspect|exec|logs|run|cp|network|volume|stats|top|rm|stop|start|kill|build|pull|save))(?=$|[;&|\s)])/m.test(
       command,
@@ -837,6 +852,7 @@ async function detectImageMimeFromHeader(absolutePath: string): Promise<string |
 
 export function resolveActiveIsolationLayer(sandbox: SubagentSandboxOptions): IsolationLayer {
   if (sandbox.isolationLayer) return sandbox.isolationLayer;
+  if (sandbox.docker) return "docker";
   if (sandbox.enableBwrap === true) return "bwrap";
   if (sandbox.enableBwrap === false) {
     return supportsLandlock() ? "landlock" : "restricted-fallback";
@@ -846,16 +862,33 @@ export function resolveActiveIsolationLayer(sandbox: SubagentSandboxOptions): Is
 
 /**
  * Wrap a validated shell command in the resolved sandbox isolation layer
- * (`bwrap`, `landlock`, or `restricted-fallback`).
+ * (`docker`, `bwrap`, `landlock`, or `restricted-fallback`).
  */
 export function wrapSandboxedShellCommand(
   command: string,
   cwd: string,
   sandbox: SubagentSandboxOptions,
   layer = resolveActiveIsolationLayer(sandbox),
+  options?: { containerName?: string; timeoutSec?: number },
 ): { layer: IsolationLayer; wrappedCommand: string } {
   if (layer === "none") {
     throw new Error("沙箱隔离不可用，拒绝执行 Shell 命令。");
+  }
+  if (layer === "docker") {
+    const containerName = options?.containerName ?? sandbox.docker?.containerName;
+    if (!containerName) {
+      throw new Error("Docker 沙盒容器尚未初始化。");
+    }
+    return {
+      layer,
+      wrappedCommand: buildDockerExecShellCommand({
+        containerName,
+        cwd,
+        command,
+        ...(sandbox.docker?.dockerBin ? { dockerBin: sandbox.docker.dockerBin } : {}),
+        ...(options?.timeoutSec !== undefined ? { timeoutSec: options.timeoutSec } : {}),
+      }),
+    };
   }
   if (layer === "restricted-fallback") {
     const fallbackReason = isRestrictedFallbackCommandAllowed(command, cwd, sandbox);
@@ -875,11 +908,98 @@ export function wrapSandboxedShellCommand(
   return { layer, wrappedCommand };
 }
 
+const DEFAULT_LOOP_REPEAT_THRESHOLD = 3;
+
+/**
+ * Normalize a shell command into an attack-pattern skeleton for per-agent
+ * loop detection (`BashLoopDetector`). Strips volatile host/IP/port/numeric/hex
+ * tokens while preserving binary names, scripts, subcommands, and URL paths.
+ */
+export function normalizeBashLoopSignature(command: string): string {
+  const collapsed = command
+    .replace(/#[^\n]*/g, " ")
+    .replace(/\b\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?\b/g, "<HOST>")
+    .replace(/(https?:\/\/[^\s"'/;?]+)(?::\d{1,5})?/gi, "$1")
+    .replace(/\b[0-9a-f]{12,}\b/gi, "<HEX>")
+    .replace(/([=?&/,])\d+\b/g, "$1<N>")
+    .replace(/(?:^|\s)\d+(?=\s|$)/g, " <N>")
+    .replace(/\s+/g, " ")
+    .trim();
+  return collapsed.length > 220 ? collapsed.slice(0, 220) : collapsed;
+}
+
+/**
+ * Produce a coarse fingerprint of a command's stdout/stderr so repeating the
+ * same failing probe against incrementing IDs/offsets is detected cleanly.
+ */
+export function normalizeBashOutputFingerprint(text: string, isError?: boolean): string {
+  const stripped = text
+    // eslint-disable-next-line no-control-regex
+    .replace(/\x1b\[[0-9;]*m/g, "")
+    .replace(/\b\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, "<TS>")
+    .replace(/\b\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?\b/g, "<HOST>")
+    .replace(/\b[0-9a-f]{12,}\b/gi, "<HEX>")
+    .replace(/\b\d+\b/g, "<N>")
+    .replace(/\s+/g, " ")
+    .trim();
+  const sample = stripped.slice(0, 240);
+  return `${isError ? "err" : "ok"}:${sample}`;
+}
+
+/**
+ * Lightweight per-Subagent loop detector (inspired by CHYing ABANDON).
+ * Resets whenever the agent writes/edits local files so script iteration cycles
+ * are never penalized, while alerting on consecutive no-progress repetitions.
+ */
+export class BashLoopDetector {
+  private lastSignature = "";
+  private lastOutputFingerprint = "";
+  private streak = 0;
+  private readonly threshold: number;
+
+  constructor(threshold = DEFAULT_LOOP_REPEAT_THRESHOLD) {
+    this.threshold = Math.max(2, Math.floor(threshold));
+  }
+
+  /** Reset streak after the agent edits/writes scripts or artifacts. */
+  reset(): void {
+    this.lastSignature = "";
+    this.lastOutputFingerprint = "";
+    this.streak = 0;
+  }
+
+  recordBash(
+    command: string,
+    outputText: string,
+    isError?: boolean,
+  ): { repeated: boolean; streak: number; signature: string } {
+    const signature = normalizeBashLoopSignature(command);
+    const outputFingerprint = normalizeBashOutputFingerprint(outputText, isError);
+    if (
+      signature.length > 0 &&
+      signature === this.lastSignature &&
+      outputFingerprint === this.lastOutputFingerprint
+    ) {
+      this.streak += 1;
+    } else {
+      this.lastSignature = signature;
+      this.lastOutputFingerprint = outputFingerprint;
+      this.streak = 1;
+    }
+    return {
+      repeated: this.streak >= this.threshold,
+      streak: this.streak,
+      signature,
+    };
+  }
+}
+
 /** Build sandbox-enforced replacements for Pi's `read`, `write`, `edit`, and `bash` tools. */
 export function createSandboxedBuiltinTools(
   cwd: string,
   sandbox: SubagentSandboxOptions,
 ): ToolDefinition[] {
+  const loopDetector = new BashLoopDetector();
   const checkRead = (absolutePath: string) => {
     assertSandboxPathAllowed(absolutePath, "read", cwd, sandbox);
   };
@@ -930,6 +1050,7 @@ export function createSandboxedBuiltinTools(
     writeFile: async (absolutePath, content) => {
       checkWrite(absolutePath);
       await fsWriteFile(absolutePath, content, "utf-8");
+      loopDetector.reset();
     },
   };
 
@@ -945,6 +1066,7 @@ export function createSandboxedBuiltinTools(
     writeFile: async (absolutePath, content) => {
       checkWrite(absolutePath);
       await fsWriteFile(absolutePath, content, "utf-8");
+      loopDetector.reset();
     },
   };
 
@@ -1053,11 +1175,25 @@ export function createSandboxedBuiltinTools(
           truncationNoticeSent = true;
         },
       };
+      let containerName: string | undefined;
+      if (activeLayer === "docker") {
+        if (!sandbox.docker) {
+          throw new Error("Docker 沙盒模式未绑定容器管理器。");
+        }
+        containerName = await sandbox.docker.ensureContainer();
+      }
+      const rawTimeout = (opts as { timeout?: number }).timeout;
       const { wrappedCommand } = wrapSandboxedShellCommand(
         command,
         effectiveCwd,
         sandbox,
         activeLayer,
+        {
+          ...(containerName ? { containerName } : {}),
+          ...(activeLayer === "docker"
+            ? { timeoutSec: clampTimeoutSeconds(rawTimeout, sandbox) }
+            : {}),
+        },
       );
       return localBashOps.exec(wrappedCommand, effectiveCwd, cappedOpts);
     },
@@ -1124,13 +1260,46 @@ export function createSandboxedBuiltinTools(
         }
       }
       try {
-        return await baseBash.execute(
+        const result = await baseBash.execute(
           toolCallId,
           { command: params.command, timeout },
           signal,
           wrappedOnUpdate,
           ctx,
         );
+        const rawText = (result.content ?? [])
+          .filter((item): item is { type: "text"; text: string } => item.type === "text")
+          .map((item) => item.text)
+          .join("\n");
+        const loopCheck = loopDetector.recordBash(
+          params.command,
+          rawText,
+          Boolean((result as { isError?: boolean }).isError),
+        );
+        const notes: string[] = [];
+        if (activeLayer === "docker") {
+          notes.push("[环境: Docker 本地沙盒容器 · 非目标靶机]");
+        }
+        if (loopCheck.repeated) {
+          notes.push(
+            `[反打转提醒] 已连续 ${loopCheck.streak} 次执行同类命令（${loopCheck.signature}）且输出无实质变化。请停止微调同类参数空转，先分析协议/响应根因并切换载荷家族或攻击面；若确认该路径不可行，请通过 record_fact(negative/...) 结案。`,
+          );
+        }
+        if (notes.length > 0 && Array.isArray(result.content)) {
+          const suffix = `\n${notes.join("\n")}`;
+          const lastTextIdx = result.content.findLastIndex((item) => item.type === "text");
+          if (lastTextIdx >= 0) {
+            const nextContent = [...result.content];
+            const prev = nextContent[lastTextIdx] as { type: "text"; text: string };
+            nextContent[lastTextIdx] = { ...prev, text: `${prev.text}${suffix}` };
+            return { ...result, content: nextContent };
+          }
+          return {
+            ...result,
+            content: [...result.content, { type: "text" as const, text: suffix.trimStart() }],
+          };
+        }
+        return result;
       } finally {
         if (heartbeatTimer !== undefined) {
           clearInterval(heartbeatTimer);

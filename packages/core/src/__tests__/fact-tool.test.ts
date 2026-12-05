@@ -344,4 +344,60 @@ describe("record_fact tool", () => {
     );
     expect((concrete.content[0] as { text: string }).text).not.toContain("[范围提示]");
   });
+
+  it("infers dynamic=true for volatile session artifact facts unless explicitly disabled", async () => {
+    const { graph, task, resolveAsset } = setup();
+    const tool = createFactTool({
+      graph,
+      taskId: task.id,
+      agentKey: "agent-dyn",
+      resolveAsset,
+    });
+
+    const sessionRes = await tool.execute(
+      "dyn-session",
+      {
+        content: "已注册普通账号 testa07 并保存登录态至 artifacts/cookies.txt",
+        path: "auth/session",
+      },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    const sessionFact = graph
+      .listFacts(task.id)
+      .find((f) => f.id === (sessionRes.details as { factId: string }).factId);
+    expect(sessionFact?.dynamic).toBe(true);
+
+    const staticCredRes = await tool.execute(
+      "static-cred",
+      {
+        content: "通过 config.php 源码泄露拿到硬编码凭据 admin / admin123",
+        path: "cred/admin",
+      },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    const staticCredFact = graph
+      .listFacts(task.id)
+      .find((f) => f.id === (staticCredRes.details as { factId: string }).factId);
+    expect(staticCredFact?.dynamic).toBeUndefined();
+
+    const optedOutRes = await tool.execute(
+      "dyn-optout",
+      {
+        content: "已保存 cookie jar 至 artifacts/cj.txt",
+        path: "auth/optout",
+        dynamic: false,
+      },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    const optedOutFact = graph
+      .listFacts(task.id)
+      .find((f) => f.id === (optedOutRes.details as { factId: string }).factId);
+    expect(optedOutFact?.dynamic).toBeUndefined();
+  });
 });

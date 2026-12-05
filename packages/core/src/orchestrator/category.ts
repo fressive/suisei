@@ -11,7 +11,7 @@ import type { Fact, TaskMeta } from "../types.ts";
  */
 
 const EXPLICIT_WEB_OR_JS_SANDBOX_RE =
-  /(?:\bnode\.?js\b|\bvm2?\b(?:\s*escape|.*沙箱)|在线\s*javascript|沙箱逃逸|\bsql\s*注|\bxss\b|\bssti\b|\bssrf\b|反序列化|deseriali[sz]|\bflask\b|\bdjango\b|\bspring\b|\bphp\b|\bexpress\b|\bwordpress\b|目录遍历|文件上传)/i;
+  /(?:\bnode\.?js\b|\bvm2?\b(?:\s*escape|.*沙箱)|在线\s*javascript|沙箱逃逸|\bsql\s*注|\bxss\b|\bssti\b|\bssrf\b|反序列化|deseriali[sz]|\bflask\b|\bdjango\b|\bspring\b|\bphp\b|\bexpress\b|\bwordpress\b|\bfastapi\b|\buvicorn\b|\bgunicorn\b|\bvite\b|\breact\b|\bvue\b|\bnext\.?js\b|\bopenapi\b|\bswagger\b|multipart\/form-data|(?:前端|frontend)\s*(?:js|单页|\bspa\b)|目录遍历|文件上传)/i;
 
 const BINARY_CUE_RE =
   /(?:可执行文件|二进制文件|固件产物|固件分析|自研.*(?:执行机制|虚拟机|字节码)|反汇编|反编译|逆向分析|\bELF\s*(?:64|32)-bit|\bPE32\b|\bMach-O\b|\bobjdump\b|\breadelf\b|\bghidra\b|栈溢出|堆溢出|格式化字符串|buffer\s*overflow|use[- ]after[- ]free|\buaf\b|\brop\b|shellcode|ret2(?:libc|text|csu)|heap\s*exploit|\bchecksec\b|got\s*覆写|堆利用)/i;

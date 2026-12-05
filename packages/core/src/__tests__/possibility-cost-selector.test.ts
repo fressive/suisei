@@ -540,6 +540,147 @@ describe("Weighted A* ranking, retry penalty, and saturation unfreeze", () => {
       true,
     );
   });
+
+  it("treats harvest/ fallbacks as direct_goal, separates strong heuristics without 0-clamping, and scales ancestor tokens across 1M-4M range", () => {
+    const { repos, graph } = createEnv();
+    const project = graph.createProject("Cost Calibration");
+    const task = graph.createTask({ projectId: project.id, title: "cal", origin: "http://target" });
+    const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+
+    // Two ancestor branches: light (1.0M tokens) vs heavy (4.5M tokens) when USD cost is 0.
+    const pLightAnc = graph.declarePossibility({
+      taskId: task.id,
+      description: "Light recon branch",
+      from: [origin.id],
+      path: "recon/light",
+    });
+    const fLight = graph.addFact({
+      taskId: task.id,
+      content: "Captured direct command primitive",
+      path: "exploit/rce",
+      origin: "agent",
+    })!;
+    repos.possibilities.claim(pLightAnc.id, "ag_light", now());
+    repos.possibilities.conclude(pLightAnc.id, { factId: fLight.id }, now());
+    repos.agentRuns.create({
+      id: "ag_light",
+      taskId: task.id,
+      kind: "subagent",
+      possibilityId: pLightAnc.id,
+      status: "completed",
+      startedAt: now(),
+      tokenUsage: {
+        total: {
+          input: 900_000,
+          output: 100_000,
+          cacheRead: 0,
+          cacheWrite: 0,
+          cached: 0,
+          reasoning: 0,
+          totalTokens: 1_000_000,
+          cost: 0,
+          calls: 1,
+        },
+        byModel: [],
+      },
+    });
+
+    const pHeavyAnc = graph.declarePossibility({
+      taskId: task.id,
+      description: "Heavy multi-turn branch",
+      from: [origin.id],
+      path: "recon/heavy",
+    });
+    const fHeavy = graph.addFact({
+      taskId: task.id,
+      content: "Discovered secondary SSRF surface",
+      path: "vuln/ssrf",
+      origin: "agent",
+    })!;
+    repos.possibilities.claim(pHeavyAnc.id, "ag_heavy", now());
+    repos.possibilities.conclude(pHeavyAnc.id, { factId: fHeavy.id }, now());
+    repos.agentRuns.create({
+      id: "ag_heavy",
+      taskId: task.id,
+      kind: "subagent",
+      possibilityId: pHeavyAnc.id,
+      status: "completed",
+      startedAt: now(),
+      tokenUsage: {
+        total: {
+          input: 4_000_000,
+          output: 500_000,
+          cacheRead: 0,
+          cacheWrite: 0,
+          cached: 0,
+          reasoning: 0,
+          totalTokens: 4_500_000,
+          cost: 0,
+          calls: 1,
+        },
+        byModel: [],
+      },
+    });
+
+    // harvest/exec without costProfile uses fallback; must classify as easy/few/direct_goal and outrank heavy SSRF.
+    const harvestPos = graph.declarePossibility({
+      taskId: task.id,
+      description: "Harvest flag via command primitive",
+      from: [fLight.id],
+      path: "harvest/exec",
+    });
+    const heavyPivot = graph.declarePossibility({
+      taskId: task.id,
+      description: "Exploit SSRF pivot",
+      from: [fHeavy.id],
+      path: "lateral/ssrf",
+      costProfile: {
+        expectedCost: "easy",
+        scope: "single_target",
+        needBruteforce: false,
+        estimatedTurns: "few",
+        preconditionsMet: true,
+        directSignalStrength: "medium",
+        goalProximity: "pivot",
+      },
+    });
+    const strongDirect = graph.declarePossibility({
+      taskId: task.id,
+      description: "Audit source exploit directly",
+      from: [fLight.id],
+      path: "exploit/direct",
+      costProfile: {
+        expectedCost: "easy",
+        scope: "single_target",
+        needHeavyAnalysis: true,
+        estimatedTurns: "few",
+        preconditionsMet: true,
+        reproducibility: "high",
+        directSignalStrength: "strong",
+        goalProximity: "direct_goal",
+      },
+    });
+
+    const ranked = rankOpenPossibilitiesByCost({
+      possibilities: graph.listPossibilities(task.id),
+      facts: graph.listFacts(task.id),
+      goals: graph.listGoals(task.id),
+      agentRuns: repos.agentRuns.listByTask(task.id),
+    });
+
+    const harvestRow = ranked.ranked.find((r) => r.possibilityId === harvestPos.id)!;
+    const heavyRow = ranked.ranked.find((r) => r.possibilityId === heavyPivot.id)!;
+    const strongRow = ranked.ranked.find((r) => r.possibilityId === strongDirect.id)!;
+
+    expect(harvestRow.normalizedProfile.expectedCost).toBe("easy");
+    expect(harvestRow.normalizedProfile.goalProximity).toBe("direct_goal");
+    expect(strongRow.h).toBeGreaterThan(0);
+    expect(strongRow.h).toBeLessThan(heavyRow.h);
+    expect(harvestRow.gAncestors).toBeLessThan(heavyRow.gAncestors);
+    expect(ranked.orderedIds.indexOf(harvestPos.id)).toBeLessThan(
+      ranked.orderedIds.indexOf(heavyPivot.id),
+    );
+  });
 });
 
 describe("TaskRunner mode switch (llm vs programmatic_cost) and Task Cost/Token budget", () => {

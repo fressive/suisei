@@ -177,6 +177,10 @@ function negativeScopeGuidance(path: string, content: string): string | undefine
   return undefined;
 }
 
+const VOLATILE_SESSION_ARTIFACT_RE =
+  /(?:artifacts\/[^\s"'`]+(?:cookie|cookies|session|cj|jwt|token)[^\s"'`]*|cookies\.txt|\bcookie\s*jar\b)/i;
+const STATIC_SOURCE_CRED_RE = /(?:源码|硬编码|config\.php|\.env\b|默认口令|弱口令爆破)/i;
+
 function isNonDynamicFactPath(path: string): boolean {
   return (
     path.startsWith("negative/") ||
@@ -188,6 +192,23 @@ function isNonDynamicFactPath(path: string): boolean {
     path.startsWith("hint/") ||
     path.startsWith("state/restored-epoch-")
   );
+}
+
+/**
+ * Infer whether an omitted `dynamic` flag actually describes volatile runtime
+ * session/cookie state that expires when a target container restarts.
+ */
+export function inferVolatileDynamicFact(path: string, content: string): boolean {
+  if (isNonDynamicFactPath(path)) return false;
+  if (/^state\//i.test(path)) return true;
+  if (
+    /^(?:auth|session|cred)\//i.test(path) &&
+    VOLATILE_SESSION_ARTIFACT_RE.test(content) &&
+    !STATIC_SOURCE_CRED_RE.test(content)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -246,7 +267,11 @@ export async function recordAgentFact(input: RecordFactInput): Promise<RecordFac
     assetId = input.resolveAsset(assetRef, details).id;
   }
 
-  const requestedDynamic = Boolean(input.dynamic ?? input.stateSetup);
+  const explicitDynamic = input.dynamic ?? input.stateSetup;
+  const requestedDynamic =
+    explicitDynamic !== undefined
+      ? Boolean(explicitDynamic)
+      : inferVolatileDynamicFact(path, content);
   const isDynamic = requestedDynamic && !isNonDynamicFactPath(path);
 
   const capturedOperations = input.captureOperations?.({

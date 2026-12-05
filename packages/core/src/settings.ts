@@ -1,3 +1,4 @@
+import { gunzipSync, gzipSync } from "node:zlib";
 import { now } from "./ids.ts";
 import { DEFAULT_CONCURRENCY } from "./orchestrator/concurrency.ts";
 import type { SettingsRepository } from "./repositories/interfaces.ts";
@@ -48,8 +49,10 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   factDedupEnabled: true,
   webAccessEnabled: true,
   dynamicSubagentBudget: true,
+  vollectionEnabled: true,
   vollectionBaseUrl: "",
   vollectionMode: "auto",
+  nekozukiEnabled: true,
   nekozukiBaseUrl: "",
   nekozukiMode: "auto",
   schedulePolicy: "fifo",
@@ -60,6 +63,12 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   autoHintAfterMinutes: 0,
   autoHintAfterRounds: 0,
   autoHintAfterTokensM: 0,
+  sandboxBackend: "local",
+  sandboxDockerImage: "suisei-sandbox:latest",
+  sandboxDockerNetwork: "",
+  sandboxDockerMemory: "2g",
+  sandboxDockerCpus: 2,
+  sandboxDockerPidsLimit: 256,
 };
 
 function keyFor(field: keyof RuntimeSettings): string {
@@ -244,8 +253,16 @@ export function loadRuntimeSettings(
       stored[keyFor("dynamicSubagentBudget")],
       base.dynamicSubagentBudget ?? true,
     ),
+    vollectionEnabled: readBoolean(
+      stored[keyFor("vollectionEnabled")],
+      base.vollectionEnabled ?? true,
+    ),
     vollectionBaseUrl: vollectionUrlRaw.trim().replace(/\/+$/, ""),
     vollectionMode,
+    nekozukiEnabled: readBoolean(
+      stored[keyFor("nekozukiEnabled")],
+      base.nekozukiEnabled ?? true,
+    ),
     nekozukiBaseUrl: nekozukiUrlRaw.trim().replace(/\/+$/, ""),
     nekozukiMode,
     schedulePolicy,
@@ -294,6 +311,33 @@ export function loadRuntimeSettings(
     autoHintAfterTokensM: readNonNegativeNumber(
       stored[keyFor("autoHintAfterTokensM")],
       base.autoHintAfterTokensM,
+    ),
+    sandboxBackend:
+      stored[keyFor("sandboxBackend")] === "docker"
+        ? "docker"
+        : stored[keyFor("sandboxBackend")] === "local"
+          ? "local"
+          : (base.sandboxBackend ?? "local"),
+    sandboxDockerImage:
+      stored[keyFor("sandboxDockerImage")]?.trim() ||
+      base.sandboxDockerImage ||
+      "suisei-sandbox:latest",
+    sandboxDockerNetwork:
+      stored[keyFor("sandboxDockerNetwork")]?.trim() ??
+      base.sandboxDockerNetwork ??
+      "",
+    sandboxDockerMemory:
+      stored[keyFor("sandboxDockerMemory")]?.trim() ||
+      base.sandboxDockerMemory ||
+      "2g",
+    sandboxDockerCpus: readNonNegativeNumber(
+      stored[keyFor("sandboxDockerCpus")],
+      base.sandboxDockerCpus ?? 2,
+    ),
+    sandboxDockerPidsLimit: readPositiveInt(
+      stored[keyFor("sandboxDockerPidsLimit")],
+      base.sandboxDockerPidsLimit ?? 256,
+      16,
     ),
   };
 }
@@ -399,7 +443,9 @@ export function saveRuntimeSettings(
       | "requeueOnMaxSubagents"
       | "factDedupEnabled"
       | "webAccessEnabled"
-      | "dynamicSubagentBudget",
+      | "dynamicSubagentBudget"
+      | "vollectionEnabled"
+      | "nekozukiEnabled",
     value: unknown,
   ): void => {
     if (value === undefined) return;
@@ -415,6 +461,8 @@ export function saveRuntimeSettings(
   checkBoolean("factDedupEnabled", patch.factDedupEnabled);
   checkBoolean("webAccessEnabled", patch.webAccessEnabled);
   checkBoolean("dynamicSubagentBudget", patch.dynamicSubagentBudget);
+  checkBoolean("vollectionEnabled", patch.vollectionEnabled);
+  checkBoolean("nekozukiEnabled", patch.nekozukiEnabled);
 
   const normalizeHttpUrl = (field: string, value: unknown): string => {
     if (typeof value !== "string") {
@@ -507,6 +555,66 @@ export function saveRuntimeSettings(
   checkInt("autoHintAfterRounds", patch.autoHintAfterRounds, 0);
   checkNonNegativeNumber("autoHintAfterTokensM", patch.autoHintAfterTokensM);
 
+  if (patch.sandboxBackend !== undefined) {
+    if (patch.sandboxBackend !== "local" && patch.sandboxBackend !== "docker") {
+      throw new Error("sandboxBackend must be 'local' or 'docker'");
+    }
+    candidate.sandboxBackend = patch.sandboxBackend;
+    writes.push([keyFor("sandboxBackend"), patch.sandboxBackend]);
+  }
+  if (patch.sandboxDockerImage !== undefined) {
+    if (typeof patch.sandboxDockerImage !== "string") {
+      throw new Error("sandboxDockerImage must be a string");
+    }
+    const img = patch.sandboxDockerImage.trim() || "suisei-sandbox:latest";
+    candidate.sandboxDockerImage = img;
+    writes.push([keyFor("sandboxDockerImage"), img]);
+  }
+  if (patch.sandboxDockerNetwork !== undefined) {
+    if (typeof patch.sandboxDockerNetwork !== "string") {
+      throw new Error("sandboxDockerNetwork must be a string");
+    }
+    const net = patch.sandboxDockerNetwork.trim();
+    candidate.sandboxDockerNetwork = net;
+    writes.push([keyFor("sandboxDockerNetwork"), net]);
+  }
+  if (patch.sandboxDockerMemory !== undefined) {
+    if (typeof patch.sandboxDockerMemory !== "string") {
+      throw new Error("sandboxDockerMemory must be a string");
+    }
+    const mem = patch.sandboxDockerMemory.trim() || "2g";
+    if (!/^[0-9]+(?:\.[0-9]+)?[bkmgBKMG]?$/.test(mem)) {
+      throw new Error("sandboxDockerMemory 格式无效（示例: 2g, 1536m）");
+    }
+    candidate.sandboxDockerMemory = mem;
+    writes.push([keyFor("sandboxDockerMemory"), mem]);
+  }
+  if (patch.sandboxDockerCpus !== undefined) {
+    if (
+      typeof patch.sandboxDockerCpus !== "number" ||
+      !Number.isFinite(patch.sandboxDockerCpus) ||
+      patch.sandboxDockerCpus <= 0
+    ) {
+      throw new Error("sandboxDockerCpus must be a positive number");
+    }
+    candidate.sandboxDockerCpus = patch.sandboxDockerCpus;
+    writes.push([keyFor("sandboxDockerCpus"), String(patch.sandboxDockerCpus)]);
+  }
+  if (patch.sandboxDockerPidsLimit !== undefined) {
+    if (
+      typeof patch.sandboxDockerPidsLimit !== "number" ||
+      !Number.isInteger(patch.sandboxDockerPidsLimit) ||
+      patch.sandboxDockerPidsLimit < 16
+    ) {
+      throw new Error("sandboxDockerPidsLimit must be an integer >= 16");
+    }
+    candidate.sandboxDockerPidsLimit = patch.sandboxDockerPidsLimit;
+    writes.push([
+      keyFor("sandboxDockerPidsLimit"),
+      String(patch.sandboxDockerPidsLimit),
+    ]);
+  }
+
   validateSchedulerSettings(candidate);
 
   const at = now();
@@ -516,6 +624,52 @@ export function saveRuntimeSettings(
 
   return loadRuntimeSettings(repo, initial);
 }
+
+export const BUDGET_SETTING_KEYS = [
+  "possibilitySelectionMode",
+  "taskTimeBudgetMinutes",
+  "taskCostBudgetUsd",
+  "taskTokenBudgetM",
+  "factDedupEnabled",
+  "dynamicSubagentBudget",
+  "autoHintAfterMinutes",
+  "autoHintAfterRounds",
+  "autoHintAfterTokensM",
+] as const;
+
+export const SCHEDULER_SETTING_KEYS = [
+  "maxConcurrentSubagents",
+  "maxConcurrentPerTask",
+  "maxConcurrentPerProvider",
+  "timeoutMs",
+  "maxSubagents",
+  "maxDispatchPerRound",
+  "autoScheduleEnabled",
+  "requeueOnMaxSubagents",
+  "schedulePolicy",
+  "platformMaxContainers",
+  "maxConcurrentTasks",
+  "maxConcurrentRemoteTasks",
+  "maxConcurrentLocalTasks",
+  "sandboxBackend",
+  "sandboxDockerImage",
+  "sandboxDockerNetwork",
+  "sandboxDockerMemory",
+  "sandboxDockerCpus",
+  "sandboxDockerPidsLimit",
+] as const;
+
+export const VOLLECTION_SETTING_KEYS = [
+  "vollectionEnabled",
+  "vollectionBaseUrl",
+  "vollectionMode",
+] as const;
+
+export const NEKOZUKI_SETTING_KEYS = [
+  "nekozukiEnabled",
+  "nekozukiBaseUrl",
+  "nekozukiMode",
+] as const;
 
 export const CONCURRENCY_SETTING_KEYS = [
   "maxConcurrentSubagents",
@@ -539,10 +693,34 @@ export const CONCURRENCY_SETTING_KEYS = [
   "autoHintAfterMinutes",
   "autoHintAfterRounds",
   "autoHintAfterTokensM",
+  "sandboxBackend",
+  "sandboxDockerImage",
+  "sandboxDockerNetwork",
+  "sandboxDockerMemory",
+  "sandboxDockerCpus",
+  "sandboxDockerPidsLimit",
 ] as const;
 
+export type BudgetSettingKey = (typeof BUDGET_SETTING_KEYS)[number];
+export type SchedulerSettingKey = (typeof SCHEDULER_SETTING_KEYS)[number];
+export type VollectionSettingKey = (typeof VOLLECTION_SETTING_KEYS)[number];
+export type NekozukiSettingKey = (typeof NEKOZUKI_SETTING_KEYS)[number];
 export type ConcurrencySettingKey = (typeof CONCURRENCY_SETTING_KEYS)[number];
 export type ConcurrencySettingsValues = Pick<RuntimeSettings, ConcurrencySettingKey>;
+
+/**
+ * Pick a typed subset of fields from `RuntimeSettings` for section exports.
+ */
+export function pickRuntimeSettings<K extends keyof RuntimeSettings>(
+  runtime: RuntimeSettings,
+  keys: readonly K[],
+): Pick<RuntimeSettings, K> {
+  const picked = {} as Pick<RuntimeSettings, K>;
+  for (const key of keys) {
+    picked[key] = runtime[key];
+  }
+  return picked;
+}
 
 export interface ConcurrencyConfigExport {
   format: "suisei-concurrency-config/v1";
@@ -581,6 +759,22 @@ export function exportConcurrencyConfig(
       autoHintAfterMinutes: runtime.autoHintAfterMinutes ?? 0,
       autoHintAfterRounds: runtime.autoHintAfterRounds ?? 0,
       autoHintAfterTokensM: runtime.autoHintAfterTokensM ?? 0,
+      ...(runtime.sandboxBackend !== undefined ? { sandboxBackend: runtime.sandboxBackend } : {}),
+      ...(runtime.sandboxDockerImage !== undefined
+        ? { sandboxDockerImage: runtime.sandboxDockerImage }
+        : {}),
+      ...(runtime.sandboxDockerNetwork !== undefined
+        ? { sandboxDockerNetwork: runtime.sandboxDockerNetwork }
+        : {}),
+      ...(runtime.sandboxDockerMemory !== undefined
+        ? { sandboxDockerMemory: runtime.sandboxDockerMemory }
+        : {}),
+      ...(runtime.sandboxDockerCpus !== undefined
+        ? { sandboxDockerCpus: runtime.sandboxDockerCpus }
+        : {}),
+      ...(runtime.sandboxDockerPidsLimit !== undefined
+        ? { sandboxDockerPidsLimit: runtime.sandboxDockerPidsLimit }
+        : {}),
     },
   };
 }
@@ -592,11 +786,33 @@ export function encodeConfigBase64(data: unknown): string {
   return Buffer.from(JSON.stringify(data), "utf8").toString("base64");
 }
 
+const MAX_DECODED_CONFIG_BYTES = 2 * 1024 * 1024;
+
 /**
- * Decode a Base64 (or Base64URL) string into its parsed JSON configuration object.
+ * Encode a configuration object into the shortest safe single-line ASCII token
+ * between plain Base64 and `gz:<base64url>` (gzipped JSON).
+ */
+export function encodeConfigCompact(data: unknown): string {
+  const json = JSON.stringify(data);
+  const plain = Buffer.from(json, "utf8").toString("base64");
+  const gz = `gz:${gzipSync(Buffer.from(json, "utf8"), { level: 9 }).toString("base64url")}`;
+  return gz.length < plain.length ? gz : plain;
+}
+
+/**
+ * Decode a Base64 (or Base64URL, optional `base64:` / `gz:` prefix) string
+ * into its parsed JSON configuration object.
  */
 export function decodeConfigBase64(encoded: string): unknown {
-  const compact = encoded.trim().replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+  let raw = encoded.trim();
+  let compressed = false;
+  if (raw.toLowerCase().startsWith("gz:")) {
+    compressed = true;
+    raw = raw.slice(3);
+  } else if (raw.toLowerCase().startsWith("base64:")) {
+    raw = raw.slice(7);
+  }
+  const compact = raw.replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
   if (!compact) {
     throw new Error("Base64 配置内容不能为空");
   }
@@ -608,7 +824,19 @@ export function decodeConfigBase64(encoded: string): unknown {
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(padded)) {
     throw new Error("无效的 Base64 配置字符串");
   }
-  const decoded = Buffer.from(padded, "base64").toString("utf8");
+  const bytes = Buffer.from(padded, "base64");
+  let decoded: string;
+  if (compressed) {
+    try {
+      decoded = gunzipSync(bytes, { maxOutputLength: MAX_DECODED_CONFIG_BYTES }).toString("utf8");
+    } catch (cause) {
+      throw new Error(
+        `gz Base64 解压失败: ${cause instanceof Error ? cause.message : String(cause)}`,
+      );
+    }
+  } else {
+    decoded = bytes.toString("utf8");
+  }
   try {
     return JSON.parse(decoded) as unknown;
   } catch (cause) {

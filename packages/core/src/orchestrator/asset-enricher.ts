@@ -1370,7 +1370,7 @@ export class AssetAutoEnricher {
 
     return {
       assetId: updatedAsset.id,
-      updated: needsDiscovery || verifiedCvesCount > 0,
+      updated: hasDiscoveryFindings || verifiedCvesCount > 0 || addedFacts.length > 0,
       discoveredPorts: compactPorts.length,
       discoveredUrls: compactUrls.length,
       verifiedCves: verifiedCvesCount,

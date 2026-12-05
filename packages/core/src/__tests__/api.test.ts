@@ -1004,6 +1004,12 @@ describe("api server", () => {
         autoHintAfterMinutes: 0,
         autoHintAfterRounds: 0,
         autoHintAfterTokensM: 0,
+        sandboxBackend: "local",
+        sandboxDockerImage: "suisei-sandbox:latest",
+        sandboxDockerNetwork: "",
+        sandboxDockerMemory: "2g",
+        sandboxDockerCpus: 2,
+        sandboxDockerPidsLimit: 256,
       });
 
       // Change settings & verify raw Base64 import restores exported concurrency without touching model assignments
@@ -1022,7 +1028,7 @@ describe("api server", () => {
         importedKeys: string[];
         runtime: { maxConcurrentSubagents: number; agentModel: string; maxConcurrentRemoteTasks: number };
       };
-      expect(importConcJson.importedKeys).toHaveLength(21);
+      expect(importConcJson.importedKeys).toHaveLength(27);
       expect(importConcJson.runtime.maxConcurrentSubagents).toBe(12);
       expect(importConcJson.runtime.maxConcurrentRemoteTasks).toBe(3);
       expect(importConcJson.runtime.agentModel).toBe("corp-gateway/corp-gpt");

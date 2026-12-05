@@ -43,10 +43,11 @@ const ALL_BUILTIN_SKILL_NAMES = readdirSync(join(REPO_ROOT, "skills"), { withFil
 
 describe("unified Pi native skill loading (available_skills)", () => {
   it("mounts all built-in skills cleanly into additionalSkillPaths for non-binary tasks and keeps extraReadOnlyPaths complete", () => {
-    expect(ALL_BUILTIN_SKILL_NAMES).toHaveLength(34);
+    expect(ALL_BUILTIN_SKILL_NAMES).toHaveLength(8);
     expect(ALL_BUILTIN_SKILL_NAMES).toContain("asset-discovery");
     expect(ALL_BUILTIN_SKILL_NAMES).toContain("ghost-bits-cast-attack");
-    expect(ALL_BUILTIN_SKILL_NAMES).toContain("sandbox-escape-techniques");
+    expect(ALL_BUILTIN_SKILL_NAMES).toContain("linux-exploit-suggester");
+    expect(ALL_BUILTIN_SKILL_NAMES).toContain("solve-kb");
     expect(ALL_BUILTIN_SKILL_NAMES).not.toContain("hack");
     expect(ALL_BUILTIN_SKILL_NAMES).not.toContain("api-sec");
     expect(ALL_BUILTIN_SKILL_NAMES).not.toContain("business-logic-vulnerabilities");
@@ -148,7 +149,10 @@ describe("unified Pi native skill loading (available_skills)", () => {
       assets: [],
       repoRoot: REPO_ROOT,
     });
-    expect(binaryPrivesc.mountedBuiltinNames).toEqual(["linux-exploit-suggester"]);
+    expect(binaryPrivesc.mountedBuiltinNames).toEqual([
+      "linux-exploit-suggester",
+      "solve-kb",
+    ]);
   });
 
   it("renders mounted skills into Pi <available_skills> without a redundant load_skill tool and blocks ambient noise", async () => {

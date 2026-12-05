@@ -15,6 +15,7 @@ import { Type } from "typebox";
 import { newId } from "../ids.ts";
 import {
   detectUnsafeBashCommand,
+  resolveActiveIsolationLayer,
   scrubSandboxEnv,
   wrapSandboxedShellCommand,
   type SubagentSandboxOptions,
@@ -392,10 +393,20 @@ export class TaskBackgroundProcessManager {
 
     let wrappedCommand: string;
     try {
+      const layer = resolveActiveIsolationLayer(params.sandbox);
+      let containerName: string | undefined;
+      if (layer === "docker") {
+        if (!params.sandbox.docker) {
+          throw new Error("Docker 沙盒模式未绑定容器管理器。");
+        }
+        containerName = await params.sandbox.docker.ensureContainer();
+      }
       wrappedCommand = wrapSandboxedShellCommand(
         command,
         params.cwd,
         params.sandbox,
+        layer,
+        ...(containerName ? [{ containerName }] : []),
       ).wrappedCommand;
     } catch (err) {
       return {

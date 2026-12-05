@@ -85,6 +85,8 @@ export interface PlanInput {
     coveredUpToSeq: number;
     coveredCount: number;
   };
+  /** Optional deterministic handoff digest compiled when resuming/requeuing a prior Task. */
+  retryHandoffDigest?: string;
   /** Optional supervision feedback from the previous round / watchdog. */
   supervisorFeedback?: SupervisorDecision;
   /** Selection mode governing how Possibilities are prioritized (`"llm"` vs `"programmatic_cost"`). */
@@ -366,6 +368,11 @@ export function buildPlanPrompt(
 
   lines.push(`## 任务: ${input.taskTitle} (${input.taskId})`);
 
+  const handoffDigest = input.retryHandoffDigest?.trim();
+  if (handoffDigest) {
+    lines.push(["## 重试/恢复交接简报 (RetryHandoff)", handoffDigest].join("\n"));
+  }
+
   const digest = input.factSummary?.summary.trim();
   if (digest) {
     lines.push(
@@ -388,6 +395,17 @@ export function buildPlanPrompt(
       [
         "## 已知事实",
         ...facts.map((fact) => `- \`${fact.id.slice(0, 8)}\` (${fact.path}): ${fact.content}`),
+      ].join("\n"),
+    );
+  }
+
+  const manualFacts = input.facts.filter((fact) => fact.path.startsWith("manual/"));
+  if (manualFacts.length > 0) {
+    lines.push(
+      [
+        "## 人工确认环境边界（须严格遵守，禁止质疑、推翻或派发与其冲突的试错方向）",
+        "- 以下 `manual/*` 结论由人工/运行方确认，属于权威环境边界（不同于普通探索产出的 `negative/*`，普通 `negative/*` 在前置条件变化后仍可复测）。请直接遵守，严禁继续派发违背这些边界的探测、访问或利用方向：",
+        ...manualFacts.map((fact) => `- \`${fact.id.slice(0, 8)}\` (${fact.path}): ${fact.content}`),
       ].join("\n"),
     );
   }

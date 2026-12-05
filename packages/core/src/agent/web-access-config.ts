@@ -439,3 +439,197 @@ export function saveWebAccessConfig(
     webAccessEnabled: input.webAccessEnabled ?? options?.webAccessEnabled ?? true,
   });
 }
+
+/**
+ * Snapshot `web-search.json` into a portable `WebAccessConfigUpdateInput` object
+ * suitable for `suisei-config/v1` export (`includeSecrets=false` masks keys).
+ */
+export function exportWebAccessConfig(options?: {
+  configPath?: string;
+  includeSecrets?: boolean;
+  webAccessEnabled?: boolean;
+}): WebAccessConfigUpdateInput {
+  const configPath = resolveWebSearchConfigPath(options?.configPath);
+  const includeSecrets = options?.includeSecrets ?? true;
+  const { raw } = readRawConfigObject(configPath);
+
+  const apiKeys: Record<string, string> = {};
+  const extraConfig: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (STRUCTURED_NON_SECRET_KEYS.has(key)) continue;
+    if (isSecretKeyName(key)) {
+      if (typeof value === "string" && value.trim()) {
+        apiKeys[key] = includeSecrets ? value.trim() : maskSecret(value);
+      }
+      continue;
+    }
+    if (key === "ssrf" && value && typeof value === "object" && !Array.isArray(value)) {
+      const rest = { ...(value as Record<string, unknown>) };
+      delete rest["trustEnvProxy"];
+      if (Object.keys(rest).length > 0) extraConfig["ssrf"] = rest;
+      continue;
+    }
+    if (key === "fetchRouting" && value && typeof value === "object" && !Array.isArray(value)) {
+      const rest = { ...(value as Record<string, unknown>) };
+      delete rest["allowRemoteHostedProviders"];
+      if (Object.keys(rest).length > 0) extraConfig["fetchRouting"] = rest;
+      continue;
+    }
+    if (value !== undefined) {
+      extraConfig[key] = value;
+    }
+  }
+
+  const ssrfObj =
+    raw["ssrf"] && typeof raw["ssrf"] === "object" && !Array.isArray(raw["ssrf"])
+      ? (raw["ssrf"] as Record<string, unknown>)
+      : undefined;
+  const fetchRoutingObj =
+    raw["fetchRouting"] &&
+    typeof raw["fetchRouting"] === "object" &&
+    !Array.isArray(raw["fetchRouting"])
+      ? (raw["fetchRouting"] as Record<string, unknown>)
+      : undefined;
+
+  const provider = strOrEmpty(raw["provider"]);
+  const searxngBaseUrl = strOrEmpty(raw["searxngBaseUrl"]) || strOrEmpty(raw["searxngUrl"]);
+  const degoogUrl = strOrEmpty(raw["degoogUrl"]);
+  const crawl4aiBaseUrl = strOrEmpty(raw["crawl4aiBaseUrl"]);
+  const firecrawlBaseUrl = strOrEmpty(raw["firecrawlBaseUrl"]);
+  const proxy = strOrEmpty(raw["proxy"]);
+  const allowHttpBaseUrls = raw["allowHttpBaseUrls"] === true;
+  const trustEnvProxy = Boolean(ssrfObj && ssrfObj["trustEnvProxy"] === true);
+  const allowRemoteHostedProviders = Boolean(
+    fetchRoutingObj && fetchRoutingObj["allowRemoteHostedProviders"] === true,
+  );
+
+  return {
+    ...(options?.webAccessEnabled !== undefined
+      ? { webAccessEnabled: options.webAccessEnabled }
+      : {}),
+    ...(provider ? { provider } : {}),
+    ...(searxngBaseUrl ? { searxngBaseUrl } : {}),
+    ...(degoogUrl ? { degoogUrl } : {}),
+    ...(crawl4aiBaseUrl ? { crawl4aiBaseUrl } : {}),
+    ...(firecrawlBaseUrl ? { firecrawlBaseUrl } : {}),
+    ...(proxy ? { proxy } : {}),
+    ...(allowHttpBaseUrls ? { allowHttpBaseUrls } : {}),
+    ...(trustEnvProxy ? { trustEnvProxy } : {}),
+    ...(allowRemoteHostedProviders ? { allowRemoteHostedProviders } : {}),
+    ...(Object.keys(apiKeys).length > 0 ? { apiKeys } : {}),
+    ...(Object.keys(extraConfig).length > 0 ? { extraConfig } : {}),
+  };
+}
+
+/**
+ * Normalize and apply an imported web-access configuration object (accepting either
+ * `WebAccessConfigUpdateInput` or raw `web-search.json` keys).
+ */
+export function importWebAccessConfig(
+  rawInput: unknown,
+  options?: { configPath?: string; webAccessEnabled?: boolean },
+): WebAccessConfigView {
+  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) {
+    throw new Error("webAccess 配置必须是 JSON 对象");
+  }
+  const obj = rawInput as Record<string, unknown>;
+  const apiKeys: Record<string, string> = {};
+  if (obj["apiKeys"] !== undefined) {
+    if (!obj["apiKeys"] || typeof obj["apiKeys"] !== "object" || Array.isArray(obj["apiKeys"])) {
+      throw new Error("webAccess.apiKeys 必须是 JSON 对象");
+    }
+    for (const [k, v] of Object.entries(obj["apiKeys"] as Record<string, unknown>)) {
+      if (typeof v === "string") apiKeys[k] = v;
+    }
+  }
+
+  const ssrfObj =
+    obj["ssrf"] && typeof obj["ssrf"] === "object" && !Array.isArray(obj["ssrf"])
+      ? (obj["ssrf"] as Record<string, unknown>)
+      : undefined;
+  const fetchRoutingObj =
+    obj["fetchRouting"] &&
+    typeof obj["fetchRouting"] === "object" &&
+    !Array.isArray(obj["fetchRouting"])
+      ? (obj["fetchRouting"] as Record<string, unknown>)
+      : undefined;
+
+  const extraConfig: Record<string, unknown> =
+    obj["extraConfig"] && typeof obj["extraConfig"] === "object" && !Array.isArray(obj["extraConfig"])
+      ? { ...(obj["extraConfig"] as Record<string, unknown>) }
+      : {};
+
+  const handledKeys = new Set([
+    ...STRUCTURED_NON_SECRET_KEYS,
+    "webAccessEnabled",
+    "trustEnvProxy",
+    "allowRemoteHostedProviders",
+    "apiKeys",
+    "clearApiKeys",
+    "extraConfig",
+    "ssrf",
+    "fetchRouting",
+  ]);
+  for (const [k, v] of Object.entries(obj)) {
+    if (handledKeys.has(k)) continue;
+    if (isSecretKeyName(k)) {
+      if (typeof v === "string") apiKeys[k] = v;
+      continue;
+    }
+    if (v !== undefined) extraConfig[k] = v;
+  }
+  if (ssrfObj) {
+    const rest = { ...ssrfObj };
+    delete rest["trustEnvProxy"];
+    if (Object.keys(rest).length > 0) extraConfig["ssrf"] = rest;
+  }
+  if (fetchRoutingObj) {
+    const rest = { ...fetchRoutingObj };
+    delete rest["allowRemoteHostedProviders"];
+    if (Object.keys(rest).length > 0) extraConfig["fetchRouting"] = rest;
+  }
+
+  const strField = (k: string): string | undefined =>
+    typeof obj[k] === "string" ? (obj[k] as string) : undefined;
+  const boolField = (k: string): boolean | undefined =>
+    typeof obj[k] === "boolean" ? (obj[k] as boolean) : undefined;
+
+  const update: WebAccessConfigUpdateInput = {
+    ...(boolField("webAccessEnabled") !== undefined
+      ? { webAccessEnabled: boolField("webAccessEnabled") }
+      : {}),
+    ...(strField("provider") !== undefined ? { provider: strField("provider") } : {}),
+    ...((strField("searxngBaseUrl") ?? strField("searxngUrl")) !== undefined
+      ? { searxngBaseUrl: strField("searxngBaseUrl") ?? strField("searxngUrl") }
+      : {}),
+    ...(strField("degoogUrl") !== undefined ? { degoogUrl: strField("degoogUrl") } : {}),
+    ...(strField("crawl4aiBaseUrl") !== undefined
+      ? { crawl4aiBaseUrl: strField("crawl4aiBaseUrl") }
+      : {}),
+    ...(strField("firecrawlBaseUrl") !== undefined
+      ? { firecrawlBaseUrl: strField("firecrawlBaseUrl") }
+      : {}),
+    ...(strField("proxy") !== undefined ? { proxy: strField("proxy") } : {}),
+    ...(boolField("allowHttpBaseUrls") !== undefined
+      ? { allowHttpBaseUrls: boolField("allowHttpBaseUrls") }
+      : {}),
+    ...(typeof (obj["trustEnvProxy"] ?? ssrfObj?.["trustEnvProxy"]) === "boolean"
+      ? { trustEnvProxy: (obj["trustEnvProxy"] ?? ssrfObj?.["trustEnvProxy"]) as boolean }
+      : {}),
+    ...(typeof (
+      obj["allowRemoteHostedProviders"] ?? fetchRoutingObj?.["allowRemoteHostedProviders"]
+    ) === "boolean"
+      ? {
+          allowRemoteHostedProviders: (obj["allowRemoteHostedProviders"] ??
+            fetchRoutingObj?.["allowRemoteHostedProviders"]) as boolean,
+        }
+      : {}),
+    ...(Object.keys(apiKeys).length > 0 ? { apiKeys } : {}),
+    ...(Array.isArray(obj["clearApiKeys"])
+      ? { clearApiKeys: obj["clearApiKeys"].filter((v): v is string => typeof v === "string") }
+      : {}),
+    ...(Object.keys(extraConfig).length > 0 ? { extraConfig } : {}),
+  };
+
+  return saveWebAccessConfig(update, options);
+}

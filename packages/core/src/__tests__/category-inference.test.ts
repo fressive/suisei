@@ -75,6 +75,19 @@ describe("general task category inference and adaptation", () => {
       }),
     ).toBe("binary");
 
+    // Web SPA / FastAPI apps whose frontend bundle description mentions "反编译" stay non-binary.
+    expect(
+      inferTaskCategory({
+        origin: "一个代码安全审计 Agent：上传源码包并指定模型 API 地址。",
+        facts: [
+          makeFact(
+            "recon/web-app",
+            '入口为 Vite/React SPA，后端为 uvicorn (FastAPI)，/openapi.json 公开；反编译 assets/index-123.js 得 multipart/form-data 上传接口。',
+          ),
+        ],
+      }),
+    ).toBeUndefined();
+
     // Explicit meta.category takes precedence.
     expect(
       inferTaskCategory({

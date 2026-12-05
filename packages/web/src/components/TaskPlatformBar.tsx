@@ -7,6 +7,7 @@ import {
   type TaskPlatformInfo,
   type TaskPlatformStatus,
 } from "../api.ts";
+import { copyTextToClipboard } from "../clipboard.ts";
 import { Button, ConfirmModal, ContainerStatusBadge, containerStatusStyle } from "./ui.tsx";
 import {
   IconCheck,
@@ -65,11 +66,11 @@ export function TaskPlatformBar({
 
   const handleCopyAddress = async (addr: string): Promise<void> => {
     try {
-      await navigator.clipboard?.writeText(addr);
+      await copyTextToClipboard(addr);
       setCopiedAddr(addr);
       window.setTimeout(() => setCopiedAddr((cur) => (cur === addr ? null : cur)), 1400);
     } catch {
-      // Clipboard may be blocked on plain HTTP origins.
+      // Clipboard may still be blocked by browser policy.
     }
   };
 

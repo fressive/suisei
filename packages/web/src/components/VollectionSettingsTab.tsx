@@ -55,6 +55,7 @@ export function VollectionSettingsTab({
   const [clearing, setClearing] = useState(false);
   const [searching, setSearching] = useState(false);
 
+  const [enabled, setEnabled] = useState(true);
   const [baseUrl, setBaseUrl] = useState("");
   const [mode, setMode] = useState<VollectionLookupMode>("auto");
   const [yearInput, setYearInput] = useState("");
@@ -72,6 +73,7 @@ export function VollectionSettingsTab({
       setStatus(next);
       if (next.onlineStats) setOnlineStats(next.onlineStats);
       if (syncDrafts) {
+        setEnabled(next.enabled);
         setBaseUrl(next.baseUrl);
         setMode(next.mode);
       }
@@ -131,6 +133,7 @@ export function VollectionSettingsTab({
     setNotice(null);
     try {
       const next = await api.saveVollectionConfig({
+        enabled,
         baseUrl: baseUrl.trim(),
         mode,
       });
@@ -270,11 +273,33 @@ export function VollectionSettingsTab({
           </div>
           <StatusTag
             ok={Boolean(status?.effectiveActive)}
-            label={status?.effectiveActive ? "插件已激活" : "未配置"}
+            label={
+              status && !status.enabled
+                ? "已关闭"
+                : status?.effectiveActive
+                  ? "插件已激活"
+                  : "未配置"
+            }
           />
         </div>
 
         <div className="space-y-2.5">
+          <label className="flex cursor-pointer items-start justify-between gap-3 rounded border border-[var(--color-border)]/70 bg-[var(--color-panel)]/50 px-2.5 py-2">
+            <div>
+              <div className="text-[11px] font-medium text-[var(--color-text)]">
+                启用 Vollection 漏洞与 PoC 库插件
+              </div>
+              <div className="mt-0.5 text-[10px] leading-relaxed text-[var(--color-muted)]">
+                关闭后不再挂载 <code>vollection</code> 工具与启动资产自动查库（已安装的离线包保留在磁盘，可随时重新开启）。
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={enabled}
+              onChange={(e) => setEnabled(e.target.checked)}
+              className="mt-1 h-3.5 w-3.5 accent-[var(--color-accent)]"
+            />
+          </label>
           <Field
             label="Vollection Base URL"
             hint="例如 http://100.73.174.74:8090（支持 HTTP / Tailscale 内网地址；留空仅使用本地离线包）"

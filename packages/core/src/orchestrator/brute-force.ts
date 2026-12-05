@@ -63,9 +63,7 @@ let cachedDefaultPasswordSpraySkillDir: string | null | undefined;
 let cachedDefaultCaptchaSkillDir: string | null | undefined;
 let cachedDefaultLinuxPrivescSkillDir: string | null | undefined;
 let cachedDefaultTokenUsageFuzzSkillDir: string | null | undefined;
-let cachedDefaultWebPathDiscoverySkillDir: string | null | undefined;
 let cachedDefaultAssetDiscoverySkillDir: string | null | undefined;
-let cachedDefaultPivotHttpProxySkillDir: string | null | undefined;
 let cachedDefaultConfigPathFuzzSkillDir: string | null | undefined;
 
 function resolveBuiltinSkillDir(skillName: string, repoRoot?: string): string | undefined {
@@ -138,19 +136,6 @@ export function resolveTokenUsageFuzzSkillDir(repoRoot?: string): string | undef
 }
 
 /**
- * Resolve the built-in `web-path-discovery` Pi Skill directory (`SKILL.md` +
- * `references/ffuf-templates.md`) from `/opt/suisei-skills` or `<repoRoot>/skills/web-path-discovery`.
- */
-export function resolveWebPathDiscoverySkillDir(repoRoot?: string): string | undefined {
-  if (!repoRoot && cachedDefaultWebPathDiscoverySkillDir !== undefined) {
-    return cachedDefaultWebPathDiscoverySkillDir ?? undefined;
-  }
-  const found = resolveBuiltinSkillDir("web-path-discovery", repoRoot);
-  if (!repoRoot) cachedDefaultWebPathDiscoverySkillDir = found ?? null;
-  return found;
-}
-
-/**
  * Resolve the built-in `asset-discovery` Pi Skill directory (`SKILL.md` +
  * `scripts/asset_fingerprint.py` + `references/fingerprints.md`) from
  * `/opt/suisei-skills` or `<repoRoot>/skills/asset-discovery`.
@@ -161,20 +146,6 @@ export function resolveAssetDiscoverySkillDir(repoRoot?: string): string | undef
   }
   const found = resolveBuiltinSkillDir("asset-discovery", repoRoot);
   if (!repoRoot) cachedDefaultAssetDiscoverySkillDir = found ?? null;
-  return found;
-}
-
-/**
- * Resolve the built-in `pivot-http-proxy` Pi Skill directory (`SKILL.md` +
- * `scripts/pivot_proxy.py` + `references/relay-backends.md`) from
- * `/opt/suisei-skills` or `<repoRoot>/skills/pivot-http-proxy`.
- */
-export function resolvePivotHttpProxySkillDir(repoRoot?: string): string | undefined {
-  if (!repoRoot && cachedDefaultPivotHttpProxySkillDir !== undefined) {
-    return cachedDefaultPivotHttpProxySkillDir ?? undefined;
-  }
-  const found = resolveBuiltinSkillDir("pivot-http-proxy", repoRoot);
-  if (!repoRoot) cachedDefaultPivotHttpProxySkillDir = found ?? null;
   return found;
 }
 

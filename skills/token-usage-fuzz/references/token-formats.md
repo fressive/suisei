@@ -78,4 +78,4 @@ jq -r '.results[] | "\(.status) len=\(.length) \(.input.HN): \(.input.HV | .[0:2
 - 若 `真实 Token` 与 `CANARY` **长度/状态码完全一致**，再对比 `无任何 Header` 的基线：
   - 和无 Header 一样（如都是 `200 ok`）→ 公共无鉴权端点，直接排除；
   - 不同于无 Header（如无 Header 为 `401 missing`，带 Canary 和带 Token 为 `403 invalid`）→ **`[PARSER_SIGNAL]`**，载体名已找对，继续排查 Token 值编码（Base64 编解码、去引号、Basic Auth）或换业务端点！
-- 若 `真实 Token` 不同于 `CANARY` → **已命中有效鉴权载体**，立即带上该 Header 用 `web-path-discovery` 的 `ffuf` 模板重扫隐藏接口！
+- 若 `真实 Token` 不同于 `CANARY` → **已命中有效鉴权载体**，立即带上该 Header 用 `ffuf -ac` 重扫隐藏接口！

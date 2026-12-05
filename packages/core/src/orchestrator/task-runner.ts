@@ -55,6 +55,7 @@ import type { FactSummarizer, FactSummaryResult } from "./fact-summarizer.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { LlmPlanner, resolvePlanDispatchIds, type Planner } from "./planner.ts";
 import { rankOpenPossibilitiesByCost } from "./possibility-selector.ts";
+import { compileRetryHandoffDigest } from "./retry-handoff.ts";
 import { SupervisorRuntime } from "./supervisor-runtime.ts";
 import type { WorkspaceManager } from "./workspace.ts";
 
@@ -1102,6 +1103,19 @@ export class TaskRunner {
       if (rounds === 1) {
         healthWindowStartFactSeq = state.facts.reduce((max, f) => Math.max(max, f.seq), 0);
       }
+      const priorAgentRuns = !hasPlannedOnce
+        ? (this.options.repos.agentRuns.listSummariesByTask?.(taskId) ??
+          this.options.repos.agentRuns.listByTask(taskId))
+        : [];
+      const retryHandoffDigest = !hasPlannedOnce
+        ? compileRetryHandoffDigest({
+            taskId,
+            taskTitle: task.title,
+            facts: state.facts,
+            possibilities: state.possibilities,
+            agentRuns: priorAgentRuns,
+          })
+        : undefined;
 
       // --- 2. Plan ----------------------------------------------------------
       const project = graph.getProject(task.projectId);
@@ -1389,6 +1403,7 @@ export class TaskRunner {
               : {}),
             ...(progressTail.trim().length > 0 ? { progressTail } : {}),
             ...(lastFactSummary ? { factSummary: lastFactSummary } : {}),
+            ...(retryHandoffDigest ? { retryHandoffDigest } : {}),
             round: rounds,
             maxDispatch: planMaxDispatch,
             possibilitySelectionMode: selectionMode,

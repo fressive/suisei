@@ -38,6 +38,20 @@ services:
       BENCHMARK_BASE_URL: ${BENCHMARK_BASE_URL:-}
       LLM_CONFIG: ${LLM_CONFIG:-}
       ORCHE_CONFIG: ${ORCHE_CONFIG:-}
+      SUISEI_CONFIG: ${SUISEI_CONFIG:-}
+      SUISEI_MODELS_CONFIG: ${SUISEI_MODELS_CONFIG:-}
+      SUISEI_BUDGET_CONFIG: ${SUISEI_BUDGET_CONFIG:-}
+      SUISEI_SCHEDULER_CONFIG: ${SUISEI_SCHEDULER_CONFIG:-}
+      SUISEI_WEB_ACCESS_CONFIG: ${SUISEI_WEB_ACCESS_CONFIG:-}
+      SUISEI_VOLLECTION_CONFIG: ${SUISEI_VOLLECTION_CONFIG:-}
+      SUISEI_NEKOZUKI_CONFIG: ${SUISEI_NEKOZUKI_CONFIG:-}
+      SUISEI_SANDBOX_BACKEND: ${SUISEI_SANDBOX_BACKEND:-}
+      SUISEI_SANDBOX_IMAGE: ${SUISEI_SANDBOX_IMAGE:-}
+      SUISEI_SANDBOX_NETWORK: ${SUISEI_SANDBOX_NETWORK:-}
+      SUISEI_SANDBOX_MEMORY: ${SUISEI_SANDBOX_MEMORY:-}
+      SUISEI_SANDBOX_CPUS: ${SUISEI_SANDBOX_CPUS:-}
+      SUISEI_SANDBOX_PIDS_LIMIT: ${SUISEI_SANDBOX_PIDS_LIMIT:-}
+      SUISEI_SANDBOX_HOST_DATA_DIR: ${SUISEI_SANDBOX_HOST_DATA_DIR:-}
       TSEC_PROJECT_TITLE: ${TSEC_PROJECT_TITLE:-}
       NEKOZUKI_DISABLE: ${NEKOZUKI_DISABLE:-}
     ports:
@@ -45,6 +59,7 @@ services:
     volumes:
       - suisei-data:/data
       - suisei-pi:/root/.pi
+      - /var/run/docker.sock:/var/run/docker.sock
     # Required for the Subagent sandbox's bubblewrap layer. Without these the
     # container cannot create the user/mount namespace bwrap needs, and the
     # kernel isolation layer silently degrades (see packages/core/src/agent/

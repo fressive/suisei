@@ -539,7 +539,8 @@ describe("programmatic asset auto-enrichment (port + nuclei tech -> Asset + CVE 
         },
       });
 
-      await enricher.enrichTaskAssets(task.id, "web");
+      const count = await enricher.enrichTaskAssets(task.id, "web");
+      expect(count).toBe(0);
       const updated = graph.getAsset(bare.id)!;
       expect(updated.state).toBe("unknown");
       expect(updated.meta["auto_enriched_for"]).toBe("192.168.254.99");
@@ -791,5 +792,110 @@ describe("programmatic asset auto-enrichment (port + nuclei tech -> Asset + CVE 
     expect(resolveDiscoveryScriptPath("nuclei_probe.py", REPO_ROOT)).toBe(
       join(REPO_ROOT, "skills/asset-discovery/scripts/nuclei_probe.py"),
     );
+  });
+
+  it("reports accurate Fact counts in startStartupAssetIntelTask for 0-fact vs enrich+intel runs", async () => {
+    const db = new Database(":memory:");
+    const tempDir = makeTempDir();
+    try {
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const workspaces = new WorkspaceManager(join(tempDir, "ws"));
+      const checker = new CheckerService(graph, repos, new CheckerRegistry());
+      const plugins = createPluginRegistry();
+
+      const emptyOrch = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        plugins,
+        assetEnrichProbeRunner: {
+          async runFingerprint() {
+            return { tcp_open: [], http: [] };
+          },
+          async runNucleiTech(url) {
+            return { ok: true, mode: "tech", target: url, findings: [] };
+          },
+        },
+      });
+      const proj = graph.createProject("startup-summary");
+      const emptyTask = graph.createTask({
+        projectId: proj.id,
+        title: "empty-probe",
+        origin: "192.0.2.10",
+        goals: [],
+        meta: { category: "web" },
+      });
+      graph.createAsset({
+        projectId: proj.id,
+        taskId: emptyTask.id,
+        kind: "host",
+        name: "192.0.2.10",
+      });
+
+      const emptyBg = emptyOrch.startStartupAssetIntelTask(emptyTask.id, "web");
+      await new Promise<void>((resolve) => {
+        const timer = setInterval(() => {
+          const cur = emptyOrch.listBackgroundTasks(emptyTask.id).find((t) => t.id === emptyBg.id);
+          if (cur && cur.status !== "running") {
+            clearInterval(timer);
+            resolve();
+          }
+        }, 15);
+      });
+      const doneEmpty = emptyOrch.listBackgroundTasks(emptyTask.id).find((t) => t.id === emptyBg.id)!;
+      expect(doneEmpty.resultSummary).toBe("未发现新的高置信资产指纹或 CVE 情报（0 条 Fact 写入）");
+      expect(
+        graph.listFacts(emptyTask.id).filter((f) => f.path.startsWith("asset/enrich-") || f.path.startsWith("intel/")),
+      ).toHaveLength(0);
+
+      // Now verify when enrich Fact IS created without CVE intel, summary states only asset fingerprint
+      const fpOnlyOrch = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        plugins,
+        assetEnrichProbeRunner: {
+          async runFingerprint() {
+            return {
+              tcp_open: [{ host: "192.0.2.20", port: 80, service: "http" }],
+              http: [{ target: "http://192.0.2.20/", reachable: true, final_url: "http://192.0.2.20/", status: 200 }],
+            };
+          },
+          async runNucleiTech(url) {
+            return { ok: true, mode: "tech", target: url, findings: [] };
+          },
+        },
+      });
+      const fpTask = graph.createTask({
+        projectId: proj.id,
+        title: "fp-only-probe",
+        origin: "192.0.2.20",
+        goals: [],
+        meta: { category: "web" },
+      });
+      graph.createAsset({
+        projectId: proj.id,
+        taskId: fpTask.id,
+        kind: "host",
+        name: "192.0.2.20",
+      });
+      const fpBg = fpOnlyOrch.startStartupAssetIntelTask(fpTask.id, "web");
+      await new Promise<void>((resolve) => {
+        const timer = setInterval(() => {
+          const cur = fpOnlyOrch.listBackgroundTasks(fpTask.id).find((t) => t.id === fpBg.id);
+          if (cur && cur.status !== "running") {
+            clearInterval(timer);
+            resolve();
+          }
+        }, 15);
+      });
+      const doneFp = fpOnlyOrch.listBackgroundTasks(fpTask.id).find((t) => t.id === fpBg.id)!;
+      expect(doneFp.resultSummary).toBe("新增 1 条图谱 Fact（1 条资产指纹）");
+    } finally {
+      db.close();
+    }
   });
 });

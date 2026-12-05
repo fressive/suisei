@@ -424,10 +424,14 @@ export interface RuntimeSettings {
   webAccessEnabled?: boolean;
   /** Enable runtime causal-complexity-driven dynamic Subagent concurrency allocation. */
   dynamicSubagentBudget?: boolean;
+  /** Enable the Vollection vulnerability/PoC knowledge plugin (`true` by default). */
+  vollectionEnabled?: boolean;
   /** Base URL for the Vollection vulnerability/PoC service (e.g. `http://100.73.174.74:8090`). */
   vollectionBaseUrl?: string;
   /** Lookup mode for the Vollection plugin (`auto` | `online` | `offline`). */
   vollectionMode?: VollectionLookupMode;
+  /** Enable the Nekozuki CTF tricks knowledge plugin (`true` by default). */
+  nekozukiEnabled?: boolean;
   /** Base URL for the Nekozuki CTF tricks service (e.g. `http://100.73.174.74:8000`). */
   nekozukiBaseUrl?: string;
   /** Lookup mode for the Nekozuki plugin (`auto` | `online` | `offline`). */
@@ -448,6 +452,18 @@ export interface RuntimeSettings {
   autoHintAfterRounds: number;
   /** Auto-fetch platform hint once cumulative task tokens reach this many millions (`M`, `0` disables). */
   autoHintAfterTokensM: number;
+  /** Execution sandbox backend (`"local"` = bwrap/landlock, `"docker"` = one isolated Docker container per Task). */
+  sandboxBackend?: "local" | "docker";
+  /** Container image used when `sandboxBackend === "docker"` (default `"suisei-sandbox:latest"`). */
+  sandboxDockerImage?: string;
+  /** Optional Docker `--network` attached to per-Task sandbox containers. */
+  sandboxDockerNetwork?: string;
+  /** Docker `--memory` limit per Task container (default `"2g"`). */
+  sandboxDockerMemory?: string;
+  /** Docker `--cpus` limit per Task container (default `2`). */
+  sandboxDockerCpus?: number;
+  /** Docker `--pids-limit` cap per Task container (default `256`). */
+  sandboxDockerPidsLimit?: number;
 }
 
 /**

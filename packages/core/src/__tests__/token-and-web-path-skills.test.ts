@@ -9,14 +9,13 @@ import {
   resolveAssetDiscoverySkillDir,
   resolveConfigPathFuzzSkillDir,
   resolveTokenUsageFuzzSkillDir,
-  resolveWebPathDiscoverySkillDir,
 } from "../orchestrator/brute-force.ts";
 
 const execFileAsync = promisify(execFile);
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../../..");
 
-describe("ffuf-based token-usage-fuzz & web-path-discovery skills", () => {
+describe("ffuf-based token-usage-fuzz & discovery/config skills", () => {
   it("token-usage-fuzz uses ffuf dual-baseline matrix without custom probe scripts", () => {
     const skillDir = resolveTokenUsageFuzzSkillDir(REPO_ROOT);
     expect(skillDir).toBeDefined();
@@ -32,25 +31,6 @@ describe("ffuf-based token-usage-fuzz & web-path-discovery skills", () => {
     expect(skillMd).toContain("Wrong-Canary");
     expect(refMd).toContain("ffuf");
     expect(refMd).toContain("[PARSER_SIGNAL]");
-  });
-
-  it("web-path-discovery uses ffuf auto-calibration, clusterbomb two-segment routes, and POST/405 rechecks without custom probe scripts", () => {
-    const skillDir = resolveWebPathDiscoverySkillDir(REPO_ROOT);
-    expect(skillDir).toBeDefined();
-    expect(existsSync(join(skillDir!, "scripts"))).toBe(false);
-
-    const skillMd = readFileSync(join(skillDir!, "SKILL.md"), "utf8");
-    const refMd = readFileSync(join(skillDir!, "references", "ffuf-templates.md"), "utf8");
-
-    expect(skillMd).toContain("name: web-path-discovery");
-    expect(skillMd).toContain("ffuf");
-    expect(skillMd).toContain("-ac");
-    expect(skillMd).toContain("-mode clusterbomb");
-    expect(skillMd).toContain("401,403,405,500");
-    expect(skillMd).toContain("/entry/flag");
-    expect(refMd).toContain("onelistforallmicro.txt");
-    expect(refMd).toContain("-X POST");
-    expect(refMd).toContain("FUZZ/flag");
   });
 
   it("asset-discovery separates reverse-proxy headers from Web framework fingerprints via asset_fingerprint.py", async () => {
@@ -196,11 +176,7 @@ describe("ffuf-based token-usage-fuzz & web-path-discovery skills", () => {
     expect(multiStemLines).toContain("/var/lib/postgresql/.pgpass");
     expect(multiStemLines).toContain("/var/lib/postgresql/creds.conf");
 
-    const webPathMd = readFileSync(join(resolveWebPathDiscoverySkillDir(REPO_ROOT)!, "SKILL.md"), "utf8");
-    expect(webPathMd).toContain("pivot-http-proxy");
-    expect(webPathMd).toContain("-rate 3");
     const tokenMd = readFileSync(join(resolveTokenUsageFuzzSkillDir(REPO_ROOT)!, "SKILL.md"), "utf8");
-    expect(tokenMd).toContain("pivot-http-proxy");
     expect(tokenMd).toContain("-rate 3");
   });
 });

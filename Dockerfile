@@ -45,6 +45,28 @@ RUN --mount=type=cache,id=pnpm-store,uid=1000,gid=1000,target=/home/vp/.local/sh
     && mkdir -p /app/packages/core/node_modules /app/packages/cli/node_modules \
     && find /app/node_modules -type f \( -name '*.map' -o -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' -o -iname 'README' -o -iname 'README.md' -o -iname 'README.txt' -o -iname 'CHANGELOG' -o -iname 'CHANGELOG.md' -o -iname 'CHANGELOG.txt' -o -iname 'HISTORY' -o -iname 'HISTORY.md' -o -iname 'HISTORY.txt' \) -delete
 
+# Static Docker CLI client extracted once so control-plane containers can spawn
+# isolated per-task sandbox containers via `/var/run/docker.sock` (zero daemon bloat).
+FROM debian:bookworm-slim AS docker-cli
+ARG DOCKER_CLI_VERSION=27.5.1
+ARG DOCKER_CLI_AMD64_SHA256=4f798b3ee1e0140eab5bf30b0edc4e84f4cdb53255a429dc3bbae9524845d640
+ARG GITHUB_MIRROR=""
+RUN apt-get update && apt-get install -y --no-install-recommends binutils ca-certificates wget \
+    && rm -rf /var/lib/apt/lists/* \
+    && arch="$(dpkg --print-architecture)" \
+    && case "$arch" in \
+      amd64) \
+        wget -4 -q --tries=5 --timeout=30 "https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_CLI_VERSION}.tgz" -O /tmp/docker.tgz \
+        && echo "${DOCKER_CLI_AMD64_SHA256}  /tmp/docker.tgz" | sha256sum -c - ;; \
+      arm64) \
+        wget -4 -q --tries=5 --timeout=30 "https://download.docker.com/linux/static/stable/aarch64/docker-${DOCKER_CLI_VERSION}.tgz" -O /tmp/docker.tgz ;; \
+      *) echo "Unsupported arch: $arch" >&2 && exit 1 ;; \
+    esac \
+    && tar -xzOf /tmp/docker.tgz docker/docker > /tmp/docker \
+    && chmod 0755 /tmp/docker \
+    && strip --strip-unneeded /tmp/docker 2>/dev/null || true \
+    && rm -f /tmp/docker.tgz
+
 # Build-time Python virtualenv stage so -dev headers, pip, and build caches stay out of runtime.
 FROM debian:bookworm-slim AS venv-builder
 ARG PIP_INDEX_URL=https://pypi.org/simple
@@ -134,9 +156,8 @@ RUN mkdir -p /opt/suisei-nekozuki \
       && test -s /opt/suisei-nekozuki/corpus/tricks.db; \
     fi
 
-# Heavy foundation image (`docker build --target base -t suisei-base:latest .`).
-# When `RUNTIME_BASE=suisei-base:latest`, application rebuilds skip all layers below.
-FROM debian:bookworm-slim AS base
+# Shared lightweight Debian tool layer used by both `sandbox` and `base`.
+FROM debian:bookworm-slim AS sandbox-base
 WORKDIR /app
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -356,6 +377,26 @@ RUN chmod 0755 /usr/local/bin/install-wordlists.sh \
     && test -s /usr/share/wordlists/ctf-micro/lfi.txt \
     && test -s /usr/share/wordlists/ctf-micro/flag_hunting.txt
 
+# Standalone per-task sandbox image (`docker build --target sandbox -t suisei-sandbox:latest .`):
+# shares the lightweight Debian pentest/reverse toolchain + skills without Node.js,
+# WebUI, or the 1.17 GB Vollection database.
+FROM sandbox-base AS sandbox
+WORKDIR /workspace
+COPY skills /opt/suisei-skills
+RUN chmod 0755 /opt/suisei-skills/password-spray-fuzz/scripts/cred_fuzz_gen.py \
+    && chmod 0755 /opt/suisei-skills/password-spray-fuzz/scripts/ssh_spray.py \
+    && chmod 0755 /opt/suisei-skills/linux-exploit-suggester/scripts/linux-exploit-suggester.sh \
+    && chmod 0755 /opt/suisei-skills/linux-exploit-suggester/scripts/privesc_enum.sh \
+    && chmod 0755 /opt/suisei-skills/linux-exploit-suggester/scripts/poc_build.sh \
+    && chmod 0755 /opt/suisei-skills/asset-discovery/scripts/asset_fingerprint.py \
+    && chmod 0755 /opt/suisei-skills/asset-discovery/scripts/nuclei_probe.py \
+    && chmod 0755 /opt/suisei-skills/config-path-fuzz/scripts/config_path_gen.py
+CMD ["sleep", "infinity"]
+
+# Heavy foundation image (`docker build --target base -t suisei-base:latest .`).
+# When `RUNTIME_BASE=suisei-base:latest`, application rebuilds skip all layers below.
+FROM sandbox-base AS base
+
 # Node.js runtime binary and prebuilt offline intel bundles
 COPY --from=node-bin /tmp/node /usr/local/bin/node
 COPY --from=nekozuki-seed /opt/suisei-nekozuki /opt/suisei-nekozuki
@@ -376,6 +417,8 @@ RUN --mount=type=bind,source=vendor,target=/tmp/vendor \
 # Fast application runtime layer (rebuilds only code/deps/skills when RUNTIME_BASE=suisei-base:latest)
 FROM ${RUNTIME_BASE} AS runtime
 WORKDIR /app
+
+COPY --from=docker-cli /tmp/docker /usr/local/bin/docker
 
 COPY package.json pnpm-workspace.yaml ./
 COPY packages/core/package.json ./packages/core/package.json
@@ -398,15 +441,12 @@ COPY scripts/tsec-bench-bootstrap.mjs ./scripts/tsec-bench-bootstrap.mjs
 COPY scripts/docker-entrypoint.sh /usr/local/bin/suisei-entrypoint.sh
 RUN chmod 0755 /opt/suisei-skills/password-spray-fuzz/scripts/cred_fuzz_gen.py \
     && chmod 0755 /opt/suisei-skills/password-spray-fuzz/scripts/ssh_spray.py \
-    && chmod 0755 /opt/suisei-skills/captcha-solver/scripts/preprocess_captcha.py \
-    && chmod 0755 /opt/suisei-skills/captcha-solver/scripts/solve_captcha.py \
     && chmod 0755 /opt/suisei-skills/linux-exploit-suggester/scripts/linux-exploit-suggester.sh \
     && chmod 0755 /opt/suisei-skills/linux-exploit-suggester/scripts/privesc_enum.sh \
     && chmod 0755 /opt/suisei-skills/linux-exploit-suggester/scripts/poc_build.sh \
     && chmod 0755 /opt/suisei-skills/asset-discovery/scripts/asset_fingerprint.py \
     && chmod 0755 /opt/suisei-skills/asset-discovery/scripts/nuclei_probe.py \
     && chmod 0755 /opt/suisei-skills/config-path-fuzz/scripts/config_path_gen.py \
-    && chmod 0755 /opt/suisei-skills/pivot-http-proxy/scripts/pivot_proxy.py \
     && chmod 0755 /usr/local/bin/suisei-entrypoint.sh ./scripts/tsec-bench-bootstrap.mjs
 
 # Landlock fallback for the Subagent sandbox.

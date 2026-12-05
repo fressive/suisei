@@ -7,6 +7,9 @@ import {
   compareProjectMetrics,
   formatComparisonMarkdown,
   formatProjectMetricsMarkdown,
+  CONFIG_SECTIONS,
+  loadConfigPayloadFromEnv,
+  loadGlobalConfigPayloadFromEnv,
   probeIsolationLayer,
   recordContainerAddresses,
   renderAsset,
@@ -118,6 +121,7 @@ function usage(): void {
 环境变量:
   SUISEI_HOME       数据目录 (默认 ~/.suisei)
   SUISEI_DB         数据库文件路径
+  SUISEI_CONFIG     全局配置导入（支持 JSON、Base64 导出串、或文件路径/@路径，含模型/调度/插件/WebAccess）
   SUISEI_AGENT_MODEL / SUISEI_PLANNER_MODEL / SUISEI_SUPERVISOR_MODEL / SUISEI_JUDGE_MODEL
   SUISEI_PORT / SUISEI_HOST
   SUISEI_VOLLECTION_BASE_URL / SUISEI_VOLLECTION_MODE  Vollection 漏洞与 PoC 库插件
@@ -148,14 +152,32 @@ async function main(): Promise<number> {
     ...(config.summaryTimeoutMs !== undefined ? { summaryTimeoutMs: config.summaryTimeoutMs } : {}),
     dynamicSubagentBudget: config.dynamicSubagentBudget,
     webAccessEnabled: config.webAccessEnabled,
+    vollectionEnabled: config.vollectionEnabled,
     ...(config.vollectionBaseUrl !== undefined
       ? { vollectionBaseUrl: config.vollectionBaseUrl }
       : {}),
     ...(config.vollectionMode !== undefined ? { vollectionMode: config.vollectionMode } : {}),
+    nekozukiEnabled: config.nekozukiEnabled,
     ...(config.nekozukiBaseUrl !== undefined
       ? { nekozukiBaseUrl: config.nekozukiBaseUrl }
       : {}),
     ...(config.nekozukiMode !== undefined ? { nekozukiMode: config.nekozukiMode } : {}),
+    ...(config.sandboxBackend !== undefined ? { sandboxBackend: config.sandboxBackend } : {}),
+    ...(config.sandboxDockerImage !== undefined
+      ? { sandboxDockerImage: config.sandboxDockerImage }
+      : {}),
+    ...(config.sandboxDockerNetwork !== undefined
+      ? { sandboxDockerNetwork: config.sandboxDockerNetwork }
+      : {}),
+    ...(config.sandboxDockerMemory !== undefined
+      ? { sandboxDockerMemory: config.sandboxDockerMemory }
+      : {}),
+    ...(config.sandboxDockerCpus !== undefined
+      ? { sandboxDockerCpus: config.sandboxDockerCpus }
+      : {}),
+    ...(config.sandboxDockerPidsLimit !== undefined
+      ? { sandboxDockerPidsLimit: config.sandboxDockerPidsLimit }
+      : {}),
   });
 
   // Provider API keys now live in a `0600` credential file instead of the
@@ -217,6 +239,48 @@ async function main(): Promise<number> {
   }
 
   try {
+    const rawGlobalConfigEnv = process.env["SUISEI_CONFIG"];
+    const globalConfigPayload = loadGlobalConfigPayloadFromEnv(rawGlobalConfigEnv);
+    if (globalConfigPayload !== undefined) {
+      try {
+        const imported = await app.importGlobalConfig(globalConfigPayload);
+        console.error(
+          `• 已从 SUISEI_CONFIG 导入全局配置 (${imported.formatDetected}: Provider ${imported.importedProviders.length} 个, 运行时设置 ${imported.importedRuntimeKeys.length} 项${imported.webAccessUpdated ? ", WebAccess 已更新" : ""})`,
+        );
+      } catch (error) {
+        console.error(
+          `✖ SUISEI_CONFIG 导入失败: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return 1;
+      }
+    }
+
+    const appliedSections: string[] = [];
+    let sectionProviderCount = 0;
+    let sectionRuntimeKeyCount = 0;
+    let sectionWebAccessUpdated = false;
+    for (const meta of CONFIG_SECTIONS) {
+      const sectionPayload = loadConfigPayloadFromEnv(process.env[meta.envVar], meta.envVar);
+      if (sectionPayload === undefined) continue;
+      try {
+        const imported = await app.importConfigSection(meta.id, sectionPayload);
+        appliedSections.push(meta.id);
+        sectionProviderCount += imported.importedProviders.length;
+        sectionRuntimeKeyCount += imported.importedRuntimeKeys.length;
+        sectionWebAccessUpdated = sectionWebAccessUpdated || imported.webAccessUpdated;
+      } catch (error) {
+        console.error(
+          `✖ ${meta.envVar} 导入失败: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return 1;
+      }
+    }
+    if (appliedSections.length > 0) {
+      console.error(
+        `• 已从环境变量导入分段配置 (${appliedSections.join(", ")}: Provider ${sectionProviderCount} 个, 运行时设置 ${sectionRuntimeKeyCount} 项${sectionWebAccessUpdated ? ", WebAccess 已更新" : ""})`,
+      );
+    }
+
     switch (command) {
       case "project": {
         const sub = args[1];

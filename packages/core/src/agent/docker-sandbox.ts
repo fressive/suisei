@@ -1,0 +1,422 @@
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+export type SandboxBackend = "local" | "docker";
+
+export interface DockerSandboxConfig {
+  /** Container image used for per-task sandboxes (default `suisei-sandbox:latest`). */
+  image?: string;
+  /** Optional Docker `--network` name (empty = Docker default bridge). */
+  network?: string;
+  /** Docker `--memory` limit (default `"2g"`). */
+  memory?: string;
+  /** Docker `--cpus` limit (default `2`). */
+  cpus?: number;
+  /** Docker `--pids-limit` cap (default `256`). */
+  pidsLimit?: number;
+  /** Explicit host path backing `dataRoot` when control plane itself runs inside Docker. */
+  hostDataDir?: string;
+  /** Docker CLI binary path (default `"docker"`). */
+  dockerBin?: string;
+}
+
+export interface DockerTaskContainerSpec {
+  taskId: string;
+  cwd: string;
+  taskRoot?: string;
+  sharedArtifactsDir?: string;
+  dataRoot?: string;
+  extraReadOnlyPaths?: readonly string[];
+}
+
+export interface DockerCommandResult {
+  stdout: string;
+  stderr: string;
+}
+
+export type DockerExecRunner = (
+  bin: string,
+  args: string[],
+  timeoutMs?: number,
+) => Promise<DockerCommandResult>;
+
+interface ContainerMountInfo {
+  Source?: string;
+  Destination?: string;
+}
+
+const DEFAULT_SANDBOX_IMAGE = "suisei-sandbox:latest";
+const DEFAULT_SANDBOX_MEMORY = "2g";
+const DEFAULT_SANDBOX_CPUS = 2;
+const DEFAULT_SANDBOX_PIDS_LIMIT = 256;
+const DOCKER_CMD_TIMEOUT_MS = 30_000;
+
+async function defaultDockerRunner(
+  bin: string,
+  args: string[],
+  timeoutMs = DOCKER_CMD_TIMEOUT_MS,
+): Promise<DockerCommandResult> {
+  const { stdout, stderr } = await execFileAsync(bin, args, {
+    encoding: "utf8",
+    timeout: timeoutMs,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  return { stdout: String(stdout ?? ""), stderr: String(stderr ?? "") };
+}
+
+function shortHash(input: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+/** Derive a deterministic, collision-resistant Docker container name for a Task. */
+export function dockerSandboxContainerName(taskId: string): string {
+  const safe = taskId.replace(/[^a-zA-Z0-9_.-]+/g, "-").replace(/^[^a-zA-Z0-9]+|-+$/g, "");
+  const suffix = shortHash(taskId);
+  const head = (safe || "task").slice(0, 42);
+  return `suisei-sbx-${head}-${suffix}`;
+}
+
+function shellQuote(arg: string): string {
+  return `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
+function isPathInsideOrEqual(target: string, parent: string): boolean {
+  const rel = relative(resolve(parent), resolve(target));
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+function normalizeMemoryArg(raw: string | undefined): string {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) return DEFAULT_SANDBOX_MEMORY;
+  return /^[0-9]+(?:\.[0-9]+)?[bkmgBKMG]?$/.test(trimmed) ? trimmed : DEFAULT_SANDBOX_MEMORY;
+}
+
+/** Build a `docker exec` shell invocation for running a command inside a Task container. */
+export function buildDockerExecShellCommand(options: {
+  containerName: string;
+  cwd: string;
+  command: string;
+  dockerBin?: string;
+  timeoutSec?: number;
+  env?: Record<string, string>;
+}): string {
+  const dockerBin = options.dockerBin?.trim() || "docker";
+  const args: string[] = [dockerBin, "exec", "-i", "-w", options.cwd];
+  if (options.env) {
+    for (const [key, value] of Object.entries(options.env)) {
+      if (value !== undefined) {
+        args.push("-e", `${key}=${value}`);
+      }
+    }
+  }
+  args.push(options.containerName);
+  if (options.timeoutSec !== undefined && options.timeoutSec > 0) {
+    args.push("timeout", "-k", "2", String(Math.ceil(options.timeoutSec)));
+  }
+  args.push("bash", "-c", options.command);
+  return `exec ${args.map(shellQuote).join(" ")}`;
+}
+
+/**
+ * Manages one isolated long-lived Docker sandbox container per active Task.
+ *
+ * Parallel Subagents and `background_process` invocations for the same Task share
+ * that Task's container (`suisei-sbx-<taskId>`), getting isolated process/network/port
+ * namespaces, cgroup resource limits, and deterministic teardown on task finish.
+ */
+export class DockerSandboxManager {
+  private readonly getConfig: () => DockerSandboxConfig;
+  private readonly runner: DockerExecRunner;
+  private readonly activeContainers = new Map<string, { containerName: string; signature: string }>();
+  private readonly inFlightStarts = new Map<string, Promise<string>>();
+  private selfMountsPromise: Promise<ContainerMountInfo[]> | undefined;
+
+  constructor(
+    configOrGetter: DockerSandboxConfig | (() => DockerSandboxConfig) = {},
+    runner: DockerExecRunner = defaultDockerRunner,
+  ) {
+    this.getConfig =
+      typeof configOrGetter === "function" ? configOrGetter : () => configOrGetter;
+    this.runner = runner;
+  }
+
+  /** Probe whether the Docker daemon is reachable from this runtime. */
+  async probeAvailable(): Promise<{ available: boolean; reason?: string }> {
+    const bin = this.getConfig().dockerBin?.trim() || "docker";
+    try {
+      await this.runner(bin, ["info", "--format", "{{.ServerVersion}}"], 5_000);
+      return { available: true };
+    } catch (err) {
+      return {
+        available: false,
+        reason: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  private async getSelfContainerMounts(): Promise<ContainerMountInfo[]> {
+    if (this.selfMountsPromise) return this.selfMountsPromise;
+    this.selfMountsPromise = (async () => {
+      if (!existsSync("/.dockerenv")) return [];
+      const containerId = process.env["HOSTNAME"]?.trim();
+      if (!containerId) return [];
+      const bin = this.getConfig().dockerBin?.trim() || "docker";
+      try {
+        const { stdout } = await this.runner(
+          bin,
+          ["inspect", containerId, "--format", "{{json .Mounts}}"],
+          5_000,
+        );
+        const parsed = JSON.parse(stdout.trim() || "[]") as unknown;
+        return Array.isArray(parsed) ? (parsed as ContainerMountInfo[]) : [];
+      } catch {
+        return [];
+      }
+    })();
+    return this.selfMountsPromise;
+  }
+
+  /**
+   * Translate a path inside the control plane into the matching host path so
+   * sibling `docker run -v <host>:<container>` mounts work in both bare-host and
+   * Docker-out-of-Docker deployments.
+   */
+  async resolveHostBindPath(containerPath: string, dataRoot?: string): Promise<string> {
+    const absTarget = resolve(containerPath);
+    const cfg = this.getConfig();
+    const explicitHostData = cfg.hostDataDir?.trim() || process.env["SUISEI_SANDBOX_HOST_DATA_DIR"]?.trim();
+    if (explicitHostData && dataRoot && isPathInsideOrEqual(absTarget, dataRoot)) {
+      const rel = relative(resolve(dataRoot), absTarget);
+      return rel ? join(explicitHostData, rel) : explicitHostData;
+    }
+
+    const mounts = await this.getSelfContainerMounts();
+    let bestMount: { source: string; dest: string } | undefined;
+    for (const m of mounts) {
+      if (!m.Source || !m.Destination) continue;
+      if (!isPathInsideOrEqual(absTarget, m.Destination)) continue;
+      if (!bestMount || m.Destination.length > bestMount.dest.length) {
+        bestMount = { source: m.Source, dest: m.Destination };
+      }
+    }
+    if (bestMount) {
+      const rel = relative(resolve(bestMount.dest), absTarget);
+      return rel ? join(bestMount.source, rel) : bestMount.source;
+    }
+    return absTarget;
+  }
+
+  /** Build deduplicated `-v host:container:mode` pairs for a Task sandbox container. */
+  private async computeBindMounts(
+    spec: DockerTaskContainerSpec,
+  ): Promise<Array<{ hostPath: string; containerPath: string; mode: "rw" | "ro" }>> {
+    const mounts: Array<{ hostPath: string; containerPath: string; mode: "rw" | "ro" }> = [];
+    const rwRoots: string[] = [];
+
+    const addMount = async (pathStr: string, mode: "rw" | "ro"): Promise<void> => {
+      const absContainer = resolve(pathStr);
+      if (mounts.some((m) => resolve(m.containerPath) === absContainer)) return;
+      if (mode === "ro" && rwRoots.some((rw) => isPathInsideOrEqual(absContainer, rw))) return;
+      if (!existsSync(absContainer)) return;
+      const hostPath = await this.resolveHostBindPath(absContainer, spec.dataRoot);
+      mounts.push({ hostPath, containerPath: absContainer, mode });
+      if (mode === "rw") rwRoots.push(absContainer);
+    };
+
+    if (spec.taskRoot) {
+      await addMount(spec.taskRoot, "rw");
+    } else {
+      await addMount(spec.cwd, "rw");
+    }
+    if (spec.sharedArtifactsDir) {
+      await addMount(spec.sharedArtifactsDir, "rw");
+    }
+
+    for (const roPath of spec.extraReadOnlyPaths ?? []) {
+      const absRo = resolve(roPath);
+      // `/opt/suisei-skills` is already packaged into `suisei-sandbox:latest`;
+      // avoid mounting container-internal `/opt/suisei-skills*` paths across containers.
+      if (absRo === "/opt/suisei-skills" || absRo.startsWith("/opt/suisei-skills/")) {
+        continue;
+      }
+      await addMount(absRo, "ro");
+    }
+    return mounts;
+  }
+
+  /**
+   * Ensure the Task's sandbox container is running and return its container name.
+   * Concurrent calls for the same `taskId` share one startup promise.
+   */
+  async ensureTaskContainer(spec: DockerTaskContainerSpec): Promise<string> {
+    const existingPending = this.inFlightStarts.get(spec.taskId);
+    if (existingPending) return existingPending;
+
+    const promise = this.ensureTaskContainerImpl(spec).finally(() => {
+      if (this.inFlightStarts.get(spec.taskId) === promise) {
+        this.inFlightStarts.delete(spec.taskId);
+      }
+    });
+    this.inFlightStarts.set(spec.taskId, promise);
+    return promise;
+  }
+
+  private async ensureTaskContainerImpl(spec: DockerTaskContainerSpec): Promise<string> {
+    const cfg = this.getConfig();
+    const bin = cfg.dockerBin?.trim() || "docker";
+    const image = cfg.image?.trim() || DEFAULT_SANDBOX_IMAGE;
+    const memory = normalizeMemoryArg(cfg.memory);
+    const cpus =
+      typeof cfg.cpus === "number" && Number.isFinite(cfg.cpus) && cfg.cpus > 0
+        ? cfg.cpus
+        : DEFAULT_SANDBOX_CPUS;
+    const pidsLimit =
+      typeof cfg.pidsLimit === "number" && Number.isFinite(cfg.pidsLimit) && cfg.pidsLimit >= 16
+        ? Math.floor(cfg.pidsLimit)
+        : DEFAULT_SANDBOX_PIDS_LIMIT;
+    const network = cfg.network?.trim() || "";
+    const containerName = dockerSandboxContainerName(spec.taskId);
+    const signature = JSON.stringify({
+      image,
+      memory,
+      cpus,
+      pidsLimit,
+      network,
+      taskRoot: spec.taskRoot ? resolve(spec.taskRoot) : resolve(spec.cwd),
+    });
+
+    const cached = this.activeContainers.get(spec.taskId);
+    if (cached && cached.signature === signature) {
+      try {
+        const { stdout } = await this.runner(bin, [
+          "inspect",
+          "-f",
+          "{{.State.Running}}",
+          containerName,
+        ]);
+        if (stdout.trim() === "true") {
+          return containerName;
+        }
+      } catch {
+        this.activeContainers.delete(spec.taskId);
+      }
+    }
+
+    // Remove any stale/stopped container bearing the same deterministic name before recreate.
+    try {
+      const { stdout } = await this.runner(bin, [
+        "inspect",
+        "-f",
+        "{{.State.Running}}",
+        containerName,
+      ]);
+      if (stdout.trim() === "true" && (!cached || cached.signature === signature)) {
+        this.activeContainers.set(spec.taskId, { containerName, signature });
+        return containerName;
+      }
+      await this.runner(bin, ["rm", "-f", containerName]);
+    } catch {
+      // Container does not exist yet.
+    }
+
+    const mounts = await this.computeBindMounts(spec);
+    const runArgs: string[] = [
+      "run",
+      "-d",
+      "--name",
+      containerName,
+      "--label",
+      "suisei.sandbox=true",
+      "--label",
+      `suisei.taskId=${spec.taskId}`,
+      "--label",
+      `suisei.taskSlug=${basename(spec.taskRoot ?? spec.cwd)}`,
+      "--init",
+      "--memory",
+      memory,
+      "--cpus",
+      String(cpus),
+      "--pids-limit",
+      String(pidsLimit),
+      "--cap-drop=ALL",
+      "--cap-add=NET_RAW",
+      "--cap-add=NET_BIND_SERVICE",
+      "--security-opt",
+      "no-new-privileges:true",
+      "-e",
+      "HOME=/tmp/suisei-home",
+      "-e",
+      "DEBIAN_FRONTEND=noninteractive",
+      "-e",
+      "GIT_TERMINAL_PROMPT=0",
+      "-e",
+      "PATH=/opt/ctf-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    ];
+    if (network) {
+      runArgs.push("--network", network);
+    }
+    for (const m of mounts) {
+      runArgs.push("-v", `${m.hostPath}:${m.containerPath}:${m.mode}`);
+    }
+    runArgs.push(image, "sleep", "infinity");
+
+    await this.runner(bin, runArgs, 60_000);
+    this.activeContainers.set(spec.taskId, { containerName, signature });
+    return containerName;
+  }
+
+  /** Stop and remove a Task's sandbox container cleanly. */
+  async destroyTaskContainer(taskId: string): Promise<boolean> {
+    const pending = this.inFlightStarts.get(taskId);
+    if (pending) {
+      await pending.catch(() => {});
+    }
+    const bin = this.getConfig().dockerBin?.trim() || "docker";
+    const containerName = dockerSandboxContainerName(taskId);
+    const hadRecord = this.activeContainers.delete(taskId);
+    try {
+      await this.runner(bin, ["rm", "-f", containerName], 15_000);
+      return true;
+    } catch {
+      return hadRecord;
+    }
+  }
+
+  /** Remove all active sandbox containers tracked (and any labeled orphans). */
+  async cleanupAll(): Promise<number> {
+    const bin = this.getConfig().dockerBin?.trim() || "docker";
+    const trackedIds = [...this.activeContainers.keys()];
+    let removed = 0;
+    for (const taskId of trackedIds) {
+      if (await this.destroyTaskContainer(taskId)) removed += 1;
+    }
+    try {
+      const { stdout } = await this.runner(bin, [
+        "ps",
+        "-aq",
+        "--filter",
+        "label=suisei.sandbox=true",
+      ]);
+      const orphanIds = stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (orphanIds.length > 0) {
+        await this.runner(bin, ["rm", "-f", ...orphanIds], 15_000);
+        removed += orphanIds.length;
+      }
+    } catch {
+      // Docker may be unavailable in local-only mode.
+    }
+    return removed;
+  }
+}

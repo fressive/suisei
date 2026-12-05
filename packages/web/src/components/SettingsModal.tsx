@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import {
   api,
   type ConcurrencyConfigImportResponse,
+  type ConfigSectionId,
+  type GlobalConfigImportResponse,
   type ModelCatalogResponse,
   type ModelConfigImportResponse,
   type PossibilitySelectionMode,
@@ -51,6 +53,15 @@ type SettingsTab =
   | "ui"
   | "checkers"
   | "env";
+
+const SECTION_ENV_BAR: Partial<Record<SettingsTab, { label: string; envVar: string }>> = {
+  models: { label: "模型路由", envVar: "SUISEI_MODELS_CONFIG" },
+  budget: { label: "探索与预算", envVar: "SUISEI_BUDGET_CONFIG" },
+  scheduler: { label: "并发与调度", envVar: "SUISEI_SCHEDULER_CONFIG" },
+  "web-access": { label: "联网搜索", envVar: "SUISEI_WEB_ACCESS_CONFIG" },
+  vollection: { label: "漏洞库", envVar: "SUISEI_VOLLECTION_CONFIG" },
+  nekozuki: { label: "技巧库", envVar: "SUISEI_NEKOZUKI_CONFIG" },
+};
 
 type RuntimeIntFieldKey =
   | "maxConcurrentSubagents"
@@ -132,8 +143,10 @@ export function SettingsModal({
   const [refreshing, setRefreshing] = useState(false);
   const [transferDialog, setTransferDialog] = useState<{
     kind: ConfigTransferKind;
+    section?: ConfigSectionId;
     mode: ConfigTransferMode;
   } | null>(null);
+  const [globalImportRev, setGlobalImportRev] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -182,6 +195,17 @@ export function SettingsModal({
     );
   };
 
+  const syncRuntimeDraftInputs = (r: RuntimeSettings): void => {
+    setTimeoutSeconds(String(Math.round(r.timeoutMs / 1000)));
+    setTaskTimeBudgetMinutesInput(String(r.taskTimeBudgetMinutes ?? 0));
+    setTaskCostBudgetUsdInput(String(r.taskCostBudgetUsd ?? 0));
+    setTaskTokenBudgetMInput(String(r.taskTokenBudgetM ?? 0));
+    setAutoHintMinutesInput(String(r.autoHintAfterMinutes ?? 0));
+    setAutoHintRoundsInput(String(r.autoHintAfterRounds ?? 0));
+    setAutoHintTokensMInput(String(r.autoHintAfterTokensM ?? 0));
+    setNumericDrafts({});
+  };
+
   const handleImportedConcurrency = (result: ConcurrencyConfigImportResponse): void => {
     setError(null);
     applySettingsRuntimeResult(result.runtime, (r) => {
@@ -210,35 +234,58 @@ export function SettingsModal({
               autoHintAfterMinutes: r.autoHintAfterMinutes,
               autoHintAfterRounds: r.autoHintAfterRounds,
               autoHintAfterTokensM: r.autoHintAfterTokensM,
+              ...(r.sandboxBackend !== undefined ? { sandboxBackend: r.sandboxBackend } : {}),
+              ...(r.sandboxDockerImage !== undefined
+                ? { sandboxDockerImage: r.sandboxDockerImage }
+                : {}),
+              ...(r.sandboxDockerNetwork !== undefined
+                ? { sandboxDockerNetwork: r.sandboxDockerNetwork }
+                : {}),
+              ...(r.sandboxDockerMemory !== undefined
+                ? { sandboxDockerMemory: r.sandboxDockerMemory }
+                : {}),
+              ...(r.sandboxDockerCpus !== undefined
+                ? { sandboxDockerCpus: r.sandboxDockerCpus }
+                : {}),
+              ...(r.sandboxDockerPidsLimit !== undefined
+                ? { sandboxDockerPidsLimit: r.sandboxDockerPidsLimit }
+                : {}),
             }
           : { ...r },
       );
-      setTimeoutSeconds(String(Math.round(r.timeoutMs / 1000)));
-      setTaskTimeBudgetMinutesInput(String(r.taskTimeBudgetMinutes ?? 0));
-      setTaskCostBudgetUsdInput(String(r.taskCostBudgetUsd ?? 0));
-      setTaskTokenBudgetMInput(String(r.taskTokenBudgetM ?? 0));
-      setAutoHintMinutesInput(String(r.autoHintAfterMinutes ?? 0));
-      setAutoHintRoundsInput(String(r.autoHintAfterRounds ?? 0));
-      setAutoHintTokensMInput(String(r.autoHintAfterTokensM ?? 0));
-      setNumericDrafts({});
+      syncRuntimeDraftInputs(r);
     });
     setNotice(`已导入并应用 ${result.importedKeys.length} 项并发与调度配置参数`);
+  };
+
+  const handleImportedGlobal = async (result: GlobalConfigImportResponse): Promise<void> => {
+    setError(null);
+    await onRefreshCatalog?.();
+    applySettingsRuntimeResult(result.runtime, (r) => {
+      setForm({ ...r });
+      syncRuntimeDraftInputs(r);
+    });
+    setGlobalImportRev((n) => n + 1);
+    const parts = [
+      `Provider ${result.importedProviders.length} 个`,
+      `凭据 ${result.updatedCredentials.length} 个`,
+      `运行时设置 ${result.importedRuntimeKeys.length} 项`,
+      ...(result.webAccessUpdated ? ["WebSearch 已更新"] : []),
+    ];
+    const maskedHint =
+      result.skippedMaskedKeys.length > 0
+        ? `（已跳过 ${result.skippedMaskedKeys.length} 个脱敏 API Key：${result.skippedMaskedKeys.join(", ")}）`
+        : "";
+    setNotice(`已全量导入全局配置（${parts.join("，")}）${maskedHint}`);
   };
 
   useEffect(() => {
     if (!open) return;
     setError(null);
     setNotice(null);
-    setNumericDrafts({});
     if (settingsMeta) {
       setForm({ ...settingsMeta.runtime });
-      setTimeoutSeconds(String(Math.round(settingsMeta.runtime.timeoutMs / 1000)));
-      setTaskTimeBudgetMinutesInput(String(settingsMeta.runtime.taskTimeBudgetMinutes ?? 0));
-      setTaskCostBudgetUsdInput(String(settingsMeta.runtime.taskCostBudgetUsd ?? 0));
-      setTaskTokenBudgetMInput(String(settingsMeta.runtime.taskTokenBudgetM ?? 0));
-      setAutoHintMinutesInput(String(settingsMeta.runtime.autoHintAfterMinutes ?? 0));
-      setAutoHintRoundsInput(String(settingsMeta.runtime.autoHintAfterRounds ?? 0));
-      setAutoHintTokensMInput(String(settingsMeta.runtime.autoHintAfterTokensM ?? 0));
+      syncRuntimeDraftInputs(settingsMeta.runtime);
     }
   }, [open, settingsMeta]);
 
@@ -343,6 +390,22 @@ export function SettingsModal({
         autoHintAfterMinutes: parsedHintMinutes,
         autoHintAfterRounds: parsedHintRounds,
         autoHintAfterTokensM: parsedHintTokensM,
+        ...(form.sandboxBackend !== undefined ? { sandboxBackend: form.sandboxBackend } : {}),
+        ...(form.sandboxDockerImage !== undefined
+          ? { sandboxDockerImage: form.sandboxDockerImage }
+          : {}),
+        ...(form.sandboxDockerNetwork !== undefined
+          ? { sandboxDockerNetwork: form.sandboxDockerNetwork }
+          : {}),
+        ...(form.sandboxDockerMemory !== undefined
+          ? { sandboxDockerMemory: form.sandboxDockerMemory }
+          : {}),
+        ...(form.sandboxDockerCpus !== undefined
+          ? { sandboxDockerCpus: form.sandboxDockerCpus }
+          : {}),
+        ...(form.sandboxDockerPidsLimit !== undefined
+          ? { sandboxDockerPidsLimit: form.sandboxDockerPidsLimit }
+          : {}),
       };
       const result = await api.updateSettings(payload);
       const nextMeta: SettingsResponse = settingsMeta
@@ -467,15 +530,90 @@ export function SettingsModal({
             ))}
           </div>
 
-          <Button
-            size="xs"
-            variant="ghost"
-            onClick={() => void handleRefresh()}
-            disabled={refreshing}
-          >
-            {refreshing ? "刷新中…" : "刷新状态"}
-          </Button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              size="xs"
+              variant="secondary"
+              onClick={() => setTransferDialog({ kind: "dotenv", mode: "export" })}
+              title="按 6 个功能分组分别压缩导出 .env 环境变量，大幅缩短每个配置值长度"
+            >
+              <IconDownload size={11} />
+              <span>导出 .env</span>
+            </Button>
+            <Button
+              size="xs"
+              variant="secondary"
+              onClick={() => setTransferDialog({ kind: "global", mode: "import" })}
+              title="一键导入全部全局设置（支持 .env 分段配置、SUISEI_CONFIG Base64 或 JSON）"
+            >
+              <IconUpload size={11} />
+              <span>全量/.env 导入</span>
+            </Button>
+            <Button
+              size="xs"
+              variant="secondary"
+              onClick={() => setTransferDialog({ kind: "global", mode: "export" })}
+              title="一键导出全部全局设置 Base64/文件（可直接用于 SUISEI_CONFIG）"
+            >
+              <IconDownload size={11} />
+              <span>全量导出</span>
+            </Button>
+            <Button
+              size="xs"
+              variant="ghost"
+              onClick={() => void handleRefresh()}
+              disabled={refreshing}
+            >
+              {refreshing ? "刷新中…" : "刷新状态"}
+            </Button>
+          </div>
         </div>
+
+        {SECTION_ENV_BAR[tab] && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-panel-2)]/35 px-3 py-2">
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              <span className="font-medium text-[var(--color-text)]">
+                {SECTION_ENV_BAR[tab]!.label}
+              </span>
+              <code className="rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--color-accent)]">
+                {SECTION_ENV_BAR[tab]!.envVar}
+              </code>
+              <span className="text-[10px] text-[var(--color-muted)]">
+                单独导入/导出当前分组配置，长度更短，支持启动时从环境变量自动载入
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button
+                size="xs"
+                variant="secondary"
+                onClick={() =>
+                  setTransferDialog({
+                    kind: "section",
+                    section: tab as ConfigSectionId,
+                    mode: "import",
+                  })
+                }
+              >
+                <IconUpload size={11} />
+                <span>导入该项</span>
+              </Button>
+              <Button
+                size="xs"
+                variant="secondary"
+                onClick={() =>
+                  setTransferDialog({
+                    kind: "section",
+                    section: tab as ConfigSectionId,
+                    mode: "export",
+                  })
+                }
+              >
+                <IconDownload size={11} />
+                <span>导出 .env</span>
+              </Button>
+            </div>
+          </div>
+        )}
 
         {error && (
           <div className="rounded border border-[var(--color-danger)]/50 bg-[var(--color-danger)]/15 px-3 py-2 text-xs text-[var(--color-danger)]">
@@ -1023,11 +1161,117 @@ export function SettingsModal({
                   </div>
                 )}
             </div>
+
+            <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/55 p-3.5">
+              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-medium text-[var(--color-text)]">
+                    任务运行沙盒（Sandbox Backend）
+                  </div>
+                  <div className="text-[10px] text-[var(--color-muted)]">
+                    为每个 Task 分配独立 Docker 容器或使用本机内核隔离（bubblewrap / Landlock）
+                  </div>
+                </div>
+                {settingsMeta?.sandbox && (
+                  <span
+                    className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                      settingsMeta.sandbox.dockerAvailable
+                        ? "bg-[var(--color-ok)]/15 text-[var(--color-ok)]"
+                        : "bg-[var(--color-panel-2)] text-[var(--color-muted)]"
+                    }`}
+                  >
+                    Docker: {settingsMeta.sandbox.dockerAvailable ? "可用" : "不可用"} · 当前:{" "}
+                    {settingsMeta.sandbox.isolationLayer ?? "unknown"}
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <Field label="沙盒隔离后端">
+                  <Select
+                    value={form.sandboxBackend ?? "local"}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        sandboxBackend: e.target.value as "local" | "docker",
+                      })
+                    }
+                  >
+                    <option value="local">本机内核隔离（bubblewrap / Landlock，默认）</option>
+                    <option value="docker">每任务独立 Docker 容器（Docker Sandbox）</option>
+                  </Select>
+                </Field>
+                <Field label="Docker 沙盒镜像" hint="建议构建 --target sandbox 精简镜像">
+                  <TextInput
+                    value={form.sandboxDockerImage ?? "suisei-sandbox:latest"}
+                    onChange={(e) =>
+                      setForm({ ...form, sandboxDockerImage: e.target.value })
+                    }
+                    placeholder="suisei-sandbox:latest"
+                  />
+                </Field>
+              </div>
+
+              {(form.sandboxBackend ?? "local") === "docker" && (
+                <div className="mt-2.5 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                  <Field label="Docker 网络" hint="留空走默认 bridge">
+                    <TextInput
+                      value={form.sandboxDockerNetwork ?? ""}
+                      onChange={(e) =>
+                        setForm({ ...form, sandboxDockerNetwork: e.target.value })
+                      }
+                      placeholder="默认"
+                    />
+                  </Field>
+                  <Field label="内存上限" hint="如 2g / 1536m">
+                    <TextInput
+                      value={form.sandboxDockerMemory ?? "2g"}
+                      onChange={(e) =>
+                        setForm({ ...form, sandboxDockerMemory: e.target.value })
+                      }
+                      placeholder="2g"
+                    />
+                  </Field>
+                  <Field label="CPU 核数" hint="> 0">
+                    <TextInput
+                      type="number"
+                      min={0.25}
+                      step={0.25}
+                      value={String(form.sandboxDockerCpus ?? 2)}
+                      onChange={(e) => {
+                        const n = Number(e.target.value);
+                        setForm({
+                          ...form,
+                          sandboxDockerCpus: Number.isFinite(n) && n > 0 ? n : 2,
+                        });
+                      }}
+                    />
+                  </Field>
+                  <Field label="PID 进程上限" hint=">= 16">
+                    <TextInput
+                      type="number"
+                      min={16}
+                      step={16}
+                      value={String(form.sandboxDockerPidsLimit ?? 256)}
+                      onChange={(e) => {
+                        const n = Number.parseInt(e.target.value, 10);
+                        setForm({
+                          ...form,
+                          sandboxDockerPidsLimit:
+                            Number.isFinite(n) && n >= 16 ? n : 256,
+                        });
+                      }}
+                    />
+                  </Field>
+                </div>
+              )}
+            </div>
           </div>
         )}
 
         {tab === "web-access" && (
           <WebAccessSettingsTab
+            key={`web-access-${globalImportRev}`}
             onWebAccessEnabledChanged={(enabled) => {
               setForm((prev) => (prev ? { ...prev, webAccessEnabled: enabled } : prev));
               if (settingsMeta) {
@@ -1042,10 +1286,12 @@ export function SettingsModal({
 
         {tab === "vollection" && (
           <VollectionSettingsTab
+            key={`vollection-${globalImportRev}`}
             onStatusSynced={(volStatus) => {
               const currentIntelActive =
                 settingsMeta?.plugins.intel?.find((p) => p.name === "vollection")?.active ?? false;
               const changed =
+                (settingsMeta?.runtime.vollectionEnabled ?? true) !== volStatus.enabled ||
                 (settingsMeta?.runtime.vollectionBaseUrl ?? "") !== volStatus.baseUrl ||
                 (settingsMeta?.runtime.vollectionMode ?? "auto") !== volStatus.mode ||
                 currentIntelActive !== volStatus.effectiveActive;
@@ -1054,6 +1300,7 @@ export function SettingsModal({
                 prev
                   ? {
                       ...prev,
+                      vollectionEnabled: volStatus.enabled,
                       vollectionBaseUrl: volStatus.baseUrl,
                       vollectionMode: volStatus.mode,
                     }
@@ -1064,6 +1311,7 @@ export function SettingsModal({
                   ...settingsMeta,
                   runtime: {
                     ...settingsMeta.runtime,
+                    vollectionEnabled: volStatus.enabled,
                     vollectionBaseUrl: volStatus.baseUrl,
                     vollectionMode: volStatus.mode,
                   },
@@ -1087,10 +1335,12 @@ export function SettingsModal({
 
         {tab === "nekozuki" && (
           <NekozukiSettingsTab
+            key={`nekozuki-${globalImportRev}`}
             onStatusSynced={(nekoStatus) => {
               const currentIntelActive =
                 settingsMeta?.plugins.intel?.find((p) => p.name === "nekozuki")?.active ?? false;
               const changed =
+                (settingsMeta?.runtime.nekozukiEnabled ?? true) !== nekoStatus.enabled ||
                 (settingsMeta?.runtime.nekozukiBaseUrl ?? "") !== nekoStatus.baseUrl ||
                 (settingsMeta?.runtime.nekozukiMode ?? "auto") !== nekoStatus.mode ||
                 currentIntelActive !== nekoStatus.effectiveActive;
@@ -1099,6 +1349,7 @@ export function SettingsModal({
                 prev
                   ? {
                       ...prev,
+                      nekozukiEnabled: nekoStatus.enabled,
                       nekozukiBaseUrl: nekoStatus.baseUrl,
                       nekozukiMode: nekoStatus.mode,
                     }
@@ -1109,6 +1360,7 @@ export function SettingsModal({
                   ...settingsMeta,
                   runtime: {
                     ...settingsMeta.runtime,
+                    nekozukiEnabled: nekoStatus.enabled,
                     nekozukiBaseUrl: nekoStatus.baseUrl,
                     nekozukiMode: nekoStatus.mode,
                   },
@@ -1338,10 +1590,12 @@ export function SettingsModal({
       <ConfigTransferModal
         open={transferDialog !== null}
         kind={transferDialog?.kind ?? "models"}
+        {...(transferDialog?.section ? { section: transferDialog.section } : {})}
         mode={transferDialog?.mode ?? "export"}
         onClose={() => setTransferDialog(null)}
         onImportedModels={handleImportedModels}
         onImportedConcurrency={handleImportedConcurrency}
+        onImportedGlobal={handleImportedGlobal}
       />
     </>
   );

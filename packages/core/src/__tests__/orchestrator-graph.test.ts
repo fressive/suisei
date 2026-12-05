@@ -817,7 +817,7 @@ describe("causal graph connectivity & multi-target integration", () => {
     }
   });
 
-  it("summarizes verified findings into Facts after timeout and supervisor interruption", async () => {
+  it("disables post-interruption summarizeInterruptedRun while preserving pre-stop grace facts and empty release", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "suisei-timeout-summary-"));
     try {
       const db = new Database(":memory:");
@@ -836,7 +836,7 @@ describe("causal graph connectivity & multi-target integration", () => {
         log: () => undefined,
       });
 
-      const project = graph.createProject("Timeout Summary");
+      const project = graph.createProject("Timeout Summary Disabled");
       const task = graph.createTask({
         projectId: project.id,
         title: "Interrupted Recon",
@@ -844,8 +844,16 @@ describe("causal graph connectivity & multi-target integration", () => {
         goals: [{ description: "get flag", checkerKind: "manual" }],
       });
       const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+      // Ensure manual/* facts are pinned into Subagent scope prompt.
+      const manualBoundary = graph.addFact({
+        taskId: task.id,
+        content: "目标容器不允许访问外网",
+        path: "manual/external",
+        origin: "external",
+        discoveredBy: "operator",
+      })!;
 
-      // 1) Timeout with verified intermediate tool outputs + progress log -> summarizes into Fact + follow-up Possibility.
+      // 1) Timeout with intermediate tool outputs does NOT spawn a secondary summary LLM session.
       const pTimeout = graph.declarePossibility({
         taskId: task.id,
         description: "深度扫描目标端口",
@@ -853,16 +861,14 @@ describe("causal graph connectivity & multi-target integration", () => {
         path: "recon/web",
       });
 
-      const discoveredContent = "目标 8080 端口开放且存在 /admin 管理后台";
-      const expectedFactId = computeFactId(task.id, discoveredContent);
       const observedPrompts: string[] = [];
       const observedTools: Array<string[] | undefined> = [];
 
       runPromptHook = async (customTools, prompt, ctx) => {
         observedPrompts.push(prompt);
         observedTools.push(ctx.sessionTools);
+        expect(prompt).toContain(manualBoundary.content);
 
-        // First call is exploration (has tools); second call is post-timeout summarization (tools: []).
         if (ctx.sessionTools === undefined) {
           expect(customTools.find((tool) => tool.name === "record_progress")).toBeUndefined();
           ctx.messages.push(
@@ -895,27 +901,7 @@ describe("causal graph connectivity & multi-target integration", () => {
           return "";
         }
 
-        // Summarization session runs with tools: [] and includes the tool output.
-        expect(prompt).toContain("HTTP/1.1 200 OK");
-        ctx.messages.push(
-          { role: "user", timestamp: 4, content: [{ type: "text", text: prompt }] },
-          {
-            role: "assistant",
-            timestamp: 5,
-            content: [{ type: "text", text: '{"facts":[]}' }],
-            usage: { input: 200, output: 60 },
-          },
-        );
-        return JSON.stringify({
-          facts: [{ content: discoveredContent, path: "recon/web" }],
-          possibilities: [
-            {
-              from: [expectedFactId.slice(0, 8)],
-              description: "测试 /admin 管理后台弱口令与未授权",
-              path: "vuln/admin",
-            },
-          ],
-        });
+        throw new Error("unexpected secondary summary session");
       };
 
       const resTimeout = await orchestrator.dispatch({
@@ -925,42 +911,15 @@ describe("causal graph connectivity & multi-target integration", () => {
       });
 
       expect(resTimeout.timedOut).toBe(true);
-      expect(resTimeout.committed).toHaveLength(1);
-      expect(resTimeout.committed[0]?.id).toBe(expectedFactId);
-      expect(resTimeout.newPossibilities).toHaveLength(1);
-      expect(resTimeout.newPossibilities[0]?.description).toBe(
-        "测试 /admin 管理后台弱口令与未授权",
-      );
-      expect(observedTools).toEqual([undefined, []]);
-      expect(observedPrompts).toHaveLength(2);
+      expect(resTimeout.committed).toHaveLength(0);
+      expect(observedTools).toEqual([undefined]);
+      expect(observedPrompts).toHaveLength(1);
+      expect(graph.getPossibility(pTimeout.id)?.owner).toBeNull();
+      expect(graph.getPossibility(pTimeout.id)?.toFactId).toBeNull();
+      expect(repos.agentRuns.get("agent-timeout-rich")?.status).toBe("timeout");
 
-      // Causal edges link pTimeout -> salvaged Fact, leaving zero orphan facts.
-      const storedPTimeout = graph.getPossibility(pTimeout.id);
-      expect(storedPTimeout?.toFactId).toBe(expectedFactId);
-      expect(storedPTimeout?.concludedAt).not.toBeNull();
-      expect(storedPTimeout?.owner).toBe("agent-timeout-rich");
-      const unclaimedIds = graph.listUnclaimedPossibilities(task.id).map((p) => p.id);
-      expect(unclaimedIds).not.toContain(pTimeout.id);
-      expect(unclaimedIds).toContain(resTimeout.newPossibilities[0]!.id);
-      const connected = connectedFactIds(graph.getGraph(task.id));
-      expect(connected.has(expectedFactId)).toBe(true);
-
-      const timeoutRun = repos.agentRuns.get("agent-timeout-rich");
-      expect(timeoutRun?.status).toBe("timeout");
-      expect(timeoutRun?.error).toBe("timeout");
-      expect(timeoutRun?.factIds).toEqual([expectedFactId]);
-      expect(readFileSync(workspaces.progressLog(task.id), "utf8")).toContain(discoveredContent);
-      expect(timeoutRun?.spawnedPossibilityIds).toEqual([resTimeout.newPossibilities[0]!.id]);
-      expect(timeoutRun?.messages.some((m) => m.usage?.output === 60)).toBe(true);
-
-      // Next-round agent sees the salvaged Fact in delta/scope context.
-      const followUpPos = graph
-        .listPossibilities(task.id)
-        .find((p) => p.id === resTimeout.newPossibilities[0]!.id)!;
-      const nextDelta = computeDelta(repos, followUpPos, []);
-      expect(nextDelta.some((f) => f.id === expectedFactId)).toBe(true);
-
-      // 2) Supervisor interruption (supervisor_stalled) with intermediate evidence also summarizes Facts.
+      // 2) Supervisor interruption (supervisor_stalled) commits facts written cleanly during pre-stop grace
+      // without launching a secondary summarizeInterruptedRun session.
       const longOrchestrator = new Orchestrator({
         graph,
         repos,
@@ -968,7 +927,7 @@ describe("causal graph connectivity & multi-target integration", () => {
         workspaces,
         timeoutMs: 30_000,
         summaryTimeoutMs: 1_000,
-        forceStopFactGraceMs: 25,
+        forceStopFactGraceMs: 80,
         log: () => undefined,
       });
       const pStalled = graph.declarePossibility({
@@ -982,27 +941,26 @@ describe("causal graph connectivity & multi-target integration", () => {
         notifyStalledReady = resolve;
       });
       const stalledFactContent = "存在未鉴权 /swagger.json 接口文档";
+      const stalledFactId = computeFactId(task.id, stalledFactContent);
+      let stalledCallCount = 0;
 
-      runPromptHook = async (_tools, _prompt, ctx) => {
-        if (ctx.sessionTools === undefined) {
-          ctx.messages.push(
-            { role: "user", timestamp: 10, content: [{ type: "text", text: "explore" }] },
-            {
-              role: "toolResult",
-              timestamp: 11,
-              toolCallId: "tc-2",
-              toolName: "bash",
-              content: [{ type: "text", text: '{"swagger":"2.0","paths":{"/internal/flag":{}}}' }],
-            },
-          );
-          notifyStalledReady();
-          await ctx.aborted;
-          return "";
+      runPromptHook = async (tools, _prompt, ctx) => {
+        stalledCallCount += 1;
+        if (ctx.sessionTools !== undefined) {
+          throw new Error("unexpected secondary summary session");
         }
-        return JSON.stringify({
-          facts: [{ content: stalledFactContent, path: "recon/api" }],
-          possibilities: [],
-        });
+        notifyStalledReady();
+        // Wait briefly for supervisor force-stop steer, then flush record_fact cleanly within grace window.
+        await new Promise((r) => setTimeout(r, 25));
+        const factTool = tools.find((t) => t.name === "record_fact")!;
+        await factTool.execute(
+          "ft-stalled",
+          { content: stalledFactContent, path: "recon/api" },
+          undefined,
+          undefined,
+          undefined as never,
+        );
+        return JSON.stringify({ facts: [], possibilities: [] });
       };
 
       const stalledDispatch = longOrchestrator.dispatch({
@@ -1015,14 +973,15 @@ describe("causal graph connectivity & multi-target integration", () => {
         longOrchestrator.stopSubagent(task.id, "agent-stalled-rich", "supervisor_stalled"),
       ).toBe(true);
       const resStalled = await stalledDispatch;
+      expect(stalledCallCount).toBe(1);
       expect(resStalled.error).toContain("停滞");
       expect(resStalled.committed.map((f) => f.content)).toEqual([stalledFactContent]);
       const stalledRun = repos.agentRuns.get("agent-stalled-rich");
       expect(stalledRun?.status).toBe("failed");
-      expect(stalledRun?.factIds).toEqual([resStalled.committed[0]!.id]);
-      expect(graph.getPossibility(pStalled.id)?.toFactId).toBe(resStalled.committed[0]!.id);
+      expect(stalledRun?.factIds).toEqual([stalledFactId]);
+      expect(graph.getPossibility(pStalled.id)?.toFactId).toBe(stalledFactId);
 
-      // 3) Empty timeout (no tool calls, no progress, no trailing output) skips summary LLM call and releases cleanly.
+      // 3) Empty timeout releases cleanly on first attempt and concludes via concludeOnEmpty on repeat interruption.
       let callCount = 0;
       const pEmpty = graph.declarePossibility({
         taskId: task.id,
@@ -1045,49 +1004,7 @@ describe("causal graph connectivity & multi-target integration", () => {
       expect(callCount).toBe(1);
       expect(graph.getPossibility(pEmpty.id)?.owner).toBeNull();
       expect(graph.getPossibility(pEmpty.id)?.toFactId).toBeNull();
-
-      // 4) Summary timeout/error falls back safely without crashing dispatch or locking the Possibility.
-      const failingSummaryOrch = new Orchestrator({
-        graph,
-        repos,
-        checker,
-        workspaces,
-        timeoutMs: 30,
-        summaryTimeoutMs: 30,
-        log: () => undefined,
-      });
-      const pSummaryTimeout = graph.declarePossibility({
-        taskId: task.id,
-        description: "总结自身超时兜底",
-        from: [origin.id],
-        path: "recon/fallback",
-      });
-      runPromptHook = async (_tools, _prompt, ctx) => {
-        if (ctx.sessionTools === undefined) {
-          ctx.messages.push({
-            role: "toolResult",
-            timestamp: 20,
-            toolName: "bash",
-            content: [{ type: "text", text: "partial output" }],
-          });
-          await ctx.aborted;
-          return "";
-        }
-        // Summary session hangs beyond summaryTimeoutMs until aborted.
-        await ctx.aborted;
-        return "";
-      };
-      const resFallback = await failingSummaryOrch.dispatch({
-        taskId: task.id,
-        possibility: pSummaryTimeout,
-        agentKey: "agent-summary-timeout",
-      });
-      expect(resFallback.timedOut).toBe(true);
-      expect(resFallback.committed).toHaveLength(0);
-      expect(graph.getPossibility(pSummaryTimeout.id)?.owner).toBeNull();
-      expect(graph.getPossibility(pSummaryTimeout.id)?.toFactId).toBeNull();
-      expect(repos.agentRuns.get("agent-summary-timeout")?.status).toBe("timeout");
-      expect(failingSummaryOrch.concurrency.stats().global).toBe(0);
+      expect(orchestrator.concurrency.stats().global).toBe(0);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -1847,7 +1764,7 @@ describe("causal graph connectivity & multi-target integration", () => {
     }
   });
 
-  it("preserves live record_fact Facts across timeout with and without extra summary facts", async () => {
+  it("preserves live record_fact Facts across timeout without running post-interruption summarization", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "suisei-orch-live-timeout-"));
     try {
       const db = new Database(":memory:");
@@ -1874,41 +1791,38 @@ describe("causal graph connectivity & multi-target integration", () => {
       });
       const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
 
-      // Case 1: Live record_fact before timeout + summary adds 1 extra fact -> both survive without overwriting.
+      // Case 1: Live record_fact before timeout with trailing tool output skips summary session and keeps live fact.
       const p1 = graph.declarePossibility({
         taskId: task.id,
-        description: "live fact + summary",
+        description: "live fact without summary",
         from: [origin.id],
         path: "recon/metrics",
       });
-      runPromptHook = async (tools, prompt, ctx) => {
-        if (ctx.sessionTools === undefined) {
-          const factTool = tools.find((t) => t.name === "record_fact")!;
-          await factTool.execute(
-            "ft-1",
-            { content: "发现 /metrics 未鉴权接口", path: "recon/metrics" },
-            undefined,
-            undefined,
-            undefined as never,
-          );
-          ctx.messages.push(
-            { role: "user", timestamp: 1, content: [{ type: "text", text: "explore" }] },
-            {
-              role: "toolResult",
-              timestamp: 2,
-              toolName: "bash",
-              content: [{ type: "text", text: "admin_email=root@example.com" }],
-            },
-          );
-          await ctx.aborted;
-          return "";
+      let p1CallCount = 0;
+      runPromptHook = async (tools, _prompt, ctx) => {
+        p1CallCount += 1;
+        if (ctx.sessionTools !== undefined) {
+          throw new Error("unexpected secondary summary session");
         }
-        // Summary prompt must already see live-written Fact in knownFacts.
-        expect(prompt).toContain("发现 /metrics 未鉴权接口");
-        return JSON.stringify({
-          facts: [{ content: "/metrics 暴露管理员邮箱 root@example.com", path: "recon/metrics" }],
-          possibilities: [],
-        });
+        const factTool = tools.find((t) => t.name === "record_fact")!;
+        await factTool.execute(
+          "ft-1",
+          { content: "发现 /metrics 未鉴权接口", path: "recon/metrics" },
+          undefined,
+          undefined,
+          undefined as never,
+        );
+        ctx.messages.push(
+          { role: "user", timestamp: 1, content: [{ type: "text", text: "explore" }] },
+          {
+            role: "toolResult",
+            timestamp: 2,
+            toolName: "bash",
+            content: [{ type: "text", text: "admin_email=root@example.com" }],
+          },
+        );
+        await ctx.aborted;
+        return "";
       };
 
       const res1 = await orchestrator.dispatch({
@@ -1916,11 +1830,9 @@ describe("causal graph connectivity & multi-target integration", () => {
         possibility: p1,
         agentKey: "agent-to-mixed",
       });
+      expect(p1CallCount).toBe(1);
       expect(res1.timedOut).toBe(true);
-      expect(res1.committed.map((f) => f.content)).toEqual([
-        "发现 /metrics 未鉴权接口",
-        "/metrics 暴露管理员邮箱 root@example.com",
-      ]);
+      expect(res1.committed.map((f) => f.content)).toEqual(["发现 /metrics 未鉴权接口"]);
       expect(repos.agentRuns.get("agent-to-mixed")?.factIds).toEqual(
         res1.committed.map((f) => f.id),
       );
@@ -1928,27 +1840,29 @@ describe("causal graph connectivity & multi-target integration", () => {
         res1.committed.map((f) => f.id),
       );
 
-      // Case 2: Live record_fact before timeout + empty summary -> live Fact still concludes p2!
+      // Case 2: Live record_fact before timeout still concludes p2 cleanly.
       const p2 = graph.declarePossibility({
         taskId: task.id,
-        description: "live fact + empty summary",
+        description: "live fact timeout",
         from: [origin.id],
         path: "recon/env",
       });
+      let p2CallCount = 0;
       runPromptHook = async (tools, _prompt, ctx) => {
-        if (ctx.sessionTools === undefined) {
-          const factTool = tools.find((t) => t.name === "record_fact")!;
-          await factTool.execute(
-            "ft-2",
-            { content: "发现 /.env 配置文件泄露", path: "recon/env" },
-            undefined,
-            undefined,
-            undefined as never,
-          );
-          await ctx.aborted;
-          return "";
+        p2CallCount += 1;
+        if (ctx.sessionTools !== undefined) {
+          throw new Error("unexpected secondary summary session");
         }
-        return JSON.stringify({ facts: [], possibilities: [] });
+        const factTool = tools.find((t) => t.name === "record_fact")!;
+        await factTool.execute(
+          "ft-2",
+          { content: "发现 /.env 配置文件泄露", path: "recon/env" },
+          undefined,
+          undefined,
+          undefined as never,
+        );
+        await ctx.aborted;
+        return "";
       };
 
       const res2 = await orchestrator.dispatch({
@@ -1956,6 +1870,7 @@ describe("causal graph connectivity & multi-target integration", () => {
         possibility: p2,
         agentKey: "agent-to-live-only",
       });
+      expect(p2CallCount).toBe(1);
       expect(res2.timedOut).toBe(true);
       expect(res2.committed.map((f) => f.content)).toEqual(["发现 /.env 配置文件泄露"]);
       expect(graph.getPossibility(p2.id)?.toFactId).toBe(res2.committed[0]!.id);
@@ -2092,7 +2007,7 @@ describe("causal graph connectivity & multi-target integration", () => {
     }
   });
 
-  it("steers once only after half of agent timeout elapses (without tool-count trigger) and disables thinking during summary extraction", async () => {
+  it("steers once only after half of agent timeout elapses (without tool-count trigger) and never spawns summary extraction", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "suisei-orch-steer-summary-"));
     try {
       const db = new Database(":memory:");
@@ -2174,8 +2089,7 @@ describe("causal graph connectivity & multi-target integration", () => {
       expect(steeredEarlyBeforeHalf).toBe(0);
       expect(steeredCountAfterHalf).toBe(1);
       expect(steeredCountAfterMoreTools).toBe(1);
-      expect(summarySessionCtx?.thinkingLevel).toBe("off");
-      expect(summarySessionCtx?.model).toBe("fast/summary-mini");
+      expect(summarySessionCtx).toBeUndefined();
 
       // Also verify half-time steer does NOT fire once record_fact has already committed a Fact,
       // and default orchestrator does not fire tool-count loop reminder.
@@ -2638,6 +2552,7 @@ describe("causal graph connectivity & multi-target integration", () => {
       });
 
       const observedSubagentThinking: Array<{ round: number; thinking?: string }> = [];
+      let summarySessionCalled = false;
       runPromptHook = async (_tools, _prompt, ctx) => {
         if (ctx.sessionTools === undefined) {
           if (observedSubagentThinking.length === 0) {
@@ -2657,10 +2572,8 @@ describe("causal graph connectivity & multi-target integration", () => {
           observedSubagentThinking.push({ round: 2, thinking: ctx.thinkingLevel });
           return JSON.stringify({ facts: [], possibilities: [] });
         }
-        return JSON.stringify({
-          facts: [{ content: "从无产出循环中抢救的阶段发现", path: "recon/salvage" }],
-          possibilities: [],
-        });
+        summarySessionCalled = true;
+        return JSON.stringify({ facts: [], possibilities: [] });
       };
 
       const res1 = await orchestrator.dispatch({
@@ -2680,9 +2593,11 @@ describe("causal graph connectivity & multi-target integration", () => {
         { round: 1, thinking: "high" },
         { round: 2, thinking: "high" },
       ]);
+      expect(summarySessionCalled).toBe(false);
       expect(res1.stopReason).toBe("turn_budget_exhausted");
       expect(res1.error).toContain("连续多步未产出新 Fact");
-      expect(res1.committed.map((f) => f.content)).toContain("从无产出循环中抢救的阶段发现");
+      expect(res1.committed).toEqual([]);
+      expect(graph.getPossibility(p1.id)?.concludedAt).not.toBeNull();
       expect(repos.agentRuns.get("agent-r1-loop")?.status).toBe("failed");
       expect(res2.error).toBeUndefined();
     } finally {

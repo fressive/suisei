@@ -176,6 +176,7 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
     `- 仅将经输出明确证实的新结论通过 \`record_fact\` 逐条落库（含准确组件/版本指纹，禁写猜测或重复前情）；大文件先检索定位再局部读取，大输出存 \`artifacts/\`。`,
     `- 静态真值（如 \`cred/*\` 硬凭据、源码泄露、接口路径与漏洞原理）保持默认静态记录；仅容器重启即失效的运行态前置（已登录 Cookie/Session/JWT、临时注册账号、运行期写入状态）传 \`dynamic: true\`，并将易失 Cookie/Token 原文存入共享 \`artifacts/\` 后在 Fact 写明文件路径与刷新方式（禁硬编码长 Token 原文）。`,
     "- 验证失败或前置条件冲突的方向最多尝试有限次适配即记录 `negative/*` 并止损，避免破坏有状态服务。",
+    "- 区分本地沙盒与远端靶机：`bash` / `write` 均运行在隔离本地沙盒（非目标靶机本身），切勿将沙盒本地文件/进程误判为靶机状态。",
   ];
 
   // The tool routing table goes BEFORE the intel hints: hints come from plugin
@@ -448,6 +449,23 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
 
   if (input.context.delta.length > 0) {
     parts.push(["## 新增事实 (增量)", ...input.context.delta.map(renderFact)].join("\n"));
+  }
+
+  const seenManualFactIds = new Set<string>();
+  const manualFacts = [...input.context.scope, ...input.context.delta].filter((fact) => {
+    if (!fact.path.startsWith("manual/")) return false;
+    if (seenManualFactIds.has(fact.id)) return false;
+    seenManualFactIds.add(fact.id);
+    return true;
+  });
+  if (manualFacts.length > 0) {
+    parts.push(
+      [
+        "## 人工确认环境边界（权威前置约束，严禁质疑、推翻或重复冲突试错）",
+        "以下 `manual/*` 为人工确认的环境约束或边界结论，必须直接遵守（区别于普通探索产出的 `negative/*`，普通 `negative/*` 在前提条件或载荷修复后仍可复测）：",
+        ...manualFacts.map(renderFact),
+      ].join("\n"),
+    );
   }
 
   const seenNegativeFactIds = new Set<string>();

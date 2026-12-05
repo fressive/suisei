@@ -1,0 +1,422 @@
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  DockerSandboxManager,
+  buildDockerExecShellCommand,
+  dockerSandboxContainerName,
+  type DockerExecRunner,
+} from "../agent/docker-sandbox.ts";
+import {
+  createSandboxedBuiltinTools,
+  detectUnsafeBashCommand,
+  resolveActiveIsolationLayer,
+  wrapSandboxedShellCommand,
+} from "../agent/sandbox-tools.ts";
+import { TaskBackgroundProcessManager } from "../agent/background-process.ts";
+import { Database } from "../db/database.ts";
+import { loadRuntimeSettings, saveRuntimeSettings } from "../settings.ts";
+import { createSqliteRepositories } from "../repositories/sqlite/index.ts";
+import { GraphService } from "../graph/graph-service.ts";
+import { CheckerRegistry } from "../checker/types.ts";
+import { CheckerService } from "../checker/checker-service.ts";
+import { ApiServer } from "../api/server.ts";
+
+describe("docker sandbox backend", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  const makeTmp = (prefix: string): string => {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  };
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()?.();
+    }
+  });
+
+  it("generates deterministic, docker-safe container names", () => {
+    const nameA = dockerSandboxContainerName("task_ABC-123");
+    const nameB = dockerSandboxContainerName("task_ABC-123");
+    expect(nameA).toBe(nameB);
+    expect(nameA).toMatch(/^suisei-sbx-[a-zA-Z0-9_.-]+$/);
+
+    const weird = dockerSandboxContainerName(
+      "Task/With Spaces & Very/Long/Identifier_" + "x".repeat(80),
+    );
+    expect(weird).toMatch(/^suisei-sbx-[a-zA-Z0-9_.-]+$/);
+    expect(weird.length).toBeLessThanOrEqual(63);
+  });
+
+  it("builds docker exec shell commands with quoting, env, workdir, and timeout", () => {
+    const cmd = buildDockerExecShellCommand({
+      containerName: "suisei-sbx-task1",
+      cwd: "/data/tasks/task1/workspace/agent",
+      command: "echo 'hello world' && id",
+      timeoutSec: 30,
+      env: {
+        FOO: "bar baz",
+      },
+    });
+
+    expect(cmd).toContain("exec 'docker' 'exec'");
+    expect(cmd).toContain("'-w' '/data/tasks/task1/workspace/agent'");
+    expect(cmd).toContain("'-e' 'FOO=bar baz'");
+    expect(cmd).toContain("'suisei-sbx-task1'");
+    expect(cmd).toContain("'timeout' '-k' '2' '30'");
+    expect(cmd).toContain("echo '\\''hello world'\\'' && id");
+  });
+
+  it("probes docker availability via runner", async () => {
+    const okRunner: DockerExecRunner = vi.fn(async () => ({
+      stdout: "27.5.1\n",
+      stderr: "",
+      exitCode: 0,
+    }));
+    const okMgr = new DockerSandboxManager({}, okRunner);
+    expect(await okMgr.probeAvailable()).toEqual({ available: true });
+    expect(okRunner).toHaveBeenCalledWith(
+      "docker",
+      expect.arrayContaining(["info"]),
+      expect.any(Number),
+    );
+
+    const failRunner: DockerExecRunner = vi.fn(async () => {
+      throw new Error("Cannot connect to the Docker daemon");
+    });
+    const failMgr = new DockerSandboxManager({}, failRunner);
+    const failRes = await failMgr.probeAvailable();
+    expect(failRes.available).toBe(false);
+    expect(failRes.reason).toContain("Cannot connect to the Docker daemon");
+  });
+
+  it("resolves host bind paths from hostDataDir override, env var, or inspect fallback", async () => {
+    const calls: Array<{ bin: string; args: string[] }> = [];
+    const runner: DockerExecRunner = async (bin, args) => {
+      calls.push({ bin, args });
+      if (args[0] === "inspect") {
+        return {
+          stdout: JSON.stringify([
+            {
+              Destination: "/data",
+              Source: "/var/lib/docker/volumes/suisei-data/_data",
+            },
+          ]),
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      return { stdout: "", stderr: "", exitCode: 0 };
+    };
+
+    const overrideMgr = new DockerSandboxManager(
+      { hostDataDir: "/host/suisei/data" },
+      runner,
+    );
+    expect(
+      await overrideMgr.resolveHostBindPath("/data/tasks/t1/workspace", "/data"),
+    ).toBe("/host/suisei/data/tasks/t1/workspace");
+    // Direct path outside dataRoot stays as-is
+    expect(
+      await overrideMgr.resolveHostBindPath("/tmp/custom-work", "/data"),
+    ).toBe("/tmp/custom-work");
+    expect(calls).toHaveLength(0);
+
+    const prevEnv = process.env.SUISEI_SANDBOX_HOST_DATA_DIR;
+    process.env.SUISEI_SANDBOX_HOST_DATA_DIR = "/env/host/data";
+    try {
+      const envMgr = new DockerSandboxManager({}, runner);
+      expect(
+        await envMgr.resolveHostBindPath("/data/tasks/t1/artifacts", "/data"),
+      ).toBe("/env/host/data/tasks/t1/artifacts");
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env.SUISEI_SANDBOX_HOST_DATA_DIR;
+      } else {
+        process.env.SUISEI_SANDBOX_HOST_DATA_DIR = prevEnv;
+      }
+    }
+
+    const bareMgr = new DockerSandboxManager({}, runner);
+    const resolved = await bareMgr.resolveHostBindPath(
+      "/data/tasks/t1/workspace",
+      "/data",
+    );
+    if (existsSync("/.dockerenv")) {
+      expect(resolved).toBe(
+        "/var/lib/docker/volumes/suisei-data/_data/tasks/t1/workspace",
+      );
+    } else {
+      expect(resolved).toBe("/data/tasks/t1/workspace");
+    }
+  });
+
+  it("deduplicates concurrent ensureTaskContainer calls and passes security + resource flags", async () => {
+    const root = makeTmp("suisei-docker-mgr-");
+    const taskRoot = join(root, "tasks", "task_alpha");
+    const rwDir = join(taskRoot, "workspace", "agent_1");
+    const sharedArtifactsDir = join(taskRoot, "artifacts");
+    const roDir = join(root, "readonly");
+    mkdirSync(rwDir, { recursive: true });
+    mkdirSync(sharedArtifactsDir, { recursive: true });
+    mkdirSync(roDir, { recursive: true });
+
+    const invocations: Array<{ bin: string; args: string[] }> = [];
+    const runner: DockerExecRunner = async (bin, args) => {
+      invocations.push({ bin, args });
+      if (args[0] === "inspect" && args.includes("{{.State.Running}}")) {
+        return { stdout: "", stderr: "No such object", exitCode: 1 };
+      }
+      if (args[0] === "run") {
+        await new Promise((r) => setTimeout(r, 20));
+        return { stdout: "container123\n", stderr: "", exitCode: 0 };
+      }
+      if (args[0] === "rm") {
+        return { stdout: "", stderr: "", exitCode: 0 };
+      }
+      return { stdout: "", stderr: "", exitCode: 0 };
+    };
+
+    const mgr = new DockerSandboxManager(
+      () => ({
+        image: "suisei-sandbox:latest",
+        network: "bridge",
+        memory: "2g",
+        cpus: 2,
+        pidsLimit: 256,
+        dataRoot: root,
+        hostDataDir: root,
+      }),
+      runner,
+    );
+
+    const spec = {
+      taskId: "task_alpha",
+      cwd: rwDir,
+      taskRoot,
+      sharedArtifactsDir,
+      dataRoot: root,
+      extraReadOnlyPaths: [roDir, "/opt/suisei-skills"],
+    };
+
+    const [c1, c2] = await Promise.all([
+      mgr.ensureTaskContainer(spec),
+      mgr.ensureTaskContainer(spec),
+    ]);
+    expect(c1).toBe(dockerSandboxContainerName("task_alpha"));
+    expect(c2).toBe(c1);
+
+    const runCalls = invocations.filter((c) => c.args[0] === "run");
+    expect(runCalls).toHaveLength(1);
+    const runArgs = runCalls[0].args;
+    expect(runArgs).toContain("--memory");
+    expect(runArgs).toContain("2g");
+    expect(runArgs).toContain("--cpus");
+    expect(runArgs).toContain("2");
+    expect(runArgs).toContain("--pids-limit");
+    expect(runArgs).toContain("256");
+    expect(runArgs).toContain("--network");
+    expect(runArgs).toContain("bridge");
+    expect(runArgs).toContain("--cap-drop=ALL");
+    expect(runArgs).toContain("--cap-add=NET_RAW");
+    expect(runArgs).toContain("--cap-add=NET_BIND_SERVICE");
+    expect(runArgs).toContain("suisei.taskId=task_alpha");
+    expect(runArgs).toContain(`${taskRoot}:${taskRoot}:rw`);
+    expect(runArgs).toContain(`${sharedArtifactsDir}:${sharedArtifactsDir}:rw`);
+    expect(runArgs).toContain(`${roDir}:${roDir}:ro`);
+    expect(runArgs.some((a) => a.includes("/opt/suisei-skills"))).toBe(false);
+    expect(runArgs).toContain("suisei-sandbox:latest");
+
+    await mgr.destroyTaskContainer("task_alpha");
+    expect(
+      invocations.some((c) => c.args[0] === "rm" && c.args.includes(c1)),
+    ).toBe(true);
+  });
+
+  it("cleans up all active containers on cleanupAll()", async () => {
+    const root = makeTmp("suisei-docker-cleanup-");
+    const removed: string[] = [];
+    const runner: DockerExecRunner = async (_bin, args) => {
+      if (args[0] === "inspect") {
+        return { stdout: "", stderr: "missing", exitCode: 1 };
+      }
+      if (args[0] === "run") {
+        return { stdout: "id\n", stderr: "", exitCode: 0 };
+      }
+      if (args[0] === "rm") {
+        removed.push(args[args.length - 1]);
+        return { stdout: "", stderr: "", exitCode: 0 };
+      }
+      return { stdout: "", stderr: "", exitCode: 0 };
+    };
+
+    const mgr = new DockerSandboxManager(
+      { dataRoot: root, hostDataDir: root },
+      runner,
+    );
+    await mgr.ensureTaskContainer({ taskId: "t1", cwd: root });
+    await mgr.ensureTaskContainer({ taskId: "t2", cwd: root });
+    await mgr.cleanupAll();
+
+    expect(removed).toContain(dockerSandboxContainerName("t1"));
+    expect(removed).toContain(dockerSandboxContainerName("t2"));
+  });
+
+  it("selects docker isolation layer and wraps bash/background commands", async () => {
+    const root = makeTmp("suisei-docker-wrap-");
+    const artifacts = join(root, "artifacts");
+    mkdirSync(artifacts, { recursive: true });
+
+    const sandbox = {
+      dataRoot: root,
+      taskRoot: root,
+      sharedArtifactsDir: artifacts,
+      isolationLayer: "docker" as const,
+    };
+
+    const crossTaskToken = join(root, "tasks", "t2", "flag");
+    expect(resolveActiveIsolationLayer(sandbox)).toBe("docker");
+    expect(
+      detectUnsafeBashCommand(
+        `curl http://10.0.0.1/download?id=${crossTaskToken} && docker ps`,
+        root,
+        sandbox,
+      ),
+    ).toBeNull();
+    expect(
+      detectUnsafeBashCommand(
+        `curl http://10.0.0.1/download?id=${crossTaskToken}`,
+        root,
+        {
+          dataRoot: root,
+          taskRoot: join(root, "tasks", "t1"),
+          sharedArtifactsDir: artifacts,
+          enableBwrap: false,
+        },
+      ),
+    ).toBeTruthy();
+    expect(
+      resolveActiveIsolationLayer({
+        dataRoot: root,
+        taskRoot: root,
+        sharedArtifactsDir: artifacts,
+        enableBwrap: false,
+      }),
+    ).not.toBe("docker");
+
+    const wrapped = wrapSandboxedShellCommand("whoami", root, sandbox, "docker", {
+      containerName: "suisei-sbx-t1",
+      timeoutSec: 15,
+    });
+    expect(wrapped.layer).toBe("docker");
+    expect(wrapped.wrappedCommand).toContain("exec 'docker' 'exec'");
+    expect(wrapped.wrappedCommand).toContain("'suisei-sbx-t1'");
+    expect(wrapped.wrappedCommand).toContain("'timeout' '-k' '2' '15'");
+
+    expect(() =>
+      wrapSandboxedShellCommand("whoami", root, sandbox, "docker"),
+    ).toThrow(/Docker/i);
+
+    const ensureContainer = vi.fn(async () => {
+      throw new Error("simulated container boot failure");
+    });
+    const tools = createSandboxedBuiltinTools(root, {
+      ...sandbox,
+      docker: {
+        ensureContainer,
+      },
+    });
+    const bashTool = tools.find((t) => t.name === "bash");
+    expect(bashTool).toBeDefined();
+    await expect(
+      bashTool!.execute(
+        "call-1",
+        { command: "echo hi" },
+        undefined,
+        undefined,
+        undefined as never,
+      ),
+    ).rejects.toThrow("simulated container boot failure");
+    expect(ensureContainer).toHaveBeenCalledTimes(1);
+
+    const bg = new TaskBackgroundProcessManager({ maxPerTask: 2 });
+    const bgRes = await bg.start({
+      taskId: "t1",
+      cwd: root,
+      command: "sleep 10",
+      sandbox: {
+        ...sandbox,
+        docker: { ensureContainer },
+      },
+    });
+    expect(bgRes.ok).toBe(false);
+    expect(bgRes.error).toContain("simulated container boot failure");
+    expect(ensureContainer).toHaveBeenCalledTimes(2);
+  });
+
+  it("persists sandbox runtime settings and exposes docker availability via /api/settings", async () => {
+    const db = new Database(":memory:");
+    cleanups.push(() => db.close());
+    const repos = createSqliteRepositories(db);
+
+    const defaults = loadRuntimeSettings(repos.settings);
+    expect(defaults.sandboxBackend).toBe("local");
+    expect(defaults.sandboxDockerImage).toBe("suisei-sandbox:latest");
+    expect(defaults.sandboxDockerNetwork).toBe("");
+    expect(defaults.sandboxDockerMemory).toBe("2g");
+    expect(defaults.sandboxDockerCpus).toBe(2);
+    expect(defaults.sandboxDockerPidsLimit).toBe(256);
+
+    const updated = saveRuntimeSettings(repos.settings, {
+      sandboxBackend: "docker",
+      sandboxDockerImage: "custom-sandbox:v2",
+      sandboxDockerNetwork: "none",
+      sandboxDockerMemory: "8g",
+      sandboxDockerCpus: 4,
+      sandboxDockerPidsLimit: 1024,
+    });
+    expect(updated.sandboxBackend).toBe("docker");
+    expect(updated.sandboxDockerImage).toBe("custom-sandbox:v2");
+    expect(updated.sandboxDockerNetwork).toBe("none");
+    expect(updated.sandboxDockerMemory).toBe("8g");
+    expect(updated.sandboxDockerCpus).toBe(4);
+    expect(updated.sandboxDockerPidsLimit).toBe(1024);
+
+    const graph = new GraphService(repos);
+    const checker = new CheckerService(graph, repos, new CheckerRegistry());
+    const api = new ApiServer({
+      graph,
+      repos,
+      checker,
+      runtime: {
+        getSettings: () => loadRuntimeSettings(repos.settings),
+        updateSettings: (patch) => saveRuntimeSettings(repos.settings, patch),
+        getEnvironment: () => ({}),
+        getConcurrencyStats: () => ({ global: 0, perTask: {}, perProvider: {} }),
+        startTaskRun: () => undefined,
+        isTaskRunning: () => false,
+        getDockerSandboxAvailable: async () => true,
+      },
+    });
+    const { port } = await api.listen({ port: 0, host: "127.0.0.1" });
+    cleanups.push(() => api.close());
+
+    const res = (await fetch(`http://127.0.0.1:${port}/api/settings`).then(
+      (r) => r.json(),
+    )) as {
+      runtime: { sandboxBackend: string };
+      sandbox: {
+        sandboxBackend: string;
+        isolationLayer: string;
+        dockerAvailable: boolean;
+      };
+    };
+    expect(res.runtime.sandboxBackend).toBe("docker");
+    expect(res.sandbox.sandboxBackend).toBe("docker");
+    expect(res.sandbox.isolationLayer).toBe("docker");
+    expect(res.sandbox.dockerAvailable).toBe(true);
+  });
+});

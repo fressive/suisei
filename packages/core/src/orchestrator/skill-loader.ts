@@ -130,7 +130,7 @@ export function selectOnDemandSkills(input: SelectOnDemandSkillsInput): OnDemand
 
   for (const skill of resolved) {
     const mountForBinary =
-      skill.name === "linux-exploit-suggester" &&
+      (skill.name === "linux-exploit-suggester" || skill.name === "solve-kb") &&
       (pathLower.startsWith("privesc") ||
         pathLower.startsWith("lateral") ||
         pathLower.startsWith("post-exploit") ||

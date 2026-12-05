@@ -7,6 +7,7 @@ import {
   type TaskReport,
   type TaskReportResponse,
 } from "../api.ts";
+import { copyTextToClipboard } from "../clipboard.ts";
 import { IconCheck, IconCopy, IconDownload, IconRefresh } from "./icons.tsx";
 import { Button, SectionTitle, Select } from "./ui.tsx";
 
@@ -434,7 +435,7 @@ export function ReportTab({
   const handleCopy = async (): Promise<void> => {
     if (!report?.markdown) return;
     try {
-      await navigator.clipboard.writeText(report.markdown);
+      await copyTextToClipboard(report.markdown);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     } catch {

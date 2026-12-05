@@ -16,6 +16,7 @@ import { LlmFactSummarizer } from "./orchestrator/fact-summarizer.ts";
 import { SupervisorRuntime } from "./orchestrator/supervisor-runtime.ts";
 import { WorkspaceManager } from "./orchestrator/workspace.ts";
 import { LlmSupervisor } from "./supervisor/llm-supervisor.ts";
+import { DockerSandboxManager, type SandboxBackend } from "./agent/docker-sandbox.ts";
 import { detectRepoRoot } from "./agent/sandbox-tools.ts";
 import { resolveRoleThinkingLevel } from "./agent/thinking-policy.ts";
 import { ApiServer } from "./api/server.ts";
@@ -53,6 +54,17 @@ import {
   type ReportPromptRunner,
 } from "./reporting/index.ts";
 import { loadRuntimeSettings, saveRuntimeSettings } from "./settings.ts";
+import {
+  exportConfigSectionSnapshot,
+  exportGlobalConfigDotenv,
+  exportGlobalConfigSnapshot,
+  importConfigSectionPayload,
+  importGlobalConfigPayload,
+  type ConfigSectionId,
+  type DotenvConfigExport,
+  type GlobalConfigExport,
+  type GlobalConfigImportResult,
+} from "./global-config.ts";
 import { newId, now } from "./ids.ts";
 import type {
   AgentRunRecord,
@@ -180,14 +192,30 @@ export interface SuiseiOptions {
   webAccessEnabled?: boolean;
   /** Optional override for the `web-search.json` file path managed via WebUI/API. */
   webAccessConfigPath?: string;
+  /** Enable the Vollection vulnerability/PoC plugin (default: `true`). */
+  vollectionEnabled?: boolean;
   /** Default Vollection HTTP API base URL (e.g. `http://100.73.174.74:8090`). */
   vollectionBaseUrl?: string;
   /** Default Vollection lookup mode (`"auto" | "online" | "offline"`). */
   vollectionMode?: VollectionLookupMode;
+  /** Enable the Nekozuki CTF tricks plugin (default: `true`). */
+  nekozukiEnabled?: boolean;
   /** Default Nekozuki HTTP API base URL (e.g. `http://100.73.174.74:8000`). */
   nekozukiBaseUrl?: string;
   /** Default Nekozuki lookup mode (`"auto" | "online" | "offline"`). */
   nekozukiMode?: NekozukiLookupMode;
+  /** Execution sandbox backend (`"local"` = bwrap/landlock, `"docker"` = per-Task Docker container). */
+  sandboxBackend?: SandboxBackend;
+  /** Docker image for per-Task sandboxes (default `"suisei-sandbox:latest"`). */
+  sandboxDockerImage?: string;
+  /** Optional Docker `--network` attached to per-Task sandbox containers. */
+  sandboxDockerNetwork?: string;
+  /** Docker `--memory` limit per Task container (default `"2g"`). */
+  sandboxDockerMemory?: string;
+  /** Docker `--cpus` limit per Task container (default `2`). */
+  sandboxDockerCpus?: number;
+  /** Docker `--pids-limit` cap per Task container (default `256`). */
+  sandboxDockerPidsLimit?: number;
   /** Optional OSV advisory API endpoint for package fallback lookups (set `null` to disable). */
   osvApiUrl?: string | null;
   /** Optional custom runner for ReportAgent (primarily for tests). */
@@ -203,6 +231,7 @@ export class Suisei {
   readonly graph: GraphService;
   readonly checkerRegistry = new CheckerRegistry();
   readonly checker: CheckerService;
+  readonly dockerSandbox: DockerSandboxManager;
   readonly orchestrator: Orchestrator;
   readonly supervisor: SupervisorRuntime;
   readonly taskRunner: TaskRunner;
@@ -256,16 +285,55 @@ export class Suisei {
       ...(options.dynamicSubagentBudget !== undefined
         ? { dynamicSubagentBudget: options.dynamicSubagentBudget }
         : {}),
+      ...(options.vollectionEnabled !== undefined
+        ? { vollectionEnabled: options.vollectionEnabled }
+        : {}),
       ...(options.vollectionBaseUrl !== undefined
         ? { vollectionBaseUrl: options.vollectionBaseUrl }
         : {}),
       ...(options.vollectionMode !== undefined ? { vollectionMode: options.vollectionMode } : {}),
+      ...(options.nekozukiEnabled !== undefined
+        ? { nekozukiEnabled: options.nekozukiEnabled }
+        : {}),
       ...(options.nekozukiBaseUrl !== undefined
         ? { nekozukiBaseUrl: options.nekozukiBaseUrl }
         : {}),
       ...(options.nekozukiMode !== undefined ? { nekozukiMode: options.nekozukiMode } : {}),
+      ...(options.sandboxBackend !== undefined ? { sandboxBackend: options.sandboxBackend } : {}),
+      ...(options.sandboxDockerImage !== undefined
+        ? { sandboxDockerImage: options.sandboxDockerImage }
+        : {}),
+      ...(options.sandboxDockerNetwork !== undefined
+        ? { sandboxDockerNetwork: options.sandboxDockerNetwork }
+        : {}),
+      ...(options.sandboxDockerMemory !== undefined
+        ? { sandboxDockerMemory: options.sandboxDockerMemory }
+        : {}),
+      ...(options.sandboxDockerCpus !== undefined
+        ? { sandboxDockerCpus: options.sandboxDockerCpus }
+        : {}),
+      ...(options.sandboxDockerPidsLimit !== undefined
+        ? { sandboxDockerPidsLimit: options.sandboxDockerPidsLimit }
+        : {}),
     };
     this.runtimeSettings = loadRuntimeSettings(this.repos.settings, this.initialSettings);
+    this.dockerSandbox = new DockerSandboxManager(() => ({
+      ...(this.runtimeSettings.sandboxDockerImage
+        ? { image: this.runtimeSettings.sandboxDockerImage }
+        : {}),
+      ...(this.runtimeSettings.sandboxDockerNetwork
+        ? { network: this.runtimeSettings.sandboxDockerNetwork }
+        : {}),
+      ...(this.runtimeSettings.sandboxDockerMemory
+        ? { memory: this.runtimeSettings.sandboxDockerMemory }
+        : {}),
+      ...(this.runtimeSettings.sandboxDockerCpus !== undefined
+        ? { cpus: this.runtimeSettings.sandboxDockerCpus }
+        : {}),
+      ...(this.runtimeSettings.sandboxDockerPidsLimit !== undefined
+        ? { pidsLimit: this.runtimeSettings.sandboxDockerPidsLimit }
+        : {}),
+    }));
     // The credential file lives under the data root, so `SUISEI_HOME`
     // relocates the provider API keys together with everything else.
     this.models = new ModelService({
@@ -292,6 +360,7 @@ export class Suisei {
       getConfig: () => ({
         baseUrl: this.runtimeSettings.vollectionBaseUrl ?? "",
         mode: this.runtimeSettings.vollectionMode ?? "auto",
+        enabled: this.runtimeSettings.vollectionEnabled ?? true,
       }),
       ...(osvApiUrl ? { osvApiUrl } : {}),
       log: emitLog,
@@ -305,6 +374,7 @@ export class Suisei {
       getConfig: () => ({
         baseUrl: this.runtimeSettings.nekozukiBaseUrl ?? "",
         mode: this.runtimeSettings.nekozukiMode ?? "auto",
+        enabled: this.runtimeSettings.nekozukiEnabled ?? true,
       }),
       log: emitLog,
     });
@@ -440,6 +510,8 @@ export class Suisei {
       },
       completeVisionPrompt: (input) => this.models.completeVisionPrompt(input),
       onAgentUpdate: emitAgentUpdate,
+      dockerSandbox: this.dockerSandbox,
+      getSandboxBackend: () => this.runtimeSettings.sandboxBackend ?? "local",
       onAllGoalsPassed: (taskId) => {
         const runInfo = this.activeRuns.get(taskId);
         if (runInfo) {
@@ -675,6 +747,7 @@ export class Suisei {
             controller.abort("task_stopped");
           }
           this.orchestrator.stopTaskAgents(event.taskId, "task_stopped");
+          this.orchestrator.stopTaskBackgroundProcesses(event.taskId);
           this.terminalCloseStates.delete(event.taskId);
           // A stopped task is not running, so its container must go back to
           // the platform. The platform allows only a few containers at once,
@@ -683,6 +756,7 @@ export class Suisei {
         } else if (event.status === "completed" || event.status === "finished") {
           if (!this.manualControlTasks.has(event.taskId)) {
             this.orchestrator.stopTaskAgents(event.taskId, "goal_satisfied");
+            this.orchestrator.stopTaskBackgroundProcesses(event.taskId);
             void this.closeTaskContainer(event.taskId, {
               force: event.status === "finished",
             });
@@ -739,6 +813,7 @@ export class Suisei {
         deleteProject: (projectId) => this.deleteProject(projectId),
         reconcileRemoteContainers: () => this.reconcileRemoteContainers(),
         generateTaskReport: (taskId, opts) => this.triggerTaskReport(taskId, opts),
+        getDockerSandboxAvailable: async () => (await this.dockerSandbox.probeAvailable()).available,
       },
       ...(options.webRoot ? { webRoot: options.webRoot } : {}),
       ...(options.webAccessConfigPath ? { webAccessConfigPath: options.webAccessConfigPath } : {}),
@@ -805,6 +880,86 @@ export class Suisei {
     }
 
     return { ...updated };
+  }
+
+  /** Export a unified snapshot of all global settings (models, concurrency, runtime, webAccess). */
+  async exportGlobalConfig(options?: { includeSecrets?: boolean }): Promise<GlobalConfigExport> {
+    return exportGlobalConfigSnapshot({
+      runtime: this.getRuntimeSettings(),
+      models: this.models,
+      ...(this.options.webAccessConfigPath
+        ? { webAccessConfigPath: this.options.webAccessConfigPath }
+        : {}),
+      ...(options?.includeSecrets !== undefined ? { includeSecrets: options.includeSecrets } : {}),
+    });
+  }
+
+  /** Export a single settings category (`models`, `budget`, `scheduler`, `web-access`, `vollection`, `nekozuki`). */
+  async exportConfigSection(
+    section: ConfigSectionId,
+    options?: { includeSecrets?: boolean; compact?: boolean },
+  ): Promise<Record<string, unknown>> {
+    return exportConfigSectionSnapshot({
+      section,
+      runtime: this.getRuntimeSettings(),
+      models: this.models,
+      ...(this.options.webAccessConfigPath
+        ? { webAccessConfigPath: this.options.webAccessConfigPath }
+        : {}),
+      ...(options?.includeSecrets !== undefined ? { includeSecrets: options.includeSecrets } : {}),
+      ...(options?.compact !== undefined ? { compact: options.compact } : {}),
+    });
+  }
+
+  /** Export split `.env` variables across the 6 global settings sections. */
+  async exportConfigDotenv(options?: {
+    sections?: readonly ConfigSectionId[];
+    includeSecrets?: boolean;
+    compact?: boolean;
+  }): Promise<DotenvConfigExport> {
+    return exportGlobalConfigDotenv({
+      runtime: this.getRuntimeSettings(),
+      models: this.models,
+      ...(this.options.webAccessConfigPath
+        ? { webAccessConfigPath: this.options.webAccessConfigPath }
+        : {}),
+      ...(options?.sections ? { sections: options.sections } : {}),
+      ...(options?.includeSecrets !== undefined ? { includeSecrets: options.includeSecrets } : {}),
+      ...(options?.compact !== undefined ? { compact: options.compact } : {}),
+    });
+  }
+
+  /**
+   * Import a unified global configuration bundle (`suisei-config/v1`),
+   * a `.env` block (`SUISEI_*_CONFIG`), or standalone model/concurrency config payload.
+   */
+  async importGlobalConfig(payload: unknown): Promise<GlobalConfigImportResult> {
+    return importGlobalConfigPayload({
+      payload,
+      models: this.models,
+      currentRuntime: () => this.getRuntimeSettings(),
+      applyRuntimePatch: (patch) => this.updateRuntimeSettings(patch),
+      ...(this.options.webAccessConfigPath
+        ? { webAccessConfigPath: this.options.webAccessConfigPath }
+        : {}),
+    });
+  }
+
+  /** Import a single settings section from JSON, Base64, `gz:...`, or `.env` input. */
+  async importConfigSection(
+    section: ConfigSectionId,
+    payload: unknown,
+  ): Promise<GlobalConfigImportResult> {
+    return importConfigSectionPayload({
+      section,
+      payload,
+      models: this.models,
+      currentRuntime: () => this.getRuntimeSettings(),
+      applyRuntimePatch: (patch) => this.updateRuntimeSettings(patch),
+      ...(this.options.webAccessConfigPath
+        ? { webAccessConfigPath: this.options.webAccessConfigPath }
+        : {}),
+    });
   }
 
   /** Whether a background `taskRunner.run()` is active for `taskId`. */
@@ -1780,6 +1935,7 @@ export class Suisei {
         this.vollection.cancelActiveDownload();
         this.nekozuki.cancelActiveDownload();
         await this.pauseAllTasks();
+        await this.dockerSandbox.cleanupAll().catch(() => {});
         await Promise.all([
           this.vollection.waitForActiveDownload().catch(() => {}),
           this.nekozuki.waitForActiveDownload().catch(() => {}),

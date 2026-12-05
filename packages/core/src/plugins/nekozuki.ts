@@ -93,6 +93,7 @@ export interface NekozukiOnlineStats {
 }
 
 export interface NekozukiStatus {
+  enabled: boolean;
   baseUrl: string;
   mode: NekozukiLookupMode;
   effectiveActive: boolean;
@@ -109,7 +110,7 @@ export interface NekozukiStatus {
 
 export interface NekozukiServiceOptions {
   dataRoot: string;
-  getConfig: () => { baseUrl: string; mode: NekozukiLookupMode };
+  getConfig: () => { baseUrl: string; mode: NekozukiLookupMode; enabled?: boolean };
   /** Optional read-only prebuilt offline bundle root (e.g. baked into container image). */
   bundledDir?: string;
   /** Explicitly disable Nekozuki regardless of configured URL or offline bundles. */
@@ -283,7 +284,7 @@ export class NekozukiService {
   readonly skillFilePath: string;
   readonly bundledDir: string | undefined;
 
-  private readonly getConfig: () => { baseUrl: string; mode: NekozukiLookupMode };
+  private readonly getConfig: () => { baseUrl: string; mode: NekozukiLookupMode; enabled?: boolean };
   private readonly explicitDisabled: boolean | undefined;
   private readonly fetchFn: typeof fetch;
   private readonly log: (level: "info" | "warn" | "error", message: string) => void;
@@ -326,6 +327,10 @@ export class NekozukiService {
 
   get mode(): NekozukiLookupMode {
     return this.getConfig().mode;
+  }
+
+  get enabled(): boolean {
+    return this.getConfig().enabled ?? true;
   }
 
   private resolveActiveBundle(): {
@@ -389,7 +394,7 @@ export class NekozukiService {
   }
 
   isEffectiveActive(): boolean {
-    if (this.isDisabled()) return false;
+    if (!this.enabled || this.isDisabled()) return false;
     const mode = this.mode;
     const hasOffline = this.isOfflineBundleInstalled();
     const hasOnline = Boolean(this.baseUrl);
@@ -509,6 +514,7 @@ export class NekozukiService {
       this.ensureSkillFile();
     }
     return {
+      enabled: this.enabled,
       baseUrl: this.baseUrl,
       mode: this.mode,
       effectiveActive: active,

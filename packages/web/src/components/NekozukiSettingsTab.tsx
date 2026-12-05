@@ -28,6 +28,7 @@ function formatBytes(bytes: number | null | undefined): string {
 
 export function NekozukiSettingsTab({ onStatusSynced }: NekozukiSettingsTabProps) {
   const [status, setStatus] = useState<NekozukiStatus | null>(null);
+  const [enabled, setEnabled] = useState(true);
   const [baseUrl, setBaseUrl] = useState("");
   const [mode, setMode] = useState<NekozukiLookupMode>("auto");
   const [onlineStats, setOnlineStats] = useState<NekozukiOnlineStats | null>(null);
@@ -50,6 +51,7 @@ export function NekozukiSettingsTab({ onStatusSynced }: NekozukiSettingsTabProps
   const applyStatus = useCallback((next: NekozukiStatus, syncForm: boolean) => {
     setStatus(next);
     if (syncForm) {
+      setEnabled(next.enabled);
       setBaseUrl(next.baseUrl);
       setMode(next.mode);
     }
@@ -94,6 +96,7 @@ export function NekozukiSettingsTab({ onStatusSynced }: NekozukiSettingsTabProps
     setNotice(null);
     try {
       const next = await api.saveNekozukiConfig({
+        enabled,
         baseUrl: baseUrl.trim(),
         mode,
       });
@@ -222,14 +225,34 @@ export function NekozukiSettingsTab({ onStatusSynced }: NekozukiSettingsTabProps
             label={
               status?.disabledByEnv
                 ? "已通过 NEKOZUKI_DISABLE 禁用"
-                : status?.effectiveActive
-                  ? "插件已激活"
-                  : "未配置"
+                : status && !status.enabled
+                  ? "已关闭"
+                  : status?.effectiveActive
+                    ? "插件已激活"
+                    : "未配置"
             }
           />
         </div>
 
         <div className="space-y-2.5">
+          <label className="flex cursor-pointer items-start justify-between gap-3 rounded border border-[var(--color-border)]/70 bg-[var(--color-panel)]/50 px-2.5 py-2">
+            <div>
+              <div className="text-[11px] font-medium text-[var(--color-text)]">
+                启用 Nekozuki CTF 技巧库插件
+              </div>
+              <div className="mt-0.5 text-[10px] leading-relaxed text-[var(--color-muted)]">
+                关闭后不再向 Subagent 挂载 <code>nekozuki</code> 工具、<code>nekozuki-tricks-search</code>{" "}
+                Skill 与语料目录（已同步的离线语料库保留在磁盘，可随时重新开启）。
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={enabled}
+              disabled={Boolean(status?.disabledByEnv)}
+              onChange={(e) => setEnabled(e.target.checked)}
+              className="mt-1 h-3.5 w-3.5 accent-[var(--color-accent)]"
+            />
+          </label>
           <Field
             label="Nekozuki Base URL"
             hint="例如 http://100.73.174.74:8000（支持 HTTP / Tailscale 内网地址；留空仅使用本地离线语料库）"

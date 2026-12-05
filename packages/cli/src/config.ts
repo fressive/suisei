@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { existsSync } from "node:fs";
-import type { NekozukiLookupMode, VollectionLookupMode } from "@suisei/core";
+import type { NekozukiLookupMode, SandboxBackend, VollectionLookupMode } from "@suisei/core";
 
 /**
  * Configuration.
@@ -54,14 +54,30 @@ export interface Config {
   dynamicSubagentBudget: boolean;
   /** Enable bundled `pi-web-access` Pi extension (`web_search`, `fetch_content`, etc.) on DiscoverAgents. */
   webAccessEnabled: boolean;
+  /** Enable Vollection vulnerability/PoC plugin (`SUISEI_VOLLECTION_ENABLED` / `--no-vollection`). */
+  vollectionEnabled: boolean;
   /** Default Vollection HTTP API base URL (`SUISEI_VOLLECTION_BASE_URL` / `--vollection-url`). */
   vollectionBaseUrl?: string;
   /** Default Vollection lookup mode (`SUISEI_VOLLECTION_MODE` / `--vollection-mode`). */
   vollectionMode?: VollectionLookupMode;
+  /** Enable Nekozuki CTF tricks plugin (`SUISEI_NEKOZUKI_ENABLED` / `--no-nekozuki`). */
+  nekozukiEnabled: boolean;
   /** Default Nekozuki HTTP API base URL (`SUISEI_NEKOZUKI_BASE_URL` / `--nekozuki-url`). */
   nekozukiBaseUrl?: string;
   /** Default Nekozuki lookup mode (`SUISEI_NEKOZUKI_MODE` / `--nekozuki-mode`). */
   nekozukiMode?: NekozukiLookupMode;
+  /** Execution sandbox backend (`SUISEI_SANDBOX_BACKEND`: `"local"` | `"docker"`). */
+  sandboxBackend?: SandboxBackend;
+  /** Docker image for per-Task sandboxes (`SUISEI_SANDBOX_IMAGE`). */
+  sandboxDockerImage?: string;
+  /** Optional Docker `--network` (`SUISEI_SANDBOX_NETWORK`). */
+  sandboxDockerNetwork?: string;
+  /** Docker `--memory` limit per Task container (`SUISEI_SANDBOX_MEMORY`). */
+  sandboxDockerMemory?: string;
+  /** Docker `--cpus` limit per Task container (`SUISEI_SANDBOX_CPUS`). */
+  sandboxDockerCpus?: number;
+  /** Docker `--pids-limit` cap per Task container (`SUISEI_SANDBOX_PIDS_LIMIT`). */
+  sandboxDockerPidsLimit?: number;
 }
 
 export const DEFAULT_CONFIG: Config = {
@@ -72,6 +88,8 @@ export const DEFAULT_CONFIG: Config = {
   hintsDisabled: false,
   dynamicSubagentBudget: true,
   webAccessEnabled: true,
+  vollectionEnabled: true,
+  nekozukiEnabled: true,
 };
 
 /**
@@ -109,6 +127,16 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
       process.env["SUISEI_WEB_ACCESS"]?.toLowerCase() === "false" ||
       process.argv.includes("--no-web-access")
     ),
+    vollectionEnabled: !(
+      process.env["SUISEI_VOLLECTION_ENABLED"] === "0" ||
+      process.env["SUISEI_VOLLECTION_ENABLED"]?.toLowerCase() === "false" ||
+      process.argv.includes("--no-vollection")
+    ),
+    nekozukiEnabled: !(
+      process.env["SUISEI_NEKOZUKI_ENABLED"] === "0" ||
+      process.env["SUISEI_NEKOZUKI_ENABLED"]?.toLowerCase() === "false" ||
+      process.argv.includes("--no-nekozuki")
+    ),
     ...((resolveCliFlag("vollection-url") ?? process.env["SUISEI_VOLLECTION_BASE_URL"])
       ? {
           vollectionBaseUrl:
@@ -138,6 +166,42 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
             resolveCliFlag("nekozuki-mode") ?? process.env["SUISEI_NEKOZUKI_MODE"],
           ),
         }
+      : {}),
+    ...(parseSandboxBackend(
+      resolveCliFlag("sandbox-backend") ?? process.env["SUISEI_SANDBOX_BACKEND"],
+    )
+      ? {
+          sandboxBackend: parseSandboxBackend(
+            resolveCliFlag("sandbox-backend") ?? process.env["SUISEI_SANDBOX_BACKEND"],
+          ),
+        }
+      : {}),
+    ...((resolveCliFlag("sandbox-image") ?? process.env["SUISEI_SANDBOX_IMAGE"])?.trim()
+      ? {
+          sandboxDockerImage: (
+            resolveCliFlag("sandbox-image") ?? process.env["SUISEI_SANDBOX_IMAGE"]
+          )!.trim(),
+        }
+      : {}),
+    ...((resolveCliFlag("sandbox-network") ?? process.env["SUISEI_SANDBOX_NETWORK"]) !== undefined
+      ? {
+          sandboxDockerNetwork: (
+            resolveCliFlag("sandbox-network") ?? process.env["SUISEI_SANDBOX_NETWORK"]
+          )!.trim(),
+        }
+      : {}),
+    ...((resolveCliFlag("sandbox-memory") ?? process.env["SUISEI_SANDBOX_MEMORY"])?.trim()
+      ? {
+          sandboxDockerMemory: (
+            resolveCliFlag("sandbox-memory") ?? process.env["SUISEI_SANDBOX_MEMORY"]
+          )!.trim(),
+        }
+      : {}),
+    ...(parsePositiveFloat(process.env["SUISEI_SANDBOX_CPUS"]) !== undefined
+      ? { sandboxDockerCpus: parsePositiveFloat(process.env["SUISEI_SANDBOX_CPUS"]) }
+      : {}),
+    ...(parsePositiveInt(process.env["SUISEI_SANDBOX_PIDS_LIMIT"], 16) !== undefined
+      ? { sandboxDockerPidsLimit: parsePositiveInt(process.env["SUISEI_SANDBOX_PIDS_LIMIT"], 16) }
       : {}),
   };
 
@@ -177,4 +241,22 @@ function parseLookupMode(raw: string | undefined): "auto" | "online" | "offline"
   if (!trimmed) return undefined;
   if (trimmed === "auto" || trimmed === "online" || trimmed === "offline") return trimmed;
   return undefined;
+}
+
+function parseSandboxBackend(raw: string | undefined): SandboxBackend | undefined {
+  const trimmed = raw?.trim().toLowerCase();
+  if (trimmed === "local" || trimmed === "docker") return trimmed;
+  return undefined;
+}
+
+function parsePositiveFloat(raw: string | undefined): number | undefined {
+  if (!raw?.trim()) return undefined;
+  const n = Number(raw.trim());
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+function parsePositiveInt(raw: string | undefined, min = 1): number | undefined {
+  if (!raw?.trim()) return undefined;
+  const n = Number.parseInt(raw.trim(), 10);
+  return Number.isFinite(n) && n >= min ? n : undefined;
 }

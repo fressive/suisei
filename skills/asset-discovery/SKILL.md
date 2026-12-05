@@ -1,6 +1,6 @@
 ---
 name: asset-discovery
-description: Comprehensive asset discovery, service/port enumeration, reverse-proxy isolation, gateway decoy filtering, and Web framework/component fingerprinting workflow (`asset_fingerprint.py` + `nmap` + `ffuf`/`web-path-discovery`), populating structured `asset`, `product`, `version`, and `banner` facts for `vollection` CVE lookup.
+description: Comprehensive asset discovery, service/port enumeration, reverse-proxy isolation, gateway decoy filtering, and Web framework/component fingerprinting workflow (`asset_fingerprint.py` + `nmap` + `ffuf`), populating structured `asset`, `product`, `version`, and `banner` facts for `vollection` CVE lookup.
 ---
 
 # 资产探测与组件识别 Skill (`asset-discovery`)
@@ -54,7 +54,7 @@ python3 /opt/suisei-skills/asset-discovery/scripts/nuclei_probe.py "http://TARGE
 python3 /opt/suisei-skills/asset-discovery/scripts/nuclei_probe.py "http://TARGET:PORT/" --mode cve --tags PRODUCT --out ./artifacts/nuclei_cve.json
 ```
 
-> 若目标在跳板内网，先按 `pivot-http-proxy` 启动本地代理，再给 `nuclei_probe.py` 加 `--proxy http://127.0.0.1:18080 --rate-limit 2 --concurrency 2`。
+> 若目标经跳板代理中转，给 `nuclei_probe.py` 加 `--proxy http://127.0.0.1:18080 --rate-limit 2 --concurrency 2`。
 
 ### 2. 内网服务发现与非 HTTP Banner 抓取（仅经已控容器/跳板）
 
@@ -70,7 +70,7 @@ nmap -sT -Pn --top-ports 1000 --max-retries 2 172.20.0.3 -oN ./artifacts/nmap_ho
 
 ### 3. 联动路由探测、配置文件生成与已知漏洞库
 
-- **需要进一步枚举隐藏 Web 路由 / 双段 REST API（如 `/entry/flag`）时**：用 `read` 读取 `/opt/suisei-skills/web-path-discovery/SKILL.md`（按其 `ffuf -ac` + `clusterbomb` 流程推进），勿手写低效目录爆破脚本。
+- **需要进一步枚举隐藏 Web 路由 / 双段 REST API（如 `/entry/flag`）时**：直接使用 `ffuf -ac`（配合双段 `-mode clusterbomb` 与 405 `POST` 复核）推进，勿手写低效目录爆破脚本。
 - **后续获得文件读取原语且目录不可列举时**：用 `read` 读取 `/opt/suisei-skills/config-path-fuzz/SKILL.md` 用 `config_path_gen.py` 生成标准路径矩阵。
 - **识别到明确产品名 / 插件 / 版本号后**：调用 `vollection` 查 CVE（如嵌套栈则分别查上层产品与底层核心包，例如 `dify` + `next.js`、`gradio`；用核心短名而非带斜杠的复合运行时串）。通用 Web 框架/运行时（`fastapi`、`starlette`、`gunicorn`、`flask`、`uvicorn`、`apache httpd`、`nginx`）无准确版本时不应作为查库重点，占位版本（`0.1.0`、`9.5 (Alpha)`）直接忽略。
 

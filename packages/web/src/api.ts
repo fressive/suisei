@@ -648,8 +648,10 @@ export interface RuntimeSettings {
   factDedupEnabled: boolean;
   webAccessEnabled?: boolean;
   dynamicSubagentBudget?: boolean;
+  vollectionEnabled?: boolean;
   vollectionBaseUrl?: string;
   vollectionMode?: VollectionLookupMode;
+  nekozukiEnabled?: boolean;
   nekozukiBaseUrl?: string;
   nekozukiMode?: NekozukiLookupMode;
   schedulePolicy: SchedulePolicy;
@@ -660,6 +662,12 @@ export interface RuntimeSettings {
   autoHintAfterMinutes: number;
   autoHintAfterRounds: number;
   autoHintAfterTokensM: number;
+  sandboxBackend?: "local" | "docker";
+  sandboxDockerImage?: string;
+  sandboxDockerNetwork?: string;
+  sandboxDockerMemory?: string;
+  sandboxDockerCpus?: number;
+  sandboxDockerPidsLimit?: number;
 }
 
 export interface PlatformProviderMeta {
@@ -828,6 +836,13 @@ export interface SettingsResponse {
     webRoot?: string;
     listen?: { host: string; port: number };
   };
+  sandbox?: {
+    sandboxBackend?: "local" | "docker";
+    isolationLayer?: string;
+    bwrapAvailable?: boolean;
+    landlockAvailable?: boolean;
+    dockerAvailable?: boolean;
+  };
 }
 
 export type VollectionLookupMode = "auto" | "online" | "offline";
@@ -910,6 +925,7 @@ export interface VollectionOnlineStats {
 }
 
 export interface VollectionStatus {
+  enabled: boolean;
   baseUrl: string;
   mode: VollectionLookupMode;
   effectiveActive: boolean;
@@ -981,6 +997,7 @@ export interface NekozukiOnlineStats {
 }
 
 export interface NekozukiStatus {
+  enabled: boolean;
   baseUrl: string;
   mode: NekozukiLookupMode;
   effectiveActive: boolean;
@@ -1965,7 +1982,11 @@ export const api = {
       `/api/plugins/vollection${options?.checkOnline ? "?checkOnline=1" : ""}`,
     ),
 
-  saveVollectionConfig: (input: { baseUrl?: string; mode?: VollectionLookupMode }) =>
+  saveVollectionConfig: (input: {
+    enabled?: boolean;
+    baseUrl?: string;
+    mode?: VollectionLookupMode;
+  }) =>
     request<VollectionStatus>("/api/plugins/vollection", {
       method: "PUT",
       body: JSON.stringify(input),
@@ -2021,7 +2042,11 @@ export const api = {
       `/api/plugins/nekozuki${options?.checkOnline ? "?checkOnline=1" : ""}`,
     ),
 
-  saveNekozukiConfig: (input: { baseUrl?: string; mode?: NekozukiLookupMode }) =>
+  saveNekozukiConfig: (input: {
+    enabled?: boolean;
+    baseUrl?: string;
+    mode?: NekozukiLookupMode;
+  }) =>
     request<NekozukiStatus>("/api/plugins/nekozuki", {
       method: "PUT",
       body: JSON.stringify(input),
@@ -2156,6 +2181,100 @@ export const api = {
         : { body: JSON.stringify(payload) }),
     }),
 
+  exportGlobalConfigBase64: (options?: { includeSecrets?: boolean }) => {
+    const query = new URLSearchParams({ format: "base64" });
+    if (options?.includeSecrets === false) query.set("includeSecrets", "0");
+    return request<Base64ConfigExportResponse>(`/api/settings/export?${query.toString()}`);
+  },
+
+  exportGlobalConfigDotenv: (options?: {
+    includeSecrets?: boolean;
+    compact?: boolean;
+    sections?: ConfigSectionId[];
+  }) => {
+    const query = new URLSearchParams({ format: "env" });
+    if (options?.includeSecrets === false) query.set("includeSecrets", "0");
+    if (options?.compact === false) query.set("compact", "0");
+    if (options?.sections && options.sections.length > 0) {
+      query.set("sections", options.sections.join(","));
+    }
+    return request<DotenvConfigExportResponse>(`/api/settings/export?${query.toString()}`);
+  },
+
+  exportGlobalConfigDotenvDownload: async (options?: {
+    includeSecrets?: boolean;
+    compact?: boolean;
+    sections?: ConfigSectionId[];
+  }): Promise<{ blob: Blob; filename: string }> => {
+    const query = new URLSearchParams({ format: "env", download: "1" });
+    if (options?.includeSecrets === false) query.set("includeSecrets", "0");
+    if (options?.compact === false) query.set("compact", "0");
+    if (options?.sections && options.sections.length > 0) {
+      query.set("sections", options.sections.join(","));
+    }
+    return downloadConfigAttachment(
+      `/api/settings/export?${query.toString()}`,
+      `suisei-config-${new Date().toISOString().slice(0, 10)}.env`,
+    );
+  },
+
+  exportGlobalConfigDownload: async (options?: {
+    includeSecrets?: boolean;
+  }): Promise<{ blob: Blob; filename: string }> => {
+    const query = new URLSearchParams({ format: "base64", download: "1" });
+    if (options?.includeSecrets === false) query.set("includeSecrets", "0");
+    return downloadConfigAttachment(
+      `/api/settings/export?${query.toString()}`,
+      `suisei-config-${new Date().toISOString().slice(0, 10)}.b64.txt`,
+    );
+  },
+
+  exportSectionConfigEnv: (
+    section: ConfigSectionId,
+    options?: { includeSecrets?: boolean; compact?: boolean },
+  ) => {
+    const query = new URLSearchParams({ format: "env" });
+    if (options?.includeSecrets === false) query.set("includeSecrets", "0");
+    if (options?.compact === false) query.set("compact", "0");
+    return request<SectionEnvExportResponse>(
+      `/api/settings/sections/${encodeURIComponent(section)}/export?${query.toString()}`,
+    );
+  },
+
+  exportSectionConfigDownload: async (
+    section: ConfigSectionId,
+    options?: { includeSecrets?: boolean; compact?: boolean; format?: "env" | "base64" | "json" },
+  ): Promise<{ blob: Blob; filename: string }> => {
+    const format = options?.format ?? "env";
+    const query = new URLSearchParams({ format, download: "1" });
+    if (options?.includeSecrets === false) query.set("includeSecrets", "0");
+    if (options?.compact === false) query.set("compact", "0");
+    const ext = format === "json" ? "json" : format === "base64" ? "b64.txt" : "env";
+    return downloadConfigAttachment(
+      `/api/settings/sections/${encodeURIComponent(section)}/export?${query.toString()}`,
+      `suisei-${section}-${new Date().toISOString().slice(0, 10)}.${ext}`,
+    );
+  },
+
+  importSectionConfig: (section: ConfigSectionId, payload: string | Record<string, unknown>) =>
+    request<GlobalConfigImportResponse>(
+      `/api/settings/sections/${encodeURIComponent(section)}/import`,
+      {
+        method: "POST",
+        ...(typeof payload === "string"
+          ? { headers: { "Content-Type": "text/plain; charset=utf-8" }, body: payload }
+          : { body: JSON.stringify(payload) }),
+      },
+    ),
+
+  importGlobalConfig: (payload: string | Record<string, unknown>) =>
+    request<GlobalConfigImportResponse>("/api/settings/import", {
+      method: "POST",
+      ...(typeof payload === "string"
+        ? { headers: { "Content-Type": "text/plain; charset=utf-8" }, body: payload }
+        : { body: JSON.stringify(payload) }),
+    }),
+
   getSchedulerState: (projectId?: string) =>
     request<SchedulerState>(
       projectId ? `/api/scheduler?projectId=${encodeURIComponent(projectId)}` : "/api/scheduler",
@@ -2261,6 +2380,55 @@ export interface ModelConfigImportResponse {
 
 export interface ConcurrencyConfigImportResponse {
   importedKeys: string[];
+  runtime: RuntimeSettings;
+}
+
+export type ConfigSectionId =
+  | "models"
+  | "budget"
+  | "scheduler"
+  | "web-access"
+  | "vollection"
+  | "nekozuki";
+
+export interface DotenvConfigEntry {
+  section: ConfigSectionId;
+  label: string;
+  envVar: string;
+  value: string;
+  length: number;
+}
+
+export interface DotenvConfigExportResponse {
+  format: string;
+  encoding: "env";
+  exportedAt: string;
+  includeSecrets: boolean;
+  env: string;
+  entries: DotenvConfigEntry[];
+}
+
+export interface SectionEnvExportResponse {
+  section: ConfigSectionId;
+  label: string;
+  envVar: string;
+  format: string;
+  encoding: "env";
+  exportedAt: string;
+  includeSecrets: boolean;
+  value: string;
+  env: string;
+  length: number;
+}
+
+export interface GlobalConfigImportResponse {
+  formatDetected: string;
+  importedProviders: string[];
+  updatedCredentials: string[];
+  skippedMaskedKeys: string[];
+  importedRuntimeKeys: string[];
+  webAccessUpdated: boolean;
+  importedSections?: ConfigSectionId[];
   runtime: RuntimeSettings;
 }
 

@@ -1,4 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { copyTextToClipboard } from "../clipboard.ts";
 import {
   api,
   triggerBrowserDownload,
@@ -617,7 +618,7 @@ export function ProjectView({
 
   const handleCopyAddress = async (addr: string): Promise<void> => {
     try {
-      await navigator.clipboard.writeText(addr);
+      await copyTextToClipboard(addr);
       setCopiedAddr(addr);
       window.setTimeout(() => {
         setCopiedAddr((current) => (current === addr ? null : current));

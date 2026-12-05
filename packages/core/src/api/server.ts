@@ -55,6 +55,7 @@ import {
 } from "../reporting/index.ts";
 import {
   encodeConfigBase64,
+  encodeConfigCompact,
   exportConcurrencyConfig,
   loadRuntimeSettings,
   parseConcurrencyConfigImport,
@@ -78,6 +79,17 @@ import {
   saveWebAccessConfig,
   type WebAccessConfigUpdateInput,
 } from "../agent/web-access-config.ts";
+import {
+  DOTENV_CONFIG_FORMAT,
+  exportConfigSectionSnapshot,
+  exportGlobalConfigDotenv,
+  exportGlobalConfigSnapshot,
+  getConfigSectionDescriptor,
+  importConfigSectionPayload,
+  importGlobalConfigPayload,
+  parseConfigSectionId,
+  type ConfigSectionId,
+} from "../global-config.ts";
 import type {
   Asset,
   AssetComponent,
@@ -178,6 +190,7 @@ export interface ApiRuntimeHooks {
     taskId: string,
     options?: { templateOverride?: string; reason?: "auto_on_finished" | "manual"; wait?: boolean },
   ) => Promise<TaskReport>;
+  getDockerSandboxAvailable?: () => Promise<boolean>;
 }
 
 export interface ApiOptions {
@@ -2097,7 +2110,7 @@ export class ApiServer {
     // Settings & Runtime Info
     // -----------------------------------------------------------------------
 
-    this.route("GET", "/api/settings", () => {
+    this.route("GET", "/api/settings", async () => {
       const runtime = this.options.runtime
         ? this.options.runtime.getSettings()
         : loadRuntimeSettings(this.options.repos.settings);
@@ -2139,9 +2152,14 @@ export class ApiServer {
         // Which filesystem isolation layer Subagent shell commands run under.
         // Reported so a degraded environment is visible instead of silent.
         sandbox: {
-          isolationLayer: probeIsolationLayer(),
+          sandboxBackend: runtime.sandboxBackend ?? "local",
+          isolationLayer:
+            runtime.sandboxBackend === "docker" ? "docker" : probeIsolationLayer(),
           bwrapAvailable: supportsBwrap(),
           landlockAvailable: supportsLandlock(),
+          dockerAvailable: this.options.runtime?.getDockerSandboxAvailable
+            ? await this.options.runtime.getDockerSandboxAvailable()
+            : false,
         },
       };
     });
@@ -2164,6 +2182,210 @@ export class ApiServer {
         : loadRuntimeSettings(this.options.repos.settings);
       return this.respondConfigExport(ctx, "suisei-concurrency", exportConcurrencyConfig(runtime));
     });
+
+    this.route("GET", "/api/settings/export", async (ctx) => {
+      const runtime = this.options.runtime
+        ? this.options.runtime.getSettings()
+        : loadRuntimeSettings(this.options.repos.settings);
+      const includeSecrets = ctx.query.get("includeSecrets") !== "0";
+      const formatParam = (ctx.query.get("format") ?? "base64").trim().toLowerCase();
+      if (formatParam === "env") {
+        const rawSections = (ctx.query.get("sections") ?? "").trim();
+        let sections: ConfigSectionId[] | undefined;
+        if (rawSections) {
+          try {
+            sections = rawSections
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+              .map((s) => parseConfigSectionId(s));
+          } catch (error) {
+            throw new HttpError(400, error instanceof Error ? error.message : String(error));
+          }
+        }
+        const compact = ctx.query.get("compact") !== "0";
+        const exportedEnv = await exportGlobalConfigDotenv({
+          runtime,
+          models: this.models,
+          ...(this.options.webAccessConfigPath
+            ? { webAccessConfigPath: this.options.webAccessConfigPath }
+            : {}),
+          includeSecrets,
+          compact,
+          ...(sections && sections.length > 0 ? { sections } : {}),
+        });
+        if (ctx.query.get("download") === "1") {
+          return this.sendConfigAttachment(
+            ctx.res,
+            `suisei-config-${exportedEnv.exportedAt.slice(0, 10)}.env`,
+            "text/plain; charset=utf-8",
+            exportedEnv.env,
+          );
+        }
+        return {
+          ...exportedEnv,
+          encoding: "env" as const,
+        };
+      }
+      const exported = await exportGlobalConfigSnapshot({
+        runtime,
+        models: this.models,
+        ...(this.options.webAccessConfigPath
+          ? { webAccessConfigPath: this.options.webAccessConfigPath }
+          : {}),
+        includeSecrets,
+      });
+      return this.respondConfigExport(ctx, "suisei-config", exported);
+    });
+
+    this.route("GET", "/api/settings/sections/:section/export", async (ctx) => {
+      let section: ConfigSectionId;
+      try {
+        section = parseConfigSectionId(ctx.params["section"] ?? "");
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
+      const formatParam = (ctx.query.get("format") ?? "env").trim().toLowerCase();
+      if (formatParam !== "env" && formatParam !== "base64" && formatParam !== "json") {
+        throw new HttpError(400, 'format 仅支持 "env"、"base64" 或 "json"');
+      }
+      const includeSecrets = ctx.query.get("includeSecrets") !== "0";
+      const compact = ctx.query.get("compact") !== "0";
+      const download = ctx.query.get("download") === "1";
+      const runtime = this.options.runtime
+        ? this.options.runtime.getSettings()
+        : loadRuntimeSettings(this.options.repos.settings);
+      const meta = getConfigSectionDescriptor(section);
+      const payload = await exportConfigSectionSnapshot({
+        section,
+        runtime,
+        models: this.models,
+        ...(this.options.webAccessConfigPath
+          ? { webAccessConfigPath: this.options.webAccessConfigPath }
+          : {}),
+        includeSecrets,
+        compact,
+      });
+      const exportedAt = now();
+      const dateTag = exportedAt.slice(0, 10);
+
+      if (formatParam === "json") {
+        return download
+          ? this.sendConfigAttachment(
+              ctx.res,
+              `${meta.filename}-${dateTag}.json`,
+              "application/json; charset=utf-8",
+              `${JSON.stringify(payload, null, 2)}\n`,
+            )
+          : payload;
+      }
+
+      const encoded = compact ? encodeConfigCompact(payload) : encodeConfigBase64(payload);
+      if (formatParam === "base64") {
+        if (download) {
+          return this.sendConfigAttachment(
+            ctx.res,
+            `${meta.filename}-${dateTag}.b64.txt`,
+            "text/plain; charset=utf-8",
+            `${encoded}\n`,
+          );
+        }
+        return {
+          section: meta.id,
+          label: meta.label,
+          envVar: meta.envVar,
+          format: DOTENV_CONFIG_FORMAT,
+          encoding: "base64" as const,
+          exportedAt,
+          includeSecrets,
+          base64: encoded,
+          length: encoded.length,
+        };
+      }
+
+      const envLine = `${meta.envVar}=${encoded}`;
+      if (download) {
+        return this.sendConfigAttachment(
+          ctx.res,
+          `${meta.filename}-${dateTag}.env`,
+          "text/plain; charset=utf-8",
+          `# ${meta.label}\n${envLine}\n`,
+        );
+      }
+      return {
+        section: meta.id,
+        label: meta.label,
+        envVar: meta.envVar,
+        format: DOTENV_CONFIG_FORMAT,
+        encoding: "env" as const,
+        exportedAt,
+        includeSecrets,
+        value: encoded,
+        env: envLine,
+        length: encoded.length,
+      };
+    });
+
+    this.route(
+      "POST",
+      "/api/settings/sections/:section/import",
+      async (ctx) => {
+        let section: ConfigSectionId;
+        try {
+          section = parseConfigSectionId(ctx.params["section"] ?? "");
+        } catch (error) {
+          throw new HttpError(400, error instanceof Error ? error.message : String(error));
+        }
+        if (!ctx.rawBody || ctx.rawBody.length === 0) {
+          throw new HttpError(400, "section config payload is required");
+        }
+        try {
+          return await importConfigSectionPayload({
+            section,
+            payload: ctx.rawBody,
+            models: this.models,
+            currentRuntime: () =>
+              this.options.runtime
+                ? this.options.runtime.getSettings()
+                : loadRuntimeSettings(this.options.repos.settings),
+            applyRuntimePatch: (patch) => this.applyRuntimeSettingsPatch(patch),
+            ...(this.options.webAccessConfigPath
+              ? { webAccessConfigPath: this.options.webAccessConfigPath }
+              : {}),
+          });
+        } catch (error) {
+          throw new HttpError(400, error instanceof Error ? error.message : String(error));
+        }
+      },
+      { rawBody: true },
+    );
+
+    this.route(
+      "POST",
+      "/api/settings/import",
+      async (ctx) => {
+        if (!ctx.rawBody || ctx.rawBody.length === 0) {
+          throw new HttpError(400, "global config payload is required");
+        }
+        try {
+          return await importGlobalConfigPayload({
+            payload: ctx.rawBody,
+            models: this.models,
+            currentRuntime: () =>
+              this.options.runtime
+                ? this.options.runtime.getSettings()
+                : loadRuntimeSettings(this.options.repos.settings),
+            applyRuntimePatch: (patch) => this.applyRuntimeSettingsPatch(patch),
+            ...(this.options.webAccessConfigPath
+              ? { webAccessConfigPath: this.options.webAccessConfigPath }
+              : {}),
+          });
+        } catch (error) {
+          throw new HttpError(400, error instanceof Error ? error.message : String(error));
+        }
+      },
+      { rawBody: true },
+    );
 
     this.route(
       "POST",
@@ -2244,11 +2466,17 @@ export class ApiServer {
     });
 
     this.route("PUT", "/api/plugins/vollection", (ctx) => {
-      const body = ctx.body as { baseUrl?: unknown; mode?: unknown } | undefined;
+      const body = ctx.body as { enabled?: unknown; baseUrl?: unknown; mode?: unknown } | undefined;
       if (!body || typeof body !== "object" || Array.isArray(body)) {
         throw new HttpError(400, "vollection config payload is required");
       }
       const patch: Partial<RuntimeSettings> = {};
+      if (body.enabled !== undefined) {
+        if (typeof body.enabled !== "boolean") {
+          throw new HttpError(400, "enabled must be a boolean");
+        }
+        patch.vollectionEnabled = body.enabled;
+      }
       if (body.baseUrl !== undefined) {
         if (typeof body.baseUrl !== "string") {
           throw new HttpError(400, "baseUrl must be a string");
@@ -2401,11 +2629,17 @@ export class ApiServer {
     });
 
     this.route("PUT", "/api/plugins/nekozuki", (ctx) => {
-      const body = ctx.body as { baseUrl?: unknown; mode?: unknown } | undefined;
+      const body = ctx.body as { enabled?: unknown; baseUrl?: unknown; mode?: unknown } | undefined;
       if (!body || typeof body !== "object" || Array.isArray(body)) {
         throw new HttpError(400, "nekozuki config payload is required");
       }
       const patch: Partial<RuntimeSettings> = {};
+      if (body.enabled !== undefined) {
+        if (typeof body.enabled !== "boolean") {
+          throw new HttpError(400, "enabled must be a boolean");
+        }
+        patch.nekozukiEnabled = body.enabled;
+      }
       if (body.baseUrl !== undefined) {
         if (typeof body.baseUrl !== "string") {
           throw new HttpError(400, "baseUrl must be a string");
@@ -3283,6 +3517,7 @@ export class ApiServer {
           return {
             baseUrl: runtime.vollectionBaseUrl ?? "",
             mode: runtime.vollectionMode ?? "auto",
+            enabled: runtime.vollectionEnabled ?? true,
           };
         },
         log: this.log,
@@ -3305,6 +3540,7 @@ export class ApiServer {
           return {
             baseUrl: runtime.nekozukiBaseUrl ?? "",
             mode: runtime.nekozukiMode ?? "auto",
+            enabled: runtime.nekozukiEnabled ?? true,
           };
         },
         log: this.log,

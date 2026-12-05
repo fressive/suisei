@@ -20,6 +20,7 @@ import {
   type Task,
   type TaskGraph,
 } from "../api.ts";
+import { copyTextToClipboard } from "../clipboard.ts";
 import { resolveFactJumpTarget, type SelectedNode } from "../state.ts";
 import {
   computeChecklistEstimate,
@@ -413,15 +414,23 @@ function SelectedNodeCard({
   }, [selectedAsset, selectedNode.id, selectedNode.kind]);
 
   const handleCopyId = (id: string): void => {
-    void navigator.clipboard?.writeText(id);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1200);
+    void copyTextToClipboard(id).then(
+      () => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1200);
+      },
+      () => undefined,
+    );
   };
 
   const handleCopyBody = (text: string): void => {
-    void navigator.clipboard?.writeText(text);
-    setCopiedBody(true);
-    setTimeout(() => setCopiedBody(false), 1200);
+    void copyTextToClipboard(text).then(
+      () => {
+        setCopiedBody(true);
+        setTimeout(() => setCopiedBody(false), 1200);
+      },
+      () => undefined,
+    );
   };
 
   let body: React.ReactNode = null;

@@ -26,8 +26,8 @@ export const COST_PROFILE_WEIGHTS = {
     multi_step: 2.0,
     broad_scan: 4.0,
   } satisfies Record<PossibilityScope, number>,
-  needBruteforce: 5.0,
-  needHeavyAnalysis: 3.0,
+  needBruteforce: 6.5,
+  needHeavyAnalysis: 1.0,
   estimatedTurns: {
     few: 0.0,
     moderate: 1.5,
@@ -35,7 +35,7 @@ export const COST_PROFILE_WEIGHTS = {
   } satisfies Record<PossibilityEstimatedTurns, number>,
   preconditionsMissing: 18.0,
   requiresStateMutation: 2.0,
-  requiresExternalDependency: 2.0,
+  requiresExternalDependency: 4.0,
   reproducibility: {
     high: -1.0,
     medium: 0.0,
@@ -260,7 +260,8 @@ export function inferFallbackCostProfile(hint?: {
     path.startsWith("exploit/") ||
     path.startsWith("privesc/") ||
     path.startsWith("cred/") ||
-    path.startsWith("goal/");
+    path.startsWith("goal/") ||
+    path.startsWith("harvest/");
 
   const looksBroadRecon =
     path.startsWith("recon") || /\b(discover|inventory|spider|crawl)\b/i.test(desc);
@@ -290,7 +291,10 @@ export function inferFallbackCostProfile(hint?: {
     : "weak";
 
   const goalProximity: PossibilityGoalProximity =
-    path.startsWith("goal/") || path.startsWith("exploit/") || path.startsWith("privesc/")
+    path.startsWith("goal/") ||
+    path.startsWith("exploit/") ||
+    path.startsWith("privesc/") ||
+    path.startsWith("harvest/")
       ? "direct_goal"
       : path.startsWith("vuln/") || path.startsWith("cred/")
         ? "pivot"

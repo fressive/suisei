@@ -12,16 +12,26 @@ export {
   DEFAULT_SUBAGENT_TIMEOUT_MS,
   MAX_SUBAGENT_TIMEOUT_MS,
   decodeConfigBase64,
+  BUDGET_SETTING_KEYS,
   encodeConfigBase64,
+  encodeConfigCompact,
   exportConcurrencyConfig,
   loadRuntimeSettings,
+  NEKOZUKI_SETTING_KEYS,
   parseConcurrencyConfigImport,
+  pickRuntimeSettings,
   saveRuntimeSettings,
+  SCHEDULER_SETTING_KEYS,
   unwrapConfigPayload,
   validateSchedulerSettings,
+  VOLLECTION_SETTING_KEYS,
+  type BudgetSettingKey,
   type ConcurrencyConfigExport,
   type ConcurrencySettingKey,
   type ConcurrencySettingsValues,
+  type NekozukiSettingKey,
+  type SchedulerSettingKey,
+  type VollectionSettingKey,
 } from "./settings.ts";
 
 export * from "./types.ts";
@@ -136,7 +146,32 @@ export {
 } from "./agent/pi-runtime.ts";
 export { resolveRoleThinkingLevel, type AgentThinkingRole } from "./agent/thinking-policy.ts";
 export {
+  CONFIG_SECTIONS,
+  DOTENV_CONFIG_FORMAT,
+  GLOBAL_CONFIG_FORMAT,
+  buildCompactModelConfig,
+  exportConfigSectionSnapshot,
+  exportGlobalConfigDotenv,
+  exportGlobalConfigSnapshot,
+  getConfigSectionDescriptor,
+  importConfigSectionPayload,
+  importGlobalConfigPayload,
+  loadConfigPayloadFromEnv,
+  loadGlobalConfigPayloadFromEnv,
+  parseConfigSectionId,
+  parseDotenvConfig,
+  type ConfigSectionDescriptor,
+  type ConfigSectionId,
+  type DotenvConfigEntry,
+  type DotenvConfigExport,
+  type GlobalConfigExport,
+  type GlobalConfigImportResult,
+  type GlobalExtraRuntimeSettings,
+} from "./global-config.ts";
+export {
   WEB_ACCESS_SECRET_CATALOG,
+  exportWebAccessConfig,
+  importWebAccessConfig,
   loadWebAccessConfigView,
   resolveWebSearchConfigPath,
   saveWebAccessConfig,
@@ -167,19 +202,33 @@ export {
   type BackgroundTaskStatus,
 } from "./agent/background-process.ts";
 export {
+  buildDockerExecShellCommand,
+  dockerSandboxContainerName,
+  DockerSandboxManager,
+  type DockerCommandResult,
+  type DockerExecRunner,
+  type DockerSandboxConfig,
+  type DockerTaskContainerSpec,
+  type SandboxBackend,
+} from "./agent/docker-sandbox.ts";
+export {
   assertSandboxPathAllowed,
+  BashLoopDetector,
   createSandboxedBuiltinTools,
   DEFAULT_BASH_TIMEOUT_SEC,
   detectRepoRoot,
   detectUnsafeBashCommand,
   isRestrictedFallbackCommandAllowed,
   MAX_BASH_TIMEOUT_SEC,
+  normalizeBashLoopSignature,
+  normalizeBashOutputFingerprint,
   probeIsolationLayer,
   resolveActiveIsolationLayer,
   resolveCanonicalPath,
   scrubSandboxEnv,
   supportsBwrap,
   wrapSandboxedShellCommand,
+  type DockerSandboxBinding,
   type IsolationLayer,
   type SubagentSandboxOptions,
 } from "./agent/sandbox-tools.ts";
@@ -488,6 +537,10 @@ export {
   type LlmFactSummarizerOptions,
   type SummarizeFactsInput,
 } from "./orchestrator/fact-summarizer.ts";
+export {
+  compileRetryHandoffDigest,
+  type RetryHandoffInput,
+} from "./orchestrator/retry-handoff.ts";
 export {
   BINARY_SURFACE_FAMILIES,
   computeCoverage,

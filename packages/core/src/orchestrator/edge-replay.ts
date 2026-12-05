@@ -9,7 +9,7 @@ import type { EdgeOperationSideEffect, Fact, PossibilityWithSources } from "../t
 export const DEFAULT_RECOVER_MAX_DYNAMIC_FACTS = 12;
 export const DEFAULT_RECOVER_MAX_SUPPORTING_FACTS = 15;
 export const DEFAULT_RECOVER_MAX_OPS = 12;
-export const DEFAULT_RECOVER_TIMEOUT_MS = 90_000;
+export const DEFAULT_RECOVER_TIMEOUT_MS = 150_000;
 
 export interface RecoveryOperationItem {
   possibilityId: string;

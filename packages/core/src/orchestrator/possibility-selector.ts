@@ -52,13 +52,13 @@ export interface AStarSelectorConfig {
 
 export const DEFAULT_ASTAR_CONFIG: AStarSelectorConfig = {
   omega: 1.5,
-  baseHeuristic: 6.0,
+  baseHeuristic: 10.0,
   retryGamma: 2.0,
   saturationThreshold: 3,
   saturationPenalty: 30.0,
   ancestorDepthWeight: 0.8,
   ancestorUsdWeight: 4.0,
-  ancestorTokens100kWeight: 1.2,
+  ancestorTokens100kWeight: 0.2,
   maxAncestorCostPenalty: 8.0,
 };
 

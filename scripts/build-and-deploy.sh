@@ -7,6 +7,7 @@ cd "${REPO_ROOT}"
 
 REMOTE_HOST="${REMOTE_HOST:-}"
 REMOTE_COMPOSE_DIR="${REMOTE_COMPOSE_DIR:-~/suisei}"
+SERVICE_NAME="${SERVICE_NAME:-suisei}"
 RUNTIME_IMAGE="${RUNTIME_IMAGE:-suisei:latest}"
 SANDBOX_IMAGE="${SANDBOX_IMAGE:-suisei-sandbox:latest}"
 BASE_IMAGE="${BASE_IMAGE:-suisei-base:latest}"
@@ -15,13 +16,19 @@ NPM_CONFIG_REGISTRY="${NPM_CONFIG_REGISTRY:-}"
 PIP_INDEX_URL="${PIP_INDEX_URL:-}"
 GITHUB_MIRROR="${GITHUB_MIRROR:-}"
 NEKOZUKI_BASE_URL="${NEKOZUKI_BASE_URL:-}"
+WITH_FULL_ROCKYOU="${WITH_FULL_ROCKYOU:-}"
+WORDLIST_MIRROR="${WORDLIST_MIRROR:-}"
 ZSTD_LEVEL="${ZSTD_LEVEL:-3}"
+# 允许容器内以 host 沙盒后端运行（compose.yml 会将其透传给容器）。
+# 设为 0/false 可关闭，回退到 local 沙盒。
+SUISEI_ALLOW_HOST_SANDBOX="${SUISEI_ALLOW_HOST_SANDBOX:-true}"
 
 WITH_BASE=0
 WITH_SANDBOX=1
 BUILD_ONLY=0
 DEPLOY_ONLY=0
 ROLLBACK_TAG=1
+SYNC_COMPOSE=1
 KEEP_ROLLBACK_TAGS="${KEEP_ROLLBACK_TAGS:-2}"
 
 usage() {
@@ -32,19 +39,33 @@ Build Suisei Docker images locally and stream changed images to the remote host,
 then restart the remote `suisei` service via Docker Compose.
 
 Options:
-  --with-base          Rebuild local `suisei-base:latest` before building runtime
+  --with-base          Force rebuild of local `suisei-base:latest` before runtime
   --no-sandbox         Skip building/pushing `suisei-sandbox:latest`
   --build-only         Only build locally; do not transfer or restart remote
   --deploy-only        Skip local build; push current local images to remote
   --remote USER@HOST   Override remote SSH target (required; or set REMOTE_HOST)
   --compose-dir DIR    Override remote compose directory (default: ~/suisei)
+  --no-sync-compose    Do not sync local `compose.yml` to remote compose directory
   --no-rollback-tag    Do not tag existing remote images as `rollback-YYYYMMDD-HHMM`
   -h, --help           Show this help
 
 Environment overrides:
-  REMOTE_HOST (required for deploy), REMOTE_COMPOSE_DIR, NPM_CONFIG_REGISTRY,
-  PIP_INDEX_URL, GITHUB_MIRROR, NEKOZUKI_BASE_URL, ZSTD_LEVEL (default: 3)
+  REMOTE_HOST (required for deploy), REMOTE_COMPOSE_DIR, SERVICE_NAME,
+  NPM_CONFIG_REGISTRY, PIP_INDEX_URL, GITHUB_MIRROR, NEKOZUKI_BASE_URL,
+  WITH_FULL_ROCKYOU, WORDLIST_MIRROR, ZSTD_LEVEL (default: 3),
+  SUISEI_ALLOW_HOST_SANDBOX (default: true),
+  KEEP_ROLLBACK_TAGS (default: 2)
 EOF
+}
+
+require_opt_arg() {
+  local opt="$1"
+  local remaining="$2"
+  local val="${3:-}"
+  if [[ "${remaining}" -lt 2 || -z "${val}" ]]; then
+    echo "Error: ${opt} requires a non-empty value." >&2
+    exit 1
+  fi
 }
 
 while [[ $# -gt 0 ]]; do
@@ -66,12 +87,34 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --remote)
+      require_opt_arg "$1" "$#" "${2:-}"
       REMOTE_HOST="$2"
       shift 2
       ;;
+    --remote=*)
+      REMOTE_HOST="${1#*=}"
+      if [[ -z "${REMOTE_HOST}" ]]; then
+        echo "Error: --remote requires a non-empty value." >&2
+        exit 1
+      fi
+      shift
+      ;;
     --compose-dir)
+      require_opt_arg "$1" "$#" "${2:-}"
       REMOTE_COMPOSE_DIR="$2"
       shift 2
+      ;;
+    --compose-dir=*)
+      REMOTE_COMPOSE_DIR="${1#*=}"
+      if [[ -z "${REMOTE_COMPOSE_DIR}" ]]; then
+        echo "Error: --compose-dir requires a non-empty value." >&2
+        exit 1
+      fi
+      shift
+      ;;
+    --no-sync-compose)
+      SYNC_COMPOSE=0
+      shift
       ;;
     --no-rollback-tag)
       ROLLBACK_TAG=0
@@ -105,7 +148,55 @@ require_cmd() {
   fi
 }
 
+# Strip only the image tag (after the last slash), preserving registry:port hosts.
+image_repo() {
+  local img="$1"
+  local tail="${img##*/}"
+  if [[ "${tail}" == *:* ]]; then
+    printf '%s\n' "${img%:*}"
+  else
+    printf '%s\n' "${img}"
+  fi
+}
+
+# Compute a deterministic hash of Dockerfile's base stage + wordlist installer + base build args
+# so changes to sandbox-base/base automatically invalidate stale local suisei-base images.
+compute_base_inputs_hash() {
+  local hash_input
+  hash_input="$(
+    {
+      awk '/^FROM \$\{RUNTIME_BASE\} AS runtime/ { exit } { print }' Dockerfile
+      cat scripts/install-wordlists.sh
+      printf 'NPM=%s\nPIP=%s\nGH=%s\nNEKO=%s\nROCKYOU=%s\nWL_MIRROR=%s\n' \
+        "${NPM_CONFIG_REGISTRY}" \
+        "${PIP_INDEX_URL}" \
+        "${GITHUB_MIRROR}" \
+        "${NEKOZUKI_BASE_URL}" \
+        "${WITH_FULL_ROCKYOU}" \
+        "${WORDLIST_MIRROR}"
+    } | sha256sum | awk '{print $1}'
+  )"
+  printf '%s\n' "${hash_input}"
+}
+
+remote_ssh() {
+  ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=8 "${REMOTE_HOST}" "$@"
+}
+
+remote_dir_expr() {
+  local dir="$1"
+  if [[ "${dir}" == "~" ]]; then
+    printf '"$HOME"'
+  elif [[ "${dir}" == "~/"* ]]; then
+    local rest="${dir#"~/"}"
+    printf '"$HOME/"%q' "${rest}"
+  else
+    printf '%q' "${dir}"
+  fi
+}
+
 require_cmd docker
+require_cmd sha256sum
 if [[ "${BUILD_ONLY}" -eq 0 ]]; then
   if [[ -z "${REMOTE_HOST}" ]]; then
     echo "Error: remote host not set. Pass --remote USER@HOST or set REMOTE_HOST." >&2
@@ -120,15 +211,34 @@ build_args=()
 [[ -n "${PIP_INDEX_URL}" ]] && build_args+=(--build-arg "PIP_INDEX_URL=${PIP_INDEX_URL}")
 [[ -n "${GITHUB_MIRROR}" ]] && build_args+=(--build-arg "GITHUB_MIRROR=${GITHUB_MIRROR}")
 [[ -n "${NEKOZUKI_BASE_URL}" ]] && build_args+=(--build-arg "NEKOZUKI_BASE_URL=${NEKOZUKI_BASE_URL}")
+[[ -n "${WITH_FULL_ROCKYOU}" ]] && build_args+=(--build-arg "WITH_FULL_ROCKYOU=${WITH_FULL_ROCKYOU}")
+[[ -n "${WORDLIST_MIRROR}" ]] && build_args+=(--build-arg "WORDLIST_MIRROR=${WORDLIST_MIRROR}")
 
 export DOCKER_BUILDKIT=1
 
 if [[ "${DEPLOY_ONLY}" -eq 0 ]]; then
-  if [[ "${WITH_BASE}" -eq 1 ]] || ! docker image inspect "${BASE_IMAGE}" >/dev/null 2>&1; then
-    log "Building ${BASE_IMAGE} (target=base)..."
-    docker build --target base "${build_args[@]}" -t "${BASE_IMAGE}" .
+  base_inputs_hash="$(compute_base_inputs_hash)"
+  existing_base_hash=""
+  if docker image inspect "${BASE_IMAGE}" >/dev/null 2>&1; then
+    existing_base_hash="$(docker image inspect --format '{{ index .Config.Labels "suisei.base.hash" }}' "${BASE_IMAGE}" 2>/dev/null || true)"
+  fi
+
+  if [[ "${WITH_BASE}" -eq 1 ]] || ! docker image inspect "${BASE_IMAGE}" >/dev/null 2>&1 || [[ "${existing_base_hash}" != "${base_inputs_hash}" ]]; then
+    if [[ "${WITH_BASE}" -eq 1 ]]; then
+      log "Building ${BASE_IMAGE} (target=base, forced by --with-base)..."
+    elif ! docker image inspect "${BASE_IMAGE}" >/dev/null 2>&1; then
+      log "Building ${BASE_IMAGE} (target=base, local image missing)..."
+    else
+      log "Building ${BASE_IMAGE} (target=base, base Dockerfile/args changed)..."
+    fi
+    docker build \
+      --target base \
+      --label "suisei.base.hash=${base_inputs_hash}" \
+      "${build_args[@]}" \
+      -t "${BASE_IMAGE}" \
+      .
   else
-    log "Reusing local ${BASE_IMAGE} ($(docker image inspect --format '{{.Id}}' "${BASE_IMAGE}" | cut -c1-19))"
+    log "Reusing up-to-date ${BASE_IMAGE} ($(docker image inspect --format '{{.Id}}' "${BASE_IMAGE}" | cut -c1-19))"
   fi
 
   log "Building ${RUNTIME_IMAGE} (target=runtime, RUNTIME_BASE=${BASE_IMAGE})..."
@@ -155,7 +265,7 @@ if [[ "${BUILD_ONLY}" -eq 1 ]]; then
 fi
 
 log "Checking remote host (${REMOTE_HOST}) tools and existing image IDs..."
-ssh "${REMOTE_HOST}" 'command -v docker >/dev/null && command -v zstd >/dev/null' || {
+remote_ssh 'command -v docker >/dev/null && command -v zstd >/dev/null' || {
   echo "Error: remote host lacks docker or zstd." >&2
   exit 1
 }
@@ -172,7 +282,7 @@ for img in "${CANDIDATES[@]}"; do
     exit 1
   fi
   local_id="$(docker image inspect --format '{{.Id}}' "${img}")"
-  remote_id="$(ssh "${REMOTE_HOST}" "docker image inspect --format '{{.Id}}' '${img}' 2>/dev/null || true")"
+  remote_id="$(remote_ssh "docker image inspect --format '{{.Id}}' $(printf '%q' "${img}") 2>/dev/null || true")"
   if [[ -n "${remote_id}" && "${local_id}" == "${remote_id}" ]]; then
     log "Skipping ${img} (remote already matches ${local_id:0:19})"
   else
@@ -187,26 +297,43 @@ if [[ "${#IMAGES_TO_PUSH[@]}" -gt 0 ]]; then
     ts="$(date '+%Y%m%d-%H%M')"
     log "Tagging existing remote images with rollback-${ts}..."
     for img in "${IMAGES_TO_PUSH[@]}"; do
-      repo="${img%%:*}"
-      ssh "${REMOTE_HOST}" "if docker image inspect '${img}' >/dev/null 2>&1; then docker tag '${img}' '${repo}:rollback-${ts}'; fi"
+      repo="$(image_repo "${img}")"
+      remote_ssh "if docker image inspect $(printf '%q' "${img}") >/dev/null 2>&1; then docker tag $(printf '%q' "${img}") $(printf '%q' "${repo}:rollback-${ts}"); fi"
     done
   fi
 
   log "Streaming ${IMAGES_TO_PUSH[*]} (zstd -T0 -${ZSTD_LEVEL}) to ${REMOTE_HOST}..."
   docker save "${IMAGES_TO_PUSH[@]}" \
     | zstd -T0 "-${ZSTD_LEVEL}" -c \
-    | ssh "${REMOTE_HOST}" 'zstd -d -c | docker load'
+    | remote_ssh 'zstd -d -c | docker load'
 else
   log "All selected images already up to date on ${REMOTE_HOST}."
 fi
 
+REMOTE_CD_EXPR="$(remote_dir_expr "${REMOTE_COMPOSE_DIR}")"
+
+if [[ "${SYNC_COMPOSE}" -eq 1 ]]; then
+  local_compose_sha="$(sha256sum "${REPO_ROOT}/compose.yml" | awk '{print $1}')"
+  remote_compose_sha="$(remote_ssh "cd ${REMOTE_CD_EXPR} && sha256sum compose.yml 2>/dev/null | awk '{print \$1}' || true")"
+  if [[ "${local_compose_sha}" != "${remote_compose_sha}" ]]; then
+    log "Syncing compose.yml to ${REMOTE_HOST}:${REMOTE_COMPOSE_DIR}/compose.yml..."
+    remote_ssh "cd ${REMOTE_CD_EXPR} && { [ ! -f compose.yml ] || cp compose.yml compose.yml.bak; } && cat > compose.yml" < "${REPO_ROOT}/compose.yml"
+  fi
+fi
+
 log "Restarting remote container via docker compose (${REMOTE_COMPOSE_DIR})..."
-ssh "${REMOTE_HOST}" "cd ${REMOTE_COMPOSE_DIR} && docker compose up -d --no-build suisei"
+remote_ssh "cd ${REMOTE_CD_EXPR} && SUISEI_ALLOW_HOST_SANDBOX=$(printf '%q' "${SUISEI_ALLOW_HOST_SANDBOX}") docker compose up -d --no-build $(printf '%q' "${SERVICE_NAME}")"
+
+remote_container_id="$(remote_ssh "cd ${REMOTE_CD_EXPR} && docker compose ps -q $(printf '%q' "${SERVICE_NAME}") | head -n 1")"
+if [[ -z "${remote_container_id}" ]]; then
+  echo "Error: failed to resolve running container id for compose service '${SERVICE_NAME}'." >&2
+  exit 1
+fi
 
 log "Waiting for remote Suisei HTTP readiness..."
 ready=0
 for _ in $(seq 1 30); do
-  if ssh "${REMOTE_HOST}" 'docker exec suisei node -e "fetch(\"http://127.0.0.1:4317/\").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" 2>/dev/null'; then
+  if remote_ssh "docker exec $(printf '%q' "${remote_container_id}") node -e 'fetch(\"http://127.0.0.1:\" + (process.env.SUISEI_PORT || \"4317\") + \"/api/settings\").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))' 2>/dev/null"; then
     ready=1
     break
   fi
@@ -215,12 +342,36 @@ done
 
 if [[ "${ready}" -ne 1 ]]; then
   echo "Warning: remote container restarted, but HTTP readiness check did not pass within 30s." >&2
-  ssh "${REMOTE_HOST}" 'docker ps --filter name=^suisei$ --format "table {{.Names}}\t{{.Status}}\t{{.Image}}" && docker logs --tail 30 suisei'
+  remote_ssh "docker ps --filter $(printf '%q' "id=${remote_container_id}") --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}' && docker logs --tail 30 $(printf '%q' "${remote_container_id}")"
   exit 1
 fi
 
+PRUNE_REPOS=()
+for img in "${CANDIDATES[@]}"; do
+  repo="$(image_repo "${img}")"
+  seen=0
+  if [[ "${#PRUNE_REPOS[@]}" -gt 0 ]]; then
+    for existing_repo in "${PRUNE_REPOS[@]}"; do
+      if [[ "${existing_repo}" == "${repo}" ]]; then
+        seen=1
+        break
+      fi
+    done
+  fi
+  if [[ "${seen}" -eq 0 ]]; then
+    PRUNE_REPOS+=("${repo}")
+  fi
+done
+
 log "Pruning dangling Docker images and old rollback-* tags (keeping latest ${KEEP_ROLLBACK_TAGS} per repo)..."
-ssh "${REMOTE_HOST}" "docker image prune -f >/dev/null || true; for repo in suisei suisei-sandbox; do old_tags=\$(docker images --format '{{.Repository}}:{{.Tag}}' \"\${repo}\" | grep -E '^\${repo}:rollback-' | sort -r | tail -n +$((KEEP_ROLLBACK_TAGS + 1)) || true); if [[ -n \"\${old_tags}\" ]]; then docker rmi \${old_tags} >/dev/null || true; fi; done; df -h /"
+prune_script="docker image prune -f >/dev/null || true;"
+for repo in "${PRUNE_REPOS[@]}"; do
+  q_repo="$(printf '%q' "${repo}")"
+  q_prefix="$(printf '%q' "${repo}:rollback-")"
+  prune_script+=" old_tags=\$(docker images --format '{{.Repository}}:{{.Tag}}' ${q_repo} | grep -F ${q_prefix} | sort -r | tail -n +$((KEEP_ROLLBACK_TAGS + 1)) || true); if [ -n \"\${old_tags}\" ]; then printf '%s\n' \"\${old_tags}\" | xargs -r docker rmi >/dev/null || true; fi;"
+done
+prune_script+=" df -h /"
+remote_ssh "${prune_script}"
 
 log "Deploy complete:"
-ssh "${REMOTE_HOST}" 'docker ps --filter name=^suisei$ --format "table {{.Names}}\t{{.Status}}\t{{.Image}}"; docker inspect suisei --format "Running ImageID={{.Image}}"'
+remote_ssh "docker ps --filter $(printf '%q' "id=${remote_container_id}") --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}'; docker inspect $(printf '%q' "${remote_container_id}") --format 'Running ImageID={{.Image}}'"

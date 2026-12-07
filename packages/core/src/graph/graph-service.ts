@@ -212,10 +212,12 @@ export class GraphService {
     this.repos.tasks.create(task);
 
     // Origin Fact — content-addressed, so recreating an identical Task
-    // origin yields an identical id.
+    // origin yields an identical id. A platform may describe a Task without
+    // an origin of its own; fall back to the title so the reserved Fact still
+    // carries something instead of failing Task creation.
     this.addFact({
       taskId: task.id,
-      content: input.origin,
+      content: input.origin?.trim() || input.title,
       path: RESERVED_PATHS.origin,
       origin: "external",
       discoveredBy: null,

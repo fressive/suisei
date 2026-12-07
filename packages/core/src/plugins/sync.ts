@@ -105,7 +105,7 @@ export async function syncPlatformTasks(
         task = graph.createTask({
           projectId,
           title: spec.title,
-          origin: spec.origin,
+          origin: spec.origin?.trim() || spec.title,
           externalId: specExtId,
           status: "pending",
           ...(spec.meta ? { meta: spec.meta } : {}),
@@ -187,10 +187,15 @@ export async function syncPlatformTasks(
       }
 
       for (const factSpec of discovered.facts) {
+        // A platform may report a Task without describing it. Such a Fact
+        // carries no information and would fail the graph's non-empty content
+        // invariant, so it is dropped instead of aborting the whole sync.
+        const content = factSpec.content?.trim();
+        if (!content) continue;
         const linkedAssetId = factSpec.asset ? (assetIdByName.get(factSpec.asset) ?? null) : null;
         const added = await graph.addAnchoredFactAsync({
           taskId: task.id,
-          content: factSpec.content,
+          content,
           path: factSpec.path,
           ...(linkedAssetId ? { assetId: linkedAssetId } : {}),
           origin: factSpec.origin ?? "external",

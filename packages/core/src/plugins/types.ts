@@ -21,7 +21,7 @@ export interface TaskSpec {
   /** Platform-local identifier. */
   externalId: string;
   title: string;
-  /** Where the task came from, e.g. a CTF challenge name. */
+  /** Where the task came from, e.g. a CTF challenge name. May be empty; the Task title is used instead. */
   origin: string;
   goals: Array<{
     description: string;
@@ -51,6 +51,7 @@ export interface InputPlugin {
 
 /** A Fact produced by a plugin, before it is committed to the graph. */
 export interface FactSpec {
+  /** Fact body. May be empty; a Fact without content is dropped during sync. */
   content: string;
   path: string;
   asset?: string | null;

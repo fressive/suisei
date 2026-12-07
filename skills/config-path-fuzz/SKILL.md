@@ -39,12 +39,12 @@ SKILL_DIR="$(find /opt/suisei-skills ./skills -maxdepth 2 -name config-path-fuzz
 python3 "$SKILL_DIR/scripts/config_path_gen.py" \
   --dirs /app,/etc/app,/var/lib/postgresql,/run/secrets \
   --stems "<从Context Seeds与题面/环境变量提取的服务与业务词根，逗号分隔>" \
-  --max 300 \
+  --max 60 \
   --out ./artifacts/cfg_paths.txt
 ```
 
-- **必须在一个脚本里循环读取 `./artifacts/cfg_paths.txt`**（不要按单个文件拆轮次），遇限流/WAF 时控制速率并打印 `[HIT]`、`[PERM_DENIED]`、`[IS_DIR]` 与总请求数。
-- 遇到二进制或含 NUL 字节导致文本接口报错的文件，用 `offset/length` 分片读取或切换支持二进制的通道。
+- **必须先用 `config_path_gen.py` 生成标准矩阵，再在一个脚本里循环读取 `./artifacts/cfg_paths.txt`**（不要按单个文件拆轮次，也不要绕过生成器只手猜十几个路径）。遇网关/限流（如 429）或时间紧凑时，直接调小 `--max`（如 `--max 30` / `--max 50`，生成器默认按最高价值波次优先排序输出）并控制单批并发与 `sleep`，打印 `[HIT]`、`[PERM_DENIED]`、`[IS_DIR]` 与总请求数。
+- 遇到二进制或含 NUL 字节导致文本接口报错的文件（常见于 `/proc/*/environ`、`/proc/*/cmdline` 等），用 `offset/length` 分片读取、转十六进制/替换 NUL（如 `replace(..., chr(0), ' ')`）或切换支持二进制的读取通道。
 
 ---
 

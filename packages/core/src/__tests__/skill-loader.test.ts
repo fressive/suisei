@@ -43,10 +43,13 @@ const ALL_BUILTIN_SKILL_NAMES = readdirSync(join(REPO_ROOT, "skills"), { withFil
 
 describe("unified Pi native skill loading (available_skills)", () => {
   it("mounts all built-in skills cleanly into additionalSkillPaths for non-binary tasks and keeps extraReadOnlyPaths complete", () => {
-    expect(ALL_BUILTIN_SKILL_NAMES).toHaveLength(6);
+    expect(ALL_BUILTIN_SKILL_NAMES).toHaveLength(9);
     expect(ALL_BUILTIN_SKILL_NAMES).toContain("asset-discovery");
     expect(ALL_BUILTIN_SKILL_NAMES).toContain("ghost-bits-cast-attack");
+    expect(ALL_BUILTIN_SKILL_NAMES).toContain("java-deserialization");
+    expect(ALL_BUILTIN_SKILL_NAMES).toContain("php-exploits");
     expect(ALL_BUILTIN_SKILL_NAMES).toContain("linux-exploit-suggester");
+    expect(ALL_BUILTIN_SKILL_NAMES).toContain("ocr");
     expect(ALL_BUILTIN_SKILL_NAMES).not.toContain("captcha-solver");
     expect(ALL_BUILTIN_SKILL_NAMES).not.toContain("solve-kb");
     expect(ALL_BUILTIN_SKILL_NAMES).not.toContain("hack");
@@ -192,5 +195,103 @@ describe("unified Pi native skill loading (available_skills)", () => {
     } finally {
       rmSync(tempWs, { recursive: true, force: true });
     }
+  });
+
+  it("matches recommendedSkills strictly from branch possibility without leaking historical JWT/RCE scope facts", () => {
+    const fileReadMatch = selectOnDemandSkills({
+      category: "pentest",
+      possibility: {
+        description: "Exploit arbitrary file read primitive when directory listing is blocked",
+        path: "file/read",
+      },
+      facts: [makeFact("cred/other", "unrelated branch mentions password spray hydra")],
+      scopedFacts: [
+        makeFact("exploit/jwt-forge", "JWT secret cracked, obtained JWT token"),
+        makeFact("negative/surface/internal", "returned header-only JWT"),
+      ],
+      assets: [],
+      repoRoot: REPO_ROOT,
+    });
+    expect(fileReadMatch.recommendedSkills.map((s) => s.name)).toEqual(["config-path-fuzz"]);
+    expect(fileReadMatch.recommendedSkills[0]!.skillMdPath).toContain("config-path-fuzz/SKILL.md");
+
+    const unrelatedWithJwtHistory = selectOnDemandSkills({
+      category: "web",
+      possibility: {
+        description: "Parse /captcha.bmp and test /verify code validation bypass",
+        path: "surface/captcha",
+      },
+      facts: [],
+      scopedFacts: [
+        makeFact("surface/auth", "Issued HS256 JWT token"),
+        makeFact("negative/surface/jwt", "JWT endpoint ruled out"),
+      ],
+      assets: [],
+      repoRoot: REPO_ROOT,
+    });
+    expect(unrelatedWithJwtHistory.recommendedSkills.map((s) => s.name)).toEqual(["ocr"]);
+
+    const tokenCarrierMatch = selectOnDemandSkills({
+      category: "pentest",
+      possibility: {
+        description: "Fuzz which Header or Cookie consumes the leaked API Token across endpoints",
+        path: "auth/token-probe",
+      },
+      facts: [],
+      assets: [],
+      repoRoot: REPO_ROOT,
+    });
+    expect(tokenCarrierMatch.recommendedSkills.map((s) => s.name)).toEqual(["token-usage-fuzz"]);
+
+    const explicitMention = selectOnDemandSkills({
+      category: "web",
+      possibility: {
+        description: "Run structured probing following password-spray-fuzz guidelines",
+        path: "auth/login",
+      },
+      facts: [],
+      assets: [],
+      repoRoot: REPO_ROOT,
+    });
+    expect(explicitMention.recommendedSkills.map((s) => s.name)).toContain("password-spray-fuzz");
+
+    const javaJndiMatch = selectOnDemandSkills({
+      category: "web",
+      possibility: {
+        description: "Test BeanFactory ResourceRef via JNDI LDAP callback and Jolokia MBeanFactory",
+        path: "exploit/jndi/beanfactory",
+      },
+      facts: [],
+      assets: [],
+      repoRoot: REPO_ROOT,
+    });
+    expect(javaJndiMatch.recommendedSkills.map((s) => s.name)).toContain("java-deserialization");
+
+    for (const description of [
+      "Spring Boot Actuator /actuator/jolokia/list MBeanFactory createStandardContext",
+      "需要 javac 编译自定义 ObjectFactory 并打包 jar",
+      "ysoserial-net 生成 .NET 反序列化 gadget",
+      "rmg scan 摸清 RMI 服务后 serdump 解析字节流",
+      "LDAPS ResourceRef BeanFactory 回连",
+    ]) {
+      const signal = selectOnDemandSkills({
+        category: "web",
+        possibility: { description, path: "exploit/rce" },
+        facts: [],
+        assets: [],
+        repoRoot: REPO_ROOT,
+      });
+      expect(signal.recommendedSkills.map((s) => s.name), description).toContain("java-deserialization");
+    }
+
+    const noMatch = selectOnDemandSkills({
+      category: "web",
+      possibility: { description: "Check /api/items sorting parameter for SQLi", path: "vuln/sqli" },
+      facts: [],
+      scopedFacts: [makeFact("surface/auth", "HS256 JWT observed earlier")],
+      assets: [],
+      repoRoot: REPO_ROOT,
+    });
+    expect(noMatch.recommendedSkills).toEqual([]);
   });
 });

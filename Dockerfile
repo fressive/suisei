@@ -104,6 +104,7 @@ RUN --mount=type=cache,id=pip-cache,target=/root/.cache/pip \
       gmpy2 \
       httpx \
       impacket \
+      javaobj-py3 \
       lief \
       lxml \
       numpy \
@@ -117,10 +118,12 @@ RUN --mount=type=cache,id=pip-cache,target=/root/.cache/pip \
       pytesseract \
       redis \
       requests \
+      requests-toolbelt \
       ROPgadget \
       ropper \
       scapy \
       sympy \
+      ten \
       z3-solver \
     && rm -rf /opt/ctf-venv/lib/python*/site-packages/pip* /opt/ctf-venv/bin/pip* \
     && find /opt/ctf-venv -type d -name '__pycache__' -exec rm -rf {} + \
@@ -226,10 +229,12 @@ RUN --mount=type=cache,id=apt-cache-base,target=/var/cache/apt,sharing=locked \
       ltrace \
       lz4 \
       make \
+      mono-runtime \
       musl-tools \
       nasm \
       netcat-openbsd \
       nmap \
+      openjdk-17-jdk-headless \
       openssh-client \
       openssl \
       optipng \
@@ -335,6 +340,173 @@ RUN arch="$(dpkg --print-architecture)" \
     && test -d /usr/share/nuclei-templates/http/misconfiguration \
     && test -d /usr/share/nuclei-templates/http/default-logins
 
+# Java decompiler (CFR), Java serialization/gadget CLI (java-chains-cli), and ysoserial generator
+ARG CFR_VERSION=0.152
+ARG CFR_JAR_SHA256=f686e8f3ded377d7bc87d216a90e9e9512df4156e75b06c655a16648ae8765b2
+ARG JAVA_CHAINS_VERSION=2.0.2
+ARG JAVA_CHAINS_CLI_TAR_SHA256=38146b484b500d58393a90165fa04bb136075eb9d85270bb938949459ad7d14e
+RUN gh_prefix="" \
+    && if [ -n "${GITHUB_MIRROR}" ]; then gh_prefix="${GITHUB_MIRROR%/}/"; fi \
+    && fetch_gh() { url="$1"; out="$2"; if [ -n "${gh_prefix}" ] && wget -4 -q --tries=3 --timeout=30 --waitretry=2 "${gh_prefix}${url}" -O "${out}"; then return 0; fi; wget -4 -q --tries=5 --timeout=30 --waitretry=2 "${url}" -O "${out}"; } \
+    && mkdir -p /opt/cfr /opt/java-chains \
+    && fetch_gh "https://github.com/leibnitz27/cfr/releases/download/${CFR_VERSION}/cfr-${CFR_VERSION}.jar" /opt/cfr/cfr.jar \
+    && echo "${CFR_JAR_SHA256}  /opt/cfr/cfr.jar" | sha256sum -c - \
+    && chmod 0644 /opt/cfr/cfr.jar \
+    && printf '#!/bin/sh\nexec java -jar /opt/cfr/cfr.jar "$@"\n' > /usr/local/bin/cfr \
+    && chmod 0755 /usr/local/bin/cfr \
+    && fetch_gh "https://github.com/vulhub/java-chains/releases/download/v${JAVA_CHAINS_VERSION}/java-chains-cli-${JAVA_CHAINS_VERSION}.tar.gz" /tmp/java-chains-cli.tar.gz \
+    && echo "${JAVA_CHAINS_CLI_TAR_SHA256}  /tmp/java-chains-cli.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/java-chains-cli.tar.gz -C /opt/java-chains \
+    && rm -f /tmp/java-chains-cli.tar.gz \
+    && chmod -R a+rX /opt/java-chains \
+    && printf '%s\n' \
+      '#!/bin/sh' \
+      'exec java \' \
+      '  --add-opens=java.base/java.lang=ALL-UNNAMED \' \
+      '  --add-opens=java.base/java.lang.reflect=ALL-UNNAMED \' \
+      '  --add-opens=java.base/java.lang.invoke=ALL-UNNAMED \' \
+      '  --add-opens=java.base/java.io=ALL-UNNAMED \' \
+      '  --add-opens=java.base/java.net=ALL-UNNAMED \' \
+      '  --add-opens=java.base/java.util=ALL-UNNAMED \' \
+      '  --add-opens=java.base/java.util.concurrent=ALL-UNNAMED \' \
+      '  --add-opens=java.base/java.security=ALL-UNNAMED \' \
+      '  --add-opens=java.base/sun.reflect.annotation=ALL-UNNAMED \' \
+      '  --add-opens=java.xml/com.sun.org.apache.xalan.internal.xsltc.trax=ALL-UNNAMED \' \
+      '  --add-opens=java.xml/com.sun.org.apache.xalan.internal.xsltc.runtime=ALL-UNNAMED \' \
+      '  --add-opens=java.xml/com.sun.org.apache.xerces.internal.dom=ALL-UNNAMED \' \
+      '  --add-opens=java.desktop/java.awt=ALL-UNNAMED \' \
+      '  --add-opens=java.desktop/java.beans.beancontext=ALL-UNNAMED \' \
+      '  --add-opens=java.desktop/javax.swing=ALL-UNNAMED \' \
+      '  --add-opens=java.desktop/javax.swing.event=ALL-UNNAMED \' \
+      '  --add-opens=java.desktop/javax.swing.table=ALL-UNNAMED \' \
+      '  --add-opens=java.desktop/javax.swing.text=ALL-UNNAMED \' \
+      '  --add-opens=java.desktop/javax.swing.undo=ALL-UNNAMED \' \
+      '  --add-opens=java.management/javax.management=ALL-UNNAMED \' \
+      '  --add-opens=java.management/javax.management.openmbean=ALL-UNNAMED \' \
+      '  --add-opens=java.naming/javax.naming=ALL-UNNAMED \' \
+      '  --add-opens=java.rmi/java.rmi.server=ALL-UNNAMED \' \
+      '  --add-opens=java.rmi/sun.rmi.server=ALL-UNNAMED \' \
+      '  --add-opens=java.rmi/sun.rmi.transport=ALL-UNNAMED \' \
+      '  --add-opens=java.sql/java.sql=ALL-UNNAMED \' \
+      '  --add-opens=java.sql.rowset/com.sun.rowset=ALL-UNNAMED \' \
+      '  -jar /opt/java-chains/java-chains-cli.jar "$@"' \
+      > /usr/local/bin/java-chains \
+    && chmod 0755 /usr/local/bin/java-chains \
+    && ln -sfn /usr/local/bin/java-chains /usr/local/bin/chains \
+    && ln -sfn /usr/local/bin/java-chains /usr/local/bin/java-chains-cli \
+    && java -version >/dev/null 2>&1 \
+    && cfr --help >/dev/null \
+    && java-chains ai bootstrap --execution local --json >/dev/null
+
+# ysoserial: offline Java deserialization gadget generator.
+# The upstream jar targets JDK 8; on JDK 17+ its reflective bytecode grafting requires the
+# `--add-opens` / `--add-exports` allowlist encoded in the wrapper script below.
+ARG YSOSERIAL_VERSION=0.0.6
+ARG YSOSERIAL_ALL_JAR_SHA256=2c9bddd6a1a4ec66c1078ea97dacb61eb66d1c41aec7b6d21e3c72214ce170f1
+RUN gh_prefix="" \
+    && if [ -n "${GITHUB_MIRROR}" ]; then gh_prefix="${GITHUB_MIRROR%/}/"; fi \
+    && fetch_gh() { url="$1"; out="$2"; if [ -n "${gh_prefix}" ] && wget -4 -q --tries=3 --timeout=30 --waitretry=2 "${gh_prefix}${url}" -O "${out}"; then return 0; fi; wget -4 -q --tries=5 --timeout=30 --waitretry=2 "${url}" -O "${out}"; } \
+    && mkdir -p /opt/ysoserial \
+    && fetch_gh "https://github.com/frohoff/ysoserial/releases/download/v${YSOSERIAL_VERSION}/ysoserial-all.jar" /opt/ysoserial/ysoserial-all.jar \
+    && echo "${YSOSERIAL_ALL_JAR_SHA256}  /opt/ysoserial/ysoserial-all.jar" | sha256sum -c - \
+    && chmod 0644 /opt/ysoserial/ysoserial-all.jar \
+    && printf '%s\n' \
+      '#!/bin/sh' \
+      'exec java \' \
+      '  --add-opens=java.base/java.lang=ALL-UNNAMED \' \
+      '  --add-opens=java.base/java.lang.reflect=ALL-UNNAMED \' \
+      '  --add-opens=java.base/java.lang.invoke=ALL-UNNAMED \' \
+      '  --add-opens=java.base/java.io=ALL-UNNAMED \' \
+      '  --add-opens=java.base/java.net=ALL-UNNAMED \' \
+      '  --add-opens=java.base/java.util=ALL-UNNAMED \' \
+      '  --add-opens=java.base/java.util.concurrent=ALL-UNNAMED \' \
+      '  --add-opens=java.base/java.security=ALL-UNNAMED \' \
+      '  --add-opens=java.base/sun.reflect.annotation=ALL-UNNAMED \' \
+      '  --add-opens=java.xml/com.sun.org.apache.xalan.internal.xsltc.trax=ALL-UNNAMED \' \
+      '  --add-opens=java.xml/com.sun.org.apache.xalan.internal.xsltc.runtime=ALL-UNNAMED \' \
+      '  --add-opens=java.xml/com.sun.org.apache.xerces.internal.dom=ALL-UNNAMED \' \
+      '  --add-opens=java.desktop/java.awt=ALL-UNNAMED \' \
+      '  --add-opens=java.desktop/java.beans.beancontext=ALL-UNNAMED \' \
+      '  --add-opens=java.desktop/javax.swing=ALL-UNNAMED \' \
+      '  --add-opens=java.desktop/javax.swing.event=ALL-UNNAMED \' \
+      '  --add-opens=java.desktop/javax.swing.table=ALL-UNNAMED \' \
+      '  --add-opens=java.desktop/javax.swing.text=ALL-UNNAMED \' \
+      '  --add-opens=java.desktop/javax.swing.undo=ALL-UNNAMED \' \
+      '  --add-opens=java.management/javax.management=ALL-UNNAMED \' \
+      '  --add-opens=java.management/javax.management.openmbean=ALL-UNNAMED \' \
+      '  --add-opens=java.naming/javax.naming=ALL-UNNAMED \' \
+      '  --add-opens=java.rmi/java.rmi.server=ALL-UNNAMED \' \
+      '  --add-opens=java.rmi/sun.rmi.server=ALL-UNNAMED \' \
+      '  --add-opens=java.rmi/sun.rmi.transport=ALL-UNNAMED \' \
+      '  --add-opens=java.sql/java.sql=ALL-UNNAMED \' \
+      '  --add-opens=java.sql.rowset/com.sun.rowset=ALL-UNNAMED \' \
+      '  --add-exports=java.rmi/sun.rmi.transport.tcp=ALL-UNNAMED \' \
+      '  --add-exports=java.rmi/sun.rmi.transport=ALL-UNNAMED \' \
+      '  --add-exports=java.rmi/sun.rmi.server=ALL-UNNAMED \' \
+      '  -jar /opt/ysoserial/ysoserial-all.jar "$@"' \
+      > /usr/local/bin/ysoserial \
+    && chmod 0755 /usr/local/bin/ysoserial \
+    && ysoserial 2>&1 | grep -q 'Available payload types' \
+    && ysoserial CommonsCollections6 'id' > /tmp/ysoserial-selfcheck.bin \
+    && test -s /tmp/ysoserial-selfcheck.bin \
+    && head -c 4 /tmp/ysoserial-selfcheck.bin | xxd -p | grep -qi '^aced0005' \
+    && rm -f /tmp/ysoserial-selfcheck.bin
+
+# Java security tooling beyond ysoserial: JNDI/LDAP/RMI exploit servers, RMI scanner, serialization dumper.
+# `openjdk-17-jdk-headless` (installed above) provides javac/jar/jmod so agents can compile
+# custom ObjectFactory / Reference / test classes at runtime.
+ARG JNDI_EXPLOIT_VERSION=1.0
+ARG JNDI_EXPLOIT_JAR_SHA256=53517fdc0d386c7dfd4546e9e83150f85dab0662dbcaf9bf0f9dd82fab3a07e9
+ARG RMG_VERSION=5.1.0
+ARG RMG_JAR_SHA256=437d04da9a3af2c6148ed203192f44688f4481bf8cd385f4a6ed5590000436e4
+ARG SERDUMP_VERSION=1.14
+ARG SERDUMP_JAR_SHA256=14a28514a74909279081f4fceb1402ebc72cf12904316b03edc02c307275d823
+RUN gh_prefix="" \
+    && if [ -n "${GITHUB_MIRROR}" ]; then gh_prefix="${GITHUB_MIRROR%/}/"; fi \
+    && fetch_gh() { url="$1"; out="$2"; if [ -n "${gh_prefix}" ] && wget -4 -q --tries=3 --timeout=30 --waitretry=2 "${gh_prefix}${url}" -O "${out}"; then return 0; fi; wget -4 -q --tries=5 --timeout=30 --waitretry=2 "${url}" -O "${out}"; } \
+    && mkdir -p /opt/java-tools \
+    && fetch_gh "https://github.com/welk1n/JNDI-Injection-Exploit/releases/download/v${JNDI_EXPLOIT_VERSION}/JNDI-Injection-Exploit-1.0-SNAPSHOT-all.jar" /opt/java-tools/jndi-exploit.jar \
+    && echo "${JNDI_EXPLOIT_JAR_SHA256}  /opt/java-tools/jndi-exploit.jar" | sha256sum -c - \
+    && fetch_gh "https://github.com/qtc-de/remote-method-guesser/releases/download/v${RMG_VERSION}/rmg-${RMG_VERSION}-jar-with-dependencies.jar" /opt/java-tools/rmg.jar \
+    && echo "${RMG_JAR_SHA256}  /opt/java-tools/rmg.jar" | sha256sum -c - \
+    && fetch_gh "https://github.com/NickstaDB/SerializationDumper/releases/download/v${SERDUMP_VERSION}/SerializationDumper-v${SERDUMP_VERSION}.jar" /opt/java-tools/serdump.jar \
+    && echo "${SERDUMP_JAR_SHA256}  /opt/java-tools/serdump.jar" | sha256sum -c - \
+    && chmod 0644 /opt/java-tools/*.jar \
+    && printf '#!/bin/sh\nexec java -jar /opt/java-tools/jndi-exploit.jar "$@"\n' > /usr/local/bin/jndi-exploit \
+    && printf '#!/bin/sh\nexec java -jar /opt/java-tools/rmg.jar "$@"\n' > /usr/local/bin/rmg \
+    && printf '#!/bin/sh\nexec java -jar /opt/java-tools/serdump.jar "$@"\n' > /usr/local/bin/serdump \
+    && chmod 0755 /usr/local/bin/jndi-exploit /usr/local/bin/rmg /usr/local/bin/serdump \
+    && java -jar /opt/java-tools/serdump.jar 2>&1 | grep -q 'SerializationDumper' \
+    && rmg --help 2>&1 | grep -q 'remote-method-guesser' \
+    && command -v javac && javac -version && jar --version \
+    && test -f "$(dirname "$(readlink -f "$(command -v javac)")")/jmod"
+
+# ysoserial.net (.NET deserialization gadgets, run via mono). Many upstream gadgets depend on
+# WPF (PresentationCore) which Mono lacks, so only a subset works on Linux; see the
+# java-deserialization skill for the verified-working gadget list.
+ARG YSOSERIAL_NET_VERSION=1.36
+ARG YSOSERIAL_NET_ZIP=ysoserial-1dba9c4416ba6e79b6b262b758fa75e2ee9008e9.zip
+ARG YSOSERIAL_NET_ZIP_SHA256=7d109bc2f025a1caceb0c9deceb91d75c893bccf8d61dd9d3ede10dbe16f2d71
+RUN gh_prefix="" \
+    && if [ -n "${GITHUB_MIRROR}" ]; then gh_prefix="${GITHUB_MIRROR%/}/"; fi \
+    && fetch_gh() { url="$1"; out="$2"; if [ -n "${gh_prefix}" ] && wget -4 -q --tries=3 --timeout=30 --waitretry=2 "${gh_prefix}${url}" -O "${out}"; then return 0; fi; wget -4 -q --tries=5 --timeout=30 --waitretry=2 "${url}" -O "${out}"; } \
+    && mkdir -p /opt/ysoserial-net \
+    && fetch_gh "https://github.com/pwntester/ysoserial.net/releases/download/v${YSOSERIAL_NET_VERSION}/${YSOSERIAL_NET_ZIP}" /tmp/ysnet.zip \
+    && echo "${YSOSERIAL_NET_ZIP_SHA256}  /tmp/ysnet.zip" | sha256sum -c - \
+    && unzip -oq /tmp/ysnet.zip -d /tmp/ysnet-extract \
+    && cp -a /tmp/ysnet-extract/Release/. /opt/ysoserial-net/ \
+    && rm -rf /tmp/ysnet.zip /tmp/ysnet-extract \
+    && chmod -R a+rX /opt/ysoserial-net \
+    && printf '%s\n' \
+      '#!/bin/sh' \
+      'exec mono /opt/ysoserial-net/ysoserial.exe "$@"' \
+      > /usr/local/bin/ysoserial-net \
+    && chmod 0755 /usr/local/bin/ysoserial-net \
+    && ysoserial-net --help 2>&1 | grep -q 'ysoserial.net generates' \
+    && ysoserial-net -g TypeConfuseDelegateMono -f BinaryFormatter -c 'calc' -o raw > /tmp/ysnet-selfcheck.bin 2>/dev/null \
+    && test -s /tmp/ysnet-selfcheck.bin \
+    && rm -f /tmp/ysnet-selfcheck.bin
+
 # Curated compact Web enumeration wordlists (OneListForAll micro & short)
 ARG ONELISTFORALL_COMMIT=32292ee62433c246826946824471d9b878b016c8
 ARG ONELISTFORALL_MICRO_SHA256=a1f0cc2e9ee61dc2d7ae2679cbe1a10915d92d8fd848a1102907506954693b7a
@@ -355,7 +527,7 @@ RUN mkdir -p /usr/share/wordlists \
 
 # Prebuilt Python penetration/CTF venv from venv-builder
 COPY --from=venv-builder /opt/ctf-venv /opt/ctf-venv
-RUN /opt/ctf-venv/bin/python -c "import bs4, bitstring, capstone, construct, cryptography, ddddocr, cv2, PIL, flask_unsign, gmpy2, httpx, impacket, lief, lxml, numpy, paramiko, pefile, pwn, Crypto, jwt, pymysql, pytesseract, redis, requests, ropper, scapy, sympy, z3; ddddocr.DdddOcr(show_ad=False)" \
+RUN /opt/ctf-venv/bin/python -c "import bs4, bitstring, capstone, construct, cryptography, ddddocr, cv2, PIL, flask_unsign, gmpy2, httpx, impacket, javaobj, lief, lxml, numpy, paramiko, pefile, pwn, Crypto, jwt, pymysql, pytesseract, redis, requests, ropper, scapy, sympy, ten, z3; ddddocr.DdddOcr(show_ad=False)" \
     && /opt/ctf-venv/bin/z3 --version >/dev/null \
     && /opt/ctf-venv/bin/ROPgadget --version >/dev/null
 
@@ -390,7 +562,13 @@ RUN chmod 0755 /opt/suisei-skills/password-spray-fuzz/scripts/cred_fuzz_gen.py \
     && chmod 0755 /opt/suisei-skills/linux-exploit-suggester/scripts/poc_build.sh \
     && chmod 0755 /opt/suisei-skills/asset-discovery/scripts/asset_fingerprint.py \
     && chmod 0755 /opt/suisei-skills/asset-discovery/scripts/nuclei_probe.py \
-    && chmod 0755 /opt/suisei-skills/config-path-fuzz/scripts/config_path_gen.py
+    && chmod 0755 /opt/suisei-skills/config-path-fuzz/scripts/config_path_gen.py \
+    && chmod 0755 /opt/suisei-skills/php-exploits/scripts/cnext-exploit.py \
+    && chmod 0755 /opt/suisei-skills/php-exploits/scripts/blind-cnext-exploit.py \
+    && chmod 0755 /opt/suisei-skills/php-exploits/scripts/roundcube-exploit.py \
+    && chmod 0755 /opt/suisei-skills/php-exploits/scripts/cosmicsting-cnext-exploit.py \
+    && chmod 0755 /opt/suisei-skills/ocr/scripts/preprocess_image.py \
+    && chmod 0755 /opt/suisei-skills/java-deserialization/scripts/jndi_ref_probe.py
 CMD ["sleep", "infinity"]
 
 # Heavy foundation image (`docker build --target base -t suisei-base:latest .`).
@@ -446,6 +624,12 @@ RUN chmod 0755 /opt/suisei-skills/password-spray-fuzz/scripts/cred_fuzz_gen.py \
     && chmod 0755 /opt/suisei-skills/asset-discovery/scripts/asset_fingerprint.py \
     && chmod 0755 /opt/suisei-skills/asset-discovery/scripts/nuclei_probe.py \
     && chmod 0755 /opt/suisei-skills/config-path-fuzz/scripts/config_path_gen.py \
+    && chmod 0755 /opt/suisei-skills/php-exploits/scripts/cnext-exploit.py \
+    && chmod 0755 /opt/suisei-skills/php-exploits/scripts/blind-cnext-exploit.py \
+    && chmod 0755 /opt/suisei-skills/php-exploits/scripts/roundcube-exploit.py \
+    && chmod 0755 /opt/suisei-skills/php-exploits/scripts/cosmicsting-cnext-exploit.py \
+    && chmod 0755 /opt/suisei-skills/ocr/scripts/preprocess_image.py \
+    && chmod 0755 /opt/suisei-skills/java-deserialization/scripts/jndi_ref_probe.py \
     && chmod 0755 /usr/local/bin/suisei-entrypoint.sh ./scripts/tsec-bench-bootstrap.mjs
 
 # Landlock fallback for the Subagent sandbox.

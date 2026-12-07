@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1
-
 ARG RUNTIME_BASE=base
 
 FROM ghcr.io/voidzero-dev/vite-plus:0.2.9 AS node-bin
@@ -101,6 +99,7 @@ RUN --mount=type=cache,id=pip-cache,target=/root/.cache/pip \
       coercer \
       colorama \
       construct \
+      cprint \
       cryptography \
       ddddocr \
       dnspython \
@@ -119,10 +118,12 @@ RUN --mount=type=cache,id=pip-cache,target=/root/.cache/pip \
       Pillow \
       pwntools \
       pycryptodome \
+      pycryptodomex \
       pyjwt \
       pymysql \
       pytesseract \
       pyyaml \
+      ratelimit \
       redis \
       requests \
       requests-toolbelt \
@@ -131,6 +132,7 @@ RUN --mount=type=cache,id=pip-cache,target=/root/.cache/pip \
       scapy \
       sympy \
       ten \
+      termcolor \
       z3-solver \
     && rm -rf /opt/ctf-venv/lib/python*/site-packages/pip* /opt/ctf-venv/bin/pip* \
     && find /opt/ctf-venv -type d -name '__pycache__' -exec rm -rf {} + \
@@ -232,6 +234,16 @@ RUN --mount=type=cache,id=apt-cache-base,target=/var/cache/apt,sharing=locked \
       libatomic1 \
       libfuse-dev \
       libimage-exiftool-perl \
+      libmono-microsoft-csharp4.0-cil \
+      libmono-system-data4.0-cil \
+      libmono-system-drawing4.0-cil \
+      libmono-system-identitymodel4.0-cil \
+      libmono-system-runtime-serialization-formatters-soap4.0-cil \
+      libmono-system-runtime-serialization4.0-cil \
+      libmono-system-transactions4.0-cil \
+      libmono-system-web-extensions4.0-cil \
+      libmono-system-web4.0-cil \
+      libmono-system-windows-forms4.0-cil \
       libstdc++6 \
       linux-libc-dev \
       ltrace \
@@ -621,11 +633,13 @@ RUN arch="$(dpkg --print-architecture)" \
     && mkdir -p /opt/enum4linux-ng \
     && tar -xzf /tmp/enum4linux-ng.tar.gz -C /opt/enum4linux-ng --strip-components=1 \
     && rm -f /tmp/enum4linux-ng.tar.gz \
+    && chmod -R a+rX /opt/enum4linux-ng \
     && printf '#!/bin/sh\nexec /opt/ctf-venv/bin/python /opt/enum4linux-ng/enum4linux-ng.py "$@"\n' > /usr/local/bin/enum4linux-ng \
-    && chmod 0755 /usr/local/bin/enum4linux-ng \
-    && enum4linux-ng --help >/dev/null
+    && chmod 0755 /usr/local/bin/enum4linux-ng
 
 # jwt_tool (JWT tampering/forgery) and GEF (gdb GDB enhanced features) from CyberPenda.
+# Python dependencies for jwt_tool are preinstalled in venv-builder; both wrappers are
+# smoke-tested below once /opt/ctf-venv is copied in.
 ARG JWT_TOOL_VERSION=2.3.0
 ARG GEF_VERSION=2026.01
 RUN gh_prefix="" \
@@ -635,16 +649,16 @@ RUN gh_prefix="" \
     && mkdir -p /opt/jwt_tool \
     && tar -xzf /tmp/jwt_tool.tar.gz -C /opt/jwt_tool --strip-components=1 \
     && rm -f /tmp/jwt_tool.tar.gz \
-    && PIP_INDEX_URL="${PIP_INDEX_URL}" /opt/ctf-venv/bin/python -m pip install --no-cache-dir -r /opt/jwt_tool/requirements.txt \
+    && chmod -R a+rX /opt/jwt_tool \
     && printf '#!/bin/sh\nexec /opt/ctf-venv/bin/python /opt/jwt_tool/jwt_tool.py "$@"\n' > /usr/local/bin/jwt_tool \
     && chmod 0755 /usr/local/bin/jwt_tool \
     && fetch_gh "https://github.com/hugsy/gef/archive/refs/tags/${GEF_VERSION}.tar.gz" /tmp/gef.tar.gz \
     && mkdir -p /opt/gef \
     && tar -xzf /tmp/gef.tar.gz -C /opt/gef --strip-components=1 \
     && rm -f /tmp/gef.tar.gz \
+    && chmod -R a+rX /opt/gef \
     && test -f /opt/gef/gef.py \
-    && printf 'source /opt/gef/gef.py\n' > /root/.gdbinit \
-    && jwt_tool -h >/dev/null 2>&1 || true
+    && printf 'source /opt/gef/gef.py\n' > /root/.gdbinit
 
 # Curated compact Web enumeration wordlists (OneListForAll micro & short)
 ARG ONELISTFORALL_COMMIT=32292ee62433c246826946824471d9b878b016c8
@@ -666,10 +680,12 @@ RUN mkdir -p /usr/share/wordlists \
 
 # Prebuilt Python penetration/CTF venv from venv-builder
 COPY --from=venv-builder /opt/ctf-venv /opt/ctf-venv
-RUN /opt/ctf-venv/bin/python -c "import bs4, bitstring, capstone, construct, cryptography, ddddocr, cv2, PIL, flask_unsign, gmpy2, httpx, impacket, javaobj, lief, lxml, numpy, paramiko, pefile, pwn, Crypto, jwt, pymysql, pytesseract, redis, requests, ropper, scapy, sympy, ten, z3, ldap3, yaml, dns, colorama; ddddocr.DdddOcr(show_ad=False)" \
-    && /opt/ctf-venv/bin/python -c "import bloodyad, coercer" \
+RUN /opt/ctf-venv/bin/python -c "import bs4, bitstring, capstone, construct, cryptography, ddddocr, cv2, PIL, flask_unsign, gmpy2, httpx, impacket, javaobj, lief, lxml, numpy, paramiko, pefile, pwn, Crypto, Cryptodome, jwt, pymysql, pytesseract, ratelimit, redis, requests, ropper, scapy, sympy, ten, termcolor, z3, ldap3, yaml, dns, colorama; ddddocr.DdddOcr(show_ad=False)" \
+    && /opt/ctf-venv/bin/python -c "import bloodyAD, coercer" \
     && /opt/ctf-venv/bin/z3 --version >/dev/null \
-    && /opt/ctf-venv/bin/ROPgadget --version >/dev/null
+    && /opt/ctf-venv/bin/ROPgadget --version >/dev/null \
+    && enum4linux-ng --help >/dev/null \
+    && jwt_tool -h >/dev/null
 
 # Credential wordlists from SecLists and compact CTF micro-wordlists from muteki.
 ARG SECLISTS_COMMIT=64e7d0b910015fa4e8dffa9fed7aba7d73e4673d
@@ -730,6 +746,10 @@ FROM sandbox-base AS base
 # Node.js runtime binary and prebuilt offline intel bundles
 COPY --from=node-bin /tmp/node /usr/local/bin/node
 COPY --from=nekozuki-seed /opt/suisei-nekozuki /opt/suisei-nekozuki
+# The Vollection bundle is ~1.2 GB unpacked. Keeping it compressed in the image
+# and unpacking it once into a mounted volume keeps the image layer small and
+# stable: the archive never changes between builds, so a registry push only
+# ships the changed application layers.
 RUN --mount=type=bind,source=vendor,target=/tmp/vendor \
     if [ ! -s /opt/suisei-nekozuki/corpus/tricks.db ] && [ -f /tmp/vendor/nekozuki-bundle.tar.zst ]; then \
       mkdir -p /opt/suisei-nekozuki \
@@ -737,11 +757,11 @@ RUN --mount=type=bind,source=vendor,target=/tmp/vendor \
       && chmod -R a+rX /opt/suisei-nekozuki \
       && test -s /opt/suisei-nekozuki/corpus/tricks.db; \
     fi \
+    && mkdir -p /opt/suisei-assets \
     && if [ -f /tmp/vendor/vollection-packages-all.tar.zst ]; then \
-      mkdir -p /opt/suisei-vollection \
-      && tar --zstd -xf /tmp/vendor/vollection-packages-all.tar.zst -C /opt/suisei-vollection \
-      && chmod -R a+rX /opt/suisei-vollection \
-      && test -s /opt/suisei-vollection/collected_vulnerabilities.db; \
+      cp /tmp/vendor/vollection-packages-all.tar.zst /opt/suisei-assets/vollection.tar.zst \
+      && chmod 0644 /opt/suisei-assets/vollection.tar.zst \
+      && test -s /opt/suisei-assets/vollection.tar.zst; \
     fi
 
 # Fast application runtime layer (rebuilds only code/deps/skills when RUNTIME_BASE=suisei-base:latest)

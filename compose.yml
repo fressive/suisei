@@ -10,7 +10,7 @@ services:
         PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
         GITHUB_MIRROR: ${GITHUB_MIRROR:-}
         NEKOZUKI_BASE_URL: ${NEKOZUKI_BASE_URL:-}
-    image: suisei-base:latest
+    image: ${SUISEI_BASE_IMAGE_REF:-suisei-base:latest}
 
   suisei:
     build:
@@ -23,7 +23,7 @@ services:
         PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
         GITHUB_MIRROR: ${GITHUB_MIRROR:-}
         NEKOZUKI_BASE_URL: ${NEKOZUKI_BASE_URL:-}
-    image: suisei:latest
+    image: ${SUISEI_IMAGE_REF:-suisei:latest}
     container_name: suisei
     init: true
     stop_grace_period: 60s
@@ -46,6 +46,7 @@ services:
       SUISEI_VOLLECTION_CONFIG: ${SUISEI_VOLLECTION_CONFIG:-}
       SUISEI_NEKOZUKI_CONFIG: ${SUISEI_NEKOZUKI_CONFIG:-}
       SUISEI_SANDBOX_BACKEND: ${SUISEI_SANDBOX_BACKEND:-}
+      SUISEI_ALLOW_HOST_SANDBOX: ${SUISEI_ALLOW_HOST_SANDBOX:-}
       SUISEI_SANDBOX_IMAGE: ${SUISEI_SANDBOX_IMAGE:-}
       SUISEI_SANDBOX_NETWORK: ${SUISEI_SANDBOX_NETWORK:-}
       SUISEI_SANDBOX_MEMORY: ${SUISEI_SANDBOX_MEMORY:-}
@@ -60,6 +61,7 @@ services:
     volumes:
       - suisei-data:/data
       - suisei-pi:/root/.pi
+      - suisei-vollection:/opt/suisei-vollection
       - /var/run/docker.sock:/var/run/docker.sock
     tmpfs:
       - /tmp:rw,nosuid,size=512m
@@ -80,3 +82,7 @@ volumes:
     name: suisei-data
   suisei-pi:
     name: suisei-pi
+  # The offline Vollection bundle is unpacked into this volume on first start,
+  # so it survives redeploys and never has to be shipped again.
+  suisei-vollection:
+    name: suisei-vollection

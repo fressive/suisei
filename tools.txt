@@ -12,7 +12,7 @@ SKILL SCRIPTS (MANDATORY: read the matching SKILL.md BEFORE writing ad-hoc fuzz/
   ocr: preprocess_image.py (/opt/suisei-skills/ocr/scripts/)
 
 WEB ENUM & WORDLISTS
-  ffuf, nuclei (/usr/share/nuclei-templates), curl, wget, jq
+  ffuf, nuclei (/usr/share/nuclei-templates), katana, httpx, subfinder, naabu, dalfox, gitleaks, curl, wget, jq
   WORDLISTS (/usr/share/wordlists/): passwords/ (common-100.txt, common-1k.txt, common-10k.txt, common-100k.txt, pwdb-top1k.txt, chinese-top1k.txt, chinese-top10k.txt, chinese-top100k.txt, ncsc-100k.txt, honeypot-multi.txt, darkweb-top10k.txt, probable-top12k.txt, corporate.txt, ssh-top20.txt, worst-500.txt, default-passwords.txt, cirt-net.txt, vnc-defaults.txt, rockyou-50.txt, rockyou-75.txt, rockyou.txt.gz when WITH_FULL_ROCKYOU=1), usernames/ (honeypot-ssh-1000.txt, names.txt, firstnames-usa-1000.txt, lastnames-usa-1000.txt), default-creds/ (all.txt, users.txt, passwords.txt, sources/), web/ (onelistforallmicro.txt, onelistforallshort.txt, onelistforall.txt), ctf-micro/ (paths.txt, passwords.txt, usernames.txt, sqli.txt, lfi.txt, flag_hunting.txt)
   /usr/share/wordlists/passwords/common-100.txt and ctf-micro/ paths/stems; for hydra/john use `-L ./users.txt` style files.
 
@@ -24,7 +24,10 @@ LINUX PRIVESC
   Read /opt/suisei-skills/linux-exploit-suggester/SKILL.md (privesc_enum.sh, LES, poc_build.sh offline static PoC).
 
 NETWORK & CLIENTS
-  nmap, nc, ncat, socat, tcpdump, tshark, curl, openssl, ssh, sshpass, ftp, smbclient, ldapsearch, mysql, psql, redis-cli, sqlite3, dig, whois
+  nmap, nc, ncat, socat, tcpdump, tshark, chisel, rlwrap, curl, openssl, ssh, sshpass, ftp, smbclient, ldapsearch, mysql, psql, redis-cli, sqlite3, dig, whois
+
+AD / WINDOWS / CLOUD
+  enum4linux-ng, bloodyad, coercer, kerbrute, jwt_tool (AD 域枚举/横向、Kerberos 预认证爆破、JWT 篡改), cloudfox (云资产枚举). GEF 已 source 进 /root/.gdbinit.
 
 OCR, MEDIA, ARCHIVES & BINARY
   OCR/Stego: tesseract, zbarimg, exiftool, identify, pngcheck, pngcrush, optipng, gifsicle, steghide, outguess, stegsnow, foremost, binwalk, ent, yara
@@ -36,6 +39,7 @@ PYTHON (/opt/ctf-venv on PATH)
   Web/Auth: requests, httpx, beautifulsoup4, lxml, pyjwt, flask-unsign, javaobj-py3, ten
   PHP: see /opt/suisei-skills/php-exploits/scripts/ (cnext-exploit.py, blind-cnext-exploit.py, roundcube-exploit.py, cosmicsting-cnext-exploit.py, php_filter_chains_oracle_exploit/filters_chain_oracle_exploit.py)
   Pivot/DB: pymysql, redis, paramiko, impacket, scapy
+  AD/Rev: frida-tools, bloodyad, coercer, enum4linux-ng
   Crypto/Solver: pycryptodome, cryptography, sympy, gmpy2, z3-solver, numpy, bitstring, construct
   OCR/Img: ddddocr, cv2, PIL, pytesseract
   Binary/Pwn: pwntools, ROPgadget, ropper, capstone, lief, pefile

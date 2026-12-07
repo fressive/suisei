@@ -96,15 +96,21 @@ RUN --mount=type=cache,id=pip-cache,target=/root/.cache/pip \
     && PIP_INDEX_URL="${PIP_INDEX_URL}" /opt/ctf-venv/bin/python -m pip install \
       beautifulsoup4 \
       bitstring \
+      bloodyad \
       capstone \
+      coercer \
+      colorama \
       construct \
       cryptography \
       ddddocr \
+      dnspython \
       flask-unsign \
+      frida-tools \
       gmpy2 \
       httpx \
       impacket \
       javaobj-py3 \
+      ldap3 \
       lief \
       lxml \
       numpy \
@@ -116,6 +122,7 @@ RUN --mount=type=cache,id=pip-cache,target=/root/.cache/pip \
       pyjwt \
       pymysql \
       pytesseract \
+      pyyaml \
       redis \
       requests \
       requests-toolbelt \
@@ -249,6 +256,7 @@ RUN --mount=type=cache,id=apt-cache-base,target=/var/cache/apt,sharing=locked \
       qrencode \
       redis-tools \
       ripgrep \
+      samba-common-bin \
       smbclient \
       socat \
       sqlite3 \
@@ -269,11 +277,17 @@ RUN --mount=type=cache,id=apt-cache-base,target=/var/cache/apt,sharing=locked \
       zbar-tools \
       zip \
       zstd \
+      graphviz \
+      qemu-user-static \
+      rlwrap \
+      vim \
+      zsh \
     && rm -rf /usr/share/doc/* /usr/share/man/* \
     && for bin in /usr/sbin/john /usr/sbin/*2john /usr/sbin/unshadow /usr/sbin/unafs; do [ -e "$bin" ] && ln -sf "$bin" /usr/local/bin/; done || true
 
 # Standalone Web fuzzer (ffuf) and UPX unpacker
 ARG GITHUB_MIRROR=""
+ARG PIP_INDEX_URL=https://pypi.org/simple
 ARG FFUF_VERSION=2.1.0
 ARG FFUF_LINUX_AMD64_SHA256=fc2c82736c14dcbea4daf3d3cf3878c1c4773008ba45c2bc0fceba7d17b40bb5
 ARG UPX_VERSION=5.2.0
@@ -507,6 +521,130 @@ RUN gh_prefix="" \
     && test -s /tmp/ysnet-selfcheck.bin \
     && rm -f /tmp/ysnet-selfcheck.bin
 
+# Red-team / recon binaries ported from CyberPenda (ProjectDiscovery suite, XSS/cloud/AD helpers).
+# Pinned by version + SHA256 per architecture; the fetch_gh helper honours GITHUB_MIRROR.
+ARG SUBFINDER_VERSION=2.17.0
+ARG SUBFINDER_AMD64_SHA256=a39c3e5c7a26ef3c430915c4d6cbf7716a00f26769a75e9405aba796142eba37
+ARG SUBFINDER_ARM64_SHA256=24913d49dddc1d3a5e99a4a7580da5be980959b9415b96f52c4f7f4124392190
+ARG NAABU_VERSION=2.8.0
+ARG NAABU_AMD64_SHA256=6b93fd5d512fc571398cc1c3aae47afcd8573741a4cb9245ff6b30e88700b2e7
+ARG NAABU_ARM64_SHA256=855d3d383183ff9d8549f889cfb4c0530882942973d1dfa7a19d34c0345901dc
+ARG HTTPX_VERSION=1.13.0
+ARG HTTPX_AMD64_SHA256=8abb0789135f08b6f22033a3dd0506e5ac921634c938cc6f1f72416ebe76e4ec
+ARG HTTPX_ARM64_SHA256=57884c6a5d04d82eff35ee31a14996536f79ce9b7acccaa39a3d110ce8ab8b7d
+ARG KATANA_VERSION=1.9.0
+ARG KATANA_AMD64_SHA256=143281b738bfc745469447930529c085ac84122cf5c94ed25ed54542f1a8f59f
+ARG KATANA_ARM64_SHA256=363fcda8823f246bab8a3ede695dd4432c22dfd2a5a958ce653e28e32e2e13db
+ARG DALFOX_VERSION=3.3.0
+ARG DALFOX_AMD64_SHA256=7b6deb400cda5a100b7a8978e46ef974133df61e9ad1df5ed014c37093037a1c
+ARG DALFOX_ARM64_SHA256=2af849a6fbeb28326d6e52d0f3e3684e5afd0b789302d84717aa64fe50d752e5
+ARG KERBRUTE_VERSION=1.0.3
+ARG KERBRUTE_AMD64_SHA256=710a9d2653c8bd3689e451778dab9daec0de4c4c75f900788ccf23ef254b122a
+ARG CLOUDFOX_VERSION=2.0.5
+ARG CLOUDFOX_AMD64_SHA256=3cdc5a1a94ff14eb8df04d3dc8f9eca7db232a1315ceb8a7de26e4cb13e32fd5
+ARG CLOUDFOX_ARM64_SHA256=fcebd90329a8bb2f61c00cfb131572a44483251da532f1363a0ceb56541cd4ca
+ARG CHISEL_VERSION=1.12.0
+ARG CHISEL_AMD64_SHA256=f3f180f1d93aa72cce4e6386f98cc06569a0146fbd65eb4423cf83e6434bcfe6
+ARG CHISEL_ARM64_SHA256=2ec6152cd2c74fe0146d4d79e4e7aa174521368c56e433d55e023a92ea404ec3
+ARG GITLEAKS_VERSION=8.30.1
+ARG GITLEAKS_AMD64_SHA256=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+ARG GITLEAKS_ARM64_SHA256=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080
+RUN arch="$(dpkg --print-architecture)" \
+    && gh_prefix="" \
+    && if [ -n "${GITHUB_MIRROR}" ]; then gh_prefix="${GITHUB_MIRROR%/}/"; fi \
+    && fetch_gh() { url="$1"; out="$2"; if [ -n "${gh_prefix}" ] && wget -4 -q --tries=3 --timeout=30 --waitretry=2 "${gh_prefix}${url}" -O "${out}"; then return 0; fi; wget -4 -q --tries=5 --timeout=30 --waitretry=2 "${url}" -O "${out}"; } \
+    && case "$arch" in \
+      amd64) PD_ARCH=amd64 ; DX_ARCH=x86_64 ; SF_SHA="${SUBFINDER_AMD64_SHA256}" ; NA_SHA="${NAABU_AMD64_SHA256}" ; HX_SHA="${HTTPX_AMD64_SHA256}" ; KA_SHA="${KATANA_AMD64_SHA256}" ; DX_SHA="${DALFOX_AMD64_SHA256}" ; CF_SHA="${CLOUDFOX_AMD64_SHA256}" ; CH_SHA="${CHISEL_AMD64_SHA256}" ; GL_SHA="${GITLEAKS_AMD64_SHA256}" ; CF_ZIP=cloudfox-linux-amd64.zip ; GL_ASSET="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" ;; \
+      arm64) PD_ARCH=arm64 ; DX_ARCH=aarch64 ; SF_SHA="${SUBFINDER_ARM64_SHA256}" ; NA_SHA="${NAABU_ARM64_SHA256}" ; HX_SHA="${HTTPX_ARM64_SHA256}" ; KA_SHA="${KATANA_ARM64_SHA256}" ; DX_SHA="${DALFOX_ARM64_SHA256}" ; CF_SHA="${CLOUDFOX_ARM64_SHA256}" ; CH_SHA="${CHISEL_ARM64_SHA256}" ; GL_SHA="${GITLEAKS_ARM64_SHA256}" ; CF_ZIP=cloudfox-linux-arm64.zip ; GL_ASSET="gitleaks_${GITLEAKS_VERSION}_linux_arm64.tar.gz" ;; \
+      *) echo "Unsupported arch: $arch" >&2 && exit 1 ;; \
+    esac \
+    && projectdiscovery_install() { \
+         name="$1"; ver="$2"; sha="$3"; \
+         fetch_gh "https://github.com/projectdiscovery/${name}/releases/download/v${ver}/${name}_${ver}_linux_${PD_ARCH}.zip" "/tmp/${name}.zip" \
+         && echo "${sha}  /tmp/${name}.zip" | sha256sum -c - \
+         && unzip -oq "/tmp/${name}.zip" "${name}" -d /tmp \
+         && install -m 0755 "/tmp/${name}" "/usr/local/bin/${name}" \
+         && rm -f "/tmp/${name}" "/tmp/${name}.zip"; \
+       } \
+    && projectdiscovery_install subfinder "${SUBFINDER_VERSION}" "${SF_SHA}" \
+    && projectdiscovery_install naabu "${NAABU_VERSION}" "${NA_SHA}" \
+    && projectdiscovery_install httpx "${HTTPX_VERSION}" "${HX_SHA}" \
+    && projectdiscovery_install katana "${KATANA_VERSION}" "${KA_SHA}" \
+    && fetch_gh "https://github.com/hahwul/dalfox/releases/download/v${DALFOX_VERSION}/dalfox-v${DALFOX_VERSION}-linux-${DX_ARCH}.tar.gz" /tmp/dalfox.tar.gz \
+    && echo "${DX_SHA}  /tmp/dalfox.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/dalfox.tar.gz -C /tmp \
+    && install -m 0755 "$(find /tmp -maxdepth 2 -type f -name dalfox | head -1)" /usr/local/bin/dalfox \
+    && rm -rf /tmp/dalfox /tmp/dalfox.tar.gz \
+    && fetch_gh "https://github.com/BishopFox/cloudfox/releases/download/v${CLOUDFOX_VERSION}/${CF_ZIP}" /tmp/cloudfox.zip \
+    && echo "${CF_SHA}  /tmp/cloudfox.zip" | sha256sum -c - \
+    && unzip -oq /tmp/cloudfox.zip cloudfox/cloudfox -d /tmp \
+    && install -m 0755 /tmp/cloudfox/cloudfox /usr/local/bin/cloudfox \
+    && rm -rf /tmp/cloudfox /tmp/cloudfox.zip \
+    && fetch_gh "https://github.com/jpillora/chisel/releases/download/v${CHISEL_VERSION}/chisel_${CHISEL_VERSION}_linux_${PD_ARCH}.gz" /tmp/chisel.gz \
+    && echo "${CH_SHA}  /tmp/chisel.gz" | sha256sum -c - \
+    && gunzip -c /tmp/chisel.gz > /usr/local/bin/chisel \
+    && chmod 0755 /usr/local/bin/chisel \
+    && rm -f /tmp/chisel.gz \
+    && fetch_gh "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${GL_ASSET}" /tmp/gitleaks.tar.gz \
+    && echo "${GL_SHA}  /tmp/gitleaks.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks \
+    && install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks \
+    && rm -f /tmp/gitleaks /tmp/gitleaks.tar.gz \
+    && if [ "$arch" = "amd64" ]; then \
+         fetch_gh "https://github.com/ropnop/kerbrute/releases/download/v${KERBRUTE_VERSION}/kerbrute_linux_amd64" /tmp/kerbrute \
+         && echo "${KERBRUTE_AMD64_SHA256}  /tmp/kerbrute" | sha256sum -c - \
+         && install -m 0755 /tmp/kerbrute /usr/local/bin/kerbrute \
+         && rm -f /tmp/kerbrute; \
+       fi \
+    && subfinder -version >/dev/null 2>&1 || true \
+    && httpx -version >/dev/null 2>&1 || true \
+    && katana -version >/dev/null 2>&1 || true \
+    && naabu -version >/dev/null 2>&1 || true \
+    && dalfox --help >/dev/null \
+    && chisel --version >/dev/null \
+    && gitleaks version >/dev/null
+
+# Active-Directory / Windows enumeration helpers ported from CyberPenda.
+# enum4linux-ng is not on PyPI or Debian, so install it from a pinned upstream tag
+# into /opt and expose a wrapper backed by the shared ctf-venv (which provides the
+# ldap3/impacket dependencies via other packages). bloodyad/coercer are installed
+# into the ctf-venv by the venv-builder stage.
+ARG ENUM4LINUXNG_VERSION=1.3.10
+ARG ENUM4LINUXNG_TAR_SHA256=563235acd56278dbcc405e436d78cf29eaa55dc83b11b6c38d46077198f6a427
+RUN arch="$(dpkg --print-architecture)" \
+    && gh_prefix="" \
+    && if [ -n "${GITHUB_MIRROR}" ]; then gh_prefix="${GITHUB_MIRROR%/}/"; fi \
+    && fetch_gh() { url="$1"; out="$2"; if [ -n "${gh_prefix}" ] && wget -4 -q --tries=3 --timeout=30 --waitretry=2 "${gh_prefix}${url}" -O "${out}"; then return 0; fi; wget -4 -q --tries=5 --timeout=30 --waitretry=2 "${url}" -O "${out}"; } \
+    && fetch_gh "https://github.com/cddmp/enum4linux-ng/archive/refs/tags/v${ENUM4LINUXNG_VERSION}.tar.gz" /tmp/enum4linux-ng.tar.gz \
+    && echo "${ENUM4LINUXNG_TAR_SHA256}  /tmp/enum4linux-ng.tar.gz" | sha256sum -c - \
+    && mkdir -p /opt/enum4linux-ng \
+    && tar -xzf /tmp/enum4linux-ng.tar.gz -C /opt/enum4linux-ng --strip-components=1 \
+    && rm -f /tmp/enum4linux-ng.tar.gz \
+    && printf '#!/bin/sh\nexec /opt/ctf-venv/bin/python /opt/enum4linux-ng/enum4linux-ng.py "$@"\n' > /usr/local/bin/enum4linux-ng \
+    && chmod 0755 /usr/local/bin/enum4linux-ng \
+    && enum4linux-ng --help >/dev/null
+
+# jwt_tool (JWT tampering/forgery) and GEF (gdb GDB enhanced features) from CyberPenda.
+ARG JWT_TOOL_VERSION=2.3.0
+ARG GEF_VERSION=2026.01
+RUN gh_prefix="" \
+    && if [ -n "${GITHUB_MIRROR}" ]; then gh_prefix="${GITHUB_MIRROR%/}/"; fi \
+    && fetch_gh() { url="$1"; out="$2"; if [ -n "${gh_prefix}" ] && wget -4 -q --tries=3 --timeout=30 --waitretry=2 "${gh_prefix}${url}" -O "${out}"; then return 0; fi; wget -4 -q --tries=5 --timeout=30 --waitretry=2 "${url}" -O "${out}"; } \
+    && fetch_gh "https://github.com/ticarpi/jwt_tool/archive/refs/tags/v${JWT_TOOL_VERSION}.tar.gz" /tmp/jwt_tool.tar.gz \
+    && mkdir -p /opt/jwt_tool \
+    && tar -xzf /tmp/jwt_tool.tar.gz -C /opt/jwt_tool --strip-components=1 \
+    && rm -f /tmp/jwt_tool.tar.gz \
+    && PIP_INDEX_URL="${PIP_INDEX_URL}" /opt/ctf-venv/bin/python -m pip install --no-cache-dir -r /opt/jwt_tool/requirements.txt \
+    && printf '#!/bin/sh\nexec /opt/ctf-venv/bin/python /opt/jwt_tool/jwt_tool.py "$@"\n' > /usr/local/bin/jwt_tool \
+    && chmod 0755 /usr/local/bin/jwt_tool \
+    && fetch_gh "https://github.com/hugsy/gef/archive/refs/tags/${GEF_VERSION}.tar.gz" /tmp/gef.tar.gz \
+    && mkdir -p /opt/gef \
+    && tar -xzf /tmp/gef.tar.gz -C /opt/gef --strip-components=1 \
+    && rm -f /tmp/gef.tar.gz \
+    && test -f /opt/gef/gef.py \
+    && printf 'source /opt/gef/gef.py\n' > /root/.gdbinit \
+    && jwt_tool -h >/dev/null 2>&1 || true
+
 # Curated compact Web enumeration wordlists (OneListForAll micro & short)
 ARG ONELISTFORALL_COMMIT=32292ee62433c246826946824471d9b878b016c8
 ARG ONELISTFORALL_MICRO_SHA256=a1f0cc2e9ee61dc2d7ae2679cbe1a10915d92d8fd848a1102907506954693b7a
@@ -527,7 +665,8 @@ RUN mkdir -p /usr/share/wordlists \
 
 # Prebuilt Python penetration/CTF venv from venv-builder
 COPY --from=venv-builder /opt/ctf-venv /opt/ctf-venv
-RUN /opt/ctf-venv/bin/python -c "import bs4, bitstring, capstone, construct, cryptography, ddddocr, cv2, PIL, flask_unsign, gmpy2, httpx, impacket, javaobj, lief, lxml, numpy, paramiko, pefile, pwn, Crypto, jwt, pymysql, pytesseract, redis, requests, ropper, scapy, sympy, ten, z3; ddddocr.DdddOcr(show_ad=False)" \
+RUN /opt/ctf-venv/bin/python -c "import bs4, bitstring, capstone, construct, cryptography, ddddocr, cv2, PIL, flask_unsign, gmpy2, httpx, impacket, javaobj, lief, lxml, numpy, paramiko, pefile, pwn, Crypto, jwt, pymysql, pytesseract, redis, requests, ropper, scapy, sympy, ten, z3, ldap3, yaml, dns, colorama; ddddocr.DdddOcr(show_ad=False)" \
+    && /opt/ctf-venv/bin/python -c "import bloodyad, coercer" \
     && /opt/ctf-venv/bin/z3 --version >/dev/null \
     && /opt/ctf-venv/bin/ROPgadget --version >/dev/null
 

@@ -13,7 +13,7 @@
 [![Tests](https://img.shields.io/badge/tests-Vitest-6E9F18?logo=vitest&logoColor=white)](packages/core/src/__tests__)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-[设计意图](docs/intent.md) · [实现规格](docs/spec.md) · [部署指南](docs/deployment.md) · [写平台插件](docs/skills/suisei-platform-plugin/)
+[设计意图](docs/intent.md) · [实现规格](docs/spec.md) · [术语表](docs/glossary.md) · [ADR](docs/adr/) · [部署指南](docs/deployment.md) · [写平台插件](docs/skills/suisei-platform-plugin/)
 
 </div>
 
@@ -32,6 +32,8 @@
 - 📦 **按任务 Docker 沙盒** —— 每个 Task 独立容器 + workspace 挂载，叠加
   `bwrap` / `Landlock` 内核级文件系统隔离；本地与容器后端可无缝切换。
 - 🧪 **基准评测** —— 内置 TSecBench 平台插件，支持批量跑分、账号切换与自动判分。
+- 📚 **离线知识基线** —— 镜像内置 HackTricks 方法论、PayloadsAllTheThings 与 SecLists
+  子集，用 `pentest-knowledge-lookup` 检索；上游按 commit SHA 钉死，评测环境无需联网。
 - 📊 **可视化** —— React + Cytoscape 交互式攻击路径图、任务时间线、指标对比。
 
 ---
@@ -104,6 +106,23 @@ vp -C packages/cli exec node src/bin.ts serve
 | `SUISEI_DB` | 数据库文件路径 |
 | `SUISEI_AGENT_MODEL` / `SUISEI_PLANNER_MODEL` / `SUISEI_JUDGE_MODEL` | 各角色使用的 model |
 | `SUISEI_PORT` / `SUISEI_HOST` | API 监听地址 |
+
+---
+
+## 文档
+
+- [`docs/intent.md`](docs/intent.md) —— 设计意图
+- [`docs/spec.md`](docs/spec.md) —— 实现规格
+- [`docs/glossary.md`](docs/glossary.md) —— 术语表（领域语言，含要避开的说法）
+- [`docs/adr/`](docs/adr/) —— 架构决策记录，写的是「为什么」
+- [`docs/deployment.md`](docs/deployment.md) —— 部署（systemd / Docker / CTF 托管环境）
+- [`docs/plugins/tsec-benchmark.md`](docs/plugins/tsec-benchmark.md) —— TSecBench 平台插件
+- [`docs/skills/suisei-platform-plugin/`](docs/skills/suisei-platform-plugin/) ——
+  写平台插件的手册（平台连接、任务拉取、资产发现、结果提交、checker 实现、平台测试），
+  附带可复制的插件与测试模板
+
+这些是给人读的。运行时的 agent 看不到它们 —— 所有 agent 都跑在各自的 Task
+workspace（`<data_root>/tasks/<id>/workspace`，在仓库之外），仓库的文件对它们不存在。
 
 ---
 

@@ -4,8 +4,7 @@
 
 **面向 LLM Agent 的自动化渗透测试框架**
 
-用一张只增不改的 **Fact 因果图**组织整场渗透，把域内探索交给多 Agent 编排，
-把完成判定交给独立的 Checker —— 评判者不能是自证者。
+用一张只增不改的 **Fact 因果图**组织整场渗透，把域内探索交给多 Agent 编排。
 
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Node](https://img.shields.io/badge/Node-%E2%89%A522.19-339933?logo=nodedotjs&logoColor=white)](https://nodejs.org/)
@@ -17,45 +16,6 @@
 [设计意图](docs/intent.md) · [实现规格](docs/spec.md) · [部署指南](docs/deployment.md) · [写平台插件](docs/skills/suisei-platform-plugin/)
 
 </div>
-
----
-
-## 目录
-
-- [为什么是 Suisei](#为什么是-suisei)
-- [核心特性](#核心特性)
-- [架构](#架构)
-- [核心概念](#核心概念)
-- [快速开始](#快速开始)
-- [内置技能](#内置技能)
-- [命令行](#命令行)
-- [部署](#部署)
-- [包结构](#包结构)
-- [开发与测试](#开发与测试)
-- [安全须知](#安全须知)
-- [非目标](#非目标)
-- [许可证](#许可证)
-
----
-
-## 为什么是 Suisei
-
-Suisei 把**完成判定放在 Fact 图之外**。Agent 只说做了什么，判定由独立的 checker 给出。
-
-- **判定独立** —— 完成判定交给独立 checker（程序化 / LLM 评判 / 人工）。判定失败不会丢，
-  记为 Fact 并排除该方向，继续探索。
-- **作用域隔离** —— 按 Task 分区，一道题一个作用域。
-- **资产维度** —— Fact 显式引用 Asset（product / version / banner）。
-- **上下文克制** —— 作用域 + 增量 + 三级裁剪，Agent 不读全图。
-
-> **Checker 的结论权威，Agent 的判断不权威。** LLM 评判必须使用独立的 session、
-> 不同的 model/provider，并且必须显式给出判定标准 —— 否则就是自证通关。
-
-三条不可逾越的边界：
-
-1. **主 Agent 是 Fact 图的唯一写入者**，Subagent 只产出候选。
-2. **Subagent 之间不直接通信**，协调一律通过 Fact 图完成。
-3. **Checker 是完成判定的唯一权威**，Agent 的判断不封口。
 
 ---
 
@@ -101,7 +61,7 @@ flowchart TB
 **Fact** — 已确认的客观结论，不可变、只增。id 是内容哈希
 `sha256(task_id + "\0" + content)`，天然去重、身份不可伪造。
 
-**Possibility** — 一个探索方向，同时是"计划"和"因果边"。声明时是计划，结案时成为图上的一条边。
+**Possibility** — 一个探索方向，同时是 "计划" 和 "因果边"。声明时是计划，结案时成为图上的一条边。
 两者共用同一条记录，所以计划与事实不会失配。
 
 **Goal** — Task 要达成的终点，一个 Task 可有多个 Goal，各自独立判定与封口。Goal 自带 checker。
@@ -110,7 +70,7 @@ flowchart TB
 多父超边没有唯一的路径归属，推导会让两层结构互相污染。
 
 **探索线与 ref** — 一条 Possibility 链构成一条探索线，Task 上的 ref 指向当前活跃的线。
-ref 移动记入 reflog，"哪条线被放弃、为什么"永远可回溯。
+ref 移动记入 reflog，"哪条线被放弃、为什么" 永远可回溯。
 
 ---
 
@@ -144,28 +104,6 @@ vp -C packages/cli exec node src/bin.ts serve
 | `SUISEI_DB` | 数据库文件路径 |
 | `SUISEI_AGENT_MODEL` / `SUISEI_PLANNER_MODEL` / `SUISEI_JUDGE_MODEL` | 各角色使用的 model |
 | `SUISEI_PORT` / `SUISEI_HOST` | API 监听地址 |
-
----
-
-## 内置技能
-
-技能按攻击面信号自动挂载，也可由 Agent 通过 `load_skill` 按需读取。
-
-| 技能 | 场景 |
-| --- | --- |
-| `asset-discovery` | 资产发现、服务枚举、框架指纹 → 结构化 `asset/product/version/banner` |
-| `config-path-fuzz` | LFI/文件读取下的本地配置与凭据路径爆破 |
-| `password-spray-fuzz` | 口令喷洒与凭据模糊（Web / SSH / DB / 内网横向） |
-| `token-usage-fuzz` | 获得 Token/JWT/API Key 后的载体探测 |
-| `java-deserialization` | `ysoserial` / `java-chains` / JNDI 反序列化利用 |
-| `php-exploits` | CNEXT、php://filter 链、LFI-to-RCE、Roundcube 等 |
-| `linux-exploit-suggester` | 本地提权枚举与离线 PoC 构建 |
-| `ocr` | 验证码与图片文字识别（`ddddocr` + `tesseract`） |
-| `ghost-bits-cast-attack` | Ghost Bits 类型转换绕过 |
-
-> 镜像内置 Kali 风格工具链（nmap / nuclei+templates / ffuf / sqlmap / hydra / john /
-> subfinder / naabu / katana / httpx / dalfox / chisel / gitleaks / jwt_tool /
-> enum4linux-ng / bloodyad / kerbrute / cloudfox / ysoserial-net 等），版本与 SHA256 全量校验。
 
 ---
 
@@ -237,9 +175,6 @@ vp check             # 格式 + lint + 类型
 vp build             # 构建所有包（web 前端）
 ```
 
-只测"失败时说明代码真的坏了"的部分：Fact id 哈希、结构化输出解析的鲁棒性、超边与 ref
-的不变量、checker 的判定逻辑、上下文裁剪策略、并发限制、supervisor 判重。
-
 端到端验证（需要凭据，会调用真实模型）：
 
 ```bash
@@ -248,11 +183,6 @@ node src/__tests__/e2e.script.ts       # 单次派发
 node src/__tests__/e2e-loop.script.ts  # 完整闭环
 ```
 
-### 技术栈
-
-TypeScript · Node ≥ 22.19 · [Pi](https://github.com/earendil-works/pi-coding-agent) SDK
-（进程内，非 CLI 子进程）· SQLite（`node:sqlite` 内置）· vp (vite-plus) · React 19 ·
-Tailwind CSS 4 · Cytoscape.js
 
 ---
 
@@ -268,17 +198,7 @@ Tailwind CSS 4 · Cytoscape.js
 
 ---
 
-## 非目标
-
-- 不做多用户认证与权限系统
-- 不做分布式调度
-- 不做 PostgreSQL 后端（存储访问已抽象为 repository 接口）
-- 不做 Pi 之外的 Agent 框架
-
----
-
 ## 许可证
 
 本项目基于 [MIT License](LICENSE) 发布。
 
-<div align="center"><sub>Made with ❤️ for offensive-security research.</sub></div>

@@ -263,6 +263,29 @@ export async function bootstrapTsecBench({
     log("ORCHE_CONFIG is empty; skipping concurrency Base64 import");
   }
 
+  // If the imported config requested Docker sandbox (`sandboxBackend="docker"`)
+  // in an environment without Docker daemon access (common inside benchmark
+  // containers), downgrade to local sandbox isolation before launching tasks.
+  try {
+    const currentSettings = await requestJson(`${baseUrl}/api/settings`);
+    if (
+      currentSettings?.runtime?.sandboxBackend === "docker" &&
+      currentSettings?.sandbox?.dockerAvailable === false
+    ) {
+      await requestJson(`${baseUrl}/api/settings`, {
+        method: "PATCH",
+        body: { sandboxBackend: "local" },
+      });
+      log(
+        "ORCHE_CONFIG requested sandboxBackend=docker, but Docker daemon is unavailable; falling back to sandboxBackend=local",
+      );
+    }
+  } catch (err) {
+    log(
+      `Warning: failed to verify Docker sandbox availability (${err instanceof Error ? err.message : String(err)})`,
+    );
+  }
+
   // Keep auto-scheduling paused until tasks are synced, sorted, and enqueued.
   await requestJson(`${baseUrl}/api/scheduler/config`, {
     method: "PATCH",

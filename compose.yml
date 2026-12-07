@@ -52,6 +52,7 @@ services:
       SUISEI_SANDBOX_CPUS: ${SUISEI_SANDBOX_CPUS:-}
       SUISEI_SANDBOX_PIDS_LIMIT: ${SUISEI_SANDBOX_PIDS_LIMIT:-}
       SUISEI_SANDBOX_HOST_DATA_DIR: ${SUISEI_SANDBOX_HOST_DATA_DIR:-}
+      SUISEI_CALLBACK_HOST: ${SUISEI_CALLBACK_HOST:-}
       TSEC_PROJECT_TITLE: ${TSEC_PROJECT_TITLE:-}
       NEKOZUKI_DISABLE: ${NEKOZUKI_DISABLE:-}
     ports:
@@ -60,6 +61,8 @@ services:
       - suisei-data:/data
       - suisei-pi:/root/.pi
       - /var/run/docker.sock:/var/run/docker.sock
+    tmpfs:
+      - /tmp:rw,nosuid,size=512m
     # Required for the Subagent sandbox's bubblewrap layer. Without these the
     # container cannot create the user/mount namespace bwrap needs, and the
     # kernel isolation layer silently degrades (see packages/core/src/agent/

@@ -271,4 +271,72 @@ describe("tsec-bench Docker bootstrap", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("downgrades imported sandboxBackend='docker' to 'local' when Docker daemon is unavailable", async () => {
+    const expectedToken = "tsec-bench-token-docker-fallback";
+    const mockTsec = createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/openapi/v1/challenges") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([]));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => mockTsec.listen(0, "127.0.0.1", () => resolve()));
+    const mockAddr = mockTsec.address();
+    if (!mockAddr || typeof mockAddr === "string") {
+      throw new Error("expected tcp address for mock TSec server");
+    }
+    const benchmarkBaseUrl = `http://127.0.0.1:${mockAddr.port}`;
+
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-tsec-docker-fallback-"));
+    const app = new Suisei({
+      databasePath: ":memory:",
+      dataRoot: tempDir,
+      recoverStale: false,
+      log: () => undefined,
+    });
+    app.registerPlatformProvider(tsecBenchmarkProvider);
+    // Simulate a benchmark container with no reachable Docker daemon.
+    app.dockerSandbox.probeAvailable = async () => ({
+      available: false,
+      reason: "Cannot connect to the Docker daemon at unix:///var/run/docker.sock",
+    });
+    const { port } = await app.serve(0, "127.0.0.1");
+    const suiseiUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const orcheWithDocker = encodeConfigBase64({
+        format: "suisei-concurrency-config/v1",
+        concurrency: {
+          maxConcurrentSubagents: 4,
+          sandboxBackend: "docker",
+          sandboxDockerNetwork: "host",
+        },
+      });
+      const logs: string[] = [];
+      const res = await bootstrapTsecBench({
+        env: {
+          TSEC_BENCH: "true",
+          BENCHMARK_TOKEN: expectedToken,
+          BENCHMARK_BASE_URL: benchmarkBaseUrl,
+          ORCHE_CONFIG: orcheWithDocker,
+        },
+        suiseiUrl,
+        dataDir: tempDir,
+        log: (m) => logs.push(m),
+      });
+
+      expect(res.skipped).toBe(false);
+      expect(logs.some((line) => line.includes("falling back to sandboxBackend=local"))).toBe(true);
+      const settingsRes = await (await fetch(`${suiseiUrl}/api/settings`)).json();
+      expect(settingsRes.runtime.sandboxBackend).toBe("local");
+      expect(settingsRes.sandbox.dockerAvailable).toBe(false);
+      expect(settingsRes.sandbox.isolationLayer).not.toBe("docker");
+    } finally {
+      await app.close();
+      mockTsec.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

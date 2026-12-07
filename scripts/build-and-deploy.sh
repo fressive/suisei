@@ -11,6 +11,11 @@ SERVICE_NAME="${SERVICE_NAME:-suisei}"
 RUNTIME_IMAGE="${RUNTIME_IMAGE:-suisei:latest}"
 SANDBOX_IMAGE="${SANDBOX_IMAGE:-suisei-sandbox:latest}"
 BASE_IMAGE="${BASE_IMAGE:-suisei-base:latest}"
+# Registry mode: images are pushed to a registry and the remote pulls them.
+# The registry stores layers content-addressed, so a pull only transfers the
+# layers that actually changed instead of the whole image.
+REGISTRY="${SUISEI_REGISTRY:-}"
+DEPLOY_TAG="${SUISEI_DEPLOY_TAG:-}"
 
 NPM_CONFIG_REGISTRY="${NPM_CONFIG_REGISTRY:-}"
 PIP_INDEX_URL="${PIP_INDEX_URL:-}"
@@ -45,6 +50,9 @@ Options:
   --deploy-only        Skip local build; push current local images to remote
   --remote USER@HOST   Override remote SSH target (required; or set REMOTE_HOST)
   --compose-dir DIR    Override remote compose directory (default: ~/suisei)
+  --registry REGISTRY  Push images to REGISTRY and let the remote pull them.
+                       Only changed layers are transferred.
+  --tag TAG            Registry tag to publish (default: short git SHA, else latest)
   --no-sync-compose    Do not sync local `compose.yml` to remote compose directory
   --no-rollback-tag    Do not tag existing remote images as `rollback-YYYYMMDD-HHMM`
   -h, --help           Show this help
@@ -54,6 +62,7 @@ Environment overrides:
   NPM_CONFIG_REGISTRY, PIP_INDEX_URL, GITHUB_MIRROR, NEKOZUKI_BASE_URL,
   WITH_FULL_ROCKYOU, WORDLIST_MIRROR, ZSTD_LEVEL (default: 3),
   SUISEI_ALLOW_HOST_SANDBOX (default: true),
+  SUISEI_REGISTRY, SUISEI_DEPLOY_TAG,
   KEEP_ROLLBACK_TAGS (default: 2)
 EOF
 }
@@ -114,6 +123,33 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-sync-compose)
       SYNC_COMPOSE=0
+      shift
+      ;;
+    --registry)
+      require_opt_arg "$1" "$#" "${2:-}"
+      REGISTRY="${2%/}"
+      shift 2
+      ;;
+    --registry=*)
+      REGISTRY="${1#*=}"
+      REGISTRY="${REGISTRY%/}"
+      if [[ -z "${REGISTRY}" ]]; then
+        echo "Error: --registry requires a non-empty value." >&2
+        exit 1
+      fi
+      shift
+      ;;
+    --tag)
+      require_opt_arg "$1" "$#" "${2:-}"
+      DEPLOY_TAG="$2"
+      shift 2
+      ;;
+    --tag=*)
+      DEPLOY_TAG="${1#*=}"
+      if [[ -z "${DEPLOY_TAG}" ]]; then
+        echo "Error: --tag requires a non-empty value." >&2
+        exit 1
+      fi
       shift
       ;;
     --no-rollback-tag)
@@ -275,39 +311,105 @@ if [[ "${WITH_SANDBOX}" -eq 1 ]]; then
   CANDIDATES+=("${SANDBOX_IMAGE}")
 fi
 
-IMAGES_TO_PUSH=()
 for img in "${CANDIDATES[@]}"; do
   if ! docker image inspect "${img}" >/dev/null 2>&1; then
     echo "Error: local image not found: ${img}" >&2
     exit 1
   fi
-  local_id="$(docker image inspect --format '{{.Id}}' "${img}")"
-  remote_id="$(remote_ssh "docker image inspect --format '{{.Id}}' $(printf '%q' "${img}") 2>/dev/null || true")"
-  if [[ -n "${remote_id}" && "${local_id}" == "${remote_id}" ]]; then
-    log "Skipping ${img} (remote already matches ${local_id:0:19})"
-  else
-    remote_short="${remote_id:+${remote_id:0:19}}"
-    log "Queued ${img}: local=${local_id:0:19} remote=${remote_short:-<none>}"
-    IMAGES_TO_PUSH+=("${img}")
-  fi
 done
 
-if [[ "${#IMAGES_TO_PUSH[@]}" -gt 0 ]]; then
+# ---------------------------------------------------------------------------
+# Transfer
+# ---------------------------------------------------------------------------
+# Two modes:
+#   registry — push to a registry, remote pulls. The registry stores layers
+#              content-addressed, so only changed layers cross the network.
+#   stream   — no registry: `docker save | zstd | ssh docker load`. The whole
+#              image is transferred, so it is skipped when the remote already
+#              has the identical image.
+# ---------------------------------------------------------------------------
+
+registry_ref() {
+  # registry_ref <local image> -> <registry>/<repo>:<tag>
+  local img="$1" repo
+  repo="$(image_repo "${img}")"
+  printf '%s/%s:%s' "${REGISTRY}" "${repo}" "${DEPLOY_TAG}"
+}
+
+if [[ -n "${REGISTRY}" ]]; then
+  if [[ -z "${DEPLOY_TAG}" ]]; then
+    DEPLOY_TAG="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || true)"
+  fi
+  if [[ -z "${DEPLOY_TAG}" ]]; then
+    DEPLOY_TAG="latest"
+  fi
+
+  log "Publishing images to ${REGISTRY} with tag ${DEPLOY_TAG}..."
+  for img in "${CANDIDATES[@]}"; do
+    ref="$(registry_ref "${img}")"
+    docker tag "${img}" "${ref}"
+    docker tag "${img}" "${REGISTRY}/$(image_repo "${img}"):latest"
+    docker push "${ref}"
+    docker push "${REGISTRY}/$(image_repo "${img}"):latest"
+  done
+
+  log "Pulling images on ${REMOTE_HOST}..."
+  for img in "${CANDIDATES[@]}"; do
+    ref="$(registry_ref "${img}")"
+    remote_ssh "docker pull $(printf '%q' "${ref}")"
+  done
+
   if [[ "${ROLLBACK_TAG}" -eq 1 ]]; then
     ts="$(date '+%Y%m%d-%H%M')"
-    log "Tagging existing remote images with rollback-${ts}..."
-    for img in "${IMAGES_TO_PUSH[@]}"; do
+    log "Tagging the currently running remote image as rollback-${ts}..."
+    for img in "${CANDIDATES[@]}"; do
       repo="$(image_repo "${img}")"
       remote_ssh "if docker image inspect $(printf '%q' "${img}") >/dev/null 2>&1; then docker tag $(printf '%q' "${img}") $(printf '%q' "${repo}:rollback-${ts}"); fi"
     done
   fi
 
-  log "Streaming ${IMAGES_TO_PUSH[*]} (zstd -T0 -${ZSTD_LEVEL}) to ${REMOTE_HOST}..."
-  docker save "${IMAGES_TO_PUSH[@]}" \
-    | zstd -T0 "-${ZSTD_LEVEL}" -c \
-    | remote_ssh 'zstd -d -c | docker load'
+  RUNTIME_IMAGE_REF="$(registry_ref "${RUNTIME_IMAGE}")"
+  SANDBOX_IMAGE_REF="$(registry_ref "${SANDBOX_IMAGE}")"
 else
-  log "All selected images already up to date on ${REMOTE_HOST}."
+  log "Checking remote host (${REMOTE_HOST}) tools and existing image IDs..."
+  remote_ssh 'command -v docker >/dev/null && command -v zstd >/dev/null' || {
+    echo "Error: remote host lacks docker or zstd." >&2
+    exit 1
+  }
+
+  IMAGES_TO_PUSH=()
+  for img in "${CANDIDATES[@]}"; do
+    local_id="$(docker image inspect --format '{{.Id}}' "${img}")"
+    remote_id="$(remote_ssh "docker image inspect --format '{{.Id}}' $(printf '%q' "${img}") 2>/dev/null || true")"
+    if [[ -n "${remote_id}" && "${local_id}" == "${remote_id}" ]]; then
+      log "Skipping ${img} (remote already matches ${local_id:0:19})"
+    else
+      remote_short="${remote_id:+${remote_id:0:19}}"
+      log "Queued ${img}: local=${local_id:0:19} remote=${remote_short:-<none>}"
+      IMAGES_TO_PUSH+=("${img}")
+    fi
+  done
+
+  if [[ "${#IMAGES_TO_PUSH[@]}" -gt 0 ]]; then
+    if [[ "${ROLLBACK_TAG}" -eq 1 ]]; then
+      ts="$(date '+%Y%m%d-%H%M')"
+      log "Tagging existing remote images with rollback-${ts}..."
+      for img in "${IMAGES_TO_PUSH[@]}"; do
+        repo="$(image_repo "${img}")"
+        remote_ssh "if docker image inspect $(printf '%q' "${img}") >/dev/null 2>&1; then docker tag $(printf '%q' "${img}") $(printf '%q' "${repo}:rollback-${ts}"); fi"
+      done
+    fi
+
+    log "Streaming ${IMAGES_TO_PUSH[*]} (zstd -T0 -${ZSTD_LEVEL}) to ${REMOTE_HOST}..."
+    docker save "${IMAGES_TO_PUSH[@]}" \
+      | zstd -T0 "-${ZSTD_LEVEL}" -c \
+      | remote_ssh 'zstd -d -c | docker load'
+  else
+    log "All selected images already up to date on ${REMOTE_HOST}."
+  fi
+
+  RUNTIME_IMAGE_REF="${RUNTIME_IMAGE}"
+  SANDBOX_IMAGE_REF="${SANDBOX_IMAGE}"
 fi
 
 REMOTE_CD_EXPR="$(remote_dir_expr "${REMOTE_COMPOSE_DIR}")"
@@ -322,7 +424,7 @@ if [[ "${SYNC_COMPOSE}" -eq 1 ]]; then
 fi
 
 log "Restarting remote container via docker compose (${REMOTE_COMPOSE_DIR})..."
-remote_ssh "cd ${REMOTE_CD_EXPR} && SUISEI_ALLOW_HOST_SANDBOX=$(printf '%q' "${SUISEI_ALLOW_HOST_SANDBOX}") docker compose up -d --no-build $(printf '%q' "${SERVICE_NAME}")"
+remote_ssh "cd ${REMOTE_CD_EXPR} && SUISEI_ALLOW_HOST_SANDBOX=$(printf '%q' "${SUISEI_ALLOW_HOST_SANDBOX}") SUISEI_IMAGE_REF=$(printf '%q' "${RUNTIME_IMAGE_REF}") SUISEI_SANDBOX_IMAGE=$(printf '%q' "${SANDBOX_IMAGE_REF}") docker compose up -d --no-build $(printf '%q' "${SERVICE_NAME}")"
 
 remote_container_id="$(remote_ssh "cd ${REMOTE_CD_EXPR} && docker compose ps -q $(printf '%q' "${SERVICE_NAME}") | head -n 1")"
 if [[ -z "${remote_container_id}" ]]; then

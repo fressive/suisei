@@ -300,6 +300,41 @@ volumes:
 docker compose up -d
 ```
 
+### 一键构建与远程部署
+
+`scripts/build-and-deploy.sh` 负责构建镜像、传到远端并重启远端服务：
+
+```bash
+# 流式传输（无 registry）
+scripts/build-and-deploy.sh --remote user@host
+
+# registry 模式：只传发生变化的层
+scripts/build-and-deploy.sh --remote user@host --registry registry.example.com/suisei
+```
+
+两种模式的差别：
+
+| 模式 | 传输方式 | 一次代码改动的传输量 |
+| --- | --- | --- |
+| 流式（默认） | `docker save \| zstd \| ssh docker load` | 整个镜像（runtime 约 2 GB） |
+| registry | `docker push` + 远端 `docker pull` | 只有变化的层（约 130 MB） |
+
+registry 按内容寻址存储层，未变化的层远端已有，不会重复下载。发布时同时打两个 tag：
+`<tag>`（默认取 git 短 SHA）与 `latest`，远端按 `<tag>` 精确拉取。
+
+镜像 ref 可用 `SUISEI_IMAGE_REF` / `SUISEI_SANDBOX_IMAGE` 覆盖，部署脚本会自动传入。
+
+### 数据卷
+
+| 卷 | 内容 |
+| --- | --- |
+| `suisei-data` | SQLite 数据库与 Task workspace |
+| `suisei-pi` | Pi 的配置与凭据 |
+| `suisei-vollection` | 离线漏洞库（首次启动时从镜像内压缩包解出，之后一直复用） |
+
+`suisei-vollection` 让 1.2 GB 的漏洞库不必随每次部署重传：镜像里只放压缩包，
+首次启动解到卷里，之后重建容器都不影响。
+
 ### 容器里跑 agent 的注意事项
 
 agent 要执行渗透命令（nmap、curl、python），所以：

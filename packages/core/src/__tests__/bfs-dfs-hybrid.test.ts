@@ -357,7 +357,7 @@ describe("Hybrid BFS+DFS search mode & surface-organized graph paths", () => {
     expect(binPlanPrompt).toContain('默认 `search_mode: "dfs"`');
   });
 
-  it("caps BFS thinking to medium while keeping full timeout budget for both BFS and DFS", async () => {
+  it("caps BFS thinking to medium and tightens BFS timeout budget while keeping full budget for DFS", async () => {
     const wsDir = makeTmp("suisei-orch-hybrid-");
     const db = new Database(":memory:");
     const repos = createSqliteRepositories(db);
@@ -410,7 +410,7 @@ describe("Hybrid BFS+DFS search mode & surface-organized graph paths", () => {
     expect(capturedSessions).toHaveLength(2);
     const [bfsSession, dfsSession] = capturedSessions;
     expect(bfsSession?.options.thinkingLevel).toBe("medium");
-    expect(bfsSession?.prompt).toContain("本轮限 15m");
+    expect(bfsSession?.prompt).toContain("本轮限 7m");
     expect(bfsSession?.prompt).toContain("## 探索策略 (BFS 广度快筛)");
 
     expect(dfsSession?.options.thinkingLevel).toBe("max");

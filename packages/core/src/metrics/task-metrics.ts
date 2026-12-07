@@ -513,7 +513,12 @@ export function computeTaskMetrics(input: ComputeTaskMetricsInput): TaskMetrics 
   );
   const possibilityTotal = claimedPossibilities.length;
   const possibilityWasted = claimedPossibilities.filter(
-    (p) => !p.toFactId && !p.toGoalId && !p.supersededAt && (!p.targets || p.targets.length === 0),
+    (p) =>
+      !p.toFactId &&
+      !p.toGoalId &&
+      !p.supersededAt &&
+      !p.dormantAt &&
+      (!p.targets || p.targets.length === 0),
   ).length;
   const possibilityWasteRate =
     possibilityTotal > 0 ? round4(possibilityWasted / possibilityTotal) : 0;

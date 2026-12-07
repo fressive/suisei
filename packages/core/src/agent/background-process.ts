@@ -911,11 +911,14 @@ export function createBackgroundProcessTool(options: {
     parameters: backgroundProcessSchema,
     async execute(_toolCallId, params, signal) {
       if (options.sandbox.shouldStopExploring?.()) {
+        const stopText =
+          options.sandbox.stopExploringReason?.()?.trim() ||
+          "全部 Goal 已达成，请立即停止启动后台任务并输出最终 JSON 总结。";
         return {
           content: [
             {
               type: "text" as const,
-              text: "全部 Goal 已达成，请立即停止启动后台任务并输出最终 JSON 总结。",
+              text: stopText,
             },
           ],
           details: undefined,

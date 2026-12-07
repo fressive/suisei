@@ -11,7 +11,7 @@ import { assembleContext, type AssembledContext } from "../context/context.ts";
 import { CheckerService } from "../checker/checker-service.ts";
 import { createSubagentSession, runPrompt, type AgentSessionHandle } from "../agent/pi-runtime.ts";
 import { resolveRoleThinkingLevel } from "../agent/thinking-policy.ts";
-import { DEFAULT_SUBAGENT_TIMEOUT_MS, MAX_SUBAGENT_TIMEOUT_MS } from "../settings.ts";
+import { DEFAULT_SUBAGENT_TIMEOUT_MS } from "../settings.ts";
 import {
   LlmApiError,
   type LlmErrorKind,
@@ -121,6 +121,8 @@ export type TaskStopReason =
   | "task_stopped"
   | "task_paused"
   | "task_time_budget_exhausted"
+  | "task_hard_time_budget_exhausted"
+  | "task_soft_cost_budget_exhausted"
   | "task_cost_budget_exhausted"
   | "supervisor_terminated"
   | "supervisor_stalled"
@@ -299,6 +301,8 @@ export interface DispatchOptions {
   plannerAgentId?: string;
   /** Optional dynamic per-Task concurrency cap override (`<= maxConcurrentPerTask`). */
   taskLimitOverride?: number;
+  /** Remaining epoch/task time budget in ms; clamps Subagent deadline when smaller than mode timeout. */
+  maxBudgetMs?: number;
 }
 
 export interface DispatchResult {
@@ -379,9 +383,13 @@ function describeForceStopReason(reason: TaskStopReason | "timeout"): string {
     case "turn_budget_exhausted":
       return "达到单 Agent 收敛/轮次上限";
     case "task_time_budget_exhausted":
-      return "达到任务时间预算上限";
+      return "达到任务软时间预算上限";
+    case "task_hard_time_budget_exhausted":
+      return "达到任务硬时间预算上限";
+    case "task_soft_cost_budget_exhausted":
+      return "达到任务软费用/Token 预算上限";
     case "task_cost_budget_exhausted":
-      return "达到任务费用/Token 上限";
+      return "达到任务硬费用/Token 预算上限";
     case "task_paused":
       return "任务正在暂停";
     case "task_stopped":
@@ -430,6 +438,8 @@ export class Orchestrator {
   private readonly backgroundProcesses: TaskBackgroundProcessManager;
   private readonly assetIntelSync: AssetIntelSync;
   private readonly assetEnricher: AssetAutoEnricher;
+  private readonly lastContainerRecreateAtByTask = new Map<string, number>();
+  private readonly dockerFallbackWarnedTasks = new Set<string>();
 
   private options: OrchestratorOptions;
 
@@ -513,8 +523,8 @@ export class Orchestrator {
     return stopped;
   }
 
-  /** Build unified sandbox options (local bwrap/landlock OR per-task Docker container). */
-  private buildTaskSandboxOptions(input: {
+  /** Build unified sandbox options (per-task Docker container when reachable, else local bwrap/landlock). */
+  private async resolveTaskSandboxOptions(input: {
     taskId: string;
     cwd: string;
     taskRoot: string;
@@ -522,11 +532,28 @@ export class Orchestrator {
     extraReadOnlyPaths?: readonly string[];
     deadlineMs: number;
     shouldStopExploring: () => boolean;
+    stopExploringReason?: () => string | undefined;
     onBashActivity?: SubagentSandboxOptions["onBashActivity"];
     searchMode?: PossibilitySearchMode;
-  }): SubagentSandboxOptions {
+    targetHostHint?: string;
+  }): Promise<SubagentSandboxOptions> {
     const { workspaces, dockerSandbox, getSandboxBackend } = this.options;
-    const useDocker = getSandboxBackend?.() === "docker" && dockerSandbox !== undefined;
+    let activeDockerSandbox = getSandboxBackend?.() === "docker" ? dockerSandbox : undefined;
+    if (activeDockerSandbox) {
+      const probe = await activeDockerSandbox.probeAvailableCached();
+      if (!probe.available) {
+        activeDockerSandbox = undefined;
+        if (!this.dockerFallbackWarnedTasks.has(input.taskId)) {
+          this.dockerFallbackWarnedTasks.add(input.taskId);
+          const msg = `Docker 沙盒后端不可用（${probe.reason ?? "Docker daemon unreachable"}），已自动回退至本地沙盒隔离。`;
+          if (this.options.onTaskLog) {
+            this.options.onTaskLog(input.taskId, "warn", msg);
+          } else {
+            this.log("warn", msg);
+          }
+        }
+      }
+    }
     return {
       dataRoot: workspaces.getDataRoot(),
       taskRoot: input.taskRoot,
@@ -543,11 +570,12 @@ export class Orchestrator {
       ...(input.onBashActivity ? { onBashActivity: input.onBashActivity } : {}),
       ...(input.searchMode ? { searchMode: input.searchMode } : {}),
       shouldStopExploring: input.shouldStopExploring,
-      ...(useDocker
+      ...(input.stopExploringReason ? { stopExploringReason: input.stopExploringReason } : {}),
+      ...(activeDockerSandbox
         ? {
             docker: {
               ensureContainer: () =>
-                dockerSandbox.ensureTaskContainer({
+                activeDockerSandbox.ensureTaskContainer({
                   taskId: input.taskId,
                   cwd: input.cwd,
                   taskRoot: input.taskRoot,
@@ -556,6 +584,7 @@ export class Orchestrator {
                   ...(input.extraReadOnlyPaths
                     ? { extraReadOnlyPaths: input.extraReadOnlyPaths }
                     : {}),
+                  ...(input.targetHostHint ? { targetHostHint: input.targetHostHint } : {}),
                 }),
             },
           }
@@ -744,6 +773,8 @@ export class Orchestrator {
       reason === "goal_satisfied" ||
       reason === "task_paused" ||
       reason === "task_time_budget_exhausted" ||
+      reason === "task_hard_time_budget_exhausted" ||
+      reason === "task_soft_cost_budget_exhausted" ||
       reason === "task_cost_budget_exhausted"
     ) {
       this.backgroundProcesses.stopAllForTask(taskId);
@@ -757,6 +788,8 @@ export class Orchestrator {
       reason === "task_stopped" ||
       reason === "task_paused" ||
       reason === "task_time_budget_exhausted" ||
+      reason === "task_hard_time_budget_exhausted" ||
+      reason === "task_soft_cost_budget_exhausted" ||
       reason === "task_cost_budget_exhausted" ||
       reason === "goal_satisfied"
     ) {
@@ -792,9 +825,13 @@ export class Orchestrator {
           : reason === "task_paused"
             ? "程序正在暂停任务"
             : reason === "task_time_budget_exhausted"
-              ? "任务已达到总时间预算"
-              : reason === "task_cost_budget_exhausted"
-                ? "任务已达到费用/Token 预算上限"
+              ? "任务已达到软时间预算"
+              : reason === "task_hard_time_budget_exhausted"
+                ? "任务已达到硬时间预算上限"
+                : reason === "task_soft_cost_budget_exhausted"
+                  ? "任务已达到软费用/Token 预算"
+                  : reason === "task_cost_budget_exhausted"
+                    ? "任务已达到硬费用/Token 预算上限"
                 : reason === "llm_quota_exhausted"
                 ? "同任务 Agent 触发 LLM 配额/用量上限"
                 : reason === "llm_auth_error"
@@ -1403,11 +1440,19 @@ export class Orchestrator {
    * the Findings. Stating the budget and demanding an early first Fact gives
    * the agent a chance to finish, submit, and let the Goal seal stop siblings.
    */
-  private effectiveAgentTimeoutMs(_searchMode?: PossibilitySearchMode): number {
-    return Math.min(
-      MAX_SUBAGENT_TIMEOUT_MS,
-      Math.max(1_000, this.options.timeoutMs ?? DEFAULT_SUBAGENT_TIMEOUT_MS),
-    );
+  private effectiveAgentTimeoutMs(
+    searchMode?: PossibilitySearchMode,
+    maxBudgetMs?: number,
+  ): number {
+    const baseMs = Math.max(1_000, this.options.timeoutMs ?? DEFAULT_SUBAGENT_TIMEOUT_MS);
+    const modeCapMs =
+      searchMode === "bfs"
+        ? Math.min(baseMs, Math.max(5 * 60_000, Math.floor(baseMs * 0.45)))
+        : baseMs;
+    if (maxBudgetMs !== undefined && Number.isFinite(maxBudgetMs) && maxBudgetMs > 0) {
+      return Math.max(1_000, Math.min(modeCapMs, Math.floor(maxBudgetMs)));
+    }
+    return modeCapMs;
   }
 
   private budgetHint(timeoutMs = this.effectiveAgentTimeoutMs()): string {
@@ -1478,11 +1523,26 @@ export class Orchestrator {
           }
           return undefined;
         },
-        shouldShortCircuitClose: (id) => {
-          if (this.areAllTaskGoalsCovered(id) || this.isTaskHalted(id)) {
-            return "全部 Goal 已达成，主控正在自动回收容器资源，无需重复关闭；请立即停止探测并直接输出最终 JSON 总结。";
+        canRecreate: (id) => {
+          const lastAt = this.lastContainerRecreateAtByTask.get(id);
+          if (lastAt !== undefined && Date.now() - lastAt < 60_000) {
+            const waitSec = Math.max(1, Math.ceil((60_000 - (Date.now() - lastAt)) / 1000));
+            return `容器刚刚已重建过，请等待 ${waitSec}s 冷却后再尝试 recreate，避免并发重复重启。`;
           }
           return undefined;
+        },
+        shouldShortCircuitClose: (id) => {
+          if (this.areAllTaskGoalsCovered(id)) {
+            return "全部 Goal 已达成，主控正在自动回收容器资源，无需重复关闭；请立即停止探测并直接输出最终 JSON 总结。";
+          }
+          if (this.isTaskHalted(id)) {
+            return "当前任务已暂停或停止，主控正在回收容器资源；请立即停止探测并输出当前已确认事实的 JSON 总结。";
+          }
+          return undefined;
+        },
+        onRecreated: (id) => {
+          this.lastContainerRecreateAtByTask.set(id, Date.now());
+          this.log("info", `task ${id} 已通过 recreate 关闭并重建靶场容器`);
         },
         recordAddresses: (id, addresses) => {
           const targetTask = this.options.graph.getTask(id);
@@ -1916,6 +1976,7 @@ export class Orchestrator {
         ...(category ? { category } : {}),
         possibility,
         facts: taskFactsForScope,
+        scopedFacts: [...context.scope, ...context.delta],
         assets,
         ...(taskOriginFact ? { taskOrigin: taskOriginFact.content } : {}),
         intelPlugins,
@@ -1945,11 +2006,13 @@ export class Orchestrator {
         ...(intelHints.length > 0 ? { intelHints } : {}),
         webAccessEnabled,
       });
-      const agentTimeoutMs = this.effectiveAgentTimeoutMs(searchMode);
+      const agentTimeoutMs = this.effectiveAgentTimeoutMs(searchMode, options.maxBudgetMs);
       const deadlineMs = Date.now() + agentTimeoutMs;
       const pendingBashCommandsByCallId = new Map<string, string>();
+      const pendingReadPathsByCallId = new Map<string, string>();
       let lastCompletedBashCommand: string | undefined;
-      const sandboxOptions = this.buildTaskSandboxOptions({
+      const primaryTargetHint = containerScope?.entrypoints[0];
+      const sandboxOptions = await this.resolveTaskSandboxOptions({
         taskId: possibility.taskId,
         cwd: workspace,
         taskRoot: progressDir,
@@ -1957,6 +2020,7 @@ export class Orchestrator {
         extraReadOnlyPaths,
         deadlineMs,
         searchMode,
+        ...(primaryTargetHint ? { targetHostHint: primaryTargetHint } : {}),
         onBashActivity: (event) => {
           if (event.phase === "start") {
             const nowMs = Date.now();
@@ -1983,6 +2047,22 @@ export class Orchestrator {
           Boolean(entry.pendingForceStopReason) ||
           this.areAllTaskGoalsCovered(possibility.taskId) ||
           this.isTaskHalted(possibility.taskId),
+        stopExploringReason: () => {
+          if (this.areAllTaskGoalsCovered(possibility.taskId)) {
+            return "全部 Goal 已达成，请立即停止执行新命令并直接输出最终 JSON 总结。";
+          }
+          const reason = entry.stopReason ?? entry.pendingForceStopReason;
+          if (
+            reason === "task_time_budget_exhausted" ||
+            reason === "task_soft_cost_budget_exhausted"
+          ) {
+            return "当前任务已达到软预算并准备重新入列轮转，请立即停止新操作并直接输出已确认事实的 JSON 总结。";
+          }
+          if (reason === "task_paused") {
+            return "当前任务已暂停，请立即停止执行新命令并直接输出已确认事实的 JSON 总结。";
+          }
+          return "当前运行已停止或触发收敛中止，请立即停止执行新命令并直接输出已确认事实的 JSON 总结。";
+        },
       });
       const isKnownCveLine = /^vuln\/(?:known-cve|cve-)/i.test(possibility.path.trim());
       const maxTotalToolCalls = this.options.maxTotalToolCalls ?? 0;
@@ -2226,6 +2306,16 @@ export class Orchestrator {
       const activeBackgroundProcesses = this.listBackgroundTasks(possibility.taskId)
         .filter((proc) => proc.alive || proc.status === "completed" || proc.status === "failed")
         .slice(0, 10);
+      if (sandboxOptions.docker?.ensureContainer) {
+        try {
+          await sandboxOptions.docker.ensureContainer();
+        } catch {
+          // Non-fatal: bash tool will retry/report container setup error if needed.
+        }
+      }
+      const callbackEndpoint = sandboxOptions.docker
+        ? this.options.dockerSandbox?.getTaskCallbackEndpoint(possibility.taskId)
+        : undefined;
       const prompt = buildDiscoveryPrompt({
         possibility,
         taskId: possibility.taskId,
@@ -2251,6 +2341,10 @@ export class Orchestrator {
         ...(validationFacts.length > 0 ? { validationFacts } : {}),
         ...(intelHints.length > 0 ? { intelHints } : {}),
         ...(activeBackgroundProcesses.length > 0 ? { activeBackgroundProcesses } : {}),
+        ...(callbackEndpoint ? { callbackEndpoint } : {}),
+        ...(skillSelection.recommendedSkills.length > 0
+          ? { recommendedSkills: skillSelection.recommendedSkills }
+          : {}),
       });
 
       if (
@@ -2317,6 +2411,49 @@ export class Orchestrator {
       let steeredForRepeatedFailure = false;
       let steeredForConvergence = false;
       let steeredForCapConvergence = false;
+      let steeredForSkillRead = false;
+      const touchedRecommendedSkills = new Set<string>();
+      let bashCallsWithoutSkillRead = 0;
+      const markTouchedSkillFromText = (text: string): void => {
+        if (!text || skillSelection.recommendedSkills.length === 0) return;
+        const normalized = text.replace(/\\/g, "/");
+        for (const skill of skillSelection.recommendedSkills) {
+          if (
+            normalized.includes(skill.skillMdPath) ||
+            normalized.includes(`/${skill.name}/`) ||
+            normalized.includes(`${skill.name}/SKILL.md`) ||
+            normalized.includes(`${skill.name}/scripts/`)
+          ) {
+            touchedRecommendedSkills.add(skill.name);
+          }
+        }
+      };
+      const maybeSteerSkillReminder = (): void => {
+        if (
+          steeredForSkillRead ||
+          skillSelection.recommendedSkills.length === 0 ||
+          skillSelection.recommendedSkills.some((s) => touchedRecommendedSkills.has(s.name)) ||
+          entry.stopReason ||
+          entry.controller.signal.aborted ||
+          this.areAllTaskGoalsCovered(possibility.taskId) ||
+          this.isTaskHalted(possibility.taskId)
+        ) {
+          return;
+        }
+        const steerFn = (handle?.session as { steer?: (text: string) => Promise<void> } | undefined)
+          ?.steer;
+        if (typeof steerFn !== "function") return;
+        steeredForSkillRead = true;
+        const targets = skillSelection.recommendedSkills
+          .map((s) => `\`${s.skillMdPath}\` (${s.name})`)
+          .join("、");
+        void Promise.resolve(
+          steerFn.call(
+            handle!.session,
+            `[Skill 引导] 当前分支强匹配技能 ${targets}，但你尚未读取对应 \`SKILL.md\` 或调用其脚本即已连续运行多步 \`bash\` 试错。请先调用 \`read\` 读取 \`${skillSelection.recommendedSkills[0]!.skillMdPath}\` 获取标准化工作流、脚本 CLI 参数与小波次/限流策略，再继续探测。`,
+          ),
+        ).catch(() => undefined);
+      };
       const maxToolCallsWithoutFact = this.options.maxToolCallsWithoutFact ?? 0;
       const maxTotalTokens = this.options.maxTotalTokens ?? 1_500_000;
       const maybeSteerRepeatedFailure = (): void => {
@@ -2485,7 +2622,7 @@ export class Orchestrator {
                 const startEv = event as {
                   toolCallId?: unknown;
                   toolName?: unknown;
-                  args?: { command?: unknown };
+                  args?: { command?: unknown; path?: unknown; file_path?: unknown };
                 };
                 const nowMs = Date.now();
                 if (typeof startEv.toolName === "string" && startEv.toolName.length > 0) {
@@ -2498,6 +2635,17 @@ export class Orchestrator {
                   typeof startEv.args?.command === "string"
                 ) {
                   pendingBashCommandsByCallId.set(startEv.toolCallId, startEv.args.command);
+                } else if (startEv.toolName === "read" && typeof startEv.toolCallId === "string") {
+                  const readPath =
+                    typeof startEv.args?.path === "string"
+                      ? startEv.args.path
+                      : typeof startEv.args?.file_path === "string"
+                        ? startEv.args.file_path
+                        : undefined;
+                  if (readPath) {
+                    pendingReadPathsByCallId.set(startEv.toolCallId, readPath);
+                    markTouchedSkillFromText(readPath);
+                  }
                 }
               } else if (eventType === "tool_execution_end") {
                 toolExecutionCount += 1;
@@ -2509,11 +2657,23 @@ export class Orchestrator {
                   toolCallId?: unknown;
                   toolName?: unknown;
                   isError?: unknown;
-                  args?: { command?: unknown };
+                  args?: { command?: unknown; path?: unknown; file_path?: unknown };
                   result?: { isError?: unknown; content?: Array<{ type?: unknown; text?: unknown }> };
                 };
                 const isErr = ev.isError === true || ev.result?.isError === true;
-                if (ev.toolName === "bash") {
+                if (ev.toolName === "read") {
+                  const callId = typeof ev.toolCallId === "string" ? ev.toolCallId : undefined;
+                  const startedPath = callId ? pendingReadPathsByCallId.get(callId) : undefined;
+                  if (callId) pendingReadPathsByCallId.delete(callId);
+                  const readPath =
+                    startedPath ??
+                    (typeof ev.args?.path === "string"
+                      ? ev.args.path
+                      : typeof ev.args?.file_path === "string"
+                        ? ev.args.file_path
+                        : "");
+                  if (readPath) markTouchedSkillFromText(readPath);
+                } else if (ev.toolName === "bash") {
                   const callId = typeof ev.toolCallId === "string" ? ev.toolCallId : undefined;
                   const startedCmd = callId ? pendingBashCommandsByCallId.get(callId) : undefined;
                   if (callId) pendingBashCommandsByCallId.delete(callId);
@@ -2528,6 +2688,18 @@ export class Orchestrator {
                         .join("\n")
                     : "";
                   if (cmd) {
+                    markTouchedSkillFromText(cmd);
+                    if (
+                      skillSelection.recommendedSkills.length > 0 &&
+                      !skillSelection.recommendedSkills.some((s) =>
+                        touchedRecommendedSkills.has(s.name),
+                      )
+                    ) {
+                      bashCallsWithoutSkillRead += 1;
+                      if (bashCallsWithoutSkillRead >= 2) {
+                        maybeSteerSkillReminder();
+                      }
+                    }
                     operationRecorder.recordExecution({
                       tool: "bash",
                       command: cmd,
@@ -2780,6 +2952,8 @@ export class Orchestrator {
         (entry.stopReason === "goal_satisfied" ||
           entry.stopReason === "task_paused" ||
           entry.stopReason === "task_time_budget_exhausted" ||
+          entry.stopReason === "task_hard_time_budget_exhausted" ||
+          entry.stopReason === "task_soft_cost_budget_exhausted" ||
           entry.stopReason === "task_cost_budget_exhausted" ||
           entry.stopReason === "supervisor_terminated" ||
           entry.stopReason === "supervisor_stalled" ||
@@ -3064,7 +3238,7 @@ export class Orchestrator {
       });
       const agentTimeoutMs = Math.max(this.effectiveAgentTimeoutMs(), 10 * 60_000);
       const deadlineMs = Date.now() + agentTimeoutMs;
-      const sandboxOptions = this.buildTaskSandboxOptions({
+      const sandboxOptions = await this.resolveTaskSandboxOptions({
         taskId,
         cwd: workspace,
         taskRoot: progressDir,
@@ -3426,7 +3600,7 @@ export class Orchestrator {
       });
       const prompt = buildRecoverUserPrompt(plan);
 
-      const sandboxOptions = this.buildTaskSandboxOptions({
+      const sandboxOptions = await this.resolveTaskSandboxOptions({
         taskId,
         cwd: workspace,
         taskRoot: progressDir,
@@ -4167,9 +4341,13 @@ export class Orchestrator {
       case "task_paused":
         return "程序停止，任务已暂停";
       case "task_time_budget_exhausted":
-        return "任务已达到总时间预算，终止运行";
+        return "任务已达到软时间预算，结束本轮运行";
+      case "task_hard_time_budget_exhausted":
+        return "任务已达到硬时间预算上限，强制停止";
+      case "task_soft_cost_budget_exhausted":
+        return "任务已达到软费用/Token 预算，结束本轮运行";
       case "task_cost_budget_exhausted":
-        return "任务已达到费用/Token 预算上限，终止运行";
+        return "任务已达到硬费用/Token 预算上限，强制停止";
       case "supervisor_terminated":
         return "被 Supervisor 终止：探索方向重复";
       case "supervisor_stalled":

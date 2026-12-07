@@ -280,6 +280,25 @@ describe("subagent sandbox tools (P0-2 & P0-3)", () => {
     expect(stoppedRes.isError).toBe(true);
     expect((stoppedRes.content[0] as { text: string }).text).toContain("全部 Goal 已达成");
 
+    // When a custom stopExploringReason (e.g. soft budget rotation) is provided, surface it accurately.
+    const pausedTools = createSandboxedBuiltinTools(t.cwd, {
+      ...t.sandbox,
+      enableBwrap: false,
+      shouldStopExploring: () => true,
+      stopExploringReason: () => "当前任务已达到软预算并准备重新入列轮转，请停止新操作。",
+    });
+    const pausedBash = pausedTools.find((tool) => tool.name === "bash")!;
+    const pausedRes = await pausedBash.execute(
+      "b3b",
+      { command: "echo hi" },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect(pausedRes.isError).toBe(true);
+    expect((pausedRes.content[0] as { text: string }).text).toContain("软预算");
+    expect((pausedRes.content[0] as { text: string }).text).not.toContain("全部 Goal 已达成");
+
     // Even a rejected `bash` invocation returns a structured error quickly.
     stopFlag = false;
     const blockedRes = await bashTool.execute(

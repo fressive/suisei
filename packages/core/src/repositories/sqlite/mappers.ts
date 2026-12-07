@@ -1,6 +1,7 @@
 import { parseEdgeOperations } from "../../graph/edge-operations.ts";
 import { parsePossibilityCostProfile } from "../../graph/possibility-cost.ts";
 import { summarizeMessagesTokenUsage } from "../../agent/usage.ts";
+import { normalizeLegacyProjectBudgets } from "../../settings.ts";
 import type {
   AgentKind,
   AgentRunRecord,
@@ -78,7 +79,7 @@ export function toProject(row: Row): Project {
     id: str(row, "id"),
     title: str(row, "title"),
     description: str(row, "description"),
-    settings: parseMeta(row["settings"]) as ProjectSettings,
+    settings: normalizeLegacyProjectBudgets(parseMeta(row["settings"]) as ProjectSettings),
     createdAt: str(row, "created_at"),
   };
 }
@@ -135,6 +136,7 @@ export function toAsset(row: Row): Asset {
 
 export function toFact(row: Row): Fact {
   const isDynamic = Boolean(row["dynamic"]);
+  const isMilestone = Boolean(row["milestone"]);
   const epochRaw = row["container_epoch"];
   const containerEpoch = typeof epochRaw === "number" ? epochRaw : undefined;
   return {
@@ -147,6 +149,7 @@ export function toFact(row: Row): Fact {
     discoveredBy: strOrNull(row, "discovered_by"),
     createdAt: str(row, "created_at"),
     ...(isDynamic ? { dynamic: true } : {}),
+    ...(isMilestone ? { milestone: true } : {}),
     ...(containerEpoch !== undefined ? { containerEpoch } : {}),
     seq: Number(row["seq"] ?? 0),
   };
@@ -155,6 +158,9 @@ export function toFact(row: Row): Fact {
 export function toPossibility(row: Row): Possibility {
   const operations = parseEdgeOperations(row["operations_json"]);
   const costProfile = parsePossibilityCostProfile(row["cost_profile_json"]);
+  const dormantAt = strOrNull(row, "dormant_at");
+  const dormantByFactId = strOrNull(row, "dormant_by_fact_id");
+  const dormantReason = strOrNull(row, "dormant_reason");
   return {
     id: str(row, "id"),
     taskId: str(row, "task_id"),
@@ -169,6 +175,9 @@ export function toPossibility(row: Row): Possibility {
     createdAt: str(row, "created_at"),
     concludedAt: strOrNull(row, "concluded_at"),
     supersededAt: strOrNull(row, "superseded_at"),
+    ...(dormantAt ? { dormantAt } : {}),
+    ...(dormantByFactId ? { dormantByFactId } : {}),
+    ...(dormantReason ? { dormantReason } : {}),
     seq: Number(row["seq"] ?? 0),
     ...(operations ? { operations } : {}),
     ...(costProfile ? { costProfile } : {}),

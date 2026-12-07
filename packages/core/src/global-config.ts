@@ -180,6 +180,9 @@ const RUNTIME_SETTING_ALLOWLIST = new Set<string>([
   "nekozukiMode",
   "maxRounds",
   "requeueOnMaxRounds",
+  "taskTimeBudgetMinutes",
+  "taskCostBudgetUsd",
+  "taskTokenBudgetM",
   ...CONCURRENCY_SETTING_KEYS,
 ]);
 

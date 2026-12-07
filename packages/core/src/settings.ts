@@ -5,6 +5,7 @@ import type { SettingsRepository } from "./repositories/interfaces.ts";
 import type {
   NekozukiLookupMode,
   PossibilitySelectionMode,
+  ProjectSettings,
   RuntimeSettings,
   SchedulePolicy,
   ThinkingLevel,
@@ -21,6 +22,7 @@ const VALID_SCHEDULE_POLICIES = new Set<string>([
   "solves_asc",
   "difficulty_asc",
   "difficulty_desc",
+  "adaptive_cost",
 ]);
 
 export const DEFAULT_SUBAGENT_TIMEOUT_MS = 18 * 60 * 1000;
@@ -40,10 +42,14 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   timeoutMs: DEFAULT_SUBAGENT_TIMEOUT_MS,
   maxSubagents: 15,
   maxDispatchPerRound: 3,
-  taskTimeBudgetMinutes: 0,
-  taskCostBudgetUsd: 0,
-  taskTokenBudgetM: 0,
+  softTimeBudgetMinutes: 0,
+  hardTimeBudgetMinutes: 0,
+  softCostBudgetUsd: 0,
+  hardCostBudgetUsd: 0,
+  softTokenBudgetM: 0,
+  hardTokenBudgetM: 0,
   possibilitySelectionMode: "llm",
+  plannerIntervalSubagents: 0,
   autoScheduleEnabled: true,
   requeueOnMaxSubagents: false,
   factDedupEnabled: true,
@@ -222,10 +228,7 @@ export function loadRuntimeSettings(
       base.maxConcurrentPerProvider,
       1,
     ),
-    timeoutMs: Math.min(
-      MAX_SUBAGENT_TIMEOUT_MS,
-      readPositiveInt(stored[keyFor("timeoutMs")], base.timeoutMs, 1000),
-    ),
+    timeoutMs: readPositiveInt(stored[keyFor("timeoutMs")], base.timeoutMs, 1000),
     maxSubagents: readPositiveInt(
       stored[keyFor("maxSubagents")] ?? stored[keyFor("maxRounds")],
       base.maxSubagents,
@@ -235,6 +238,11 @@ export function loadRuntimeSettings(
       stored[keyFor("maxDispatchPerRound")],
       base.maxDispatchPerRound,
       1,
+    ),
+    plannerIntervalSubagents: readPositiveInt(
+      stored[keyFor("plannerIntervalSubagents")],
+      base.plannerIntervalSubagents ?? 0,
+      0,
     ),
     autoScheduleEnabled: readBoolean(
       stored[keyFor("autoScheduleEnabled")],
@@ -286,17 +294,29 @@ export function loadRuntimeSettings(
       base.maxConcurrentLocalTasks,
       0,
     ),
-    taskTimeBudgetMinutes: readNonNegativeNumber(
-      stored[keyFor("taskTimeBudgetMinutes")],
-      base.taskTimeBudgetMinutes ?? 0,
+    softTimeBudgetMinutes: readNonNegativeNumber(
+      stored[keyFor("softTimeBudgetMinutes")] ?? stored[keyFor("taskTimeBudgetMinutes")],
+      base.softTimeBudgetMinutes ?? base.taskTimeBudgetMinutes ?? 0,
     ),
-    taskCostBudgetUsd: readNonNegativeNumber(
-      stored[keyFor("taskCostBudgetUsd")],
-      base.taskCostBudgetUsd ?? 0,
+    hardTimeBudgetMinutes: readNonNegativeNumber(
+      stored[keyFor("hardTimeBudgetMinutes")],
+      base.hardTimeBudgetMinutes ?? 0,
     ),
-    taskTokenBudgetM: readNonNegativeNumber(
-      stored[keyFor("taskTokenBudgetM")],
-      base.taskTokenBudgetM ?? 0,
+    softCostBudgetUsd: readNonNegativeNumber(
+      stored[keyFor("softCostBudgetUsd")],
+      base.softCostBudgetUsd ?? 0,
+    ),
+    hardCostBudgetUsd: readNonNegativeNumber(
+      stored[keyFor("hardCostBudgetUsd")] ?? stored[keyFor("taskCostBudgetUsd")],
+      base.hardCostBudgetUsd ?? base.taskCostBudgetUsd ?? 0,
+    ),
+    softTokenBudgetM: readNonNegativeNumber(
+      stored[keyFor("softTokenBudgetM")],
+      base.softTokenBudgetM ?? 0,
+    ),
+    hardTokenBudgetM: readNonNegativeNumber(
+      stored[keyFor("hardTokenBudgetM")] ?? stored[keyFor("taskTokenBudgetM")],
+      base.hardTokenBudgetM ?? base.taskTokenBudgetM ?? 0,
     ),
     possibilitySelectionMode,
     autoHintAfterMinutes: readNonNegativeNumber(
@@ -379,6 +399,7 @@ export function saveRuntimeSettings(
       | "timeoutMs"
       | "maxSubagents"
       | "maxDispatchPerRound"
+      | "plannerIntervalSubagents"
       | "platformMaxContainers"
       | "maxConcurrentTasks"
       | "maxConcurrentRemoteTasks"
@@ -402,9 +423,12 @@ export function saveRuntimeSettings(
 
   const checkNonNegativeNumber = (
     field:
-      | "taskTimeBudgetMinutes"
-      | "taskCostBudgetUsd"
-      | "taskTokenBudgetM"
+      | "softTimeBudgetMinutes"
+      | "hardTimeBudgetMinutes"
+      | "softCostBudgetUsd"
+      | "hardCostBudgetUsd"
+      | "softTokenBudgetM"
+      | "hardTokenBudgetM"
       | "autoHintAfterMinutes"
       | "autoHintAfterTokensM",
     value: unknown,
@@ -520,7 +544,7 @@ export function saveRuntimeSettings(
       !VALID_SCHEDULE_POLICIES.has(patch.schedulePolicy)
     ) {
       throw new Error(
-        "schedulePolicy must be one of 'fifo', 'solves_desc', 'solves_asc', 'difficulty_asc', 'difficulty_desc'",
+        "schedulePolicy must be one of 'fifo', 'solves_desc', 'solves_asc', 'difficulty_asc', 'difficulty_desc', 'adaptive_cost'",
       );
     }
     candidate.schedulePolicy = patch.schedulePolicy;
@@ -541,16 +565,23 @@ export function saveRuntimeSettings(
   checkInt("maxConcurrentSubagents", patch.maxConcurrentSubagents, 1);
   checkInt("maxConcurrentPerTask", patch.maxConcurrentPerTask, 1);
   checkInt("maxConcurrentPerProvider", patch.maxConcurrentPerProvider, 1);
-  checkInt("timeoutMs", patch.timeoutMs, 1000, MAX_SUBAGENT_TIMEOUT_MS);
+  checkInt("timeoutMs", patch.timeoutMs, 1000);
   checkInt("maxSubagents", patch.maxSubagents ?? patch.maxRounds, 1);
   checkInt("maxDispatchPerRound", patch.maxDispatchPerRound, 1);
+  checkInt("plannerIntervalSubagents", patch.plannerIntervalSubagents, 0);
   checkInt("platformMaxContainers", patch.platformMaxContainers, 1);
   checkInt("maxConcurrentTasks", patch.maxConcurrentTasks, 1);
   checkInt("maxConcurrentRemoteTasks", patch.maxConcurrentRemoteTasks, 0);
   checkInt("maxConcurrentLocalTasks", patch.maxConcurrentLocalTasks, 0);
-  checkNonNegativeNumber("taskTimeBudgetMinutes", patch.taskTimeBudgetMinutes);
-  checkNonNegativeNumber("taskCostBudgetUsd", patch.taskCostBudgetUsd);
-  checkNonNegativeNumber("taskTokenBudgetM", patch.taskTokenBudgetM);
+  checkNonNegativeNumber(
+    "softTimeBudgetMinutes",
+    patch.softTimeBudgetMinutes ?? patch.taskTimeBudgetMinutes,
+  );
+  checkNonNegativeNumber("hardTimeBudgetMinutes", patch.hardTimeBudgetMinutes);
+  checkNonNegativeNumber("softCostBudgetUsd", patch.softCostBudgetUsd);
+  checkNonNegativeNumber("hardCostBudgetUsd", patch.hardCostBudgetUsd ?? patch.taskCostBudgetUsd);
+  checkNonNegativeNumber("softTokenBudgetM", patch.softTokenBudgetM);
+  checkNonNegativeNumber("hardTokenBudgetM", patch.hardTokenBudgetM ?? patch.taskTokenBudgetM);
   checkNonNegativeNumber("autoHintAfterMinutes", patch.autoHintAfterMinutes);
   checkInt("autoHintAfterRounds", patch.autoHintAfterRounds, 0);
   checkNonNegativeNumber("autoHintAfterTokensM", patch.autoHintAfterTokensM);
@@ -627,9 +658,12 @@ export function saveRuntimeSettings(
 
 export const BUDGET_SETTING_KEYS = [
   "possibilitySelectionMode",
-  "taskTimeBudgetMinutes",
-  "taskCostBudgetUsd",
-  "taskTokenBudgetM",
+  "softTimeBudgetMinutes",
+  "hardTimeBudgetMinutes",
+  "softCostBudgetUsd",
+  "hardCostBudgetUsd",
+  "softTokenBudgetM",
+  "hardTokenBudgetM",
   "factDedupEnabled",
   "dynamicSubagentBudget",
   "autoHintAfterMinutes",
@@ -678,10 +712,14 @@ export const CONCURRENCY_SETTING_KEYS = [
   "timeoutMs",
   "maxSubagents",
   "maxDispatchPerRound",
-  "taskTimeBudgetMinutes",
-  "taskCostBudgetUsd",
-  "taskTokenBudgetM",
+  "softTimeBudgetMinutes",
+  "hardTimeBudgetMinutes",
+  "softCostBudgetUsd",
+  "hardCostBudgetUsd",
+  "softTokenBudgetM",
+  "hardTokenBudgetM",
   "possibilitySelectionMode",
+  "plannerIntervalSubagents",
   "dynamicSubagentBudget",
   "autoScheduleEnabled",
   "requeueOnMaxSubagents",
@@ -744,9 +782,12 @@ export function exportConcurrencyConfig(
       timeoutMs: runtime.timeoutMs,
       maxSubagents: runtime.maxSubagents,
       maxDispatchPerRound: runtime.maxDispatchPerRound,
-      taskTimeBudgetMinutes: runtime.taskTimeBudgetMinutes ?? 0,
-      taskCostBudgetUsd: runtime.taskCostBudgetUsd ?? 0,
-      taskTokenBudgetM: runtime.taskTokenBudgetM ?? 0,
+      softTimeBudgetMinutes: runtime.softTimeBudgetMinutes ?? 0,
+      hardTimeBudgetMinutes: runtime.hardTimeBudgetMinutes ?? 0,
+      softCostBudgetUsd: runtime.softCostBudgetUsd ?? 0,
+      hardCostBudgetUsd: runtime.hardCostBudgetUsd ?? 0,
+      softTokenBudgetM: runtime.softTokenBudgetM ?? 0,
+      hardTokenBudgetM: runtime.hardTokenBudgetM ?? 0,
       possibilitySelectionMode: runtime.possibilitySelectionMode ?? "llm",
       dynamicSubagentBudget: runtime.dynamicSubagentBudget ?? true,
       autoScheduleEnabled: runtime.autoScheduleEnabled,
@@ -912,8 +953,45 @@ export function parseConcurrencyConfigImport(payload: unknown): Partial<RuntimeS
   if (patch.requeueOnMaxSubagents === undefined && srcObj["requeueOnMaxRounds"] !== undefined) {
     patchRecord["requeueOnMaxSubagents"] = srcObj["requeueOnMaxRounds"];
   }
+  if (patch.softTimeBudgetMinutes === undefined && srcObj["taskTimeBudgetMinutes"] !== undefined) {
+    patchRecord["softTimeBudgetMinutes"] = srcObj["taskTimeBudgetMinutes"];
+  }
+  if (patch.hardCostBudgetUsd === undefined && srcObj["taskCostBudgetUsd"] !== undefined) {
+    patchRecord["hardCostBudgetUsd"] = srcObj["taskCostBudgetUsd"];
+  }
+  if (patch.hardTokenBudgetM === undefined && srcObj["taskTokenBudgetM"] !== undefined) {
+    patchRecord["hardTokenBudgetM"] = srcObj["taskTokenBudgetM"];
+  }
   if (Object.keys(patch).length === 0) {
     throw new Error("并发配置中未包含任何有效的并发参数");
   }
   return patch;
+}
+
+/**
+ * Migrate legacy single-tier budget fields on `ProjectSettings` into explicit
+ * soft/hard fields (`taskTimeBudgetMinutes` -> `softTimeBudgetMinutes`,
+ * `taskCostBudgetUsd` -> `hardCostBudgetUsd`, `taskTokenBudgetM` -> `hardTokenBudgetM`).
+ */
+export function normalizeLegacyProjectBudgets(settings: ProjectSettings): ProjectSettings {
+  const next: ProjectSettings = { ...settings };
+  if ("taskTimeBudgetMinutes" in next) {
+    if (next.softTimeBudgetMinutes === undefined) {
+      next.softTimeBudgetMinutes = next.taskTimeBudgetMinutes;
+    }
+    delete next.taskTimeBudgetMinutes;
+  }
+  if ("taskCostBudgetUsd" in next) {
+    if (next.hardCostBudgetUsd === undefined) {
+      next.hardCostBudgetUsd = next.taskCostBudgetUsd;
+    }
+    delete next.taskCostBudgetUsd;
+  }
+  if ("taskTokenBudgetM" in next) {
+    if (next.hardTokenBudgetM === undefined) {
+      next.hardTokenBudgetM = next.taskTokenBudgetM;
+    }
+    delete next.taskTokenBudgetM;
+  }
+  return next;
 }

@@ -76,15 +76,20 @@ describe("scheduler runtime settings validation", () => {
       }),
     ).toThrow(/>= 1/);
 
-    // Clamps persisted remote 45-minute timeoutMs back into <= 30m and rejects > 30m saves.
+    // Accepts large (> 15m / > 30m) timeoutMs values with no upper cap while enforcing >= 1000ms.
     expect(loadRuntimeSettings(repos.settings).timeoutMs).toBe(18 * 60 * 1000);
     repos.settings.set("runtime.timeoutMs", String(45 * 60 * 1000), "2026-11-22T00:00:00.000Z");
-    expect(loadRuntimeSettings(repos.settings).timeoutMs).toBe(30 * 60 * 1000);
+    expect(loadRuntimeSettings(repos.settings).timeoutMs).toBe(45 * 60 * 1000);
+    expect(
+      saveRuntimeSettings(repos.settings, {
+        timeoutMs: 120 * 60 * 1000,
+      }).timeoutMs,
+    ).toBe(120 * 60 * 1000);
     expect(() =>
       saveRuntimeSettings(repos.settings, {
-        timeoutMs: 45 * 60 * 1000,
+        timeoutMs: 500,
       }),
-    ).toThrow(/<= 1800000/);
+    ).toThrow(/>= 1000/);
 
     expect(saveRuntimeSettings(repos.settings, { thinkingLevel: "xhigh" }).thinkingLevel).toBe(
       "xhigh",

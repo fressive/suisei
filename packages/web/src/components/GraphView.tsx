@@ -1,7 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type cytoscape from "cytoscape";
 import type { Core } from "cytoscape";
-import { getAssetDetails, type Asset, type PossibilityCostProfile, type TaskGraph } from "../api.ts";
+import {
+  getAssetDetails,
+  isBreakthroughFact,
+  type Asset,
+  type PossibilityCostProfile,
+  type TaskGraph,
+} from "../api.ts";
 import type {
   GraphLayoutName,
   PathLayoutDirection,
@@ -43,6 +49,7 @@ interface NodeData {
   satisfied?: boolean;
   claimed?: boolean;
   concluded?: boolean;
+  breakthrough?: boolean;
 }
 
 interface GraphNode {
@@ -70,6 +77,8 @@ export interface PossibilityLike {
   toFactId: string | null;
   toGoalId: string | null;
   path: string;
+  dormantAt?: string | null;
+  dormantReason?: string | null;
   sources?: string[];
   targets?: string[];
   costProfile?: PossibilityCostProfile;
@@ -232,6 +241,11 @@ export function buildPossibilityElements(params: {
       const costHint = possibility.costProfile?.expectedCost
         ? ` · cost:${possibility.costProfile.expectedCost}`
         : "";
+      const dormantHint = possibility.dormantAt
+        ? possibility.dormantReason
+          ? `已冻结: ${possibility.dormantReason}`
+          : "已冻结待命"
+        : null;
       nodes.push({
         group: "nodes",
         data: {
@@ -239,7 +253,7 @@ export function buildPossibilityElements(params: {
           label: truncateLabel(possibility.description),
           kind: "possibility",
           path: possibility.path,
-          detail: `${possibility.owner ? `进行中: ${possibility.owner}` : "未认领"}${costHint}`,
+          detail: `${dormantHint ?? (possibility.owner ? `进行中: ${possibility.owner}` : "未认领")}${costHint}`,
           claimed: Boolean(possibility.owner),
         },
       });
@@ -323,6 +337,87 @@ export function collectAncestorDerivationPath(
   return { nodeIds, edgeIds };
 }
 
+/**
+ * Keep only nodes and edges lying on directed causal paths that pass through
+ * at least one Breakthrough Fact (ancestors leading into any breakthrough plus
+ * descendants deriving from it, together with attached asset nodes/edges).
+ */
+export function filterElementsByBreakthroughPaths(
+  elements: readonly GraphElement[],
+  breakthroughNodeIds: ReadonlySet<string>,
+): GraphElement[] {
+  if (breakthroughNodeIds.size === 0) return [];
+
+  const visibleNodeIds = new Set<string>();
+  const outgoing = new Map<string, string[]>();
+  const incoming = new Map<string, string[]>();
+  const assetEdges: GraphEdge[] = [];
+
+  for (const el of elements) {
+    if (el.group === "nodes") {
+      visibleNodeIds.add(el.data.id);
+      continue;
+    }
+    if (el.data.id.startsWith("asset-edge:")) {
+      assetEdges.push(el);
+      continue;
+    }
+    const { source, target } = el.data;
+    const outList = outgoing.get(source);
+    if (outList) outList.push(target);
+    else outgoing.set(source, [target]);
+
+    const inList = incoming.get(target);
+    if (inList) inList.push(source);
+    else incoming.set(target, [source]);
+  }
+
+  const keptNodeIds = new Set<string>();
+  const ancestorsQueue: string[] = [];
+  const descendantsQueue: string[] = [];
+
+  for (const id of breakthroughNodeIds) {
+    if (!visibleNodeIds.has(id)) continue;
+    keptNodeIds.add(id);
+    ancestorsQueue.push(id);
+    descendantsQueue.push(id);
+  }
+  if (keptNodeIds.size === 0) return [];
+
+  const seenAncestors = new Set<string>(ancestorsQueue);
+  for (let head = 0; head < ancestorsQueue.length; head += 1) {
+    const cur = ancestorsQueue[head]!;
+    for (const parent of incoming.get(cur) ?? []) {
+      if (!visibleNodeIds.has(parent) || seenAncestors.has(parent)) continue;
+      seenAncestors.add(parent);
+      keptNodeIds.add(parent);
+      ancestorsQueue.push(parent);
+    }
+  }
+
+  const seenDescendants = new Set<string>(descendantsQueue);
+  for (let head = 0; head < descendantsQueue.length; head += 1) {
+    const cur = descendantsQueue[head]!;
+    for (const child of outgoing.get(cur) ?? []) {
+      if (!visibleNodeIds.has(child) || seenDescendants.has(child)) continue;
+      seenDescendants.add(child);
+      keptNodeIds.add(child);
+      descendantsQueue.push(child);
+    }
+  }
+
+  for (const edge of assetEdges) {
+    if (keptNodeIds.has(edge.data.source) && visibleNodeIds.has(edge.data.target)) {
+      keptNodeIds.add(edge.data.target);
+    }
+  }
+
+  return elements.filter((el) => {
+    if (el.group === "nodes") return keptNodeIds.has(el.data.id);
+    return keptNodeIds.has(el.data.source) && keptNodeIds.has(el.data.target);
+  });
+}
+
 interface NodeVisualExtent {
   halfW: number;
   aboveH: number;
@@ -341,7 +436,9 @@ function getNodeVisualExtent(node: GraphNode | undefined): NodeVisualExtent {
         ? 20
         : kind === "possibility" && node.data.concluded
           ? 18
-          : 26;
+          : kind === "fact" && node.data.breakthrough
+            ? 32
+            : 26;
   const shapeH =
     kind === "goal"
       ? 20
@@ -349,7 +446,9 @@ function getNodeVisualExtent(node: GraphNode | undefined): NodeVisualExtent {
         ? 20
         : kind === "possibility" && node.data.concluded
           ? 18
-          : 26;
+          : kind === "fact" && node.data.breakthrough
+            ? 32
+            : 26;
   const labelEst = estimateLabelBounds(node.data.label);
   return {
     halfW: Math.max(shapeW / 2, labelEst.width / 2) + 8,
@@ -843,6 +942,8 @@ export function layoutDerivationPathNodes(
 
 const COLORS = {
   fact: "#4a9db8",
+  factBreakthrough: "#f59e0b",
+  factBreakthroughBorder: "#fef08a",
   factReserved: "#7a6ea8",
   possibility: "#c98a4b",
   possibilityClaimed: "#d4a05f",
@@ -947,6 +1048,18 @@ const STYLESHEET: cytoscape.StylesheetStyle[] = [
     selector: "node.reserved",
     style: {
       "background-color": COLORS.factReserved,
+    },
+  },
+  {
+    selector: "node.breakthrough",
+    style: {
+      "background-color": COLORS.factBreakthrough,
+      "border-color": COLORS.factBreakthroughBorder,
+      "border-width": 2.5,
+      width: 32,
+      height: 32,
+      color: "#fef3c7",
+      "z-index": 15,
     },
   },
   {
@@ -1156,8 +1269,9 @@ export function resolveNodeOverlaps(
     const pos = node.position();
     const bb = node.boundingBox({ includeLabels: true, includeOverlays: false });
     const kind = String(node.data("kind") ?? "fact");
-    const shapeW = kind === "goal" ? 34 : kind === "asset" ? 20 : 26;
-    const shapeH = kind === "goal" ? 20 : kind === "asset" ? 20 : 26;
+    const isBreakthrough = Boolean(node.data("breakthrough"));
+    const shapeW = kind === "goal" ? 34 : kind === "asset" ? 20 : isBreakthrough ? 32 : 26;
+    const shapeH = kind === "goal" ? 20 : kind === "asset" ? 20 : isBreakthrough ? 32 : 26;
     const labelEst = estimateLabelBounds(String(node.data("label") ?? ""));
     const halfLabelW = Math.max(shapeW / 2, labelEst.width / 2);
 
@@ -1354,112 +1468,136 @@ export function GraphView({
     return [...set].sort();
   }, [graph.facts, graph.possibilities]);
 
-  const { elements, topologySignature, hiddenReservedCount } = useMemo(() => {
-    const nodes: GraphNode[] = [];
-    const edges: GraphEdge[] = [];
-    const nodeIds = new Set<string>();
-    let hiddenReserved = 0;
+  const breakthroughTotalCount = useMemo(
+    () => graph.facts.filter((fact) => isBreakthroughFact(fact)).length,
+    [graph.facts],
+  );
 
-    for (const goal of graph.goals) {
-      const id = `goal:${goal.id}`;
-      nodeIds.add(id);
-      nodes.push({
-        group: "nodes",
-        data: {
-          id,
-          label: truncateLabel(goal.description),
-          kind: "goal",
-          path: "__goal__",
-          detail: `${goal.checkerKind}${goal.checkerName ? ` / ${goal.checkerName}` : ""}`,
-          satisfied: goal.satisfied,
-        },
-      });
-    }
+  const { elements, topologySignature, hiddenReservedCount, visibleBreakthroughCount } =
+    useMemo(() => {
+      const nodes: GraphNode[] = [];
+      const edges: GraphEdge[] = [];
+      const nodeIds = new Set<string>();
+      const breakthroughCyIds = new Set<string>();
+      let hiddenReserved = 0;
 
-    if (uiPrefs.showAssets) {
-      for (const node of buildAssetElements(graph.assets)) {
-        nodeIds.add(node.data.id);
-        nodes.push(node);
-      }
-    }
-
-    for (const fact of graph.facts) {
-      const reserved = fact.path.startsWith("__");
-      if (!uiPrefs.showReserved && reserved) {
-        hiddenReserved += 1;
-        continue;
-      }
-      if (pathFilter && fact.path !== pathFilter) {
-        continue;
-      }
-      const id = `fact:${fact.id}`;
-      nodeIds.add(id);
-      const dynamicSuffix = fact.dynamic
-        ? fact.containerEpoch
-          ? ` · dynamic (Epoch #${fact.containerEpoch})`
-          : " · dynamic"
-        : "";
-      nodes.push({
-        group: "nodes",
-        data: {
-          id,
-          label: truncateLabel(fact.content),
-          kind: "fact",
-          path: fact.path,
-          detail: `${fact.path}${dynamicSuffix}`,
-        },
-        ...(reserved ? { classes: "reserved" } : {}),
-      });
-    }
-
-    const possibilityElements = buildPossibilityElements({
-      possibilities: graph.possibilities,
-      facts: graph.facts,
-      nodeIds,
-      pathFilter,
-      showUnclaimed: uiPrefs.showUnclaimed,
-    });
-    nodes.push(...possibilityElements.nodes);
-    edges.push(...possibilityElements.edges);
-
-    if (uiPrefs.showAssets) {
-      for (const fact of graph.facts) {
-        if (!fact.assetId) continue;
-        const sourceCy = `fact:${fact.id}`;
-        const targetCy = `asset:${fact.assetId}`;
-        if (!nodeIds.has(sourceCy) || !nodeIds.has(targetCy)) continue;
-        edges.push({
-          group: "edges",
+      for (const goal of graph.goals) {
+        const id = `goal:${goal.id}`;
+        nodeIds.add(id);
+        nodes.push({
+          group: "nodes",
           data: {
-            id: `asset-edge:${fact.id}`,
-            source: sourceCy,
-            target: targetCy,
-            label: "",
-            path: "",
+            id,
+            label: truncateLabel(goal.description),
+            kind: "goal",
+            path: "__goal__",
+            detail: `${goal.checkerKind}${goal.checkerName ? ` / ${goal.checkerName}` : ""}`,
+            satisfied: goal.satisfied,
           },
         });
       }
-    }
 
-    const allElements: GraphElement[] = [...nodes, ...edges];
-    const sigIds = allElements
-      .map((el) => el.data.id)
-      .sort()
-      .join("|");
-    return {
-      elements: allElements,
-      topologySignature: `${taskId ?? ""}::${uiPrefs.layout}::${sigIds}`,
-      hiddenReservedCount: hiddenReserved,
-    };
-  }, [
-    graph,
-    pathFilter,
-    taskId,
-    uiPrefs.layout,
-    uiPrefs.showAssets,
-    uiPrefs.showReserved,
-    uiPrefs.showUnclaimed,
-  ]);
+      if (uiPrefs.showAssets) {
+        for (const node of buildAssetElements(graph.assets)) {
+          nodeIds.add(node.data.id);
+          nodes.push(node);
+        }
+      }
+
+      for (const fact of graph.facts) {
+        const reserved = fact.path.startsWith("__");
+        if (!uiPrefs.showReserved && reserved) {
+          hiddenReserved += 1;
+          continue;
+        }
+        if (pathFilter && fact.path !== pathFilter) {
+          continue;
+        }
+        const id = `fact:${fact.id}`;
+        nodeIds.add(id);
+        const breakthrough = isBreakthroughFact(fact);
+        if (breakthrough) {
+          breakthroughCyIds.add(id);
+        }
+        const dynamicSuffix = fact.dynamic
+          ? fact.containerEpoch
+            ? ` · dynamic (Epoch #${fact.containerEpoch})`
+            : " · dynamic"
+          : "";
+        const breakthroughSuffix = breakthrough ? " · ★ 突破" : "";
+        const nodeClasses = [
+          ...(reserved ? ["reserved"] : []),
+          ...(breakthrough ? ["breakthrough"] : []),
+        ].join(" ");
+        nodes.push({
+          group: "nodes",
+          data: {
+            id,
+            label: breakthrough
+              ? `★ ${truncateLabel(fact.content, 26)}`
+              : truncateLabel(fact.content),
+            kind: "fact",
+            path: fact.path,
+            detail: `${fact.path}${dynamicSuffix}${breakthroughSuffix}`,
+            ...(breakthrough ? { breakthrough: true } : {}),
+          },
+          ...(nodeClasses ? { classes: nodeClasses } : {}),
+        });
+      }
+
+      const possibilityElements = buildPossibilityElements({
+        possibilities: graph.possibilities,
+        facts: graph.facts,
+        nodeIds,
+        pathFilter,
+        showUnclaimed: uiPrefs.showUnclaimed,
+      });
+      nodes.push(...possibilityElements.nodes);
+      edges.push(...possibilityElements.edges);
+
+      if (uiPrefs.showAssets) {
+        for (const fact of graph.facts) {
+          if (!fact.assetId) continue;
+          const sourceCy = `fact:${fact.id}`;
+          const targetCy = `asset:${fact.assetId}`;
+          if (!nodeIds.has(sourceCy) || !nodeIds.has(targetCy)) continue;
+          edges.push({
+            group: "edges",
+            data: {
+              id: `asset-edge:${fact.id}`,
+              source: sourceCy,
+              target: targetCy,
+              label: "",
+              path: "",
+            },
+          });
+        }
+      }
+
+      const rawElements: GraphElement[] = [...nodes, ...edges];
+      const finalElements = uiPrefs.onlyBreakthroughPaths
+        ? filterElementsByBreakthroughPaths(rawElements, breakthroughCyIds)
+        : rawElements;
+      const sigIds = finalElements
+        .map((el) => el.data.id)
+        .sort()
+        .join("|");
+      return {
+        elements: finalElements,
+        topologySignature: `${taskId ?? ""}::${uiPrefs.layout}::${sigIds}`,
+        hiddenReservedCount: hiddenReserved,
+        visibleBreakthroughCount: breakthroughCyIds.size,
+      };
+    }, [
+      graph,
+      pathFilter,
+      taskId,
+      uiPrefs.layout,
+      uiPrefs.onlyBreakthroughPaths,
+      uiPrefs.showAssets,
+      uiPrefs.showReserved,
+      uiPrefs.showUnclaimed,
+    ]);
 
   // Create the Cytoscape instance once; element updates are applied incrementally via batch().
   useEffect(() => {
@@ -1529,11 +1667,11 @@ export function GraphView({
         }
         existing.data(nextEl.data);
         if (nextEl.group === "nodes") {
-          if (nextEl.classes === "reserved") {
-            existing.addClass("reserved");
-          } else {
-            existing.removeClass("reserved");
-          }
+          const classSet = new Set((nextEl.classes ?? "").split(/\s+/).filter(Boolean));
+          if (classSet.has("reserved")) existing.addClass("reserved");
+          else existing.removeClass("reserved");
+          if (classSet.has("breakthrough")) existing.addClass("breakthrough");
+          else existing.removeClass("breakthrough");
         }
       });
 
@@ -1810,6 +1948,7 @@ export function GraphView({
   const hasActiveMobileFilters =
     Boolean(pathFilter) ||
     uiPrefs.pathDirection !== "tb" ||
+    uiPrefs.onlyBreakthroughPaths ||
     !uiPrefs.showAssets ||
     !uiPrefs.showReserved ||
     !uiPrefs.showUnclaimed ||
@@ -1897,6 +2036,17 @@ export function GraphView({
               <span className="h-3.5 w-px bg-[var(--color-border)]/80" />
 
               <TogglePill
+                active={uiPrefs.onlyBreakthroughPaths}
+                tone="warn"
+                onClick={() =>
+                  onUpdateUiPrefs({
+                    ...uiPrefs,
+                    onlyBreakthroughPaths: !uiPrefs.onlyBreakthroughPaths,
+                  })
+                }
+                label={breakthroughTotalCount > 0 ? `仅突破路径 (${breakthroughTotalCount})` : "仅突破路径"}
+              />
+              <TogglePill
                 active={uiPrefs.showAssets}
                 onClick={() => onUpdateUiPrefs({ ...uiPrefs, showAssets: !uiPrefs.showAssets })}
                 label="资产"
@@ -1957,6 +2107,21 @@ export function GraphView({
                 </div>
                 <div className="flex flex-wrap gap-1.5 border-t border-[var(--color-border)]/60 pt-2">
                   <TogglePill
+                    active={uiPrefs.onlyBreakthroughPaths}
+                    tone="warn"
+                    onClick={() =>
+                      onUpdateUiPrefs({
+                        ...uiPrefs,
+                        onlyBreakthroughPaths: !uiPrefs.onlyBreakthroughPaths,
+                      })
+                    }
+                    label={
+                      breakthroughTotalCount > 0
+                        ? `仅突破路径 (${breakthroughTotalCount})`
+                        : "仅突破路径"
+                    }
+                  />
+                  <TogglePill
                     active={uiPrefs.showAssets}
                     onClick={() =>
                       onUpdateUiPrefs({ ...uiPrefs, showAssets: !uiPrefs.showAssets })
@@ -2013,13 +2178,30 @@ export function GraphView({
           <div className="suisei-card pointer-events-auto max-w-xs rounded-xl border border-[var(--color-border)] px-5 py-4 text-center shadow-xl">
             <p className="text-xs font-semibold text-[var(--color-text)]">当前视图无可展示节点</p>
             <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--color-muted)]">
-              {pathFilter
-                ? `当前 Path 过滤 "${pathFilter}" 下暂无节点。`
-                : hiddenReservedCount > 0
-                  ? `已隐藏 ${hiddenReservedCount} 个系统保留 Fact（如 __origin__）。`
-                  : "可在右侧录入初始 Fact、声明 Possibility 或添加 Goal。"}
+              {uiPrefs.onlyBreakthroughPaths
+                ? visibleBreakthroughCount === 0
+                  ? pathFilter
+                    ? `当前 Path 过滤 "${pathFilter}" 下暂无突破 Fact。`
+                    : "当前任务暂无 Breakthrough Fact，开启“仅突破路径”后暂无可展示路径。"
+                  : "已启用“仅突破路径”过滤，当前视图下无关联节点。"
+                : pathFilter
+                  ? `当前 Path 过滤 "${pathFilter}" 下暂无节点。`
+                  : hiddenReservedCount > 0
+                    ? `已隐藏 ${hiddenReservedCount} 个系统保留 Fact（如 __origin__）。`
+                    : "可在右侧录入初始 Fact、声明 Possibility 或添加 Goal。"}
             </p>
-            <div className="mt-3 flex justify-center gap-2">
+            <div className="mt-3 flex flex-wrap justify-center gap-2">
+              {uiPrefs.onlyBreakthroughPaths && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateUiPrefs({ ...uiPrefs, onlyBreakthroughPaths: false })
+                  }
+                  className="cursor-pointer rounded-md border border-[var(--color-warn)]/50 bg-[var(--color-warn)]/15 px-2.5 py-1 text-[11px] font-medium text-[var(--color-warn)] hover:bg-[var(--color-warn)]/25"
+                >
+                  显示全部路径
+                </button>
+              )}
               {pathFilter && (
                 <button
                   type="button"
@@ -2048,6 +2230,11 @@ export function GraphView({
         {mobileLegendOpen && (
           <div className="pointer-events-auto flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-lg border border-[var(--color-border)]/90 bg-[var(--color-bg)]/95 px-2.5 py-1.5 text-[10px] text-[var(--color-muted)] shadow-lg backdrop-blur-md sm:hidden">
             <LegendItem color={COLORS.fact} label="Fact" />
+            <LegendItem
+              color={COLORS.factBreakthrough}
+              borderColor={COLORS.factBreakthroughBorder}
+              label="突破 Fact"
+            />
             {uiPrefs.showReserved && <LegendItem color={COLORS.factReserved} label="系统 Fact" />}
             <LegendItem color={COLORS.possibility} label="开放方向" dashed shape="diamond" />
             <LegendItem color={COLORS.possibility} label="已收敛推导" shape="diamond" />
@@ -2073,6 +2260,11 @@ export function GraphView({
 
           <div className="hidden sm:contents">
             <LegendItem color={COLORS.fact} label="Fact" />
+            <LegendItem
+              color={COLORS.factBreakthrough}
+              borderColor={COLORS.factBreakthroughBorder}
+              label="突破 Fact"
+            />
             {uiPrefs.showReserved && <LegendItem color={COLORS.factReserved} label="系统 Fact" />}
             <LegendItem color={COLORS.possibility} label="开放方向" dashed shape="diamond" />
             <LegendItem color={COLORS.possibility} label="已收敛推导" shape="diamond" />
@@ -2109,26 +2301,31 @@ export function GraphView({
 function TogglePill({
   active,
   label,
+  tone = "accent",
   onClick,
 }: {
   active: boolean;
   label: string;
+  tone?: "accent" | "warn";
   onClick: () => void;
 }): React.ReactElement {
+  const activeStyle =
+    tone === "warn"
+      ? "border border-[var(--color-warn)]/50 bg-[var(--color-warn)]/15 text-[var(--color-warn)]"
+      : "border border-[var(--color-accent)]/45 bg-[var(--color-accent)]/15 text-[var(--color-accent)]";
+  const dotColor = tone === "warn" ? "bg-[var(--color-warn)]" : "bg-[var(--color-accent)]";
   return (
     <button
       type="button"
       onClick={onClick}
       className={`inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2 text-[10px] font-medium transition-all ${
         active
-          ? "border border-[var(--color-accent)]/45 bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
+          ? activeStyle
           : "border border-transparent bg-[var(--color-panel)]/80 text-[var(--color-muted)] hover:bg-[var(--color-panel-2)] hover:text-[var(--color-text)]"
       }`}
     >
       <span
-        className={`h-1.5 w-1.5 rounded-full ${
-          active ? "bg-[var(--color-accent)]" : "bg-[var(--color-muted)]/40"
-        }`}
+        className={`h-1.5 w-1.5 rounded-full ${active ? dotColor : "bg-[var(--color-muted)]/40"}`}
       />
       <span>{label}</span>
     </button>
@@ -2158,11 +2355,13 @@ function ToolbarButton({
 
 function LegendItem({
   color,
+  borderColor,
   label,
   dashed = false,
   shape = "circle",
 }: {
   color: string;
+  borderColor?: string;
   label: string;
   dashed?: boolean;
   shape?: "circle" | "diamond" | "rect";
@@ -2179,7 +2378,7 @@ function LegendItem({
         className={`inline-block h-2 w-2 ${shapeClass}`}
         style={{
           backgroundColor: dashed ? "transparent" : color,
-          border: `1.5px ${dashed ? "dashed" : "solid"} ${color}`,
+          border: `1.5px ${dashed ? "dashed" : "solid"} ${borderColor ?? color}`,
         }}
       />
       <span>{label}</span>

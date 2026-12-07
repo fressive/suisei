@@ -1,3 +1,4 @@
+import { isBreakthroughFact } from "../agent/fact-tool.ts";
 import {
   computeBackgroundTaskCost,
   type BackgroundTaskCostRecord,
@@ -71,6 +72,7 @@ export interface PossibilityScoreBreakdown {
   assetKey: string;
   familyId: string;
   searchMode: PossibilitySearchMode;
+  inheritsBreakthrough: boolean;
   /** Total Weighted A* score `f(p) = g(p) + omega * h(p)` (lower = better). */
   totalScore: number;
   g: number;
@@ -110,6 +112,8 @@ export interface RankOpenPossibilitiesInput {
   backgroundTasks?: readonly BackgroundTaskCostRecord[];
   category?: string;
   expectedFlagCount?: number;
+  /** Remaining task/epoch time budget (ms) for horizon-aware cost bias near deadline. */
+  remainingTimeBudgetMs?: number;
   config?: Partial<AStarSelectorConfig>;
 }
 
@@ -164,7 +168,7 @@ function isPositiveSourceFact(
   return !isNegativeOrBlockedPath(fact.path);
 }
 
-function resolvePossibilityAssetKey(
+export function resolvePossibilityAssetKey(
   possibility: Pick<PossibilityWithSources, "sources" | "description">,
   factsById: ReadonlyMap<string, Fact>,
 ): string {
@@ -194,6 +198,22 @@ function resolveRunUsage(run: SelectorAgentRunLike): { costUsd: number; totalTok
     costUsd: Number.isFinite(summary.total.cost) ? summary.total.cost : 0,
     totalTokens: Number.isFinite(summary.total.totalTokens) ? summary.total.totalTokens : 0,
   };
+}
+
+/**
+ * Resolve a failure-tracking scope key for a Possibility path.
+ * Uses the normalized 2-segment sub-path (e.g. `auth/login`, `file/upload`) when present
+ * so repeated failures on one technique saturate that technique without blocking untried
+ * sibling paths in the same coarse surface family; falls back to `resolveSurfaceFamilyId`
+ * for single-segment paths.
+ */
+export function resolveFailureScopeKey(path: string, category?: string): string {
+  const normalized = path.trim().toLowerCase().replace(/^negative\//, "");
+  const segments = normalized.split("/").filter(Boolean);
+  if (segments.length >= 2) {
+    return `${segments[0]}/${segments[1]}`;
+  }
+  return resolveSurfaceFamilyId(path || "general", category);
 }
 
 function buildFailureHistory(input: {
@@ -245,8 +265,8 @@ function buildFailureHistory(input: {
     if (pureInfraOrEdge) continue;
 
     const assetKey = resolvePossibilityAssetKey(p, input.factsById);
-    const familyId = resolveSurfaceFamilyId(p.path || "general", input.category);
-    const key = `${assetKey}\0${familyId}`;
+    const scopeKey = resolveFailureScopeKey(p.path || "general", input.category);
+    const key = `${assetKey}\0${scopeKey}`;
     const maxProducedSeq = activeProducedFacts.reduce((max, f) => Math.max(max, f.seq), p.seq);
     const current = history.get(key) ?? { failureCount: 0, lastFailureSeq: 0 };
     history.set(key, {
@@ -258,12 +278,27 @@ function buildFailureHistory(input: {
   return history;
 }
 
+interface AncestorCostSummary {
+  depth: number;
+  costUsd: number;
+  totalTokens: number;
+  backgroundDurationMs: number;
+  inheritsBreakthrough: boolean;
+  minBreakthroughHops: number;
+  maxBreakthroughSeq: number;
+  postBreakthroughDepth: number;
+  postBreakthroughCostUsd: number;
+  postBreakthroughTokens: number;
+}
+
 function traceAncestorCost(input: {
   possibility: PossibilityWithSources;
   factProducer: ReadonlyMap<string, PossibilityWithSources>;
+  factsById: ReadonlyMap<string, Fact>;
+  retractedFactIds?: ReadonlySet<string>;
   runsByPossibilityId: ReadonlyMap<string, SelectorAgentRunLike[]>;
   backgroundTasks?: readonly BackgroundTaskCostRecord[];
-}): { depth: number; costUsd: number; totalTokens: number; backgroundDurationMs: number } {
+}): AncestorCostSummary {
   const visitedPossibilities = new Set<string>([input.possibility.id]);
   const ancestorPossibilityIds = new Set<string>();
   const ancestorAgentKeys = new Set<string>();
@@ -273,10 +308,20 @@ function traceAncestorCost(input: {
   let maxDepth = 0;
   let totalCostUsd = 0;
   let totalTokens = 0;
+  let inheritsBreakthrough = false;
+  let minBreakthroughHops = Infinity;
+  let maxBreakthroughSeq = 0;
 
   while (queue.length > 0) {
     const item = queue.shift()!;
+    const hop = item.depth + 1;
     for (const factId of item.sources) {
+      const fact = input.factsById.get(factId);
+      if (fact && !input.retractedFactIds?.has(factId) && isBreakthroughFact(fact)) {
+        inheritsBreakthrough = true;
+        if (hop < minBreakthroughHops) minBreakthroughHops = hop;
+        if (fact.seq > maxBreakthroughSeq) maxBreakthroughSeq = fact.seq;
+      }
       const producer = input.factProducer.get(factId);
       if (!producer || visitedPossibilities.has(producer.id)) continue;
       visitedPossibilities.add(producer.id);
@@ -306,11 +351,98 @@ function traceAncestorCost(input: {
   totalCostUsd += bgCost.costUsd;
   totalTokens += bgCost.equivalentTokens;
 
+  // When inheriting from a breakthrough Fact, anchor ancestor sunk cost at the
+  // breakthrough node so pre-breakthrough exploration costs never penalize
+  // post-breakthrough follow-up chains.
+  let postBreakthroughDepth = maxDepth;
+  let postBreakthroughCostUsd = totalCostUsd;
+  let postBreakthroughTokens = totalTokens;
+  if (inheritsBreakthrough) {
+    if (minBreakthroughHops <= 1) {
+      postBreakthroughDepth = 0;
+      postBreakthroughCostUsd = 0;
+      postBreakthroughTokens = 0;
+    } else {
+      const memoInherit = new Map<string, boolean>();
+      const factOrAncestorsBreakthrough = (factId: string, seen: Set<string>): boolean => {
+        const cached = memoInherit.get(factId);
+        if (cached !== undefined) return cached;
+        if (seen.has(factId)) return false;
+        const fact = input.factsById.get(factId);
+        if (fact && !input.retractedFactIds?.has(factId) && isBreakthroughFact(fact)) {
+          memoInherit.set(factId, true);
+          return true;
+        }
+        const producer = input.factProducer.get(factId);
+        if (!producer) {
+          memoInherit.set(factId, false);
+          return false;
+        }
+        seen.add(factId);
+        const res = producer.sources.some((sid) => factOrAncestorsBreakthrough(sid, seen));
+        memoInherit.set(factId, res);
+        return res;
+      };
+
+      const postVisited = new Set<string>([input.possibility.id]);
+      const postPosIds = new Set<string>();
+      const postAgentKeys = new Set<string>();
+      const postQueue: Array<{ sources: readonly string[]; depth: number }> = [
+        { sources: input.possibility.sources, depth: 0 },
+      ];
+      postBreakthroughDepth = 0;
+      postBreakthroughCostUsd = 0;
+      postBreakthroughTokens = 0;
+      while (postQueue.length > 0) {
+        const item = postQueue.shift()!;
+        for (const factId of item.sources) {
+          const fact = input.factsById.get(factId);
+          if (fact && !input.retractedFactIds?.has(factId) && isBreakthroughFact(fact)) {
+            continue;
+          }
+          if (!factOrAncestorsBreakthrough(factId, new Set())) {
+            continue;
+          }
+          const producer = input.factProducer.get(factId);
+          if (!producer || postVisited.has(producer.id)) continue;
+          postVisited.add(producer.id);
+          postPosIds.add(producer.id);
+          const nextDepth = item.depth + 1;
+          if (nextDepth > postBreakthroughDepth) postBreakthroughDepth = nextDepth;
+          for (const run of input.runsByPossibilityId.get(producer.id) ?? []) {
+            postAgentKeys.add(run.id);
+            const usage = resolveRunUsage(run);
+            postBreakthroughCostUsd += usage.costUsd;
+            postBreakthroughTokens += usage.totalTokens;
+          }
+          if (producer.sources.length > 0) {
+            postQueue.push({ sources: producer.sources, depth: nextDepth });
+          }
+        }
+      }
+      const postBg = computeBackgroundTaskCost(
+        (input.backgroundTasks ?? []).filter(
+          (bg) =>
+            (bg.possibilityId && postPosIds.has(bg.possibilityId)) ||
+            (bg.createdByAgentKey && postAgentKeys.has(bg.createdByAgentKey)),
+        ),
+      );
+      postBreakthroughCostUsd += postBg.costUsd;
+      postBreakthroughTokens += postBg.equivalentTokens;
+    }
+  }
+
   return {
     depth: maxDepth,
     costUsd: totalCostUsd,
     totalTokens,
     backgroundDurationMs: bgCost.durationMs,
+    inheritsBreakthrough,
+    minBreakthroughHops: Number.isFinite(minBreakthroughHops) ? minBreakthroughHops : 0,
+    maxBreakthroughSeq,
+    postBreakthroughDepth,
+    postBreakthroughCostUsd,
+    postBreakthroughTokens,
   };
 }
 
@@ -327,6 +459,8 @@ export function scorePossibilityForAStar(input: {
   backgroundTasks?: readonly BackgroundTaskCostRecord[];
   category?: string;
   expectedFlagCount?: number;
+  /** Remaining task/epoch time budget (ms) for horizon-aware cost bias near deadline. */
+  remainingTimeBudgetMs?: number;
   config?: Partial<AStarSelectorConfig>;
 }): PossibilityScoreBreakdown {
   const ranked = rankOpenPossibilitiesByCost({
@@ -390,6 +524,23 @@ export function rankOpenPossibilitiesByCost(
   });
   const untriedFamilies = new Set<string>(coverage.untried.map((f) => f.id));
 
+  let latestHintSeq = 0;
+  let latestHintCreatedAtMs = 0;
+  const activeNegativeTargets: Array<{ innerPath: string; seq: number }> = [];
+  for (const fact of activeFacts) {
+    const lowPath = fact.path.trim().toLowerCase();
+    if (lowPath.startsWith("hint/") && fact.seq > latestHintSeq) {
+      latestHintSeq = fact.seq;
+      const parsedTs = Date.parse(fact.createdAt);
+      if (Number.isFinite(parsedTs)) latestHintCreatedAtMs = parsedTs;
+    } else if (lowPath.startsWith("negative/")) {
+      const innerPath = lowPath.slice("negative/".length).replace(/^\/+|\/+$/g, "");
+      if (innerPath.split("/").filter(Boolean).length >= 2) {
+        activeNegativeTargets.push({ innerPath, seq: fact.seq });
+      }
+    }
+  }
+
   const failureHistory = buildFailureHistory({
     possibilities: input.possibilities,
     factsById,
@@ -404,7 +555,8 @@ export function rankOpenPossibilitiesByCost(
   for (const candidate of openCandidates) {
     const assetKey = resolvePossibilityAssetKey(candidate, factsById);
     const familyId = resolveSurfaceFamilyId(candidate.path || "general", input.category);
-    const historyKey = `${assetKey}\0${familyId}`;
+    const scopeKey = resolveFailureScopeKey(candidate.path || "general", input.category);
+    const historyKey = `${assetKey}\0${scopeKey}`;
     const hist = failureHistory.get(historyKey) ?? { failureCount: 0, lastFailureSeq: 0 };
 
     const checklist = computeChecklistCostBreakdown(candidate.costProfile, {
@@ -415,16 +567,44 @@ export function rankOpenPossibilitiesByCost(
     const ancestor = traceAncestorCost({
       possibility: candidate,
       factProducer,
+      factsById,
+      retractedFactIds: input.retractedFactIds,
       runsByPossibilityId,
       ...(input.backgroundTasks ? { backgroundTasks: input.backgroundTasks } : {}),
     });
+    const effectiveDepth = ancestor.inheritsBreakthrough
+      ? ancestor.postBreakthroughDepth
+      : ancestor.depth;
+    const effectiveCostUsd = ancestor.inheritsBreakthrough
+      ? ancestor.postBreakthroughCostUsd
+      : ancestor.costUsd;
+    const effectiveTotalTokens = ancestor.inheritsBreakthrough
+      ? ancestor.postBreakthroughTokens
+      : ancestor.totalTokens;
     const rawUsdOrTokenCost =
-      ancestor.costUsd > 0
-        ? ancestor.costUsd * cfg.ancestorUsdWeight
-        : (ancestor.totalTokens / 100_000) * cfg.ancestorTokens100kWeight;
+      effectiveCostUsd > 0
+        ? effectiveCostUsd * cfg.ancestorUsdWeight
+        : (effectiveTotalTokens / 100_000) * cfg.ancestorTokens100kWeight;
     const gAncestors =
-      ancestor.depth * cfg.ancestorDepthWeight +
+      effectiveDepth * cfg.ancestorDepthWeight +
       Math.min(cfg.maxAncestorCostPenalty, rawUsdOrTokenCost);
+
+    const candPathNorm = candidate.path.trim().toLowerCase().replace(/^\/+|\/+$/g, "");
+    let subPathNegativePenalty = 0;
+    for (const neg of activeNegativeTargets) {
+      if (
+        candPathNorm === neg.innerPath ||
+        candPathNorm.startsWith(`${neg.innerPath}/`)
+      ) {
+        const hasNewerSource = candidate.sources.some((sid) => {
+          const sf = factsById.get(sid);
+          return sf !== undefined && sf.seq > neg.seq && isPositiveSourceFact(sf, input.retractedFactIds);
+        });
+        if (!hasNewerSource && ancestor.maxBreakthroughSeq <= neg.seq) {
+          subPathNegativePenalty += 6;
+        }
+      }
+    }
 
     const k = hist.failureCount;
     const gRetry = cfg.retryGamma * k * k;
@@ -461,6 +641,10 @@ export function rankOpenPossibilitiesByCost(
     } else if (sourceFacts.length > 0) {
       hGraph -= 0.6;
     }
+    if (ancestor.inheritsBreakthrough) {
+      const hops = ancestor.minBreakthroughHops;
+      hGraph -= hops <= 1 ? 3.2 : hops === 2 ? 2.4 : 1.6;
+    }
 
     if (untriedFamilies.has(familyId)) {
       hGraph -= 1.2;
@@ -487,8 +671,71 @@ export function rankOpenPossibilitiesByCost(
       hGraph -= 0.6;
     }
 
-    const g = checklist.checklistG + gAncestors + gRetry + gSaturation;
-    const h = Math.max(0, cfg.baseHeuristic + checklist.checklistHAdjustment + hGraph);
+    let preHintStalePenalty = 0;
+    if (latestHintSeq > 0) {
+      const candCreatedAtMs = Date.parse(candidate.createdAt);
+      const createdBeforeHint =
+        Number.isFinite(candCreatedAtMs) &&
+        latestHintCreatedAtMs > 0 &&
+        candCreatedAtMs < latestHintCreatedAtMs;
+      const citesPostHintFact = candidate.sources.some((sid) => {
+        const sf = factsById.get(sid);
+        return sf !== undefined && sf.seq >= latestHintSeq;
+      });
+      if (createdBeforeHint && !citesPostHintFact && candidate.creator !== "main-agent") {
+        preHintStalePenalty = 6;
+      }
+    }
+
+    const isSubagentSpeculativeBrute =
+      checklist.normalizedProfile.needBruteforce &&
+      candidate.creator !== "main-agent" &&
+      candidate.creator !== "operator" &&
+      !hasStrongPositiveFact &&
+      !ancestor.inheritsBreakthrough &&
+      ancestor.depth < 2;
+    const subagentBrutePenalty = isSubagentSpeculativeBrute ? 4.5 : 0;
+
+    // Defer high-risk state mutations that modify or restart the shared primary
+    // service context behind safer read-only or isolated-context candidates.
+    const isSharedServiceDisruption =
+      checklist.normalizedProfile.requiresStateMutation &&
+      /(?:\b(?:stop|restart|shutdown|kill|overwrite|replace|swap)\b.*\b(?:root|main|primary|shared|context|docbase|service)\b|根\s*(?:context|上下文).*(?:重启|stop|改写|替换)|最后关头|高风险.*(?:重启|修改))/i.test(
+        `${candidate.path}\n${candidate.description}`,
+      );
+    const sharedDisruptionPenalty = isSharedServiceDisruption ? 6.0 : 0;
+
+    let horizonAdjustment = 0;
+    if (
+      input.remainingTimeBudgetMs !== undefined &&
+      Number.isFinite(input.remainingTimeBudgetMs) &&
+      input.remainingTimeBudgetMs > 0 &&
+      input.remainingTimeBudgetMs <= 10 * 60_000
+    ) {
+      if (checklist.normalizedProfile.scope === "broad_scan") horizonAdjustment += 6;
+      if (checklist.normalizedProfile.needBruteforce) horizonAdjustment += 8;
+      if (checklist.normalizedProfile.goalProximity === "discovery") horizonAdjustment += 4;
+      if (checklist.normalizedProfile.estimatedTurns === "many") horizonAdjustment += 4;
+      if (
+        searchMode === "dfs" &&
+        (checklist.normalizedProfile.goalProximity === "direct_goal" ||
+          checklist.normalizedProfile.directSignalStrength === "strong")
+      ) {
+        horizonAdjustment -= 2.5;
+      }
+    }
+
+    const g =
+      checklist.checklistG +
+      gAncestors +
+      gRetry +
+      gSaturation +
+      subPathNegativePenalty +
+      preHintStalePenalty +
+      subagentBrutePenalty +
+      sharedDisruptionPenalty +
+      Math.max(0, horizonAdjustment);
+    const h = Math.max(0, cfg.baseHeuristic + checklist.checklistHAdjustment + hGraph + Math.min(0, horizonAdjustment));
     const totalScore = g + cfg.omega * h;
 
     scored.push({
@@ -500,6 +747,7 @@ export function rankOpenPossibilitiesByCost(
         assetKey,
         familyId,
         searchMode,
+        inheritsBreakthrough: ancestor.inheritsBreakthrough,
         totalScore: roundScore(totalScore),
         g: roundScore(g),
         h: roundScore(h),

@@ -25,6 +25,10 @@ import {
   ModelInput,
   UnifiedModelBar,
 } from "./ModelPicker.tsx";
+import {
+  ModelManagementPanel,
+  type ModelsSubTab,
+} from "./ModelManagementPanel.tsx";
 import { VollectionSettingsTab } from "./VollectionSettingsTab.tsx";
 import { NekozukiSettingsTab } from "./NekozukiSettingsTab.tsx";
 import { WebAccessSettingsTab } from "./WebAccessSettingsTab.tsx";
@@ -39,7 +43,6 @@ interface SettingsModalProps {
   onSettingsSaved: (updated: SettingsResponse) => void;
   onRefreshSettings: () => Promise<void>;
   onRefreshCatalog?: () => Promise<ModelCatalogResponse | null>;
-  onOpenModels?: () => void;
   onClose: () => void;
 }
 
@@ -55,7 +58,7 @@ type SettingsTab =
   | "env";
 
 const SECTION_ENV_BAR: Partial<Record<SettingsTab, { label: string; envVar: string }>> = {
-  models: { label: "模型路由", envVar: "SUISEI_MODELS_CONFIG" },
+  models: { label: "模型设置", envVar: "SUISEI_MODELS_CONFIG" },
   budget: { label: "探索与预算", envVar: "SUISEI_BUDGET_CONFIG" },
   scheduler: { label: "并发与调度", envVar: "SUISEI_SCHEDULER_CONFIG" },
   "web-access": { label: "联网搜索", envVar: "SUISEI_WEB_ACCESS_CONFIG" },
@@ -69,6 +72,7 @@ type RuntimeIntFieldKey =
   | "maxConcurrentPerProvider"
   | "maxSubagents"
   | "maxDispatchPerRound"
+  | "plannerIntervalSubagents"
   | "platformMaxContainers"
   | "maxConcurrentTasks"
   | "maxConcurrentRemoteTasks"
@@ -84,6 +88,7 @@ export const RUNTIME_INT_FIELDS: ReadonlyArray<{
   { key: "maxConcurrentPerProvider", label: "单 Provider 上限", min: 1 },
   { key: "maxSubagents", label: "单次运行最大 Subagent 数", min: 1 },
   { key: "maxDispatchPerRound", label: "单任务调度并发上限", min: 1 },
+  { key: "plannerIntervalSubagents", label: "Planner 唤醒间隔 (Subagent 数)", min: 0 },
   { key: "platformMaxContainers", label: "平台最大容器数", min: 1 },
   { key: "maxConcurrentTasks", label: "同时调度任务总量上限", min: 1 },
   { key: "maxConcurrentRemoteTasks", label: "含远程并发上限", min: 0 },
@@ -96,7 +101,7 @@ export function validateRuntimeIntDrafts(
 ): { ok: true; values: Record<RuntimeIntFieldKey, number> } | { ok: false; error: string } {
   const values = {} as Record<RuntimeIntFieldKey, number>;
   for (const field of RUNTIME_INT_FIELDS) {
-    const raw = (drafts[field.key] ?? String(form[field.key])).trim();
+    const raw = (drafts[field.key] ?? String(form[field.key] ?? 0)).trim();
     if (raw === "") {
       return {
         ok: false,
@@ -124,15 +129,19 @@ export function SettingsModal({
   onSettingsSaved,
   onRefreshSettings,
   onRefreshCatalog,
-  onOpenModels,
   onClose,
 }: SettingsModalProps): React.ReactElement | null {
   const [tab, setTab] = useState<SettingsTab>("models");
+  const [modelsSubTab, setModelsSubTab] = useState<ModelsSubTab>("routing");
+  const [editingProviderId, setEditingProviderId] = useState<string | null>(null);
   const [form, setForm] = useState<RuntimeSettings | null>(null);
   const [timeoutSeconds, setTimeoutSeconds] = useState("720");
-  const [taskTimeBudgetMinutesInput, setTaskTimeBudgetMinutesInput] = useState("0");
-  const [taskCostBudgetUsdInput, setTaskCostBudgetUsdInput] = useState("0");
-  const [taskTokenBudgetMInput, setTaskTokenBudgetMInput] = useState("0");
+  const [softTimeBudgetMinutesInput, setSoftTimeBudgetMinutesInput] = useState("0");
+  const [hardTimeBudgetMinutesInput, setHardTimeBudgetMinutesInput] = useState("0");
+  const [softCostBudgetUsdInput, setSoftCostBudgetUsdInput] = useState("0");
+  const [hardCostBudgetUsdInput, setHardCostBudgetUsdInput] = useState("0");
+  const [softTokenBudgetMInput, setSoftTokenBudgetMInput] = useState("0");
+  const [hardTokenBudgetMInput, setHardTokenBudgetMInput] = useState("0");
   const [autoHintMinutesInput, setAutoHintMinutesInput] = useState("0");
   const [autoHintRoundsInput, setAutoHintRoundsInput] = useState("0");
   const [autoHintTokensMInput, setAutoHintTokensMInput] = useState("0");
@@ -197,9 +206,12 @@ export function SettingsModal({
 
   const syncRuntimeDraftInputs = (r: RuntimeSettings): void => {
     setTimeoutSeconds(String(Math.round(r.timeoutMs / 1000)));
-    setTaskTimeBudgetMinutesInput(String(r.taskTimeBudgetMinutes ?? 0));
-    setTaskCostBudgetUsdInput(String(r.taskCostBudgetUsd ?? 0));
-    setTaskTokenBudgetMInput(String(r.taskTokenBudgetM ?? 0));
+    setSoftTimeBudgetMinutesInput(String(r.softTimeBudgetMinutes ?? r.taskTimeBudgetMinutes ?? 0));
+    setHardTimeBudgetMinutesInput(String(r.hardTimeBudgetMinutes ?? 0));
+    setSoftCostBudgetUsdInput(String(r.softCostBudgetUsd ?? 0));
+    setHardCostBudgetUsdInput(String(r.hardCostBudgetUsd ?? r.taskCostBudgetUsd ?? 0));
+    setSoftTokenBudgetMInput(String(r.softTokenBudgetM ?? 0));
+    setHardTokenBudgetMInput(String(r.hardTokenBudgetM ?? r.taskTokenBudgetM ?? 0));
     setAutoHintMinutesInput(String(r.autoHintAfterMinutes ?? 0));
     setAutoHintRoundsInput(String(r.autoHintAfterRounds ?? 0));
     setAutoHintTokensMInput(String(r.autoHintAfterTokensM ?? 0));
@@ -219,10 +231,14 @@ export function SettingsModal({
               timeoutMs: r.timeoutMs,
               maxSubagents: r.maxSubagents,
               maxDispatchPerRound: r.maxDispatchPerRound,
-              taskTimeBudgetMinutes: r.taskTimeBudgetMinutes,
-              taskCostBudgetUsd: r.taskCostBudgetUsd,
-              taskTokenBudgetM: r.taskTokenBudgetM,
+              softTimeBudgetMinutes: r.softTimeBudgetMinutes,
+              hardTimeBudgetMinutes: r.hardTimeBudgetMinutes,
+              softCostBudgetUsd: r.softCostBudgetUsd,
+              hardCostBudgetUsd: r.hardCostBudgetUsd,
+              softTokenBudgetM: r.softTokenBudgetM,
+              hardTokenBudgetM: r.hardTokenBudgetM,
               possibilitySelectionMode: r.possibilitySelectionMode,
+              plannerIntervalSubagents: r.plannerIntervalSubagents ?? 0,
               dynamicSubagentBudget: r.dynamicSubagentBudget,
               autoScheduleEnabled: r.autoScheduleEnabled,
               requeueOnMaxSubagents: r.requeueOnMaxSubagents,
@@ -290,7 +306,7 @@ export function SettingsModal({
   }, [open, settingsMeta]);
 
   const getIntDraftValue = (key: RuntimeIntFieldKey): string =>
-    form ? (numericDrafts[key] ?? String(form[key])) : "";
+    form ? (numericDrafts[key] ?? String(form[key] ?? 0)) : "";
 
   const handleIntDraftChange = (key: RuntimeIntFieldKey, raw: string, min: number): void => {
     // Allow clearing or intermediate edits (including "") without immediately snapping back to min.
@@ -306,8 +322,8 @@ export function SettingsModal({
   const handleSaveRuntime = async (): Promise<void> => {
     if (!form) return;
     const timeoutSecNum = Number(timeoutSeconds);
-    if (!Number.isFinite(timeoutSecNum) || timeoutSecNum < 1 || timeoutSecNum > 900) {
-      setError("Subagent 超时时间必须在 1 ~ 900 秒（15 分钟）之间");
+    if (!Number.isFinite(timeoutSecNum) || timeoutSecNum < 1) {
+      setError("Subagent 超时时间必须 >= 1 秒");
       return;
     }
     const intValidation = validateRuntimeIntDrafts(form, numericDrafts);
@@ -335,24 +351,32 @@ export function SettingsModal({
       return;
     }
 
-    const parsedTaskTimeBudgetMinutes =
-      taskTimeBudgetMinutesInput.trim() === "" ? 0 : Number(taskTimeBudgetMinutesInput.trim());
-    if (!Number.isFinite(parsedTaskTimeBudgetMinutes) || parsedTaskTimeBudgetMinutes < 0) {
-      setError("单任务总时间预算必须 >= 0 分钟（0 表示不限制）");
-      return;
-    }
-    const parsedTaskCostBudgetUsd =
-      taskCostBudgetUsdInput.trim() === "" ? 0 : Number(taskCostBudgetUsdInput.trim());
-    if (!Number.isFinite(parsedTaskCostBudgetUsd) || parsedTaskCostBudgetUsd < 0) {
-      setError("单任务 USD 费用上限必须 >= 0（0 表示不限制）");
-      return;
-    }
-    const parsedTaskTokenBudgetM =
-      taskTokenBudgetMInput.trim() === "" ? 0 : Number(taskTokenBudgetMInput.trim());
-    if (!Number.isFinite(parsedTaskTokenBudgetM) || parsedTaskTokenBudgetM < 0) {
-      setError("单任务 Token 上限（M）必须 >= 0（0 表示不限制）");
-      return;
-    }
+    const parseBudgetField = (raw: string, label: string): number | null => {
+      const n = raw.trim() === "" ? 0 : Number(raw.trim());
+      if (!Number.isFinite(n) || n < 0) {
+        setError(`${label}必须 >= 0（0 表示不限制）`);
+        return null;
+      }
+      return n;
+    };
+    const parsedSoftTimeBudgetMinutes = parseBudgetField(
+      softTimeBudgetMinutesInput,
+      "单任务软时间预算（分钟）",
+    );
+    if (parsedSoftTimeBudgetMinutes === null) return;
+    const parsedHardTimeBudgetMinutes = parseBudgetField(
+      hardTimeBudgetMinutesInput,
+      "单任务硬时间预算（分钟）",
+    );
+    if (parsedHardTimeBudgetMinutes === null) return;
+    const parsedSoftCostBudgetUsd = parseBudgetField(softCostBudgetUsdInput, "单任务软 USD 费用上限");
+    if (parsedSoftCostBudgetUsd === null) return;
+    const parsedHardCostBudgetUsd = parseBudgetField(hardCostBudgetUsdInput, "单任务硬 USD 费用上限");
+    if (parsedHardCostBudgetUsd === null) return;
+    const parsedSoftTokenBudgetM = parseBudgetField(softTokenBudgetMInput, "单任务软 Token 上限（M）");
+    if (parsedSoftTokenBudgetM === null) return;
+    const parsedHardTokenBudgetM = parseBudgetField(hardTokenBudgetMInput, "单任务硬 Token 上限（M）");
+    if (parsedHardTokenBudgetM === null) return;
     const parsedHintMinutes =
       autoHintMinutesInput.trim() === "" ? 0 : Number(autoHintMinutesInput.trim());
     const parsedHintRounds =
@@ -384,9 +408,12 @@ export function SettingsModal({
         ...form,
         ...intValues,
         timeoutMs: Math.round(timeoutSecNum * 1000),
-        taskTimeBudgetMinutes: parsedTaskTimeBudgetMinutes,
-        taskCostBudgetUsd: parsedTaskCostBudgetUsd,
-        taskTokenBudgetM: parsedTaskTokenBudgetM,
+        softTimeBudgetMinutes: parsedSoftTimeBudgetMinutes,
+        hardTimeBudgetMinutes: parsedHardTimeBudgetMinutes,
+        softCostBudgetUsd: parsedSoftCostBudgetUsd,
+        hardCostBudgetUsd: parsedHardCostBudgetUsd,
+        softTokenBudgetM: parsedSoftTokenBudgetM,
+        hardTokenBudgetM: parsedHardTokenBudgetM,
         autoHintAfterMinutes: parsedHintMinutes,
         autoHintAfterRounds: parsedHintRounds,
         autoHintAfterTokensM: parsedHintTokensM,
@@ -421,9 +448,18 @@ export function SettingsModal({
       setForm({ ...result.runtime });
       setNumericDrafts({});
       setTimeoutSeconds(String(Math.round(result.runtime.timeoutMs / 1000)));
-      setTaskTimeBudgetMinutesInput(String(result.runtime.taskTimeBudgetMinutes ?? 0));
-      setTaskCostBudgetUsdInput(String(result.runtime.taskCostBudgetUsd ?? 0));
-      setTaskTokenBudgetMInput(String(result.runtime.taskTokenBudgetM ?? 0));
+      setSoftTimeBudgetMinutesInput(
+        String(result.runtime.softTimeBudgetMinutes ?? result.runtime.taskTimeBudgetMinutes ?? 0),
+      );
+      setHardTimeBudgetMinutesInput(String(result.runtime.hardTimeBudgetMinutes ?? 0));
+      setSoftCostBudgetUsdInput(String(result.runtime.softCostBudgetUsd ?? 0));
+      setHardCostBudgetUsdInput(
+        String(result.runtime.hardCostBudgetUsd ?? result.runtime.taskCostBudgetUsd ?? 0),
+      );
+      setSoftTokenBudgetMInput(String(result.runtime.softTokenBudgetM ?? 0));
+      setHardTokenBudgetMInput(
+        String(result.runtime.hardTokenBudgetM ?? result.runtime.taskTokenBudgetM ?? 0),
+      );
       setAutoHintMinutesInput(String(result.runtime.autoHintAfterMinutes ?? 0));
       setAutoHintRoundsInput(String(result.runtime.autoHintAfterRounds ?? 0));
       setAutoHintTokensMInput(String(result.runtime.autoHintAfterTokensM ?? 0));
@@ -445,7 +481,7 @@ export function SettingsModal({
   };
 
   const tabs: Array<{ id: SettingsTab; label: string }> = [
-    { id: "models", label: "模型路由" },
+    { id: "models", label: "模型设置" },
     { id: "budget", label: "探索与预算" },
     { id: "scheduler", label: "并发与调度" },
     { id: "web-access", label: "联网搜索" },
@@ -456,7 +492,10 @@ export function SettingsModal({
     { id: "env", label: "运行环境" },
   ];
 
-  const isRuntimeTab = tab === "models" || tab === "budget" || tab === "scheduler";
+  const isRuntimeTab =
+    (tab === "models" && modelsSubTab === "routing") ||
+    tab === "budget" ||
+    tab === "scheduler";
   const effectiveSelectionMode = form?.possibilitySelectionMode ?? "llm";
 
   return (
@@ -481,10 +520,18 @@ export function SettingsModal({
                   {effectiveSelectionMode === "programmatic_cost" ? "A* 最小 Cost" : "LLM 选择"}
                 </span>
                 <span>
-                  预算：
-                  {Number(taskCostBudgetUsdInput) > 0 ? `$${taskCostBudgetUsdInput}` : "无费用上限"}
+                  硬预算：
+                  {Number(hardTimeBudgetMinutesInput) > 0
+                    ? `${hardTimeBudgetMinutesInput}m`
+                    : "无时间硬上限"}
                   {" / "}
-                  {Number(taskTokenBudgetMInput) > 0 ? `${taskTokenBudgetMInput}M Token` : "无 Token 上限"}
+                  {Number(hardCostBudgetUsdInput) > 0
+                    ? `$${hardCostBudgetUsdInput}`
+                    : "无费用硬上限"}
+                  {" / "}
+                  {Number(hardTokenBudgetMInput) > 0
+                    ? `${hardTokenBudgetMInput}M Token`
+                    : "无 Token 硬上限"}
                 </span>
               </div>
               <div className="flex items-center gap-2">
@@ -626,51 +673,81 @@ export function SettingsModal({
           </div>
         )}
 
-        {tab === "models" && form && (
+        {tab === "models" && (
           <div className="space-y-3.5">
-            <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/55 p-3.5">
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div className="text-xs font-medium text-[var(--color-text)]">
-                    分角色模型路由配置
-                  </div>
-                  <div className="text-[10px] text-[var(--color-muted)]">
-                    为不同 Agent 角色绑定独立模型；留空字段自动沿用全局或上一级默认模型
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    onClick={() => setTransferDialog({ kind: "models", mode: "import" })}
-                    title="粘贴 Base64 字符串或从文件恢复 Provider、API Key 与角色模型路由"
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/55 px-3 py-2">
+              <div className="flex flex-wrap gap-1">
+                {(
+                  [
+                    { id: "routing", label: "角色路由" },
+                    {
+                      id: "catalog",
+                      label: `模型目录 (${modelCatalog?.models.length ?? 0})`,
+                    },
+                    {
+                      id: "providers",
+                      label: `Provider 与凭据 (${modelCatalog?.providers.length ?? 0})`,
+                    },
+                    {
+                      id: "custom",
+                      label: editingProviderId
+                        ? `编辑: ${editingProviderId}`
+                        : "+ 添加自定义 Provider",
+                    },
+                  ] as const
+                ).map((sub) => (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => {
+                      setModelsSubTab(sub.id);
+                      setError(null);
+                      setNotice(null);
+                    }}
+                    className={`cursor-pointer rounded-md px-2.5 py-1 text-xs transition-all ${
+                      modelsSubTab === sub.id
+                        ? "bg-[var(--color-panel-2)] font-medium text-[var(--color-accent)] shadow-xs"
+                        : "text-[var(--color-muted)] hover:text-[var(--color-text)]"
+                    }`}
                   >
-                    <IconUpload size={11} />
-                    <span>导入 Base64</span>
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    onClick={() => setTransferDialog({ kind: "models", mode: "export" })}
-                    title="仅将当前启用的模型与角色路由导出为 Base64（含 API Key、Base URL、Thinking、Vision 等）"
-                  >
-                    <IconDownload size={11} />
-                    <span>导出 Base64</span>
-                  </Button>
-                  {onOpenModels && (
-                    <Button
-                      size="xs"
-                      variant="primary"
-                      onClick={() => {
-                        onClose();
-                        onOpenModels();
-                      }}
-                    >
-                      管理 Provider / Key →
-                    </Button>
-                  )}
-                </div>
+                    {sub.label}
+                  </button>
+                ))}
               </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  onClick={() => setTransferDialog({ kind: "models", mode: "import" })}
+                  title="粘贴 Base64 字符串或从文件恢复 Provider、API Key 与角色模型路由"
+                >
+                  <IconUpload size={11} />
+                  <span>导入 Base64</span>
+                </Button>
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  onClick={() => setTransferDialog({ kind: "models", mode: "export" })}
+                  title="将当前启用的模型与角色路由导出为 Base64（含 API Key、Base URL、Thinking、Vision 等）"
+                >
+                  <IconDownload size={11} />
+                  <span>导出 Base64</span>
+                </Button>
+              </div>
+            </div>
+
+            {modelsSubTab === "routing" && form && (
+              <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/55 p-3.5">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-medium text-[var(--color-text)]">
+                      分角色模型路由配置
+                    </div>
+                    <div className="text-[10px] text-[var(--color-muted)]">
+                      为不同 Agent 角色绑定独立模型；留空字段自动沿用全局或上一级默认模型
+                    </div>
+                  </div>
+                </div>
 
               <UnifiedModelBar
                 catalog={modelCatalog}
@@ -783,7 +860,38 @@ export function SettingsModal({
                 }
                 return null;
               })()}
-            </div>
+              </div>
+            )}
+
+            {modelsSubTab !== "routing" && (
+              <ModelManagementPanel
+                subTab={modelsSubTab}
+                onChangeSubTab={setModelsSubTab}
+                catalog={modelCatalog ?? null}
+                settingsMeta={settingsMeta}
+                onRefreshCatalog={onRefreshCatalog}
+                editingProviderId={editingProviderId}
+                onEditingProviderIdChange={setEditingProviderId}
+                onRuntimeUpdated={(updatedRuntime) => {
+                  applySettingsRuntimeResult(updatedRuntime, (r) => {
+                    setForm((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            agentModel: r.agentModel,
+                            plannerModel: r.plannerModel,
+                            supervisorModel: r.supervisorModel,
+                            judgeModel: r.judgeModel,
+                            visionModel: r.visionModel,
+                            provider: r.provider,
+                            thinkingLevel: r.thinkingLevel,
+                          }
+                        : { ...r },
+                    );
+                  });
+                }}
+              />
+            )}
           </div>
         )}
 
@@ -814,12 +922,31 @@ export function SettingsModal({
                   title="程序化 A* 最小 Cost 优先"
                   badge="A* + 清单"
                   accent
-                  description="Planner 声明方向与 11 项 cost_profile 清单，系统保留开放池并按 f(p)=g(p)+1.5h(p)、历史费用与 (asset, family) 失败惩罚/饱和冷却排序。"
+                  description="Planner 声明方向与 cost_profile 清单，系统保留开放池并维护固定并发滑动窗口：空槽优先程序化补位，每探索一定数量 Subagent、无新方向或出现突破线索时调用 Planner。"
                   onSelect={() =>
                     setForm({ ...form, possibilitySelectionMode: "programmatic_cost" })
                   }
                 />
               </div>
+
+              {form.possibilitySelectionMode === "programmatic_cost" && (
+                <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <Field
+                    label="Planner 唤醒间隔 (已完成 Subagent 数)"
+                    hint="0 表示自动设为 2 × 并发窗口大小；当开放池耗尽或发现突破线索时会提前唤醒"
+                  >
+                    <TextInput
+                      type="number"
+                      min={0}
+                      step={1}
+                      value={getIntDraftValue("plannerIntervalSubagents")}
+                      onChange={(e) =>
+                        handleIntDraftChange("plannerIntervalSubagents", e.target.value, 0)
+                      }
+                    />
+                  </Field>
+                </div>
+              )}
 
               <div className="mt-2.5 rounded border border-[var(--color-border)]/70 bg-[var(--color-panel-2)]/35 px-2.5 py-1.5 text-[10px] leading-relaxed text-[var(--color-muted)]">
                 <span className="font-medium text-[var(--color-text)]">清单加权因子：</span>
@@ -832,55 +959,106 @@ export function SettingsModal({
               </div>
             </div>
 
-            <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/55 p-3.5">
-              <div className="mb-2.5">
+            <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/55 p-3.5 space-y-3.5">
+              <div>
                 <div className="text-xs font-medium text-[var(--color-text)]">
-                  单任务预算上限（全局默认值，0 表示不限制）
+                  单任务软 / 硬预算上限（全局默认值，0 表示不限制）
                 </div>
                 <div className="text-[10px] text-[var(--color-muted)]">
-                  时间预算满后移至队尾等待续跑；Cost / Token 达到上限后将立即安全中止并停止后续轮次
+                  软预算超出时转为 active 并移至调度队尾（若当前排队与运行任务总数 ≤ 最大并行任务数则暂不重排继续运行）；硬预算累计超出时立即中止并将任务设为 stopped
                 </div>
               </div>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <Field
-                  label="总时间预算 (分钟)"
-                  hint="按活跃运行时间计，超限轮换队列"
-                >
-                  <TextInput
-                    type="number"
-                    min={0}
-                    step="any"
-                    value={taskTimeBudgetMinutesInput}
-                    onChange={(e) => setTaskTimeBudgetMinutesInput(e.target.value)}
-                    placeholder="0"
-                  />
-                </Field>
-                <Field
-                  label="总 Cost 上限 ($ USD)"
-                  hint="累计全部 Agent 美元费用硬上限"
-                >
-                  <TextInput
-                    type="number"
-                    min={0}
-                    step="any"
-                    value={taskCostBudgetUsdInput}
-                    onChange={(e) => setTaskCostBudgetUsdInput(e.target.value)}
-                    placeholder="0"
-                  />
-                </Field>
-                <Field
-                  label="总 Token 上限 (M)"
-                  hint="百万 Token 兜底上限（兼容 $0 网关）"
-                >
-                  <TextInput
-                    type="number"
-                    min={0}
-                    step="any"
-                    value={taskTokenBudgetMInput}
-                    onChange={(e) => setTaskTokenBudgetMInput(e.target.value)}
-                    placeholder="0"
-                  />
-                </Field>
+              <div>
+                <div className="mb-1.5 text-[11px] font-medium text-[var(--color-text)]">
+                  软预算（超限转为 active 重新入列）
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <Field
+                    label="软时间预算 (分钟)"
+                    hint="单轮窗口活跃运行时间软上限"
+                  >
+                    <TextInput
+                      type="number"
+                      min={0}
+                      step="any"
+                      value={softTimeBudgetMinutesInput}
+                      onChange={(e) => setSoftTimeBudgetMinutesInput(e.target.value)}
+                      placeholder="0"
+                    />
+                  </Field>
+                  <Field
+                    label="软 Cost 预算 ($ USD)"
+                    hint="单轮窗口美元费用软上限"
+                  >
+                    <TextInput
+                      type="number"
+                      min={0}
+                      step="any"
+                      value={softCostBudgetUsdInput}
+                      onChange={(e) => setSoftCostBudgetUsdInput(e.target.value)}
+                      placeholder="0"
+                    />
+                  </Field>
+                  <Field
+                    label="软 Token 预算 (M)"
+                    hint="单轮窗口百万 Token 软上限"
+                  >
+                    <TextInput
+                      type="number"
+                      min={0}
+                      step="any"
+                      value={softTokenBudgetMInput}
+                      onChange={(e) => setSoftTokenBudgetMInput(e.target.value)}
+                      placeholder="0"
+                    />
+                  </Field>
+                </div>
+              </div>
+              <div>
+                <div className="mb-1.5 text-[11px] font-medium text-[var(--color-text)]">
+                  硬预算（累计超限立即 stopped）
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <Field
+                    label="硬时间上限 (分钟)"
+                    hint="任务累计总活跃时间硬上限"
+                  >
+                    <TextInput
+                      type="number"
+                      min={0}
+                      step="any"
+                      value={hardTimeBudgetMinutesInput}
+                      onChange={(e) => setHardTimeBudgetMinutesInput(e.target.value)}
+                      placeholder="0"
+                    />
+                  </Field>
+                  <Field
+                    label="硬 Cost 上限 ($ USD)"
+                    hint="任务累计全部 Agent 美元费用硬上限"
+                  >
+                    <TextInput
+                      type="number"
+                      min={0}
+                      step="any"
+                      value={hardCostBudgetUsdInput}
+                      onChange={(e) => setHardCostBudgetUsdInput(e.target.value)}
+                      placeholder="0"
+                    />
+                  </Field>
+                  <Field
+                    label="硬 Token 上限 (M)"
+                    hint="任务累计百万 Token 硬上限（兼容 $0 网关）"
+                  >
+                    <TextInput
+                      type="number"
+                      min={0}
+                      step="any"
+                      value={hardTokenBudgetMInput}
+                      onChange={(e) => setHardTokenBudgetMInput(e.target.value)}
+                      placeholder="0"
+                    />
+                  </Field>
+                </div>
               </div>
             </div>
 
@@ -1023,11 +1201,10 @@ export function SettingsModal({
                     }
                   />
                 </Field>
-                <Field label="单 Agent 超时 (秒)" hint="允许范围 1 ~ 900 秒">
+                <Field label="单 Agent 超时 (秒)" hint="至少 1 秒，不设上限">
                   <TextInput
                     type="number"
                     min={1}
-                    max={900}
                     value={timeoutSeconds}
                     onChange={(e) => setTimeoutSeconds(e.target.value)}
                   />
@@ -1082,6 +1259,7 @@ export function SettingsModal({
                     }
                   >
                     <option value="fifo">FIFO 先进先出队列（默认）</option>
+                    <option value="adaptive_cost">动态剩余成本优先（自适应重排）</option>
                     <option value="solves_desc">按解题数从高到低（预留扩展）</option>
                     <option value="solves_asc">按解题数从低到高（预留扩展）</option>
                     <option value="difficulty_asc">按难度从低到高（预留扩展）</option>

@@ -63,9 +63,12 @@ export function ProjectModal({
   const [platformToken, setPlatformToken] = useState("");
   const [platformTeamId, setPlatformTeamId] = useState("");
   const [platformMaxContainers, setPlatformMaxContainers] = useState("");
-  const [taskTimeBudgetMinutes, setTaskTimeBudgetMinutes] = useState("");
-  const [taskCostBudgetUsd, setTaskCostBudgetUsd] = useState("");
-  const [taskTokenBudgetM, setTaskTokenBudgetM] = useState("");
+  const [softTimeBudgetMinutes, setSoftTimeBudgetMinutes] = useState("");
+  const [hardTimeBudgetMinutes, setHardTimeBudgetMinutes] = useState("");
+  const [softCostBudgetUsd, setSoftCostBudgetUsd] = useState("");
+  const [hardCostBudgetUsd, setHardCostBudgetUsd] = useState("");
+  const [softTokenBudgetM, setSoftTokenBudgetM] = useState("");
+  const [hardTokenBudgetM, setHardTokenBudgetM] = useState("");
   const [possibilitySelectionMode, setPossibilitySelectionMode] = useState<"" | PossibilitySelectionMode>("");
   const [autoHintAfterMinutes, setAutoHintAfterMinutes] = useState("");
   const [autoHintAfterRounds, setAutoHintAfterRounds] = useState("");
@@ -114,23 +117,38 @@ export function ProjectModal({
           ? String(project.settings.platform.maxContainers)
           : "",
       );
-      setTaskTimeBudgetMinutes(
-        project.settings.taskTimeBudgetMinutes !== undefined &&
-          project.settings.taskTimeBudgetMinutes !== null
-          ? String(project.settings.taskTimeBudgetMinutes)
+      const softTimeVal =
+        project.settings.softTimeBudgetMinutes ?? project.settings.taskTimeBudgetMinutes;
+      setSoftTimeBudgetMinutes(
+        softTimeVal !== undefined && softTimeVal !== null ? String(softTimeVal) : "",
+      );
+      setHardTimeBudgetMinutes(
+        project.settings.hardTimeBudgetMinutes !== undefined &&
+          project.settings.hardTimeBudgetMinutes !== null
+          ? String(project.settings.hardTimeBudgetMinutes)
           : "",
       );
-      setTaskCostBudgetUsd(
-        project.settings.taskCostBudgetUsd !== undefined &&
-          project.settings.taskCostBudgetUsd !== null
-          ? String(project.settings.taskCostBudgetUsd)
+      setSoftCostBudgetUsd(
+        project.settings.softCostBudgetUsd !== undefined &&
+          project.settings.softCostBudgetUsd !== null
+          ? String(project.settings.softCostBudgetUsd)
           : "",
       );
-      setTaskTokenBudgetM(
-        project.settings.taskTokenBudgetM !== undefined &&
-          project.settings.taskTokenBudgetM !== null
-          ? String(project.settings.taskTokenBudgetM)
+      const hardCostVal =
+        project.settings.hardCostBudgetUsd ?? project.settings.taskCostBudgetUsd;
+      setHardCostBudgetUsd(
+        hardCostVal !== undefined && hardCostVal !== null ? String(hardCostVal) : "",
+      );
+      setSoftTokenBudgetM(
+        project.settings.softTokenBudgetM !== undefined &&
+          project.settings.softTokenBudgetM !== null
+          ? String(project.settings.softTokenBudgetM)
           : "",
+      );
+      const hardTokenVal =
+        project.settings.hardTokenBudgetM ?? project.settings.taskTokenBudgetM;
+      setHardTokenBudgetM(
+        hardTokenVal !== undefined && hardTokenVal !== null ? String(hardTokenVal) : "",
       );
       setPossibilitySelectionMode(project.settings.possibilitySelectionMode ?? "");
       setAutoHintAfterMinutes(
@@ -169,9 +187,12 @@ export function ProjectModal({
       setPlatformBaseUrl("");
       setPlatformTeamId("");
       setPlatformMaxContainers("");
-      setTaskTimeBudgetMinutes("");
-      setTaskCostBudgetUsd("");
-      setTaskTokenBudgetM("");
+      setSoftTimeBudgetMinutes("");
+      setHardTimeBudgetMinutes("");
+      setSoftCostBudgetUsd("");
+      setHardCostBudgetUsd("");
+      setSoftTokenBudgetM("");
+      setHardTokenBudgetM("");
       setPossibilitySelectionMode("");
       setAutoHintAfterMinutes("");
       setAutoHintAfterRounds("");
@@ -224,21 +245,39 @@ export function ProjectModal({
       visionModel: visionModel.trim(),
       autoReportEnabled,
       reportTemplate: reportTemplate.trim(),
-      taskTimeBudgetMinutes: parseOptionalThreshold(
-        taskTimeBudgetMinutes,
-        "任务总时间预算 (分钟)",
+      softTimeBudgetMinutes: parseOptionalThreshold(
+        softTimeBudgetMinutes,
+        "软时间预算 (分钟)",
         false,
         "defaults",
       ),
-      taskCostBudgetUsd: parseOptionalThreshold(
-        taskCostBudgetUsd,
-        "任务总 Cost 上限 ($ USD)",
+      hardTimeBudgetMinutes: parseOptionalThreshold(
+        hardTimeBudgetMinutes,
+        "硬时间上限 (分钟)",
         false,
         "defaults",
       ),
-      taskTokenBudgetM: parseOptionalThreshold(
-        taskTokenBudgetM,
-        "任务总 Token 上限 (M)",
+      softCostBudgetUsd: parseOptionalThreshold(
+        softCostBudgetUsd,
+        "软 Cost 预算 ($ USD)",
+        false,
+        "defaults",
+      ),
+      hardCostBudgetUsd: parseOptionalThreshold(
+        hardCostBudgetUsd,
+        "硬 Cost 上限 ($ USD)",
+        false,
+        "defaults",
+      ),
+      softTokenBudgetM: parseOptionalThreshold(
+        softTokenBudgetM,
+        "软 Token 预算 (M)",
+        false,
+        "defaults",
+      ),
+      hardTokenBudgetM: parseOptionalThreshold(
+        hardTokenBudgetM,
+        "硬 Token 上限 (M)",
         false,
         "defaults",
       ),
@@ -823,49 +862,105 @@ export function ProjectModal({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-                  <Field label="单任务时间预算 (分钟)" hint="超限释放容器重排">
-                    <TextInput
-                      type="number"
-                      min={0}
-                      step="any"
-                      value={taskTimeBudgetMinutes}
-                      onChange={(e) => setTaskTimeBudgetMinutes(e.target.value)}
-                      placeholder={
-                        settingsMeta?.runtime.taskTimeBudgetMinutes
-                          ? `继承全局: ${settingsMeta.runtime.taskTimeBudgetMinutes}m`
-                          : "继承全局 (不限制)"
-                      }
-                    />
-                  </Field>
-                  <Field label="单任务 Cost 上限 ($)" hint="累计费用上限 ($)">
-                    <TextInput
-                      type="number"
-                      min={0}
-                      step="any"
-                      value={taskCostBudgetUsd}
-                      onChange={(e) => setTaskCostBudgetUsd(e.target.value)}
-                      placeholder={
-                        settingsMeta?.runtime.taskCostBudgetUsd
-                          ? `继承全局: $${settingsMeta.runtime.taskCostBudgetUsd}`
-                          : "继承全局 (不限制)"
-                      }
-                    />
-                  </Field>
-                  <Field label="单任务 Token 上限 (M)" hint="百万 Token 兜底上限">
-                    <TextInput
-                      type="number"
-                      min={0}
-                      step="any"
-                      value={taskTokenBudgetM}
-                      onChange={(e) => setTaskTokenBudgetM(e.target.value)}
-                      placeholder={
-                        settingsMeta?.runtime.taskTokenBudgetM
-                          ? `继承全局: ${settingsMeta.runtime.taskTokenBudgetM}M`
-                          : "继承全局 (不限制)"
-                      }
-                    />
-                  </Field>
+                <div className="space-y-3">
+                  <div>
+                    <div className="mb-1 text-[11px] font-medium text-[var(--color-text)]">
+                      软预算（超出且队列有等待时转为 active 重新入列）
+                    </div>
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                      <Field label="软时间预算 (分钟)" hint="单轮活跃运行时间软上限">
+                        <TextInput
+                          type="number"
+                          min={0}
+                          step="any"
+                          value={softTimeBudgetMinutes}
+                          onChange={(e) => setSoftTimeBudgetMinutes(e.target.value)}
+                          placeholder={
+                            settingsMeta?.runtime.softTimeBudgetMinutes
+                              ? `继承全局: ${settingsMeta.runtime.softTimeBudgetMinutes}m`
+                              : "继承全局 (不限制)"
+                          }
+                        />
+                      </Field>
+                      <Field label="软 Cost 预算 ($)" hint="单轮费用软上限 ($)">
+                        <TextInput
+                          type="number"
+                          min={0}
+                          step="any"
+                          value={softCostBudgetUsd}
+                          onChange={(e) => setSoftCostBudgetUsd(e.target.value)}
+                          placeholder={
+                            settingsMeta?.runtime.softCostBudgetUsd
+                              ? `继承全局: $${settingsMeta.runtime.softCostBudgetUsd}`
+                              : "继承全局 (不限制)"
+                          }
+                        />
+                      </Field>
+                      <Field label="软 Token 预算 (M)" hint="单轮百万 Token 软上限">
+                        <TextInput
+                          type="number"
+                          min={0}
+                          step="any"
+                          value={softTokenBudgetM}
+                          onChange={(e) => setSoftTokenBudgetM(e.target.value)}
+                          placeholder={
+                            settingsMeta?.runtime.softTokenBudgetM
+                              ? `继承全局: ${settingsMeta.runtime.softTokenBudgetM}M`
+                              : "继承全局 (不限制)"
+                          }
+                        />
+                      </Field>
+                    </div>
+                  </div>
+                  <div>
+                    <div className="mb-1 text-[11px] font-medium text-[var(--color-text)]">
+                      硬预算（累计超出即强制停止并设为 stopped）
+                    </div>
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                      <Field label="硬时间上限 (分钟)" hint="任务累计活跃时间硬上限">
+                        <TextInput
+                          type="number"
+                          min={0}
+                          step="any"
+                          value={hardTimeBudgetMinutes}
+                          onChange={(e) => setHardTimeBudgetMinutes(e.target.value)}
+                          placeholder={
+                            settingsMeta?.runtime.hardTimeBudgetMinutes
+                              ? `继承全局: ${settingsMeta.runtime.hardTimeBudgetMinutes}m`
+                              : "继承全局 (不限制)"
+                          }
+                        />
+                      </Field>
+                      <Field label="硬 Cost 上限 ($)" hint="任务累计费用硬上限 ($)">
+                        <TextInput
+                          type="number"
+                          min={0}
+                          step="any"
+                          value={hardCostBudgetUsd}
+                          onChange={(e) => setHardCostBudgetUsd(e.target.value)}
+                          placeholder={
+                            settingsMeta?.runtime.hardCostBudgetUsd
+                              ? `继承全局: $${settingsMeta.runtime.hardCostBudgetUsd}`
+                              : "继承全局 (不限制)"
+                          }
+                        />
+                      </Field>
+                      <Field label="硬 Token 上限 (M)" hint="任务累计百万 Token 硬上限">
+                        <TextInput
+                          type="number"
+                          min={0}
+                          step="any"
+                          value={hardTokenBudgetM}
+                          onChange={(e) => setHardTokenBudgetM(e.target.value)}
+                          placeholder={
+                            settingsMeta?.runtime.hardTokenBudgetM
+                              ? `继承全局: ${settingsMeta.runtime.hardTokenBudgetM}M`
+                              : "继承全局 (不限制)"
+                          }
+                        />
+                      </Field>
+                    </div>
+                  </div>
                 </div>
 
                 <div className="mt-3">

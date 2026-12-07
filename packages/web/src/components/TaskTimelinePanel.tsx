@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from "react";
 import {
   formatAssetComponent,
   getAssetDetails,
+  isBreakthroughFact,
   type AgentRunSummary,
   type Fact,
   type FactSourceLink,
@@ -862,6 +863,7 @@ function FactChipRow({
 }): React.ReactElement {
   const pathTone = getPathToneColor(fact.path);
   const isNeg = isTimelineNegativeFactPath(fact.path);
+  const breakthrough = isBreakthroughFact(fact);
   const hasToolTarget = Boolean(
     source && (source.toolCallId !== null || source.messageIndex !== null),
   );
@@ -870,13 +872,20 @@ function FactChipRow({
       className={`flex items-start justify-between gap-2 rounded border px-2 py-1.5 transition-colors ${
         selected
           ? "border-[var(--color-accent)] bg-[var(--color-accent)]/12"
-          : isNeg
-            ? "border-[var(--color-border)]/60 bg-[var(--color-panel-2)]/25 opacity-80"
-            : "border-[var(--color-border)] bg-[var(--color-panel-2)]/40 hover:border-[var(--color-muted)]/60"
+          : breakthrough
+            ? "border-[var(--color-warn)]/45 bg-[var(--color-warn)]/8 hover:border-[var(--color-warn)]/70"
+            : isNeg
+              ? "border-[var(--color-border)]/60 bg-[var(--color-panel-2)]/25 opacity-80"
+              : "border-[var(--color-border)] bg-[var(--color-panel-2)]/40 hover:border-[var(--color-muted)]/60"
       }`}
     >
       <button type="button" onClick={onSelect} className="min-w-0 flex-1 cursor-pointer text-left">
         <div className="flex flex-wrap items-center gap-1.5">
+          {breakthrough && (
+            <span className="rounded border border-[var(--color-warn)]/50 bg-[var(--color-warn)]/15 px-1 py-0.2 font-mono text-[9px] font-semibold text-[var(--color-warn)]">
+              ★ 突破
+            </span>
+          )}
           <span
             className="rounded px-1 py-0.2 font-mono text-[9px]"
             style={{

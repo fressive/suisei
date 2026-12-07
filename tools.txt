@@ -1,54 +1,41 @@
 SUISEI AGENT TOOL REFERENCE
 ===========================
-Non-interactive/JSON output, explicit timeouts (`curl --max-time 8`), concurrency <= 10; outside Docker check `command -v`.
+Non-interactive/JSON output, explicit timeouts (`curl --max-time 8`), concurrency <= 10; outside Docker check `command -v`. For any tool's flags run `<tool> -h` / `--help`.
 
-WEB ENUM & ASSET FINGERPRINTING
-  python3 /opt/suisei-skills/asset-discovery/scripts/asset_fingerprint.py "http://target:port/" --deep --out ./artifacts/asset_fp.json
-  python3 /opt/suisei-skills/asset-discovery/scripts/nuclei_probe.py "http://target:port/" --mode tech --out ./artifacts/nuclei.json
-  ffuf -noninteractive -t 10 -maxtime 60 -w /usr/share/wordlists/onelistforallmicro.txt -u 'http://target/FUZZ' -of json -o ./artifacts/ffuf.json
-  - `asset_fingerprint.py`: banner/framework fp; `nuclei_probe.py`: tech|exposures|cve (`--tags <prod>`, `/usr/share/nuclei-templates`).
-  - `ffuf`: `onelistforallmicro.txt` first, then `$ONELISTFORALL` (`onelistforallshort.txt`); Web paths only (creds: `/usr/share/wordlists/passwords/`).
+SKILL SCRIPTS (MANDATORY: read the matching SKILL.md BEFORE writing ad-hoc fuzz/spray/exploit scripts — descriptions omit CLI flags, wave sizing & oracle steps)
+  asset-discovery: asset_fingerprint.py, nuclei_probe.py (/opt/suisei-skills/asset-discovery/scripts/)
+  password-spray-fuzz: cred_fuzz_gen.py, ssh_spray.py (/opt/suisei-skills/password-spray-fuzz/scripts/)
+  config-path-fuzz: config_path_gen.py (/opt/suisei-skills/config-path-fuzz/scripts/)
+  linux-exploit-suggester: privesc_enum.sh, linux-exploit-suggester.sh, poc_build.sh (/opt/suisei-skills/linux-exploit-suggester/scripts/)
+  php-exploits: cnext-exploit.py, blind-cnext-exploit.py, roundcube-exploit.py, cosmicsting-cnext-exploit.py, php_filter_chains_oracle_exploit (/opt/suisei-skills/php-exploits/scripts/)
+  java-deserialization: jndi_ref_probe.py (/opt/suisei-skills/java-deserialization/scripts/)
+  ocr: preprocess_image.py (/opt/suisei-skills/ocr/scripts/)
 
-WORDLISTS (/usr/share/wordlists/)
-  passwords/ (1/line -> hydra -P / john --wordlist=): common-100.txt (199), common-1k.txt (1k), common-10k.txt (10k), common-100k.txt (100k), pwdb-top1k.txt, chinese-top1k.txt, chinese-top10k.txt, chinese-top100k.txt, ncsc-100k.txt, honeypot-multi.txt, darkweb-top10k.txt, probable-top12k.txt, corporate.txt, ssh-top20.txt, worst-500.txt, default-passwords.txt, cirt-net.txt, vnc-defaults.txt, rockyou-50.txt, rockyou-75.txt (`rockyou.txt.gz` only if WITH_FULL_ROCKYOU=1; `.gz` native).
-  usernames/ (hydra -L): honeypot-ssh-1000.txt, names.txt, firstnames-usa-1000.txt, lastnames-usa-1000.txt.
-  default-creds/ (user:pass vendor/device defaults -> hydra -C): all.txt (1511), users.txt, passwords.txt, sources/.
-  ctf-micro/: paths.txt (366; leading `/`, `-u http://targetFUZZ`), passwords.txt (1238), usernames.txt (50), sqli.txt (170), lfi.txt (118), flag_hunting.txt.
-  - TIERING: escalate `passwords/common-100.txt` -> `common-1k.txt` / `chinese-top1k.txt` -> `chinese-top10k.txt` / `common-10k.txt` -> `chinese-top100k.txt` / `ncsc-100k.txt` / `common-100k.txt` / `honeypot-multi.txt` as needed.
+WEB ENUM & WORDLISTS
+  ffuf, nuclei (/usr/share/nuclei-templates), curl, wget, jq
+  WORDLISTS (/usr/share/wordlists/): passwords/ (common-100.txt, common-1k.txt, common-10k.txt, common-100k.txt, pwdb-top1k.txt, chinese-top1k.txt, chinese-top10k.txt, chinese-top100k.txt, ncsc-100k.txt, honeypot-multi.txt, darkweb-top10k.txt, probable-top12k.txt, corporate.txt, ssh-top20.txt, worst-500.txt, default-passwords.txt, cirt-net.txt, vnc-defaults.txt, rockyou-50.txt, rockyou-75.txt, rockyou.txt.gz when WITH_FULL_ROCKYOU=1), usernames/ (honeypot-ssh-1000.txt, names.txt, firstnames-usa-1000.txt, lastnames-usa-1000.txt), default-creds/ (all.txt, users.txt, passwords.txt, sources/), web/ (onelistforallmicro.txt, onelistforallshort.txt, onelistforall.txt), ctf-micro/ (paths.txt, passwords.txt, usernames.txt, sqli.txt, lfi.txt, flag_hunting.txt)
+  /usr/share/wordlists/passwords/common-100.txt and ctf-micro/ paths/stems; for hydra/john use `-L ./users.txt` style files.
 
 CREDENTIAL TESTING & HASHES
-  python3 /opt/suisei-skills/password-spray-fuzz/scripts/cred_fuzz_gen.py --users admin,zhangsan --products dify,oa --tier 1k --out-passwords ./artifacts/pws.txt --out-pairs ./artifacts/spray_pairs.txt
-  python3 /opt/suisei-skills/password-spray-fuzz/scripts/ssh_spray.py 10.0.0.5 --pairs ./artifacts/spray_pairs.txt [--stop-on-hit --out-hits ./artifacts/ssh_hits.txt]
-  python3 /opt/suisei-skills/config-path-fuzz/scripts/config_path_gen.py --dirs <dirs> --stems <ContextSeeds> --max 300 --out ./artifacts/cfg_paths.txt
-  - `ssh_spray.py`: paramiko reuse, `--auth-timeout 15`, `CIRCUIT_OPEN`, admin->root, `--threads 2` (relay<=2); see `/opt/suisei-skills/password-spray-fuzz/SKILL.md`.
-  - PIVOT/INTERNAL: gen pairs via `cred_fuzz_gen.py`; relay `socat`/PHP (`--threads <= 2`); avoid floods on shared pivots.
-  - Blind file-read/LFI: read `/opt/suisei-skills/config-path-fuzz/SKILL.md`, calibrate oracle, batch-read `cfg_paths.txt`.
-  - BEFORE spray: probe limits (`time ssh-keyscan` + `head -n 24`), tune `--threads/--backoff` (caps: 4 direct / 2 relay), record `probe/cred/<service>`.
-  hydra -L ./users.txt -P /usr/share/wordlists/passwords/common-100.txt -t 8 -f ssh://10.0.0.5:22
-  hydra -C /usr/share/wordlists/default-creds/all.txt -t 8 -f ssh://10.0.0.5:22
-  hydra -l admin -P /usr/share/wordlists/passwords/common-1k.txt -t 8 -f -s 8080 10.0.0.5 http-post-form "/login:user=^USER^&pass=^PASS^:Invalid"
-  - `-C` excludes `-L`/`-P`; `http-post-form` uses 3 `:` fields `"/path:params:fail"` (401=Basic; escape `:` as `\:`); `-s <port> -t <= 8 -f` (`-W` rate-limit); known pair -> `sshpass`/`paramiko`.
-  - If <= 10 usernames are known (e.g. `ssh_users.txt`, employee list), test all (`-L ./users.txt`) rather than one user; print only hits + total count.
-  john --wordlist=/usr/share/wordlists/passwords/common-10k.txt --format=raw-md5 ./hashes.txt   # --show / --list=formats
-  - Formats: raw-md5 raw-sha1 md5crypt nt raw-sha256 sha512crypt bcrypt (*2john); record plaintext + wordlist.
+  hydra, john (*2john, --show, --list=formats), sshpass, hashcat
+  PIVOT/INTERNAL: relay with socat or a PHP pivot relay; BEFORE spray: probe limits (ssh-keyscan + head -n 24), tune --threads (<=4 direct / <=2 relay), trip CIRCUIT_OPEN on mass drop, record `probe/cred/<service>`.
 
 LINUX PRIVESC
-  低权限 shell → root: 先读 /opt/suisei-skills/linux-exploit-suggester/SKILL.md (privesc_enum.sh → LES → poc_build.sh 静态预编译投递, 目标仅需 sh/base64/tar)
+  Read /opt/suisei-skills/linux-exploit-suggester/SKILL.md (privesc_enum.sh, LES, poc_build.sh offline static PoC).
 
 NETWORK & CLIENTS
-  nmap -sT -Pn --top-ports 1000 --max-retries 2 <internal-ip>   # never scan entry /24
-  nc -nv <h> <p> / socat - TCP:<h>:<p> / tcpdump -nn -i any -c 50 port <p> / curl -sS -i --max-time 8 <url> / openssl s_client -connect <h>:<p> -servername <h>
-  - PHP pivot relay (if no ssh/python): `stream_socket_server`+`stream_select`, cap `-t 2`, close sockets cleanly per attempt.
-  ssh / sshpass / ftp / smbclient / ldapsearch / mysql / psql / redis-cli / sqlite3
+  nmap, nc, ncat, socat, tcpdump, tshark, curl, openssl, ssh, sshpass, ftp, smbclient, ldapsearch, mysql, psql, redis-cli, sqlite3, dig, whois
 
 OCR, MEDIA, ARCHIVES & BINARY
-  OCR/Stego: tesseract ./cap.png stdout --psm 7 / zbarimg --quiet --raw / exiftool -j -G1 -a / identify -verbose / pngcheck -cvt / steghide / outguess / foremost / ent
-  Archives/Text: file / xxd | head -n 40 / rg / jq / binwalk / unsquashfs / 7z / unzip / tar / bsdtar / cabextract / lz4 / zstd / xz
-  Binary/Debug: readelf -hW / objdump -Mintel -d / strings -tx / checksec --output=json --file=./chall / patchelf / elfutils / gdb --batch -ex "info functions" / strace / ltrace -f -o ./artifacts/*.log / upx -t/-d / yara / gcc -shared -fPIC / g++ / nasm / make
+  OCR/Stego: tesseract, zbarimg, exiftool, identify, pngcheck, pngcrush, optipng, gifsicle, steghide, outguess, stegsnow, foremost, binwalk, ent, yara
+  Archives/Text: file, xxd, rg, grep, sed, awk, jq, squashfs-tools (unsquashfs), 7z, unzip, zip, tar, bsdtar, cabextract, lz4, zstd, xz, cpio
+  Binary/Debug: readelf, objdump, strings, checksec, patchelf, elfutils, gdb, gdbserver, strace, ltrace, upx, gcc, g++, nasm, make, musl-gcc, python3
+  Java/JVM: java, javac, jar, jmod, cfr, ysoserial, ysoserial-net (mono), java-chains (chains), jndi-exploit, rmg, serdump
 
 PYTHON (/opt/ctf-venv on PATH)
-  Web/Auth: requests, httpx, beautifulsoup4, lxml, pyjwt, flask-unsign
+  Web/Auth: requests, httpx, beautifulsoup4, lxml, pyjwt, flask-unsign, javaobj-py3, ten
+  PHP: see /opt/suisei-skills/php-exploits/scripts/ (cnext-exploit.py, blind-cnext-exploit.py, roundcube-exploit.py, cosmicsting-cnext-exploit.py, php_filter_chains_oracle_exploit/filters_chain_oracle_exploit.py)
   Pivot/DB: pymysql, redis, paramiko, impacket, scapy
-  Crypto/Solver: pycryptodome (Crypto), cryptography, sympy, gmpy2, z3-solver (z3), numpy, bitstring, construct
-  OCR/Img: ddddocr, cv2 (opencv), Pillow (PIL), pytesseract
-  Binary/Pwn: pwntools (pwn), ROPgadget, ropper, capstone, lief, pefile
+  Crypto/Solver: pycryptodome, cryptography, sympy, gmpy2, z3-solver, numpy, bitstring, construct
+  OCR/Img: ddddocr, cv2, PIL, pytesseract
+  Binary/Pwn: pwntools, ROPgadget, ropper, capstone, lief, pefile

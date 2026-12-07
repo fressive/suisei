@@ -29,10 +29,13 @@ import {
 import {
   maybeAutoFetchTaskHint,
   resolveAutoHintThresholds,
+  resolveHardCostBudgetUsd,
+  resolveHardTimeBudgetMinutes,
+  resolveHardTokenBudgetM,
   resolvePossibilitySelectionMode,
-  resolveTaskCostBudgetUsd,
-  resolveTaskTimeBudgetMinutes,
-  resolveTaskTokenBudgetM,
+  resolveSoftCostBudgetUsd,
+  resolveSoftTimeBudgetMinutes,
+  resolveSoftTokenBudgetM,
 } from "./plugins/auto-hint.ts";
 import {
   createTaskTargetHealthChecker,
@@ -117,7 +120,8 @@ export function shouldRetainRemoteContainer(input: {
   shuttingDown: boolean;
   manualControl: boolean;
   deferred: boolean;
-  timeBudgetExhausted: boolean;
+  softBudgetExhausted?: boolean;
+  timeBudgetExhausted?: boolean;
   maxSubagentsExhausted?: boolean;
   maxRoundsExhausted?: boolean;
   finalStatus: TaskStatus | undefined;
@@ -131,7 +135,8 @@ export function shouldRetainRemoteContainer(input: {
   if (input.manualControl) return false;
   const resuming =
     input.deferred ||
-    input.timeBudgetExhausted ||
+    Boolean(input.softBudgetExhausted) ||
+    Boolean(input.timeBudgetExhausted) ||
     Boolean(input.maxSubagentsExhausted) ||
     Boolean(input.maxRoundsExhausted);
   if (!resuming) return false;
@@ -645,33 +650,51 @@ export class Suisei {
         ...(options.probeTargetEndpoints ? { probeEndpoints: options.probeTargetEndpoints } : {}),
         log: emitLog,
       }),
-      resolveTimeBudgetMinutes: (taskId) => {
+      resolveSoftTimeBudgetMinutes: (taskId) => {
         const task = this.graph.getTask(taskId);
         const project = task ? this.graph.getProject(task.projectId) : undefined;
-        return resolveTaskTimeBudgetMinutes(this.getRuntimeSettings(), project?.settings);
+        return resolveSoftTimeBudgetMinutes(this.getRuntimeSettings(), project?.settings);
       },
-      resolveCostBudgetUsd: (taskId) => {
+      resolveHardTimeBudgetMinutes: (taskId) => {
         const task = this.graph.getTask(taskId);
         const project = task ? this.graph.getProject(task.projectId) : undefined;
-        return resolveTaskCostBudgetUsd(this.getRuntimeSettings(), project?.settings);
+        return resolveHardTimeBudgetMinutes(this.getRuntimeSettings(), project?.settings);
       },
-      resolveTokenBudgetM: (taskId) => {
+      resolveSoftCostBudgetUsd: (taskId) => {
         const task = this.graph.getTask(taskId);
         const project = task ? this.graph.getProject(task.projectId) : undefined;
-        return resolveTaskTokenBudgetM(this.getRuntimeSettings(), project?.settings);
+        return resolveSoftCostBudgetUsd(this.getRuntimeSettings(), project?.settings);
       },
+      resolveHardCostBudgetUsd: (taskId) => {
+        const task = this.graph.getTask(taskId);
+        const project = task ? this.graph.getProject(task.projectId) : undefined;
+        return resolveHardCostBudgetUsd(this.getRuntimeSettings(), project?.settings);
+      },
+      resolveSoftTokenBudgetM: (taskId) => {
+        const task = this.graph.getTask(taskId);
+        const project = task ? this.graph.getProject(task.projectId) : undefined;
+        return resolveSoftTokenBudgetM(this.getRuntimeSettings(), project?.settings);
+      },
+      resolveHardTokenBudgetM: (taskId) => {
+        const task = this.graph.getTask(taskId);
+        const project = task ? this.graph.getProject(task.projectId) : undefined;
+        return resolveHardTokenBudgetM(this.getRuntimeSettings(), project?.settings);
+      },
+      canTriggerSoftBudget: (taskId) => this.scheduler.shouldRotateOnSoftBudget(taskId),
       resolvePossibilitySelectionMode: (taskId) => {
         const task = this.graph.getTask(taskId);
         const project = task ? this.graph.getProject(task.projectId) : undefined;
         return resolvePossibilitySelectionMode(this.getRuntimeSettings(), project?.settings);
       },
       possibilitySelectionMode: this.runtimeSettings.possibilitySelectionMode ?? "llm",
+      plannerIntervalSubagents: this.runtimeSettings.plannerIntervalSubagents ?? 0,
       resolveAutoHintAfterMinutes: (taskId) => {
         const task = this.graph.getTask(taskId);
         const project = task ? this.graph.getProject(task.projectId) : undefined;
         return resolveAutoHintThresholds(this.getRuntimeSettings(), project?.settings).afterMinutes;
       },
       maxSubagents: this.runtimeSettings.maxSubagents,
+      maxConcurrentPerTask: this.runtimeSettings.maxConcurrentPerTask,
       maxDispatchPerRound: this.runtimeSettings.maxDispatchPerRound,
       dynamicSubagentBudget: this.runtimeSettings.dynamicSubagentBudget ?? true,
       onAgentUpdate: emitAgentUpdate,
@@ -720,6 +743,7 @@ export class Suisei {
       },
       reconcileRemoteContainers: () => this.reconcileRemoteContainers(),
       startTask: (taskId) => this.startTaskRun(taskId),
+      onQueuePressureChanged: () => this.taskRunner.recheckBudgets(),
       onStateChange: (state) => {
         this.api?.emit({ type: "scheduler_updated", state });
       },
@@ -867,9 +891,11 @@ export class Suisei {
     });
     this.taskRunner.updateOptions({
       maxSubagents: updated.maxSubagents,
+      maxConcurrentPerTask: updated.maxConcurrentPerTask,
       maxDispatchPerRound: updated.maxDispatchPerRound,
       dynamicSubagentBudget: updated.dynamicSubagentBudget ?? true,
       possibilitySelectionMode: updated.possibilitySelectionMode ?? "llm",
+      plannerIntervalSubagents: updated.plannerIntervalSubagents ?? 0,
     });
     this.scheduler.notifyConfigChanged();
     if (this.vollection.isEffectiveActive()) {
@@ -1060,8 +1086,12 @@ export class Suisei {
     let deferredReason: string | undefined;
     let deferredErrorKind: "retry_exhausted" | "quota_exhausted" | undefined;
     let maxSubagentsExhausted = false;
-    let timeBudgetExhausted = false;
-    let costBudgetExhausted = false;
+    let softBudgetExhausted = false;
+    let softBudgetKind: "time" | "cost" | undefined;
+    let softBudgetReason: string | undefined;
+    let hardBudgetExhausted = false;
+    let hardBudgetKind: "time" | "cost" | undefined;
+    let hardBudgetReason: string | undefined;
     let hadProgress = false;
 
     const runPromise = (async (): Promise<RunSummary> => {
@@ -1148,11 +1178,14 @@ export class Suisei {
           deferredReason = summary.deferredReason;
           deferredErrorKind = summary.deferredErrorKind;
         }
-        if (summary.timeBudgetExhausted) {
-          timeBudgetExhausted = true;
-        }
-        if (summary.costBudgetExhausted) {
-          costBudgetExhausted = true;
+        if (summary.hardBudgetExhausted || summary.costBudgetExhausted) {
+          hardBudgetExhausted = true;
+          hardBudgetKind = summary.hardBudgetKind ?? (summary.costBudgetExhausted ? "cost" : undefined);
+          hardBudgetReason = summary.hardBudgetReason ?? summary.costBudgetReason;
+        } else if (summary.softBudgetExhausted || summary.timeBudgetExhausted) {
+          softBudgetExhausted = true;
+          softBudgetKind = summary.softBudgetKind ?? (summary.timeBudgetExhausted ? "time" : undefined);
+          softBudgetReason = summary.softBudgetReason;
         }
         if (summary.maxSubagentsExhausted || summary.maxRoundsExhausted) {
           maxSubagentsExhausted = true;
@@ -1160,15 +1193,15 @@ export class Suisei {
         const progressLabel = `${summary.subagentsDispatched}/${summary.maxSubagents} Subagent (${summary.rounds} 次规划)`;
         this.api?.emit({
           type: "log",
-          level: summary.timeBudgetExhausted || summary.costBudgetExhausted ? "warn" : "info",
+          level: hardBudgetExhausted || softBudgetExhausted ? "warn" : "info",
           taskId,
           projectId: task.projectId,
           message: restoreTerminalStatus
             ? `任务人工接管会话已结束`
-            : summary.costBudgetExhausted
-              ? `任务已达到费用/Token 预算上限${summary.costBudgetReason ? ` (${summary.costBudgetReason})` : ""}，终止继续运行: ${progressLabel}, 新增 ${summary.factsAdded} 条事实, ${summary.possibilitiesDeclared} 条方向`
-              : summary.timeBudgetExhausted
-                ? `任务已达到总时间预算，结束当前执行并将移至调度队列末尾继续: ${progressLabel}, 新增 ${summary.factsAdded} 条事实, ${summary.possibilitiesDeclared} 条方向`
+            : hardBudgetExhausted
+              ? `任务已达到硬${hardBudgetKind === "time" ? "时间" : "费用/Token "}预算上限${hardBudgetReason ? ` (${hardBudgetReason})` : ""}，强制停止并设为 stopped: ${progressLabel}, 新增 ${summary.factsAdded} 条事实, ${summary.possibilitiesDeclared} 条方向`
+              : softBudgetExhausted
+                ? `任务已达到软${softBudgetKind === "cost" ? "费用/Token " : "时间"}预算${softBudgetReason ? ` (${softBudgetReason})` : ""}，结束当前执行并转为 active 移至调度队列末尾继续: ${progressLabel}, 新增 ${summary.factsAdded} 条事实, ${summary.possibilitiesDeclared} 条方向`
                 : `任务运行结束: ${progressLabel}, 新增 ${summary.factsAdded} 条事实, ${summary.possibilitiesDeclared} 条方向`,
         });
         const latest = this.graph.getTask(taskId);
@@ -1209,11 +1242,21 @@ export class Suisei {
         this.activeRuns.delete(taskId);
         let restoredTerminal = false;
         const current = this.graph.getTask(taskId);
-        if (current && current.status === "running") {
+        if (current) {
           if (restoreTerminalStatus) {
-            this.graph.setTaskStatus(taskId, restoreTerminalStatus);
-            restoredTerminal = true;
-          } else {
+            if (current.status === "running") {
+              this.graph.setTaskStatus(taskId, restoreTerminalStatus);
+              restoredTerminal = true;
+            }
+          } else if (
+            hardBudgetExhausted &&
+            current.status !== "completed" &&
+            current.status !== "finished"
+          ) {
+            if (current.status !== "stopped") {
+              this.graph.setTaskStatus(taskId, "stopped");
+            }
+          } else if (current.status === "running") {
             this.graph.setTaskStatus(taskId, "active");
           }
         }
@@ -1225,20 +1268,21 @@ export class Suisei {
           Boolean(deferredReason) &&
           !this.shuttingDown &&
           !manualControl &&
-          !timeBudgetExhausted &&
-          !costBudgetExhausted;
+          !softBudgetExhausted &&
+          !hardBudgetExhausted;
         const pausedForShutdown =
           this.shuttingDown &&
           finalStatus !== "completed" &&
           finalStatus !== "finished" &&
           finalStatus !== "stopped";
         const keepContainerAlive =
-          !costBudgetExhausted &&
+          !hardBudgetExhausted &&
           shouldRetainRemoteContainer({
             shuttingDown: this.shuttingDown,
             manualControl,
             deferred: shouldDefer,
-            timeBudgetExhausted,
+            softBudgetExhausted,
+            timeBudgetExhausted: softBudgetExhausted,
             maxSubagentsExhausted,
             maxRoundsExhausted: maxSubagentsExhausted,
             finalStatus,
@@ -1272,10 +1316,13 @@ export class Suisei {
           taskId,
           this.shuttingDown
             ? { preserveOnShutdown: true }
-            : manualControl || costBudgetExhausted
+            : manualControl || hardBudgetExhausted
               ? {}
-              : timeBudgetExhausted
-                ? { requeueOnTimeBudget: true }
+              : softBudgetExhausted
+                ? {
+                    requeueOnSoftBudget: true,
+                    ...(softBudgetKind ? { softBudgetKind } : {}),
+                  }
                 : shouldDefer
                   ? {
                       deferToBack: true,
@@ -1379,7 +1426,7 @@ export class Suisei {
     return this.orchestrator.stopManualAgent(agentId, "task_stopped");
   }
 
-  /** Trigger ReportAgent for a `finished`/`completed` Task (either awaited or background). */
+  /** Trigger ReportAgent for a Task regardless of status (either awaited or background). */
   async triggerTaskReport(
     taskId: string,
     options?: { templateOverride?: string; reason?: "auto_on_finished" | "manual"; wait?: boolean },

@@ -8,6 +8,7 @@ import {
   dockerSandboxContainerName,
   type DockerExecRunner,
 } from "../agent/docker-sandbox.ts";
+import { buildDiscoveryPrompt, buildDiscoverySystemPrompt } from "../agent/prompts.ts";
 import {
   createSandboxedBuiltinTools,
   detectUnsafeBashCommand,
@@ -218,6 +219,10 @@ describe("docker sandbox backend", () => {
     expect(runArgs).toContain("2");
     expect(runArgs).toContain("--pids-limit");
     expect(runArgs).toContain("256");
+    expect(runArgs).toContain("--ulimit");
+    expect(runArgs).toContain("fsize=268435456:268435456");
+    expect(runArgs).toContain("--tmpfs");
+    expect(runArgs).toContain("/tmp:rw,nosuid,size=512m");
     expect(runArgs).toContain("--network");
     expect(runArgs).toContain("bridge");
     expect(runArgs).toContain("--cap-drop=ALL");
@@ -234,6 +239,98 @@ describe("docker sandbox backend", () => {
     expect(
       invocations.some((c) => c.args[0] === "rm" && c.args.includes(c1)),
     ).toBe(true);
+  });
+
+  it("auto-resolves host callback IP via ip route get and publishes per-task callback ports", async () => {
+    const root = makeTmp("suisei-docker-callback-");
+    const taskRoot = join(root, "tasks", "task_cb");
+    const rwDir = join(taskRoot, "workspace", "agent_1");
+    mkdirSync(rwDir, { recursive: true });
+
+    const invocations: Array<{ bin: string; args: string[] }> = [];
+    const runner: DockerExecRunner = async (bin, args) => {
+      invocations.push({ bin, args });
+      if (args[0] === "inspect" && args.includes("{{.State.Running}}")) {
+        return { stdout: "", stderr: "No such object", exitCode: 1 };
+      }
+      if (args[0] === "run" && args.includes("--network") && args.includes("host")) {
+        return {
+          stdout: "10.0.177.2 via 10.254.1.1 dev tun0 src 10.254.1.48 uid 0\n",
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      if (args[0] === "ps") {
+        return { stdout: "10.254.1.48:36000->36000/tcp\n", stderr: "", exitCode: 0 };
+      }
+      if (args[0] === "run") {
+        return { stdout: "container_cb\n", stderr: "", exitCode: 0 };
+      }
+      return { stdout: "", stderr: "", exitCode: 0 };
+    };
+
+    const mgr = new DockerSandboxManager(
+      () => ({
+        image: "suisei-sandbox:latest",
+        dataRoot: root,
+        hostDataDir: root,
+      }),
+      runner,
+    );
+
+    await mgr.ensureTaskContainer({
+      taskId: "task_cb",
+      cwd: rwDir,
+      taskRoot,
+      dataRoot: root,
+      targetHostHint: "10.0.177.2:80",
+    });
+
+    const ep = mgr.getTaskCallbackEndpoint("task_cb");
+    expect(ep).toBeDefined();
+    expect(ep!.host).toBe("10.254.1.48");
+    expect(ep!.port).toBeGreaterThanOrEqual(36000);
+    expect(ep!.altPort).toBe(ep!.port + 1);
+    expect(ep!.port).not.toBe(36000);
+
+    const sandboxRun = invocations.find(
+      (c) => c.args[0] === "run" && c.args.includes("sleep"),
+    )!;
+    expect(sandboxRun.args).toContain(`${ep!.host}:${ep!.port}:${ep!.port}`);
+    expect(sandboxRun.args).toContain(`${ep!.host}:${ep!.altPort}:${ep!.altPort}`);
+    expect(sandboxRun.args).toContain(`SUISEI_CALLBACK_HOST=${ep!.host}`);
+    expect(sandboxRun.args).toContain(`SUISEI_CALLBACK_PORT=${ep!.port}`);
+    expect(sandboxRun.args).toContain(`SUISEI_CALLBACK_PORT_ALT=${ep!.altPort}`);
+
+    const sysPrompt = buildDiscoverySystemPrompt({ taskId: "task_cb" });
+    expect(sysPrompt).toContain("172.17.x.x");
+    const userPrompt = buildDiscoveryPrompt({
+      taskId: "task_cb",
+      possibility: {
+        id: "p1",
+        taskId: "task_cb",
+        description: "Test callback",
+        creator: "main-agent",
+        owner: "agent_1",
+        claimedAt: "2026-01-01T00:00:00.000Z",
+        lastSeenAt: "2026-01-01T00:00:00.000Z",
+        toFactId: null,
+        toGoalId: null,
+        path: "surface/callback",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        concludedAt: null,
+        supersededAt: null,
+        seq: 1,
+        sources: [],
+      },
+      context: { scope: [], delta: [], filteredIds: [] },
+      goals: [],
+      assets: [],
+      workspace: rwDir,
+      callbackEndpoint: ep!,
+    });
+    expect(userPrompt).toContain(`http://${ep!.host}:${ep!.port}`);
+    expect(userPrompt).toContain(`0.0.0.0:${ep!.port}`);
   });
 
   it("cleans up all active containers on cleanupAll()", async () => {
@@ -418,5 +515,62 @@ describe("docker sandbox backend", () => {
     expect(res.sandbox.sandboxBackend).toBe("docker");
     expect(res.sandbox.isolationLayer).toBe("docker");
     expect(res.sandbox.dockerAvailable).toBe(true);
+  });
+
+  it("caches probeAvailableCached results and reports local fallback isolationLayer in /api/settings when docker is unreachable", async () => {
+    let calls = 0;
+    const failMgr = new DockerSandboxManager({}, async () => {
+      calls += 1;
+      throw new Error("Cannot connect to the Docker daemon at unix:///var/run/docker.sock");
+    });
+
+    const [p1, p2] = await Promise.all([
+      failMgr.probeAvailableCached(10_000),
+      failMgr.probeAvailableCached(10_000),
+    ]);
+    expect(p1.available).toBe(false);
+    expect(p2.available).toBe(false);
+    expect(calls).toBe(1);
+
+    const p3 = await failMgr.probeAvailableCached(10_000);
+    expect(p3.available).toBe(false);
+    expect(calls).toBe(1);
+
+    const db = new Database(":memory:");
+    cleanups.push(() => db.close());
+    const repos = createSqliteRepositories(db);
+    saveRuntimeSettings(repos.settings, { sandboxBackend: "docker" });
+    const graph = new GraphService(repos);
+    const checker = new CheckerService(graph, repos, new CheckerRegistry());
+    const api = new ApiServer({
+      graph,
+      repos,
+      checker,
+      runtime: {
+        getSettings: () => loadRuntimeSettings(repos.settings),
+        updateSettings: (patch) => saveRuntimeSettings(repos.settings, patch),
+        getEnvironment: () => ({}),
+        getConcurrencyStats: () => ({ global: 0, perTask: {}, perProvider: {} }),
+        startTaskRun: () => undefined,
+        isTaskRunning: () => false,
+        getDockerSandboxAvailable: async () => (await failMgr.probeAvailableCached()).available,
+      },
+    });
+    const { port } = await api.listen({ port: 0, host: "127.0.0.1" });
+    cleanups.push(() => api.close());
+
+    const res = (await fetch(`http://127.0.0.1:${port}/api/settings`).then(
+      (r) => r.json(),
+    )) as {
+      runtime: { sandboxBackend: string };
+      sandbox: {
+        sandboxBackend: string;
+        isolationLayer: string;
+        dockerAvailable: boolean;
+      };
+    };
+    expect(res.runtime.sandboxBackend).toBe("docker");
+    expect(res.sandbox.dockerAvailable).toBe(false);
+    expect(res.sandbox.isolationLayer).not.toBe("docker");
   });
 });

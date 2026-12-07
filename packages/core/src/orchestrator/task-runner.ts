@@ -14,9 +14,11 @@ import type {
   TargetHealthCheckResult,
 } from "../plugins/target-circuit-breaker.ts";
 import {
+  buildTaskSoftBudgetResetMeta,
   hasFetchedPlatformHint,
   measureTaskActiveElapsedMs,
   measureTaskCostUsage,
+  measureTaskSoftCostUsage,
 } from "../plugins/auto-hint.ts";
 import {
   descriptionSimilarity,
@@ -35,11 +37,22 @@ import {
 import { isTransientProviderError } from "./transient-errors.ts";
 import type { BackgroundProcessSummary, BackgroundTaskCostRecord } from "../agent/background-process.ts";
 import { ProgressLog } from "../agent/progress-log.ts";
-import { computeCausalDifficulty } from "../metrics/causal-difficulty.ts";
+import { computeCausalDifficulty, isAcceptedValidationFact } from "../metrics/causal-difficulty.ts";
 import { buildTaskMetrics } from "../metrics/project-metrics.ts";
 import { isConvergenceFailureReason } from "../metrics/task-metrics.ts";
+import { resolvePossibilitySearchMode } from "../graph/possibility-cost.ts";
 import { isBinaryCategory } from "./category.ts";
+import { isBreakthroughFact } from "../agent/fact-tool.ts";
 import {
+  computeBreakthroughLineage,
+  evaluateBreakthroughUnfreeze,
+  filterPlannerFactsWithPruning,
+  resolveFrozenScopeKey,
+  shouldFreezeDeclarationByScopes,
+} from "./breakthrough-pruning.ts";
+import {
+  resolveBreakthroughBonusSubagents,
+  resolveDynamicTaskTimeBudgetMinutes,
   resolveInitialDynamicMaxSubagents,
   resolveRequeuedMaxSubagents,
   resolveRoundSubagentBudget,
@@ -93,11 +106,25 @@ export interface TaskRunnerOptions {
   maybeAutoFetchHint?: (ctx: AutoHintCheckContext) => Promise<unknown>;
   /** Optional target/container health check & circuit breaker evaluated before planning round >= 2. */
   checkTargetHealth?: (ctx: TargetHealthCheckInput) => Promise<TargetHealthCheckResult>;
-  /** Resolve the active execution time budget in minutes for a Task (`0` = unlimited). */
+  /** Resolve the soft active execution time budget in minutes for a Task (`0` = unlimited). */
+  resolveSoftTimeBudgetMinutes?: (taskId: string) => number;
+  /** Resolve the hard cumulative active execution time cap in minutes for a Task (`0` = unlimited). */
+  resolveHardTimeBudgetMinutes?: (taskId: string) => number;
+  /** Resolve soft USD cost budget for a Task (`0` = unlimited). */
+  resolveSoftCostBudgetUsd?: (taskId: string) => number;
+  /** Resolve hard cumulative USD cost cap for a Task (`0` = unlimited). */
+  resolveHardCostBudgetUsd?: (taskId: string) => number;
+  /** Resolve soft million-token (`M`) budget for a Task (`0` = unlimited). */
+  resolveSoftTokenBudgetM?: (taskId: string) => number;
+  /** Resolve hard cumulative million-token (`M`) cap for a Task (`0` = unlimited). */
+  resolveHardTokenBudgetM?: (taskId: string) => number;
+  /** Whether a Task exceeding its soft budget should rotate (true when queued+running > maxConcurrentTasks). */
+  canTriggerSoftBudget?: (taskId: string) => boolean;
+  /** @deprecated Legacy alias for `resolveSoftTimeBudgetMinutes`. */
   resolveTimeBudgetMinutes?: (taskId: string) => number;
-  /** Resolve cumulative USD cost budget for a Task (`0` = unlimited). */
+  /** @deprecated Legacy alias for `resolveHardCostBudgetUsd`. */
   resolveCostBudgetUsd?: (taskId: string) => number;
-  /** Resolve cumulative million-token (`M`) budget for a Task (`0` = unlimited). */
+  /** @deprecated Legacy alias for `resolveHardTokenBudgetM`. */
   resolveTokenBudgetM?: (taskId: string) => number;
   /** Resolve open Possibility selection policy (`"llm"` or `"programmatic_cost"`) for a Task. */
   resolvePossibilitySelectionMode?: (taskId: string) => PossibilitySelectionMode;
@@ -122,6 +149,13 @@ export interface TaskRunnerOptions {
   maxRounds?: number;
   /** Maximum concurrent in-flight Subagents per Task (sliding window concurrency cap). */
   maxDispatchPerRound?: number;
+  /** Maximum concurrent in-flight Subagents configured for a single Task (`maxConcurrentPerTask`). */
+  maxConcurrentPerTask?: number;
+  /**
+   * In `programmatic_cost` mode, wake Planner after this many settled Subagents since
+   * the previous Planner call (`0` = automatic `2 × windowSize`).
+   */
+  plannerIntervalSubagents?: number;
   /**
    * Dynamically scale per-task Subagent concurrency (`1..maxDispatchPerRound`)
    * using live complexity & efficiency metrics. Defaults to `false` (fixed budget).
@@ -144,14 +178,31 @@ export interface TaskRunCallbacks {
   maxSubagents?: number;
   /** @deprecated Legacy alias for `maxSubagents`. */
   maxRounds?: number;
-  /** Optional override for this run's active time budget in minutes (`0` = unlimited). */
+  /** Optional override for this run's soft active time budget in minutes (`0` = unlimited). */
+  softTimeBudgetMinutes?: number;
+  /** Optional override for this run's hard cumulative active time budget in minutes (`0` = unlimited). */
+  hardTimeBudgetMinutes?: number;
+  /** Optional override for this run's soft USD cost budget (`0` = unlimited). */
+  softCostBudgetUsd?: number;
+  /** Optional override for this run's hard cumulative USD cost budget (`0` = unlimited). */
+  hardCostBudgetUsd?: number;
+  /** Optional override for this run's soft million-token budget (`0` = unlimited). */
+  softTokenBudgetM?: number;
+  /** Optional override for this run's hard cumulative million-token budget (`0` = unlimited). */
+  hardTokenBudgetM?: number;
+  /** @deprecated Legacy alias for `softTimeBudgetMinutes`. */
   timeBudgetMinutes?: number;
-  /** Optional override for this run's cumulative USD cost budget (`0` = unlimited). */
+  /** @deprecated Legacy alias for `hardCostBudgetUsd`. */
   costBudgetUsd?: number;
-  /** Optional override for this run's cumulative million-token budget (`0` = unlimited). */
+  /** @deprecated Legacy alias for `hardTokenBudgetM`. */
   tokenBudgetM?: number;
   /** Optional override for this run's Possibility selection mode (`"llm"` or `"programmatic_cost"`). */
   possibilitySelectionMode?: PossibilitySelectionMode;
+  /**
+   * Optional override for settled Subagents between Planner calls in `programmatic_cost`
+   * mode (`0` = automatic `2 × windowSize`).
+   */
+  plannerIntervalSubagents?: number;
   /** Allow running even when the Task is already `finished` / `completed` (manual user control). */
   manualControl?: boolean;
   signal?: AbortSignal;
@@ -185,9 +236,21 @@ export interface RunSummary {
   maxSubagentsExhausted?: boolean;
   /** @deprecated Legacy mirror of `maxSubagentsExhausted`. */
   maxRoundsExhausted?: boolean;
-  /** True when the run terminated because the Task reached its cumulative active time budget. */
+  /** True when the run terminated because a soft budget was exceeded and rotated to queue. */
+  softBudgetExhausted?: boolean;
+  /** Which soft budget dimension triggered rotation (`"time"` or `"cost"`). */
+  softBudgetKind?: "time" | "cost";
+  /** Human-readable explanation when `softBudgetExhausted` is true. */
+  softBudgetReason?: string;
+  /** True when the run terminated because a hard cumulative budget cap was exceeded (`STOPPED`). */
+  hardBudgetExhausted?: boolean;
+  /** Which hard budget dimension triggered termination (`"time"` or `"cost"`). */
+  hardBudgetKind?: "time" | "cost";
+  /** Human-readable explanation when `hardBudgetExhausted` is true. */
+  hardBudgetReason?: string;
+  /** True when the run terminated because the Task reached its soft active time budget. */
   timeBudgetExhausted?: boolean;
-  /** True when the run terminated because the Task reached its USD cost or token budget. */
+  /** True when the run terminated because the Task reached its hard USD cost or token budget. */
   costBudgetExhausted?: boolean;
   /** Human-readable explanation when `costBudgetExhausted` is true. */
   costBudgetReason?: string;
@@ -198,6 +261,7 @@ export class TaskRunner {
 
   private options: TaskRunnerOptions;
   private readonly activeControllers = new Map<string, Set<AbortController>>();
+  private readonly activeBudgetChecks = new Map<string, Set<() => void>>();
   private readonly activePromises = new Set<Promise<RunSummary>>();
 
   constructor(options: TaskRunnerOptions) {
@@ -217,8 +281,17 @@ export class TaskRunner {
         | "maxSubagents"
         | "maxRounds"
         | "maxDispatchPerRound"
+        | "maxConcurrentPerTask"
+        | "plannerIntervalSubagents"
         | "dynamicSubagentBudget"
         | "possibilitySelectionMode"
+        | "resolveSoftTimeBudgetMinutes"
+        | "resolveHardTimeBudgetMinutes"
+        | "resolveSoftCostBudgetUsd"
+        | "resolveHardCostBudgetUsd"
+        | "resolveSoftTokenBudgetM"
+        | "resolveHardTokenBudgetM"
+        | "canTriggerSoftBudget"
         | "resolveTimeBudgetMinutes"
         | "resolveCostBudgetUsd"
         | "resolveTokenBudgetM"
@@ -228,6 +301,26 @@ export class TaskRunner {
     >,
   ): void {
     this.options = { ...this.options, ...patch };
+  }
+
+  /**
+   * Re-evaluate active budget thresholds immediately (for example when new tasks
+   * enter the scheduler queue and push total queued+running tasks above `maxConcurrentTasks`).
+   */
+  recheckBudgets(taskId?: string): void {
+    if (taskId) {
+      const checks = this.activeBudgetChecks.get(taskId);
+      if (!checks) return;
+      for (const fn of Array.from(checks)) {
+        fn();
+      }
+      return;
+    }
+    for (const checks of Array.from(this.activeBudgetChecks.values())) {
+      for (const fn of Array.from(checks)) {
+        fn();
+      }
+    }
   }
 
   /**
@@ -322,27 +415,38 @@ export class TaskRunner {
       meta: initialTask?.meta,
     });
     let maxSubagents = maxSubagentsPlan.initialMaxSubagents;
-    if (maxSubagentsPlan.enabled && initialTask) {
+    let startupHasPriorRun = false;
+    let startupPriorAgentFactCount = 0;
+    let startupPriorCausal: ReturnType<typeof computeCausalDifficulty> | undefined;
+    let startupPriorWasteRatio = 0;
+    if (initialTask) {
       const priorFacts = graph.listFacts(taskId);
       const priorPossibilities = graph.listPossibilities(taskId);
       const priorAgentRuns = this.options.repos.agentRuns.listByTask(taskId);
       const priorAgentFacts = priorFacts.filter(
         (f) => f.path !== "__origin__" && f.origin === "agent",
       );
-      const hasPriorRun =
+      startupHasPriorRun =
         priorAgentRuns.length > 0 || priorAgentFacts.length > 0 || priorPossibilities.length > 0;
-      if (hasPriorRun) {
-        const priorCausal = computeCausalDifficulty({
+      startupPriorAgentFactCount = priorAgentFacts.length;
+      if (startupHasPriorRun) {
+        startupPriorCausal = computeCausalDifficulty({
           task: initialTask,
           goals: graph.listGoals(taskId),
           facts: priorFacts,
           possibilities: priorPossibilities,
         });
+        const priorMetrics = buildTaskMetrics(this.options.repos, taskId);
+        startupPriorWasteRatio = priorMetrics?.costBreakdown.wasteRatio ?? 0;
+      }
+    }
+    if (maxSubagentsPlan.enabled && initialTask) {
+      if (startupHasPriorRun && startupPriorCausal) {
         const requeuedDecision = resolveRequeuedMaxSubagents({
           plan: maxSubagentsPlan,
           hasPriorRun: true,
-          priorAgentFactCount: priorAgentFacts.length,
-          priorCausal,
+          priorAgentFactCount: startupPriorAgentFactCount,
+          priorCausal: startupPriorCausal,
         });
         if (requeuedDecision.escalated) {
           maxSubagents = requeuedDecision.maxSubagents;
@@ -357,6 +461,16 @@ export class TaskRunner {
       }
     }
     const maxDispatch = this.options.maxDispatchPerRound ?? 3;
+    const configuredWindowCap =
+      this.options.maxConcurrentPerTask !== undefined &&
+      Number.isFinite(this.options.maxConcurrentPerTask)
+        ? Math.min(maxDispatch, Math.max(1, Math.floor(this.options.maxConcurrentPerTask)))
+        : maxDispatch;
+    const resolveSelectionMode = (): PossibilitySelectionMode =>
+      runOptions?.possibilitySelectionMode ??
+      this.options.resolvePossibilitySelectionMode?.(taskId) ??
+      this.options.possibilitySelectionMode ??
+      "llm";
     const emitPhase = (phase: TaskRunPhase, round: number, detail?: string): void => {
       this.options.onPhase?.(phase, round, detail);
       runOptions?.onPhase?.(phase, round, detail);
@@ -380,8 +494,22 @@ export class TaskRunner {
     let factsAdded = 0;
     let possibilitiesDeclared = 0;
     const goalsSatisfied: string[] = [];
+    let breakthroughBonusGranted = false;
+    let breakthroughBonusCount = 0;
+    const grantedBreakthroughFactIds = new Set<string>();
+    let activeBreakthroughFocusFacts: Fact[] = [];
+    const adjudicatedBreakthroughIds = new Set<string>();
+    const exhaustedBreakthroughIds = new Set<string>();
+    const frozenScopes = new Map<string, string>();
+    let plannerHasSeenCurrentBreakthrough = false;
+    let consecutiveStalledBtRounds = 0;
+    let lastBtPositiveMaxSeq = 0;
+    let btSettledSinceProgress = 0;
+    let lastBtStallCheckedRound = 0;
     let lastSupervisorDecision: SupervisorDecision | undefined;
     let hasPlannedOnce = false;
+    let settledSinceLastPlanner = 0;
+    let forcePlannerNextCycle = false;
     let lastPlannerFactSeq = 0;
     let recoveredContainerThisCycle = false;
     let deferredReason: string | undefined;
@@ -526,84 +654,306 @@ export class TaskRunner {
         : [];
     };
 
-    const enforceTimeBudget = !manualControl || runOptions?.timeBudgetMinutes !== undefined;
-    let timeBudgetExhausted = false;
+    const enforceSoftTimeBudget =
+      !manualControl ||
+      runOptions?.softTimeBudgetMinutes !== undefined ||
+      runOptions?.timeBudgetMinutes !== undefined;
+    const enforceHardTimeBudget = !manualControl || runOptions?.hardTimeBudgetMinutes !== undefined;
+    const enforceTimeBudget = enforceSoftTimeBudget || enforceHardTimeBudget;
+
+    const enforceSoftCostBudget =
+      !manualControl ||
+      runOptions?.softCostBudgetUsd !== undefined ||
+      runOptions?.softTokenBudgetM !== undefined;
+    const enforceHardCostBudget =
+      !manualControl ||
+      runOptions?.hardCostBudgetUsd !== undefined ||
+      runOptions?.hardTokenBudgetM !== undefined ||
+      runOptions?.costBudgetUsd !== undefined ||
+      runOptions?.tokenBudgetM !== undefined;
+    const enforceCostBudget = enforceSoftCostBudget || enforceHardCostBudget;
+
+    let softBudgetExhausted = false;
+    let softBudgetKind: "time" | "cost" | undefined;
+    let softBudgetReason: string | undefined;
+    let hardBudgetExhausted = false;
+    let hardBudgetKind: "time" | "cost" | undefined;
+    let hardBudgetReason: string | undefined;
+
     let timeBudgetTimer: NodeJS.Timeout | undefined;
+    let cachedBaseSoftBudgetRaw: number | undefined;
+    let cachedScaledSoftBudgetMs = 0;
+    let graceExtensionApplied = false;
+    let graceExtraMs = 0;
+    let loggedSoftTimeSuppressed = false;
+    let loggedSoftCostSuppressed = false;
+
+    const canTriggerSoft = (): boolean =>
+      this.options.canTriggerSoftBudget ? this.options.canTriggerSoftBudget(taskId) : true;
+
+    const isTaskTerminalOrSatisfied = (): boolean => {
+      const current = graph.getTask(taskId);
+      return (
+        !current ||
+        current.status === "completed" ||
+        current.status === "finished" ||
+        (!manualControl && orchestrator.openGoals(taskId).length === 0)
+      );
+    };
+
     const stopTimeBudgetTimer = (): void => {
       if (timeBudgetTimer) {
         clearTimeout(timeBudgetTimer);
         timeBudgetTimer = undefined;
       }
     };
-    const resolveBudgetMs = (): number => {
-      if (!enforceTimeBudget) return 0;
+    const resolveSoftTimeBudgetMs = (): number => {
+      if (!enforceSoftTimeBudget) return 0;
+      const explicitSoft = runOptions?.softTimeBudgetMinutes ?? runOptions?.timeBudgetMinutes;
       const raw =
-        runOptions?.timeBudgetMinutes ?? this.options.resolveTimeBudgetMinutes?.(taskId) ?? 0;
-      return typeof raw === "number" && Number.isFinite(raw) && raw > 0
-        ? Math.round(raw * 60_000)
-        : 0;
+        explicitSoft ??
+        this.options.resolveSoftTimeBudgetMinutes?.(taskId) ??
+        this.options.resolveTimeBudgetMinutes?.(taskId) ??
+        0;
+      if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
+        cachedBaseSoftBudgetRaw = 0;
+        cachedScaledSoftBudgetMs = 0;
+        return 0;
+      }
+      if (cachedBaseSoftBudgetRaw !== raw) {
+        cachedBaseSoftBudgetRaw = raw;
+        if (explicitSoft !== undefined) {
+          cachedScaledSoftBudgetMs = Math.round(raw * 60_000);
+        } else {
+          const budgetPlan = resolveDynamicTaskTimeBudgetMinutes({
+            baseMinutes: raw,
+            expectedFlags: expectedFlags ?? 1,
+            hasPriorRun: startupHasPriorRun,
+            ...(startupPriorCausal ? { priorCausal: startupPriorCausal } : {}),
+            priorWasteRatio: startupPriorWasteRatio,
+            priorAgentFactCount: startupPriorAgentFactCount,
+          });
+          cachedScaledSoftBudgetMs = Math.round(budgetPlan.minutes * 60_000);
+          if (budgetPlan.scaled && budgetPlan.reason) {
+            this.log("info", `task ${taskId}: ${budgetPlan.reason}`);
+          }
+        }
+      }
+      return cachedScaledSoftBudgetMs + graceExtraMs;
+    };
+    const resolveHardTimeBudgetMs = (): number => {
+      if (!enforceHardTimeBudget) return 0;
+      const raw =
+        runOptions?.hardTimeBudgetMinutes ?? this.options.resolveHardTimeBudgetMinutes?.(taskId) ?? 0;
+      if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
+        return 0;
+      }
+      return Math.round(raw * 60_000);
+    };
+    const computeRemainingBudgetMs = (): number | undefined => {
+      const softBudgetMs = resolveSoftTimeBudgetMs();
+      const hardBudgetMs = resolveHardTimeBudgetMs();
+      let minRemaining: number | undefined;
+      const bg = listBgCostRecords();
+
+      if (hardBudgetMs > 0) {
+        const cumulativeElapsedMs = measureTaskActiveElapsedMs(this.options.repos, taskId, {
+          currentRunStartedAtMs: runStartedAtMs,
+          backgroundTasks: bg,
+        });
+        minRemaining = Math.max(1_000, hardBudgetMs - cumulativeElapsedMs);
+      }
+
+      if (softBudgetMs > 0 && canTriggerSoft()) {
+        const currentTaskForBudget = graph.getTask(taskId);
+        const resetAtMsRaw = currentTaskForBudget?.meta?.timeBudgetResetAt
+          ? Date.parse(currentTaskForBudget.meta.timeBudgetResetAt)
+          : Number.NaN;
+        const budgetSinceMs = Number.isFinite(resetAtMsRaw) ? resetAtMsRaw : undefined;
+        const softElapsedMs = measureTaskActiveElapsedMs(this.options.repos, taskId, {
+          currentRunStartedAtMs: runStartedAtMs,
+          backgroundTasks: bg,
+          ...(budgetSinceMs !== undefined ? { sinceMs: budgetSinceMs } : {}),
+        });
+        const softRem = Math.max(1_000, softBudgetMs - softElapsedMs);
+        minRemaining = minRemaining !== undefined ? Math.min(minRemaining, softRem) : softRem;
+      }
+
+      return minRemaining;
     };
     const syncTimeBudget = (): boolean => {
-      if (timeBudgetExhausted) return true;
+      if (softBudgetExhausted || hardBudgetExhausted) return true;
       if (!enforceTimeBudget || signal.aborted) {
         stopTimeBudgetTimer();
         return false;
       }
-      const budgetMs = resolveBudgetMs();
-      if (budgetMs <= 0) {
+
+      const hardBudgetMs = resolveHardTimeBudgetMs();
+      const softBudgetMs = resolveSoftTimeBudgetMs();
+      if (hardBudgetMs <= 0 && softBudgetMs <= 0) {
         stopTimeBudgetTimer();
         return false;
       }
-      const currentTaskForBudget = graph.getTask(taskId);
-      const resetAtMsRaw = currentTaskForBudget?.meta?.timeBudgetResetAt
-        ? Date.parse(currentTaskForBudget.meta.timeBudgetResetAt)
-        : Number.NaN;
-      const budgetSinceMs = Number.isFinite(resetAtMsRaw) ? resetAtMsRaw : undefined;
-      const elapsedMs = measureTaskActiveElapsedMs(this.options.repos, taskId, {
-        currentRunStartedAtMs: runStartedAtMs,
-        backgroundTasks: listBgCostRecords(),
-        ...(budgetSinceMs !== undefined ? { sinceMs: budgetSinceMs } : {}),
-      });
-      const remainingMs = budgetMs - elapsedMs;
-      if (remainingMs <= 0) {
-        const current = graph.getTask(taskId);
-        if (
-          !current ||
-          current.status === "completed" ||
-          current.status === "finished" ||
-          (!manualControl && orchestrator.openGoals(taskId).length === 0)
-        ) {
+
+      const bg = listBgCostRecords();
+      let nextHardRemainingMs: number | undefined;
+      if (hardBudgetMs > 0) {
+        const cumulativeElapsedMs = measureTaskActiveElapsedMs(this.options.repos, taskId, {
+          currentRunStartedAtMs: runStartedAtMs,
+          backgroundTasks: bg,
+        });
+        const hardRemainingMs = hardBudgetMs - cumulativeElapsedMs;
+        if (hardRemainingMs <= 0) {
+          if (isTaskTerminalOrSatisfied()) {
+            stopTimeBudgetTimer();
+            return false;
+          }
+          hardBudgetExhausted = true;
+          hardBudgetKind = "time";
+          hardBudgetReason = `时间 ${(cumulativeElapsedMs / 60_000).toFixed(2)}m / ${(hardBudgetMs / 60_000).toFixed(2)}m`;
           stopTimeBudgetTimer();
-          return false;
+          stopHintWatchdog();
+          this.log(
+            "warn",
+            `task ${taskId} 已达到任务时间预算（硬时间预算: ${(cumulativeElapsedMs / 60_000).toFixed(2)}/${(hardBudgetMs / 60_000).toFixed(2)} 分钟），强制中止并停止任务`,
+          );
+          orchestrator.stopTaskAgents(taskId, "task_hard_time_budget_exhausted");
+          runController.abort("task_hard_time_budget_exhausted");
+          return true;
         }
-        timeBudgetExhausted = true;
-        stopTimeBudgetTimer();
-        stopHintWatchdog();
-        this.log(
-          "warn",
-          `task ${taskId} 已达到任务时间预算 (${(elapsedMs / 60_000).toFixed(2)}/${(budgetMs / 60_000).toFixed(2)} 分钟)，结束本轮占用并准备移至队尾`,
-        );
-        orchestrator.stopTaskAgents(taskId, "task_time_budget_exhausted");
-        runController.abort("task_time_budget_exhausted");
-        return true;
+        nextHardRemainingMs = hardRemainingMs;
       }
+
+      let nextSoftRemainingMs: number | undefined;
+      if (softBudgetMs > 0) {
+        const currentTaskForBudget = graph.getTask(taskId);
+        const resetAtMsRaw = currentTaskForBudget?.meta?.timeBudgetResetAt
+          ? Date.parse(currentTaskForBudget.meta.timeBudgetResetAt)
+          : Number.NaN;
+        const budgetSinceMs = Number.isFinite(resetAtMsRaw) ? resetAtMsRaw : undefined;
+        const softElapsedMs = measureTaskActiveElapsedMs(this.options.repos, taskId, {
+          currentRunStartedAtMs: runStartedAtMs,
+          backgroundTasks: bg,
+          ...(budgetSinceMs !== undefined ? { sinceMs: budgetSinceMs } : {}),
+        });
+        let softRemainingMs = softBudgetMs - softElapsedMs;
+        if (softRemainingMs <= 0) {
+          if (isTaskTerminalOrSatisfied()) {
+            stopTimeBudgetTimer();
+            return false;
+          }
+          if (canTriggerSoft()) {
+            const current = currentTaskForBudget!;
+            // Grant a single momentum grace extension when a real (>=1m) run is actively
+            // harvesting multi-flag targets or deep in-flight DFS exploitation.
+            if (cachedScaledSoftBudgetMs >= 60_000 && !graceExtensionApplied && !manualControl) {
+              const allFactsNow = graph.listFacts(taskId);
+              const allPossNow = graph.listPossibilities(taskId);
+              const causalNow = computeCausalDifficulty({
+                task: current,
+                goals: graph.listGoals(taskId),
+                facts: allFactsNow,
+                possibilities: allPossNow,
+              });
+              const liveMetricsNow = buildTaskMetrics(this.options.repos, taskId);
+              const wasteRatioNow = liveMetricsNow?.costBreakdown.wasteRatio ?? 0;
+              const possByIdNow = new Map(allPossNow.map((p) => [p.id, p]));
+              const categoryNow = orchestrator.resolveTaskCategory(taskId);
+              const hasInFlightDfs = Array.from(inFlight.values()).some((item) => {
+                const p = possByIdNow.get(item.possibilityId);
+                return p ? resolvePossibilitySearchMode(p, categoryNow) === "dfs" : false;
+              });
+              const partialFlagProgress =
+                causalNow.acceptedFlagCount > 0 &&
+                causalNow.acceptedFlagCount < causalNow.expectedFlagCount;
+              const deepProgress =
+                causalNow.currentMaxCausalDepth >= 3 &&
+                factsAdded > 0 &&
+                wasteRatioNow < 0.55;
+              const activeDfsProgress =
+                hasInFlightDfs && causalNow.currentMaxCausalDepth >= 2 && wasteRatioNow < 0.6;
+              if (partialFlagProgress || deepProgress || activeDfsProgress) {
+                graceExtensionApplied = true;
+                graceExtraMs = Math.min(
+                  8 * 60_000,
+                  Math.max(60_000, Math.round(cachedScaledSoftBudgetMs * 0.35)),
+                );
+                const graceMin = (graceExtraMs / 60_000).toFixed(1);
+                this.log(
+                  "info",
+                  `task ${taskId}: 检测到高价值进展/在途 DFS，触发一次性软时间宽限 +${graceMin} 分钟`,
+                );
+                softRemainingMs = graceExtraMs;
+              }
+            }
+            if (softRemainingMs <= 0) {
+              softBudgetExhausted = true;
+              softBudgetKind = "time";
+              softBudgetReason = `时间 ${(softElapsedMs / 60_000).toFixed(2)}m / ${(softBudgetMs / 60_000).toFixed(2)}m`;
+              stopTimeBudgetTimer();
+              stopHintWatchdog();
+              this.log(
+                "warn",
+                `task ${taskId} 已达到任务时间预算（软预算: ${(softElapsedMs / 60_000).toFixed(2)}/${(softBudgetMs / 60_000).toFixed(2)} 分钟），结束本轮占用并转为 active 移至队尾`,
+              );
+              orchestrator.stopTaskAgents(taskId, "task_time_budget_exhausted");
+              runController.abort("task_time_budget_exhausted");
+              return true;
+            }
+          } else if (!loggedSoftTimeSuppressed) {
+            loggedSoftTimeSuppressed = true;
+            this.log(
+              "info",
+              `task ${taskId} 已达到软时间预算 (${(softElapsedMs / 60_000).toFixed(2)}/${(softBudgetMs / 60_000).toFixed(2)} 分钟)，但当前排队与运行任务数 <= 最大并行任务数，暂不重排继续执行`,
+            );
+          }
+        }
+        if (softRemainingMs > 0) {
+          nextSoftRemainingMs = softRemainingMs;
+        }
+      }
+
+      const nextWakeMs = Math.min(
+        nextHardRemainingMs ?? Number.POSITIVE_INFINITY,
+        nextSoftRemainingMs ?? Number.POSITIVE_INFINITY,
+      );
       stopTimeBudgetTimer();
-      timeBudgetTimer = setTimeout(() => {
-        syncTimeBudget();
-      }, Math.min(remainingMs, 0x7fffffff));
+      if (Number.isFinite(nextWakeMs) && nextWakeMs > 0) {
+        timeBudgetTimer = setTimeout(() => {
+          syncTimeBudget();
+        }, Math.min(nextWakeMs, 0x7fffffff));
+      }
       return false;
     };
 
-    const enforceCostBudget =
-      !manualControl ||
-      runOptions?.costBudgetUsd !== undefined ||
-      runOptions?.tokenBudgetM !== undefined;
-    let costBudgetExhausted = false;
-    let costBudgetReason: string | undefined;
-    const resolveCostLimits = (): { costUsd: number; tokenM: number } => {
-      if (!enforceCostBudget) return { costUsd: 0, tokenM: 0 };
-      const rawUsd = runOptions?.costBudgetUsd ?? this.options.resolveCostBudgetUsd?.(taskId) ?? 0;
-      const rawTokenM = runOptions?.tokenBudgetM ?? this.options.resolveTokenBudgetM?.(taskId) ?? 0;
+    const resolveHardCostLimits = (): { costUsd: number; tokenM: number } => {
+      if (!enforceHardCostBudget) return { costUsd: 0, tokenM: 0 };
+      const rawUsd =
+        runOptions?.hardCostBudgetUsd ??
+        runOptions?.costBudgetUsd ??
+        this.options.resolveHardCostBudgetUsd?.(taskId) ??
+        this.options.resolveCostBudgetUsd?.(taskId) ??
+        0;
+      const rawTokenM =
+        runOptions?.hardTokenBudgetM ??
+        runOptions?.tokenBudgetM ??
+        this.options.resolveHardTokenBudgetM?.(taskId) ??
+        this.options.resolveTokenBudgetM?.(taskId) ??
+        0;
+      return {
+        costUsd: typeof rawUsd === "number" && Number.isFinite(rawUsd) && rawUsd > 0 ? rawUsd : 0,
+        tokenM:
+          typeof rawTokenM === "number" && Number.isFinite(rawTokenM) && rawTokenM > 0
+            ? rawTokenM
+            : 0,
+      };
+    };
+    const resolveSoftCostLimits = (): { costUsd: number; tokenM: number } => {
+      if (!enforceSoftCostBudget) return { costUsd: 0, tokenM: 0 };
+      const rawUsd =
+        runOptions?.softCostBudgetUsd ?? this.options.resolveSoftCostBudgetUsd?.(taskId) ?? 0;
+      const rawTokenM =
+        runOptions?.softTokenBudgetM ?? this.options.resolveSoftTokenBudgetM?.(taskId) ?? 0;
       return {
         costUsd: typeof rawUsd === "number" && Number.isFinite(rawUsd) && rawUsd > 0 ? rawUsd : 0,
         tokenM:
@@ -613,43 +963,96 @@ export class TaskRunner {
       };
     };
     const syncCostBudget = (): boolean => {
-      if (costBudgetExhausted) return true;
+      if (softBudgetExhausted || hardBudgetExhausted) return true;
       if (!enforceCostBudget || signal.aborted) return false;
-      const limits = resolveCostLimits();
-      if (limits.costUsd <= 0 && limits.tokenM <= 0) return false;
-      const usage = measureTaskCostUsage(this.options.repos, taskId, {
-        backgroundTasks: listBgCostRecords(),
-      });
-      const hitUsd = limits.costUsd > 0 && usage.totalCostUsd >= limits.costUsd;
-      const hitToken = limits.tokenM > 0 && usage.totalTokensM >= limits.tokenM;
-      if (!hitUsd && !hitToken) return false;
-      const current = graph.getTask(taskId);
+      const hardLimits = resolveHardCostLimits();
+      const softLimits = resolveSoftCostLimits();
       if (
-        !current ||
-        current.status === "completed" ||
-        current.status === "finished" ||
-        (!manualControl && orchestrator.openGoals(taskId).length === 0)
+        hardLimits.costUsd <= 0 &&
+        hardLimits.tokenM <= 0 &&
+        softLimits.costUsd <= 0 &&
+        softLimits.tokenM <= 0
       ) {
         return false;
       }
-      costBudgetExhausted = true;
-      const reasons: string[] = [];
-      if (hitUsd) {
-        reasons.push(`USD $${usage.totalCostUsd.toFixed(4)} / $${limits.costUsd.toFixed(4)}`);
-      }
-      if (hitToken) {
-        reasons.push(`Token ${usage.totalTokensM.toFixed(3)}M / ${limits.tokenM.toFixed(3)}M`);
-      }
-      costBudgetReason = reasons.join(", ");
-      stopTimeBudgetTimer();
-      stopHintWatchdog();
-      this.log(
-        "warn",
-        `task ${taskId} 已达到任务 Cost 预算上限 (${costBudgetReason})，安全中止并停止后续调度`,
+
+      const bg = listBgCostRecords();
+      const currentTaskForCost = graph.getTask(taskId);
+      const softUsage = measureTaskSoftCostUsage(
+        this.options.repos,
+        taskId,
+        currentTaskForCost?.meta,
+        { backgroundTasks: bg },
       );
-      orchestrator.stopTaskAgents(taskId, "task_cost_budget_exhausted");
-      runController.abort("task_cost_budget_exhausted");
-      return true;
+      const usage = softUsage.cumulative;
+
+      // Hard cost/token caps always take precedence over soft rotation and stop the task.
+      const hitHardUsd = hardLimits.costUsd > 0 && usage.totalCostUsd >= hardLimits.costUsd;
+      const hitHardToken = hardLimits.tokenM > 0 && usage.totalTokensM >= hardLimits.tokenM;
+      if (hitHardUsd || hitHardToken) {
+        if (isTaskTerminalOrSatisfied()) {
+          return false;
+        }
+        hardBudgetExhausted = true;
+        hardBudgetKind = "cost";
+        const reasons: string[] = [];
+        if (hitHardUsd) {
+          reasons.push(`USD $${usage.totalCostUsd.toFixed(4)} / $${hardLimits.costUsd.toFixed(4)}`);
+        }
+        if (hitHardToken) {
+          reasons.push(`Token ${usage.totalTokensM.toFixed(3)}M / ${hardLimits.tokenM.toFixed(3)}M`);
+        }
+        hardBudgetReason = reasons.join(", ");
+        stopTimeBudgetTimer();
+        stopHintWatchdog();
+        this.log(
+          "warn",
+          `task ${taskId} 已达到任务硬 Cost/Token 预算上限 (${hardBudgetReason})，安全中止并停止任务`,
+        );
+        orchestrator.stopTaskAgents(taskId, "task_cost_budget_exhausted");
+        runController.abort("task_cost_budget_exhausted");
+        return true;
+      }
+
+      // Soft cost/token limits rotate to ACTIVE + requeue when queue pressure exceeds maxConcurrentTasks.
+      const hitSoftUsd = softLimits.costUsd > 0 && softUsage.softCostUsd >= softLimits.costUsd;
+      const hitSoftToken = softLimits.tokenM > 0 && softUsage.softTokensM >= softLimits.tokenM;
+      if (hitSoftUsd || hitSoftToken) {
+        if (isTaskTerminalOrSatisfied()) {
+          return false;
+        }
+        const reasons: string[] = [];
+        if (hitSoftUsd) {
+          reasons.push(`USD $${softUsage.softCostUsd.toFixed(4)} / $${softLimits.costUsd.toFixed(4)}`);
+        }
+        if (hitSoftToken) {
+          reasons.push(`Token ${softUsage.softTokensM.toFixed(3)}M / ${softLimits.tokenM.toFixed(3)}M`);
+        }
+        const reasonStr = reasons.join(", ");
+        if (canTriggerSoft()) {
+          softBudgetExhausted = true;
+          softBudgetKind = "cost";
+          softBudgetReason = reasonStr;
+          stopTimeBudgetTimer();
+          stopHintWatchdog();
+          this.log(
+            "warn",
+            `task ${taskId} 已达到任务软 Cost/Token 预算 (${reasonStr})，结束本轮占用并转为 active 移至队尾`,
+          );
+          orchestrator.stopTaskAgents(taskId, "task_soft_cost_budget_exhausted");
+          runController.abort("task_soft_cost_budget_exhausted");
+          return true;
+        }
+        if (!loggedSoftCostSuppressed) {
+          loggedSoftCostSuppressed = true;
+          this.log(
+            "info",
+            `task ${taskId} 已达到软 Cost/Token 预算 (${reasonStr})，但当前排队与运行任务数 <= 最大并行任务数，暂不重排继续执行`,
+          );
+        }
+      }
+
+      return false;
     };
 
     const syncAutoHintDeadline = (): void => {
@@ -709,6 +1112,18 @@ export class TaskRunner {
       }
     };
 
+    const recheckBudget = (): void => {
+      if (signal.aborted) return;
+      if (syncTimeBudget()) return;
+      syncCostBudget();
+    };
+    let budgetCheckSet = this.activeBudgetChecks.get(taskId);
+    if (!budgetCheckSet) {
+      budgetCheckSet = new Set();
+      this.activeBudgetChecks.set(taskId, budgetCheckSet);
+    }
+    budgetCheckSet.add(recheckBudget);
+
     try {
     syncTimeBudget();
     syncCostBudget();
@@ -728,6 +1143,7 @@ export class TaskRunner {
       checkCompletion: boolean,
     ): void => {
       inFlight.delete(entry.id);
+      settledSinceLastPlanner += 1;
       if (entry.error !== undefined) {
         const msg = entry.error instanceof Error ? entry.error.message : String(entry.error);
         if (!signal.aborted) {
@@ -761,6 +1177,59 @@ export class TaskRunner {
 
       factsAdded += res.committed.length;
       possibilitiesDeclared += res.newPossibilities.length;
+      btSettledSinceProgress += 1;
+      if (frozenScopes.size > 0 && res.newPossibilities.length > 0) {
+        try {
+          const allPosNow = this.options.repos.possibilities.listByTaskWithSources(taskId);
+          const allFactsNow = graph.listFacts(taskId);
+          const factsByIdNow = new Map(allFactsNow.map((f) => [f.id, f]));
+          const retractedNow = new Set(this.options.repos.facts.listRetractedIds(taskId));
+          const lineageNow = computeBreakthroughLineage({
+            possibilities: allPosNow,
+            facts: allFactsNow,
+            exhaustedBreakthroughIds,
+            retractedFactIds: retractedNow,
+          });
+          const dormantScopeKeys = new Set(
+            allPosNow
+              .filter((p) => !p.toFactId && !p.toGoalId && !p.supersededAt && Boolean(p.dormantAt))
+              .map((p) => resolveFrozenScopeKey(p, factsByIdNow, taskSnapshot?.meta?.category)),
+          );
+          const posByIdNow = new Map(allPosNow.map((p) => [p.id, p]));
+          for (const createdP of res.newPossibilities) {
+            if (
+              createdP.owner ||
+              createdP.toFactId ||
+              createdP.toGoalId ||
+              createdP.supersededAt ||
+              createdP.dormantAt
+            ) {
+              continue;
+            }
+            const withSources = posByIdNow.get(createdP.id);
+            const sources = withSources?.sources ?? [];
+            const fence = shouldFreezeDeclarationByScopes({
+              path: createdP.path,
+              description: createdP.description,
+              resolvedSources: sources,
+              factsById: factsByIdNow,
+              lineage: lineageNow,
+              frozenScopes,
+              dormantByScopeKeys: dormantScopeKeys,
+              ...(taskSnapshot?.meta?.category ? { category: taskSnapshot.meta.category } : {}),
+            });
+            if (fence.freeze) {
+              graph.freezePossibility(
+                createdP.id,
+                fence.byFactId,
+                fence.reason ?? "渐进收尾中衍生出已冻结分支",
+              );
+            }
+          }
+        } catch {
+          // Non-fatal: do not interrupt settle processing on soft freeze fencing errors.
+        }
+      }
       windowSettledRuns += 1;
       healthSettledRuns += 1;
       healthFactCount += res.committed.length;
@@ -809,6 +1278,270 @@ export class TaskRunner {
       return count;
     };
 
+    const evaluateBreakthroughBonus = (): boolean => {
+      if (
+        breakthroughBonusGranted ||
+        softBudgetExhausted ||
+        hardBudgetExhausted ||
+        stopNewDispatches ||
+        this.isHalted(taskId, signal, manualControl)
+      ) {
+        return false;
+      }
+      if (!manualControl && orchestrator.openGoals(taskId).length === 0) {
+        return false;
+      }
+      const activeFacts = graph.listActiveFacts(taskId);
+      const breakthroughs = activeFacts.filter((fact) => isBreakthroughFact(fact));
+      if (breakthroughs.length === 0) {
+        return false;
+      }
+
+      const currentTask = graph.getTask(taskId);
+      const causalNow = currentTask
+        ? computeCausalDifficulty({
+            task: currentTask,
+            goals: graph.listGoals(taskId),
+            facts: activeFacts,
+            possibilities: graph.listPossibilities(taskId),
+          })
+        : undefined;
+      const bonus = resolveBreakthroughBonusSubagents({
+        meta: currentTask?.meta ?? initialTask?.meta,
+        ...(causalNow ? { causalTier: causalNow.tier } : {}),
+      });
+      breakthroughBonusGranted = true;
+      breakthroughBonusCount = bonus.bonusSubagents;
+      maxSubagents += bonus.bonusSubagents;
+      for (const bf of breakthroughs) {
+        grantedBreakthroughFactIds.add(bf.id);
+      }
+      activeBreakthroughFocusFacts = breakthroughs.slice(-3);
+      this.log(
+        "info",
+        `task ${taskId} 发现突破 Fact [${activeBreakthroughFocusFacts.map((f) => `${f.id.slice(0, 8)}(${f.path})`).join(", ")}]: ${bonus.reason}，总 Subagent 上限扩展至 ${maxSubagents}`,
+      );
+      emitProgress();
+      return true;
+    };
+
+    const resolveBtPositiveMaxSeq = (
+      facts: readonly Fact[],
+      lineage: ReturnType<typeof computeBreakthroughLineage>,
+      retractedIds: ReadonlySet<string>,
+    ): number => {
+      let maxSeq = 0;
+      for (const f of facts) {
+        if (retractedIds.has(f.id)) continue;
+        if (!lineage.activeBreakthroughIds.has(f.id) && !lineage.descendantFactIds.has(f.id)) {
+          continue;
+        }
+        const lower = f.path.trim().toLowerCase();
+        if (lower.startsWith("negative/") || lower.startsWith("blocked/")) continue;
+        if (f.seq > maxSeq) maxSeq = f.seq;
+      }
+      return maxSeq;
+    };
+
+    const checkAndUnfreezeBreakthroughs = (
+      category?: string,
+      forceCheck = false,
+    ): boolean => {
+      const allPos = this.options.repos.possibilities.listByTaskWithSources(taskId);
+      const dormant = allPos.filter(
+        (p) => !p.toFactId && !p.toGoalId && !p.supersededAt && Boolean(p.dormantAt),
+      );
+      if (dormant.length === 0) return false;
+
+      const allFacts = graph.listFacts(taskId);
+      const retractedSet = new Set(this.options.repos.facts.listRetractedIds(taskId));
+      const lineage = computeBreakthroughLineage({
+        possibilities: allPos,
+        facts: allFacts,
+        exhaustedBreakthroughIds,
+        retractedFactIds: retractedSet,
+      });
+
+      // Keep newly discovered active breakthroughs safe until Planner has planned for them at least once.
+      if (lineage.activeBreakthroughIds.size > 0 && !plannerHasSeenCurrentBreakthrough && !forceCheck) {
+        return false;
+      }
+
+      if (lineage.activeBreakthroughIds.size > 0) {
+        const currentPosMaxSeq = resolveBtPositiveMaxSeq(allFacts, lineage, retractedSet);
+        if (currentPosMaxSeq > lastBtPositiveMaxSeq) {
+          lastBtPositiveMaxSeq = currentPosMaxSeq;
+          consecutiveStalledBtRounds = 0;
+          btSettledSinceProgress = 0;
+          lastBtStallCheckedRound = rounds;
+        } else if (btSettledSinceProgress > 0 && rounds > lastBtStallCheckedRound) {
+          consecutiveStalledBtRounds += 1;
+          btSettledSinceProgress = 0;
+          lastBtStallCheckedRound = rounds;
+        }
+      }
+
+      const runs =
+        this.options.repos.agentRuns.listSummariesByTask?.(taskId) ??
+        this.options.repos.agentRuns.listByTask(taskId);
+      const evalRes = evaluateBreakthroughUnfreeze({
+        possibilities: allPos,
+        facts: allFacts,
+        goals: graph.listGoals(taskId),
+        runs,
+        exhaustedBreakthroughIds,
+        retractedFactIds: retractedSet,
+        consecutiveStalledBtRounds,
+      });
+      if (!evalRes.shouldUnfreeze || evalRes.thawIds.length === 0) {
+        return false;
+      }
+
+      const thawed = graph.unfreezePossibilities(taskId, { ids: evalRes.thawIds });
+      for (const btId of evalRes.exhaustBreakthroughIds) {
+        exhaustedBreakthroughIds.add(btId);
+        for (const [scopeKey, byFactId] of frozenScopes.entries()) {
+          if (byFactId === btId) frozenScopes.delete(scopeKey);
+        }
+      }
+      if (evalRes.exhaustBreakthroughIds.length === 0) {
+        frozenScopes.clear();
+      } else {
+        const remainingDormant = this.options.repos.possibilities
+          .listByTaskWithSources(taskId)
+          .filter((p) => !p.toFactId && !p.toGoalId && !p.supersededAt && Boolean(p.dormantAt));
+        const factsMap = new Map(allFacts.map((f) => [f.id, f]));
+        const stillDormantScopes = new Set(
+          remainingDormant.map((p) => resolveFrozenScopeKey(p, factsMap, category)),
+        );
+        for (const key of [...frozenScopes.keys()]) {
+          if (!stillDormantScopes.has(key) && exhaustedBreakthroughIds.has(frozenScopes.get(key) ?? "")) {
+            frozenScopes.delete(key);
+          }
+        }
+      }
+
+      consecutiveStalledBtRounds = 0;
+      btSettledSinceProgress = 0;
+      lastBtStallCheckedRound = rounds;
+      plannerHasSeenCurrentBreakthrough = false;
+      forcePlannerNextCycle = true;
+      lastSupervisorDecision = {
+        terminate: lastSupervisorDecision?.terminate ?? [],
+        keep: lastSupervisorDecision?.keep ?? [],
+        stalled: lastSupervisorDecision?.stalled ?? [],
+        replan: true,
+        unaddressedGoals: lastSupervisorDecision?.unaddressedGoals ?? [],
+        reasoning: evalRes.reason,
+      };
+      this.log(
+        "info",
+        `task ${taskId} 自动解冻 ${thawed.length} 个备用探索分支 (${evalRes.reason})`,
+      );
+      emitProgress();
+      return thawed.length > 0;
+    };
+
+    const maybeAdjudicateBreakthroughPivot = async (category?: string): Promise<boolean> => {
+      if (
+        softBudgetExhausted ||
+        hardBudgetExhausted ||
+        stopNewDispatches ||
+        this.isHalted(taskId, signal, manualControl)
+      ) {
+        return false;
+      }
+      if (!manualControl && orchestrator.openGoals(taskId).length === 0) {
+        return false;
+      }
+      const activeFacts = graph.listActiveFacts(taskId);
+      const unadjudicatedBreakthroughs = activeFacts.filter(
+        (fact) =>
+          isBreakthroughFact(fact) &&
+          !adjudicatedBreakthroughIds.has(fact.id) &&
+          !exhaustedBreakthroughIds.has(fact.id),
+      );
+      if (unadjudicatedBreakthroughs.length === 0) {
+        return false;
+      }
+
+      evaluateBreakthroughBonus();
+      for (const bf of unadjudicatedBreakthroughs) {
+        adjudicatedBreakthroughIds.add(bf.id);
+        grantedBreakthroughFactIds.add(bf.id);
+      }
+      if (activeBreakthroughFocusFacts.length === 0) {
+        activeBreakthroughFocusFacts = unadjudicatedBreakthroughs.slice(-3);
+      }
+
+      const allFacts = graph.listFacts(taskId);
+      const retractedSet = new Set(this.options.repos.facts.listRetractedIds(taskId));
+      const allPosBefore = this.options.repos.possibilities.listByTaskWithSources(taskId);
+      const lineageBefore = computeBreakthroughLineage({
+        possibilities: allPosBefore,
+        facts: allFacts,
+        exhaustedBreakthroughIds,
+        retractedFactIds: retractedSet,
+      });
+      lastBtPositiveMaxSeq = resolveBtPositiveMaxSeq(allFacts, lineageBefore, retractedSet);
+      consecutiveStalledBtRounds = 0;
+      btSettledSinceProgress = 0;
+      lastBtStallCheckedRound = rounds;
+      plannerHasSeenCurrentBreakthrough = false;
+
+      const pivotSupervisor = supervisor as {
+        adjudicateBreakthroughPivot?: SupervisorRuntime["adjudicateBreakthroughPivot"];
+      };
+      if (typeof pivotSupervisor.adjudicateBreakthroughPivot !== "function") {
+        return false;
+      }
+
+      const acceptedFlagCount = allFacts.filter(
+        (f) => !retractedSet.has(f.id) && isAcceptedValidationFact(f),
+      ).length;
+      const pivotRes = await pivotSupervisor.adjudicateBreakthroughPivot(taskId, {
+        round: rounds,
+        parentAgentId: lastPlannerAgentId ?? null,
+        exhaustedBreakthroughIds,
+        retractedFactIds: retractedSet,
+        ...(expectedFlags !== undefined ? { expectedFlagCount: expectedFlags } : {}),
+        acceptedFlagCount,
+        signal,
+      });
+
+      const allPosAfter = this.options.repos.possibilities.listByTaskWithSources(taskId);
+      const factsById = new Map(allFacts.map((f) => [f.id, f]));
+      const primaryBtId = unadjudicatedBreakthroughs[unadjudicatedBreakthroughs.length - 1]!.id;
+      const woundDownOrTerminatedIds = new Set([
+        ...pivotRes.woundDownActiveIds,
+        ...pivotRes.terminatedActiveIds,
+      ]);
+      for (const p of allPosAfter) {
+        if (!p.toFactId && !p.toGoalId && !p.supersededAt && (p.dormantAt || woundDownOrTerminatedIds.has(p.id))) {
+          const scopeKey = resolveFrozenScopeKey(p, factsById, category);
+          if (!frozenScopes.has(scopeKey)) {
+            frozenScopes.set(scopeKey, p.dormantByFactId ?? primaryBtId);
+          }
+        }
+      }
+      if (
+        pivotRes.frozenOpenIds.length > 0 ||
+        pivotRes.terminatedActiveIds.length > 0 ||
+        pivotRes.woundDownActiveIds.length > 0
+      ) {
+        forcePlannerNextCycle = true;
+        if (pivotRes.decision.replan || pivotRes.decision.reasoning) {
+          lastSupervisorDecision = pivotRes.decision;
+        }
+        emitProgress();
+      }
+      return (
+        pivotRes.frozenOpenIds.length > 0 ||
+        pivotRes.terminatedActiveIds.length > 0 ||
+        pivotRes.woundDownActiveIds.length > 0
+      );
+    };
+
     const waitForOneSettled = async (checkCompletion = true): Promise<void> => {
       if (settledQueue.length === 0 && inFlight.size > 0) {
         await new Promise<void>((resolve) => {
@@ -830,18 +1563,21 @@ export class TaskRunner {
       nextCycle: number,
       currentTask: NonNullable<ReturnType<typeof graph.getTask>>,
     ): { maxDispatch: number; reason?: string } => {
+      if (resolveSelectionMode() === "programmatic_cost") {
+        return { maxDispatch: configuredWindowCap };
+      }
       if (!this.options.dynamicSubagentBudget) {
-        return { maxDispatch };
+        return { maxDispatch: configuredWindowCap };
       }
       const liveMetrics = buildTaskMetrics(this.options.repos, taskId);
       if (!liveMetrics) {
-        return { maxDispatch };
+        return { maxDispatch: configuredWindowCap };
       }
       const openPossibilities = this.options.repos.possibilities.listUnclaimed(taskId);
       const taskAssets = this.options.repos.assets.listForTask(currentTask.projectId, taskId);
       const budget = resolveRoundSubagentBudget({
         round: nextCycle,
-        baseMaxDispatch: maxDispatch,
+        baseMaxDispatch: configuredWindowCap,
         taskCategory: liveMetrics.category,
         ...(currentTask.meta?.difficulty ? { taskDifficulty: currentTask.meta.difficulty } : {}),
         ...(currentTask.meta?.score !== undefined ? { taskScore: currentTask.meta.score } : {}),
@@ -893,6 +1629,7 @@ export class TaskRunner {
     let needsWaitForSettledBeforePlan = false;
     while (true) {
       drainSettled();
+      evaluateBreakthroughBonus();
       if (syncTimeBudget() || syncCostBudget()) {
         break;
       }
@@ -904,9 +1641,9 @@ export class TaskRunner {
         const current = graph.getTask(taskId);
         if (!manualControl && (current?.status === "completed" || current?.status === "finished")) {
           this.log("info", `task ${taskId} 全部 Goal 已满足`);
-        } else if (signal.aborted && !timeBudgetExhausted && !costBudgetExhausted) {
+        } else if (signal.aborted && !softBudgetExhausted && !hardBudgetExhausted) {
           this.log("info", `task ${taskId} 已暂停`);
-        } else if (!timeBudgetExhausted && !costBudgetExhausted) {
+        } else if (!softBudgetExhausted && !hardBudgetExhausted) {
           this.log("info", `task ${taskId} 已停止`);
         }
         break;
@@ -1209,15 +1946,28 @@ export class TaskRunner {
           .activeIntelHints === "function"
           ? orchestrator.activeIntelHints(taskCategory)
           : [];
-      const selectionMode: PossibilitySelectionMode =
-        runOptions?.possibilitySelectionMode ??
-        this.options.resolvePossibilitySelectionMode?.(taskId) ??
-        this.options.possibilitySelectionMode ??
-        "llm";
-      const planMaxDispatch = Math.max(
-        1,
-        Math.min(roundMaxDispatch - inFlight.size, maxSubagents - dispatchedSubagents),
-      );
+      const didUnfreezeBeforePlan = checkAndUnfreezeBreakthroughs(taskCategory);
+      const didPivotBeforePlan = await maybeAdjudicateBreakthroughPivot(taskCategory);
+      if (didUnfreezeBeforePlan || didPivotBeforePlan) {
+        state = orchestrator.readTaskState(taskId);
+      }
+      if (syncTimeBudget() || syncCostBudget() || this.isHalted(taskId, signal, manualControl)) {
+        break;
+      }
+      const selectionMode = resolveSelectionMode();
+      const configuredPlannerInterval =
+        runOptions?.plannerIntervalSubagents ?? this.options.plannerIntervalSubagents ?? 0;
+      const effectivePlannerInterval =
+        configuredPlannerInterval > 0
+          ? Math.floor(configuredPlannerInterval)
+          : Math.max(1, roundMaxDispatch * 2);
+      const planMaxDispatch =
+        selectionMode === "programmatic_cost"
+          ? Math.max(1, Math.min(roundMaxDispatch, maxSubagents - dispatchedSubagents))
+          : Math.max(
+              1,
+              Math.min(roundMaxDispatch - inFlight.size, maxSubagents - dispatchedSubagents),
+            );
       const fastAvailableSlots = Math.min(
         Math.max(0, roundMaxDispatch - inFlight.size),
         Math.max(0, maxSubagents - dispatchedSubagents),
@@ -1236,6 +1986,9 @@ export class TaskRunner {
         if (
           selectionMode !== "programmatic_cost" ||
           !hasPlannedOnce ||
+          forcePlannerNextCycle ||
+          settledSinceLastPlanner >= effectivePlannerInterval ||
+          activeBreakthroughFocusFacts.length > 0 ||
           recoveredContainerThisCycle ||
           lastSupervisorDecision?.replan ||
           (lastSupervisorDecision?.unaddressedGoals.length ?? 0) > 0 ||
@@ -1250,6 +2003,7 @@ export class TaskRunner {
         const runsForSelector =
           this.options.repos.agentRuns.listSummariesByTask?.(taskId) ??
           this.options.repos.agentRuns.listByTask(taskId);
+        const remainingTimeBudgetMs = computeRemainingBudgetMs();
         const ranked = rankOpenPossibilitiesByCost({
           possibilities: taskPossibilitiesNow,
           facts: taskFactsNow,
@@ -1259,11 +2013,11 @@ export class TaskRunner {
           backgroundTasks: listBgCostRecords(),
           ...(taskCategory ? { category: taskCategory } : {}),
           ...(expectedFlags !== undefined ? { expectedFlagCount: expectedFlags } : {}),
+          ...(remainingTimeBudgetMs !== undefined ? { remainingTimeBudgetMs } : {}),
         });
         const highValueReadyIds = ranked.ranked
           .filter((item) => {
             if (item.saturated || item.preconditionsUnmet) return false;
-            if (item.failureCount > 0) return false;
             const profile = item.normalizedProfile;
             if (
               profile.expectedCost === "hard" &&
@@ -1324,6 +2078,7 @@ export class TaskRunner {
       };
 
       const fastPoolIds = tryPickFastProgrammaticPool();
+      const usedFastPool = Boolean(fastPoolIds);
       let preferredDispatch: string[] = [];
       let respectPreferredDispatch = false;
       let programmaticFallbackIds: string[] = [];
@@ -1334,15 +2089,16 @@ export class TaskRunner {
         respectPreferredDispatch = true;
         this.log(
           "info",
-          `task ${taskId} 第 ${rounds} 次补位直接复用 A* 开放池高价值候选 (${fastPoolIds.length} 个，跳过 Planner)`,
+          `task ${taskId} 第 ${rounds} 次补位直接复用 A* 开放池候选 (${fastPoolIds.length} 个，已探索 ${settledSinceLastPlanner}/${effectivePlannerInterval}，跳过 Planner)`,
         );
       } else {
+      forcePlannerNextCycle = false;
       emitPhase(
         "planning",
         rounds,
         `规划探索方向 (Subagent ${dispatchedSubagents}/${maxSubagents})`,
       );
-      while (!timeBudgetExhausted && !costBudgetExhausted && !this.isHalted(taskId, signal, manualControl)) {
+      while (!softBudgetExhausted && !hardBudgetExhausted && !this.isHalted(taskId, signal, manualControl)) {
         plannerAgentId = newId("planner");
         lastPlannerAgentId = plannerAgentId;
         sessionPlannerIds.add(plannerAgentId);
@@ -1388,11 +2144,56 @@ export class TaskRunner {
             ? new ProgressLog(this.options.workspaces.taskRoot(taskId)).read()
             : "";
           const bgTasksForPlanner = listBgPromptTasks();
+          evaluateBreakthroughBonus();
+          const breakthroughFocusForRound =
+            activeBreakthroughFocusFacts.length > 0
+              ? {
+                  facts: activeBreakthroughFocusFacts,
+                  minCount: Math.min(2, Math.max(2, breakthroughBonusCount)),
+                  targetCount: Math.max(2, breakthroughBonusCount),
+                }
+              : undefined;
+          const planPosNow = this.options.repos.possibilities.listByTaskWithSources(taskId);
+          const planRetracted = new Set(this.options.repos.facts.listRetractedIds(taskId));
+          const planLineage = computeBreakthroughLineage({
+            possibilities: planPosNow,
+            facts: state.facts,
+            exhaustedBreakthroughIds,
+            retractedFactIds: planRetracted,
+          });
+          const planDormantPos = planPosNow.filter(
+            (p) => !p.toFactId && !p.toGoalId && !p.supersededAt && Boolean(p.dormantAt),
+          );
+          const planFactsById = new Map(state.facts.map((f) => [f.id, f]));
+          const hasFrozenInPlan = planDormantPos.length > 0 || frozenScopes.size > 0;
+          const prunedPlanFacts = filterPlannerFactsWithPruning({
+            facts: state.facts,
+            lineage: planLineage,
+            hasFrozenBranches: hasFrozenInPlan,
+          });
+          const frozenScopeLabels = hasFrozenInPlan
+            ? Array.from(
+                new Set([
+                  ...planDormantPos.map(
+                    (p) =>
+                      p.path.trim() ||
+                      resolveFrozenScopeKey(p, planFactsById, taskCategory).replace("\0", ":"),
+                  ),
+                  ...Array.from(frozenScopes.keys()).map((k) => k.replace("\0", ":")),
+                ]),
+              ).slice(0, 12)
+            : [];
+          const dormantContextForPlan = hasFrozenInPlan
+            ? {
+                frozenScopes: frozenScopeLabels,
+                omittedFactCount: prunedPlanFacts.omittedCount,
+              }
+            : undefined;
           plan = await activePlanner.plan({
             taskId,
             taskTitle: task.title,
             goals: state.goals,
-            facts: state.facts,
+            facts: prunedPlanFacts.visibleFacts,
             possibilities: state.possibilities,
             assets,
             ...(taskCategory ? { category: taskCategory } : {}),
@@ -1404,6 +2205,8 @@ export class TaskRunner {
             ...(progressTail.trim().length > 0 ? { progressTail } : {}),
             ...(lastFactSummary ? { factSummary: lastFactSummary } : {}),
             ...(retryHandoffDigest ? { retryHandoffDigest } : {}),
+            ...(breakthroughFocusForRound ? { breakthroughFocus: breakthroughFocusForRound } : {}),
+            ...(dormantContextForPlan ? { dormantContext: dormantContextForPlan } : {}),
             round: rounds,
             maxDispatch: planMaxDispatch,
             possibilitySelectionMode: selectionMode,
@@ -1413,7 +2216,12 @@ export class TaskRunner {
             ...(lastSupervisorDecision ? { supervisorFeedback: lastSupervisorDecision } : {}),
             ...(project?.settings.plannerModel ? { model: project.settings.plannerModel } : {}),
           });
+          if (planLineage.activeBreakthroughIds.size > 0) {
+            plannerHasSeenCurrentBreakthrough = true;
+          }
           hasPlannedOnce = true;
+          settledSinceLastPlanner = 0;
+          lastSupervisorDecision = undefined;
           lastPlannerFactSeq = state.facts.reduce(
             (max, fact) => Math.max(max, fact.seq),
             lastPlannerFactSeq,
@@ -1427,7 +2235,7 @@ export class TaskRunner {
           if (plan.reasoning) this.log("info", `plan: ${plan.reasoning}`);
           break;
         } catch (error) {
-          if (timeBudgetExhausted || costBudgetExhausted || this.isHalted(taskId, signal, manualControl)) {
+          if (softBudgetExhausted || hardBudgetExhausted || this.isHalted(taskId, signal, manualControl)) {
             break;
           }
           const msg = error instanceof Error ? error.message : String(error);
@@ -1466,7 +2274,7 @@ export class TaskRunner {
         }
       }
 
-      if (deferredReason || timeBudgetExhausted || costBudgetExhausted) {
+      if (deferredReason || softBudgetExhausted || hardBudgetExhausted) {
         break;
       }
 
@@ -1476,7 +2284,7 @@ export class TaskRunner {
       ) {
         if (!manualControl && orchestrator.openGoals(taskId).length === 0) {
           graph.syncTaskCompletion(taskId);
-        } else if (signal.aborted && !timeBudgetExhausted && !costBudgetExhausted) {
+        } else if (signal.aborted && !softBudgetExhausted && !hardBudgetExhausted) {
           this.log("info", `task ${taskId} 已暂停`);
         }
         break;
@@ -1503,10 +2311,27 @@ export class TaskRunner {
       // Deduplicate planner declarations against both unclaimed open AND active lines.
       const ignoredSourceIds = originFactIds(taskFacts);
       const taskFactsById = new Map(taskFacts.map((f) => [f.id, f]));
+      const declRetractedSet = new Set(this.options.repos.facts.listRetractedIds(taskId));
       const allTaskPossibilities = this.options.repos.possibilities.listByTaskWithSources(taskId);
       const liveOrOpen = allTaskPossibilities.filter(
-        (p) => !p.toFactId && !p.toGoalId && !p.supersededAt,
+        (p) => !p.toFactId && !p.toGoalId && !p.supersededAt && !p.dormantAt,
       );
+      const dormantPossibilities = allTaskPossibilities.filter(
+        (p) => !p.toFactId && !p.toGoalId && !p.supersededAt && Boolean(p.dormantAt),
+      );
+      const declBreakthroughLineage = computeBreakthroughLineage({
+        possibilities: allTaskPossibilities,
+        facts: taskFacts,
+        exhaustedBreakthroughIds,
+        retractedFactIds: declRetractedSet,
+      });
+      const dormantByPath = new Map<string, PossibilityWithSources>();
+      const dormantByScopeKeys = new Set<string>();
+      for (const dp of dormantPossibilities) {
+        const dpKey = dp.path.trim().toLowerCase();
+        if (dpKey && !dormantByPath.has(dpKey)) dormantByPath.set(dpKey, dp);
+        dormantByScopeKeys.add(resolveFrozenScopeKey(dp, taskFactsById, taskCategory));
+      }
       const historicalPossibilities = allTaskPossibilities.filter(
         (p) => Boolean(p.concludedAt || p.toFactId || (p.supersededAt && p.claimedAt)),
       );
@@ -1624,6 +2449,55 @@ export class TaskRunner {
             );
             continue;
           }
+          if (declPathKey && dormantByPath.has(declPathKey)) {
+            declareIndexToId.push(undefined);
+            this.log(
+              "info",
+              `task ${taskId} 暂缓重复声明已冻结分支 (${declaration.path}): 等待突破主链结果`,
+            );
+            continue;
+          }
+          const freezeDecl =
+            frozenScopes.size > 0 || dormantByScopeKeys.size > 0
+              ? shouldFreezeDeclarationByScopes({
+                  path: declaration.path,
+                  description: declaration.description,
+                  resolvedSources: sources,
+                  factsById: taskFactsById,
+                  lineage: declBreakthroughLineage,
+                  frozenScopes,
+                  dormantByScopeKeys,
+                  ...(taskCategory ? { category: taskCategory } : {}),
+                })
+              : { freeze: false, byFactId: null, reason: null };
+          if (freezeDecl.freeze) {
+            const createdDormant = graph.declarePossibility({
+              taskId,
+              description: declaration.description,
+              from: sources,
+              path: declaration.path,
+              creator: "main-agent",
+              dormantAt: now(),
+              dormantByFactId: freezeDecl.byFactId,
+              dormantReason: freezeDecl.reason ?? "命中已冻结分支范围",
+              ...(declaration.costProfile ? { costProfile: declaration.costProfile } : {}),
+            });
+            const createdDormantWithSources = { ...createdDormant, sources };
+            dormantPossibilities.push(createdDormantWithSources);
+            if (declPathKey && !dormantByPath.has(declPathKey)) {
+              dormantByPath.set(declPathKey, createdDormantWithSources);
+            }
+            dormantByScopeKeys.add(
+              resolveFrozenScopeKey(createdDormantWithSources, taskFactsById, taskCategory),
+            );
+            declareIndexToId.push(undefined);
+            possibilitiesDeclared++;
+            this.log(
+              "info",
+              `task ${taskId} 将新声明 "${declaration.description.slice(0, 60)}" 暂存为已冻结待命 (${freezeDecl.reason ?? "frozen scope"})`,
+            );
+            continue;
+          }
           const created = graph.declarePossibility({
             taskId,
             description: declaration.description,
@@ -1656,6 +2530,58 @@ export class TaskRunner {
         }
       }
 
+      const isBreakthroughRound = activeBreakthroughFocusFacts.length > 0;
+      const breakthroughDerivedIds: string[] = [];
+      if (grantedBreakthroughFactIds.size > 0) {
+        const factProducerMap = new Map<string, PossibilityWithSources>();
+        const byId = new Map<string, PossibilityWithSources>(liveOrOpen.map((p) => [p.id, p]));
+        for (const p of allTaskPossibilities) {
+          if (!byId.has(p.id)) byId.set(p.id, p);
+          if (p.toFactId && !factProducerMap.has(p.toFactId)) factProducerMap.set(p.toFactId, p);
+          for (const targetId of p.targets ?? []) {
+            if (!factProducerMap.has(targetId)) factProducerMap.set(targetId, p);
+          }
+        }
+        const memoInherit = new Map<string, boolean>();
+        const factInheritsBreakthrough = (factId: string, seen: Set<string>): boolean => {
+          if (grantedBreakthroughFactIds.has(factId) && !exhaustedBreakthroughIds.has(factId)) {
+            return true;
+          }
+          const cached = memoInherit.get(factId);
+          if (cached !== undefined) return cached;
+          if (seen.has(factId)) return false;
+          const producer = factProducerMap.get(factId);
+          if (!producer) {
+            memoInherit.set(factId, false);
+            return false;
+          }
+          seen.add(factId);
+          const res = producer.sources.some((sid) => factInheritsBreakthrough(sid, seen));
+          memoInherit.set(factId, res);
+          return res;
+        };
+        const directOpenIds = [...new Set([...declaredIds, ...liveOrOpen.map((p) => p.id)])];
+        for (const candidateId of directOpenIds) {
+          const item = byId.get(candidateId);
+          if (
+            !item ||
+            item.owner ||
+            item.toFactId ||
+            item.toGoalId ||
+            item.supersededAt ||
+            item.dormantAt
+          ) {
+            continue;
+          }
+          if (item.sources.some((sid) => factInheritsBreakthrough(sid, new Set()))) {
+            breakthroughDerivedIds.push(candidateId);
+          }
+        }
+      }
+      if (isBreakthroughRound) {
+        activeBreakthroughFocusFacts = [];
+      }
+
       if (selectionMode === "programmatic_cost") {
         // Keep surviving non-duplicate, non-saturated historical open Possibilities in
         // the global Open List so A* minimum-cost scheduling can compare newly declared
@@ -1667,6 +2593,7 @@ export class TaskRunner {
         const runsForSelector =
           this.options.repos.agentRuns.listSummariesByTask?.(taskId) ??
           this.options.repos.agentRuns.listByTask(taskId);
+        const remainingTimeBudgetMs = computeRemainingBudgetMs();
         const ranked = rankOpenPossibilitiesByCost({
           possibilities: taskPossibilitiesNow,
           facts: taskFactsNow,
@@ -1676,6 +2603,7 @@ export class TaskRunner {
           backgroundTasks: listBgCostRecords(),
           ...(taskCategory ? { category: taskCategory } : {}),
           ...(expectedFlags !== undefined ? { expectedFlagCount: expectedFlags } : {}),
+          ...(remainingTimeBudgetMs !== undefined ? { remainingTimeBudgetMs } : {}),
         });
         const nonSaturatedOrderedIds = ranked.ranked
           .filter((r) => !r.saturated)
@@ -1684,11 +2612,25 @@ export class TaskRunner {
         // Gate `preconditions_met === false` behind all ready directions so spare
         // concurrent slots in the same round do not prematurely dispatch unready steps.
         if (ranked.readyOrderedIds.length > 0) {
-          preferredDispatch = ranked.readyOrderedIds;
+          const freshDeclaredSet = new Set(declaredIds);
+          const focusedReadyIds =
+            !fastPoolIds && declaredIds.length > 0
+              ? ranked.ranked
+                  .filter(
+                    (r) =>
+                      !r.saturated &&
+                      !r.preconditionsUnmet &&
+                      (freshDeclaredSet.has(r.possibilityId) ||
+                        (!r.normalizedProfile.needBruteforce && r.totalScore <= 12)),
+                  )
+                  .map((r) => r.possibilityId)
+              : [];
+          preferredDispatch =
+            focusedReadyIds.length > 0 ? focusedReadyIds : ranked.readyOrderedIds;
           programmaticFallbackIds =
-            nonSaturatedOrderedIds.length > ranked.readyOrderedIds.length
+            nonSaturatedOrderedIds.length > preferredDispatch.length
               ? nonSaturatedOrderedIds
-              : ranked.orderedIds.length > ranked.readyOrderedIds.length
+              : ranked.orderedIds.length > preferredDispatch.length
                 ? ranked.orderedIds
                 : [];
         } else {
@@ -1714,8 +2656,17 @@ export class TaskRunner {
           );
         }
       } else {
-        preferredDispatch = resolvePlanDispatchIds(plan, declareIndexToId);
-        respectPreferredDispatch = plan.dispatch.length > 0;
+        const rawPreferred = resolvePlanDispatchIds(plan, declareIndexToId);
+        if (breakthroughDerivedIds.length > 0) {
+          const derivedSet = new Set(breakthroughDerivedIds);
+          const preferredInRaw = rawPreferred.filter((id) => derivedSet.has(id));
+          const otherInRaw = rawPreferred.filter((id) => !derivedSet.has(id));
+          const remainingDerived = breakthroughDerivedIds.filter((id) => !rawPreferred.includes(id));
+          preferredDispatch = [...preferredInRaw, ...remainingDerived, ...otherInRaw];
+        } else {
+          preferredDispatch = rawPreferred;
+        }
+        respectPreferredDispatch = plan.dispatch.length > 0 || (isBreakthroughRound && preferredDispatch.length > 0);
 
         /*
          * Replace, don't accumulate — before this round's dispatch when the
@@ -1791,7 +2742,7 @@ export class TaskRunner {
       lastSupervisorDecision = inspection.decision;
 
       if (syncTimeBudget() || syncCostBudget() || this.isHalted(taskId, signal, manualControl)) {
-        if (signal.aborted && !timeBudgetExhausted && !costBudgetExhausted) {
+        if (signal.aborted && !softBudgetExhausted && !hardBudgetExhausted) {
           this.log("info", `task ${taskId} 已暂停`);
         }
         break;
@@ -1819,6 +2770,11 @@ export class TaskRunner {
         candidates = fallbackInspection.candidates;
       }
       if (candidates.length === 0) {
+        if (usedFastPool) {
+          forcePlannerNextCycle = true;
+          needsWaitForSettledBeforePlan = false;
+          continue;
+        }
         if (inFlight.size > 0) {
           needsWaitForSettledBeforePlan = true;
           continue;
@@ -1832,6 +2788,10 @@ export class TaskRunner {
             "warn",
             `task ${taskId}: 第 ${rounds} 次规划异常且暂无可执行方向，继续重试`,
           );
+          continue;
+        }
+        if (checkAndUnfreezeBreakthroughs(taskCategory, true)) {
+          needsWaitForSettledBeforePlan = false;
           continue;
         }
         stoppedOnNoCandidates = true;
@@ -1862,14 +2822,18 @@ export class TaskRunner {
           donePromise,
         };
         inFlight.set(dispatchId, entry);
+        const dispatchRemainingBudgetMs = computeRemainingBudgetMs();
         void orchestrator
           .dispatch({
             taskId,
             possibility,
             round: roundForDispatch,
             plannerAgentId,
-            ...(this.options.dynamicSubagentBudget
+            ...(this.options.dynamicSubagentBudget || roundMaxDispatch < maxDispatch
               ? { taskLimitOverride: roundMaxDispatch }
+              : {}),
+            ...(dispatchRemainingBudgetMs !== undefined
+              ? { maxBudgetMs: dispatchRemainingBudgetMs }
               : {}),
             ...(project?.settings.agentModel
               ? { agentModel: project.settings.agentModel }
@@ -1924,7 +2888,9 @@ export class TaskRunner {
           });
       }
       emitProgress();
-      needsWaitForSettledBeforePlan = true;
+      needsWaitForSettledBeforePlan =
+        inFlight.size >= roundMaxDispatch ||
+        (!usedFastPool && inFlight.size > 0 && dispatchBatch.length < availableSlots);
     }
 
     await settleAllInFlight();
@@ -1940,6 +2906,10 @@ export class TaskRunner {
       await triggerAutoHintCheck(rounds, "check");
     }
     } finally {
+      budgetCheckSet.delete(recheckBudget);
+      if (budgetCheckSet.size === 0) {
+        this.activeBudgetChecks.delete(taskId);
+      }
       signal.removeEventListener("abort", stopWatchdog);
       stopWatchdog();
       signal.removeEventListener("abort", onSessionAbort);
@@ -1952,24 +2922,27 @@ export class TaskRunner {
 
     const finalTask = this.options.graph.getTask(taskId);
     const completed = finalTask?.status === "completed" || finalTask?.status === "finished";
-    const endedByTimeBudget = timeBudgetExhausted && !completed;
-    const endedByCostBudget = costBudgetExhausted && !completed;
-    if (endedByTimeBudget && finalTask && !manualControl) {
-      this.options.graph.updateTaskMeta(taskId, { timeBudgetResetAt: now() });
+    const endedByHardBudget = hardBudgetExhausted && !completed;
+    const endedBySoftBudget = softBudgetExhausted && !completed && !endedByHardBudget;
+    (
+      orchestrator as { stopTaskBackgroundProcesses?: (id: string) => number }
+    ).stopTaskBackgroundProcesses?.(taskId);
+    if (endedBySoftBudget && finalTask && !manualControl) {
+      this.options.graph.updateTaskMeta(
+        taskId,
+        buildTaskSoftBudgetResetMeta(this.options.repos, taskId, now()),
+      );
     }
     const maxSubagentsExhausted =
       !completed &&
-      !endedByTimeBudget &&
-      !endedByCostBudget &&
+      !endedBySoftBudget &&
+      !endedByHardBudget &&
       !manualControl &&
       !signal.aborted &&
       !deferredReason &&
       !stoppedOnNoCandidates &&
       !this.isHalted(taskId, signal, manualControl) &&
       dispatchedSubagents >= maxSubagents;
-    (
-      orchestrator as { stopTaskBackgroundProcesses?: (id: string) => number }
-    ).stopTaskBackgroundProcesses?.(taskId);
     return {
       taskId,
       rounds,
@@ -1979,17 +2952,35 @@ export class TaskRunner {
       factsAdded,
       possibilitiesDeclared,
       goalsSatisfied,
-      ...(endedByTimeBudget ? { timeBudgetExhausted: true } : {}),
-      ...(endedByCostBudget
+      ...(endedBySoftBudget
         ? {
-            costBudgetExhausted: true,
-            ...(costBudgetReason ? { costBudgetReason } : {}),
+            softBudgetExhausted: true,
+            ...(softBudgetKind ? { softBudgetKind } : {}),
+            ...(softBudgetReason ? { softBudgetReason } : {}),
+            ...(softBudgetKind === "time" ? { timeBudgetExhausted: true } : {}),
+          }
+        : {}),
+      ...(endedByHardBudget
+        ? {
+            hardBudgetExhausted: true,
+            ...(hardBudgetKind ? { hardBudgetKind } : {}),
+            ...(hardBudgetReason ? { hardBudgetReason } : {}),
+            ...(hardBudgetKind === "cost"
+              ? {
+                  costBudgetExhausted: true,
+                  ...(hardBudgetReason ? { costBudgetReason: hardBudgetReason } : {}),
+                }
+              : {}),
           }
         : {}),
       ...(maxSubagentsExhausted
         ? { maxSubagentsExhausted: true, maxRoundsExhausted: true }
         : {}),
-      ...(!completed && !endedByTimeBudget && !endedByCostBudget && !signal.aborted && deferredReason
+      ...(!completed &&
+      !endedBySoftBudget &&
+      !endedByHardBudget &&
+      !signal.aborted &&
+      deferredReason
         ? { deferredReason, ...(deferredErrorKind ? { deferredErrorKind } : {}) }
         : {}),
     };

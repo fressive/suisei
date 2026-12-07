@@ -19,6 +19,10 @@ import type {
   PossibilityWithSources,
 } from "../types.ts";
 import { Orchestrator, type TaskStopReason } from "./orchestrator.ts";
+import {
+  evaluateFreezeEligibility,
+  type FreezeEligibilityResult,
+} from "./breakthrough-pruning.ts";
 import type { WorkspaceManager } from "./workspace.ts";
 
 /**
@@ -109,6 +113,7 @@ export class SupervisorRuntime {
   private readonly lastLlmSignatureByTask = new Map<string, string>();
   private readonly suppressedDuplicatesByTask = new Map<string, Set<string>>();
   private readonly steeredNoFactWarnedAt = new Map<string, number>();
+  private readonly woundDownByTask = new Map<string, Set<string>>();
 
   constructor(options: SupervisorRuntimeOptions) {
     this.graph = options.graph;
@@ -139,7 +144,7 @@ export class SupervisorRuntime {
     const allPossibilities = this.graph.listPossibilities(taskId);
     const active = allPossibilities.filter((p) => p.owner && !p.toFactId && !p.toGoalId);
     const open = allPossibilities.filter(
-      (p) => !p.owner && !p.toFactId && !p.toGoalId && !p.supersededAt,
+      (p) => !p.owner && !p.toFactId && !p.toGoalId && !p.supersededAt && !p.dormantAt,
     );
     const facts = this.graph.listFacts(taskId);
     const goals = this.graph.listGoals(taskId);
@@ -174,6 +179,7 @@ export class SupervisorRuntime {
     if (trigger === "round" && options.round === 1) {
       this.lastLlmSignatureByTask.delete(taskId);
       this.suppressedDuplicatesByTask.delete(taskId);
+      this.woundDownByTask.delete(taskId);
     }
     const nowMs = options.nowMs ?? Date.now();
     const task = this.graph.getTask(taskId);
@@ -184,7 +190,7 @@ export class SupervisorRuntime {
 
     const active = allPossibilities.filter((p) => p.owner && !p.toFactId && !p.toGoalId);
     const open = allPossibilities.filter(
-      (p) => !p.owner && !p.toFactId && !p.toGoalId && !p.supersededAt,
+      (p) => !p.owner && !p.toFactId && !p.toGoalId && !p.supersededAt && !p.dormantAt,
     );
 
     const ruleDecision = decide(
@@ -524,6 +530,358 @@ export class SupervisorRuntime {
   }
 
   /**
+   * Event-driven Supervisor adjudication when a verified Breakthrough Fact appears:
+   * evaluates non-breakthrough open/active lines under strict multi-flag & unexplored-asset
+   * guardrails, parks obsolete open lines as reversible `dormant`, gracefully steers
+   * non-essential active lines to wrap up, and never touches protected or preserved lines.
+   */
+  async adjudicateBreakthroughPivot(
+    taskId: string,
+    options: {
+      round?: number;
+      parentAgentId?: string | null;
+      exhaustedBreakthroughIds?: ReadonlySet<string>;
+      retractedFactIds?: ReadonlySet<string>;
+      expectedFlagCount?: number;
+      acceptedFlagCount?: number;
+      enableLlm?: boolean;
+      nowMs?: number;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<{
+    decision: SupervisorDecision;
+    eligibility: FreezeEligibilityResult;
+    frozenOpenIds: string[];
+    woundDownActiveIds: string[];
+    terminatedActiveIds: string[];
+    preservedIds: string[];
+    escalatedToLlm: boolean;
+    agentId?: string;
+  }> {
+    const nowMs = options.nowMs ?? Date.now();
+    const task = this.graph.getTask(taskId);
+    const allPossibilities = this.graph.listPossibilities(taskId);
+    const facts = this.graph.listFacts(taskId);
+    const goals = this.graph.listGoals(taskId);
+    const progressLog = this.readProgressLog(taskId);
+
+    const lastFactByOwnerMs = new Map<string, number>();
+    for (const fact of facts) {
+      if (!fact.discoveredBy) continue;
+      const ts = Date.parse(fact.createdAt);
+      if (Number.isNaN(ts)) continue;
+      const prev = lastFactByOwnerMs.get(fact.discoveredBy);
+      if (prev === undefined || ts > prev) lastFactByOwnerMs.set(fact.discoveredBy, ts);
+    }
+
+    const eligibility = evaluateFreezeEligibility({
+      possibilities: allPossibilities,
+      facts,
+      goals,
+      ...(options.exhaustedBreakthroughIds
+        ? { exhaustedBreakthroughIds: options.exhaustedBreakthroughIds }
+        : {}),
+      ...(options.retractedFactIds ? { retractedFactIds: options.retractedFactIds } : {}),
+      ...(options.expectedFlagCount !== undefined
+        ? { expectedFlagCount: options.expectedFlagCount }
+        : {}),
+      ...(options.acceptedFlagCount !== undefined
+        ? { acceptedFlagCount: options.acceptedFlagCount }
+        : {}),
+      lastFactByOwnerMs,
+      nowMs,
+    });
+
+    const eligibleOpenIds = eligibility.eligibleOpen.map((p) => p.id);
+    const eligibleActiveIds = eligibility.eligibleActive.map((p) => p.id);
+    const emptyDecision: SupervisorDecision = {
+      terminate: [],
+      keep: [],
+      stalled: [],
+      freezeOpen: [],
+      windDownActive: [],
+      preserveIds: [],
+      replan: false,
+      unaddressedGoals: [],
+      reasoning: "当前无需要冻结裁决的非突破旁路分支",
+    };
+
+    if (
+      eligibility.lineage.activeBreakthroughIds.size === 0 ||
+      (eligibleOpenIds.length === 0 && eligibleActiveIds.length === 0)
+    ) {
+      return {
+        decision: emptyDecision,
+        eligibility,
+        frozenOpenIds: [],
+        woundDownActiveIds: [],
+        terminatedActiveIds: [],
+        preservedIds: [],
+        escalatedToLlm: false,
+      };
+    }
+
+    const active = allPossibilities.filter((p) => p.owner && !p.toFactId && !p.toGoalId);
+    const open = allPossibilities.filter(
+      (p) => !p.owner && !p.toFactId && !p.toGoalId && !p.supersededAt && !p.dormantAt,
+    );
+    const activeById = new Map(active.map((p) => [p.id, p]));
+    const openById = new Map(open.map((p) => [p.id, p]));
+
+    const woundDownSet = this.woundDownByTask.get(taskId) ?? new Set<string>();
+    this.woundDownByTask.set(taskId, woundDownSet);
+
+    const ruleDecision: SupervisorDecision = {
+      terminate: [],
+      keep: [...eligibility.protectedIds],
+      stalled: [],
+      freezeOpen: eligibleOpenIds,
+      windDownActive: eligibleActiveIds.filter((id) => !woundDownSet.has(id)),
+      preserveIds: [...eligibility.protectedIds],
+      replan: false,
+      unaddressedGoals: [],
+      reasoning: `规则默认按突破 Fact (${eligibility.lineage.activeBreakthroughFacts.map((f) => f.id.slice(0, 8)).join(",")}) 冻结 ${eligibleOpenIds.length} 条旁路 Open 方向并引导 ${eligibleActiveIds.length} 条非突破活跃线优雅收尾`,
+    };
+
+    const repos = this.repos;
+    const shouldPersist = Boolean(repos?.tasks.get(taskId));
+    const agentId = shouldPersist ? newId("sup") : undefined;
+    const emitUpdate = (): void => {
+      if (!repos || !agentId) return;
+      const latest = repos.agentRuns.get(agentId);
+      if (latest) this.onAgentUpdate?.(latest);
+    };
+
+    const wantsLlm =
+      options.enableLlm !== false &&
+      Boolean(this.llmSupervisor) &&
+      Boolean(task) &&
+      !options.signal?.aborted;
+
+    const initialSummary = [
+      `[Supervisor 突破聚焦裁决 (Breakthrough Pivot)]`,
+      `- 突破 Fact: ${eligibility.lineage.activeBreakthroughFacts.map((f) => `${f.id.slice(0, 8)}(${f.path})`).join(", ")}`,
+      `- 可裁决 open (${eligibleOpenIds.length}): ${eligibleOpenIds.map((id) => id.slice(0, 8)).join(", ") || "无"}`,
+      `- 可裁决活跃 (${eligibleActiveIds.length}): ${eligibleActiveIds.map((id) => id.slice(0, 8)).join(", ") || "无"}`,
+      `- 受保护不可冻结 (${eligibility.protectedIds.size}): ${[...eligibility.protectedIds].map((id) => id.slice(0, 8)).join(", ") || "无"}`,
+    ].join("\n");
+
+    const initialMessages: AgentTranscriptMessage[] = [
+      { role: "user", timestamp: nowMs, blocks: [{ type: "text", text: initialSummary }] },
+    ];
+
+    if (repos && agentId) {
+      repos.agentRuns.create({
+        id: agentId,
+        taskId,
+        kind: "supervisor",
+        parentAgentId: options.parentAgentId ?? null,
+        possibilityId: null,
+        possibilityDescription: "突破聚焦裁决 (Breakthrough Pivot)",
+        possibilityPath: null,
+        derivedFromCreator: null,
+        round: options.round ?? null,
+        model: wantsLlm ? null : "rule-engine",
+        status: "running",
+        startedAt: now(),
+        finishedAt: null,
+        error: null,
+        factIds: [],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [],
+        messages: initialMessages,
+      });
+      emitUpdate();
+    }
+
+    let finalDecision: SupervisorDecision = ruleDecision;
+    let escalatedToLlm = false;
+    let llmMessages: AgentTranscriptMessage[] = [];
+    let resolvedModel: string | null = "rule-engine";
+
+    if (wantsLlm && this.llmSupervisor && task) {
+      try {
+        const activeExecutionHints: Record<string, string> = {};
+        for (const p of active) {
+          const hintParts: string[] = [];
+          const cmdHint = this.orchestrator.getActiveExecutionHint?.(taskId, p.id, nowMs);
+          if (cmdHint) hintParts.push(cmdHint);
+          const stats = this.orchestrator.getActiveExecutionStats?.(taskId, p.id, nowMs);
+          if (stats) {
+            hintParts.push(`tools=${stats.toolCalls}`, `facts=${stats.committedFacts}`);
+          }
+          if (hintParts.length > 0) activeExecutionHints[p.id] = hintParts.join(" | ");
+        }
+        const verdict = await this.llmSupervisor.review({
+          taskId,
+          taskTitle: task.title,
+          goals,
+          active,
+          openPossibilities: open,
+          facts,
+          ruleDecision,
+          progressLog,
+          breakthroughPivot: {
+            breakthroughFacts: eligibility.lineage.activeBreakthroughFacts,
+            protectedIds: [...eligibility.protectedIds],
+            eligibleOpenIds,
+            eligibleActiveIds,
+          },
+          ...(Object.keys(activeExecutionHints).length > 0 ? { activeExecutionHints } : {}),
+          ...(options.round !== undefined ? { round: options.round } : {}),
+          ...(agentId ? { agentId } : {}),
+          ...(options.parentAgentId !== undefined ? { parentAgentId: options.parentAgentId } : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+        escalatedToLlm = true;
+        llmMessages = verdict.messages;
+        if (verdict.model) resolvedModel = verdict.model;
+
+        const eligibleOpenSet = new Set(eligibleOpenIds);
+        const eligibleActiveSet = new Set(eligibleActiveIds);
+        const preserveSet = new Set([
+          ...eligibility.protectedIds,
+          ...(verdict.preserveIds ?? []).filter(
+            (id) => eligibleOpenSet.has(id) || eligibleActiveSet.has(id),
+          ),
+        ]);
+        const freezeOpen = (verdict.freezeOpen ?? []).filter(
+          (id) => eligibleOpenSet.has(id) && !preserveSet.has(id),
+        );
+        const rawTerminate = (verdict.terminate ?? []).filter(
+          (id) => eligibleActiveSet.has(id) && !preserveSet.has(id),
+        );
+        const downgradedToWindDown: string[] = [];
+        const terminateActive: string[] = [];
+        for (const id of rawTerminate) {
+          if (eligibility.recentPositiveActiveIds.has(id)) {
+            downgradedToWindDown.push(id);
+          } else {
+            terminateActive.push(id);
+          }
+        }
+        const windDownActive = Array.from(
+          new Set([
+            ...(verdict.windDownActive ?? []).filter(
+              (id) =>
+                eligibleActiveSet.has(id) &&
+                !preserveSet.has(id) &&
+                !terminateActive.includes(id),
+            ),
+            ...downgradedToWindDown,
+          ]),
+        );
+
+        finalDecision = {
+          terminate: terminateActive,
+          keep: [...preserveSet],
+          stalled: [],
+          freezeOpen,
+          windDownActive,
+          preserveIds: [...preserveSet],
+          replan: verdict.replan,
+          unaddressedGoals: verdict.unaddressedGoals,
+          reasoning: verdict.reasoning || ruleDecision.reasoning,
+        };
+      } catch (error) {
+        if (!options.signal?.aborted) {
+          this.log(
+            "warn",
+            `Supervisor 突破聚焦 LLM 裁决异常，回退确定性软冻结策略: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        }
+      }
+    }
+
+    const primaryBt = eligibility.lineage.activeBreakthroughFacts[0];
+    const freezeReason = `突破 ${primaryBt?.id.slice(0, 8) ?? ""} 聚焦期间暂冻待命`;
+    const frozenOpenIds: string[] = [];
+    for (const id of finalDecision.freezeOpen ?? []) {
+      if (!openById.has(id) || eligibility.protectedIds.has(id)) continue;
+      if (this.graph.freezePossibility(id, primaryBt?.id ?? null, freezeReason)) {
+        frozenOpenIds.push(id);
+      }
+    }
+
+    const woundDownActiveIds: string[] = [];
+    const btSummaryLabel = eligibility.lineage.activeBreakthroughFacts
+      .map((f) => `${f.id.slice(0, 8)}(${f.path})`)
+      .join("、");
+    for (const id of finalDecision.windDownActive ?? []) {
+      const p = activeById.get(id);
+      if (!p?.owner || eligibility.protectedIds.has(id) || woundDownSet.has(id)) continue;
+      woundDownSet.add(id);
+      const sent = this.orchestrator.steerPossibilityAgent?.(
+        taskId,
+        id,
+        `Supervisor 突破聚焦提示：同任务已取得关键突破 [${btSummaryLabel}]。请立即停止扩展新的探测范围，用最后 1~2 步调用 record_fact 沉淀目前已确认事实并直接输出最终 JSON 结束本轮（已冻结核外衍生）。`,
+      );
+      if (sent !== false) woundDownActiveIds.push(id);
+    }
+
+    const terminatedActiveIds: string[] = [];
+    for (const id of finalDecision.terminate) {
+      const p = activeById.get(id);
+      if (!p || eligibility.protectedIds.has(id)) continue;
+      if (p.owner) {
+        this.orchestrator.stopSubagent(taskId, p.owner, "supervisor_terminated");
+      }
+      // Move terminated non-breakthrough line to dormant so it can thaw if breakthrough stalls.
+      this.graph.freezePossibility(id, primaryBt?.id ?? null, `${freezeReason} (优雅中止转休眠)`);
+      terminatedActiveIds.push(id);
+    }
+
+    const preservedIds = [...new Set(finalDecision.preserveIds ?? [])];
+
+    if (frozenOpenIds.length > 0 || woundDownActiveIds.length > 0 || terminatedActiveIds.length > 0) {
+      this.log(
+        "info",
+        `task ${taskId} 突破聚焦裁决 (${escalatedToLlm ? "rule+llm" : "rule"}): 冻结待命 ${frozenOpenIds.length} 条 open, 优雅收尾 ${woundDownActiveIds.length} 条 active, 休眠中止 ${terminatedActiveIds.length} 条 active, 保留 ${preservedIds.length} 条`,
+      );
+    }
+
+    if (repos && agentId) {
+      const summaryText = JSON.stringify(
+        {
+          mode: escalatedToLlm ? "breakthrough+llm" : "breakthrough+rule",
+          frozenOpenIds,
+          woundDownActiveIds,
+          terminatedActiveIds,
+          preservedIds,
+          reasoning: finalDecision.reasoning,
+        },
+        null,
+        2,
+      );
+      repos.agentRuns.update(agentId, {
+        model: resolvedModel,
+        status: options.signal?.aborted ? "failed" : "completed",
+        finishedAt: now(),
+        error: options.signal?.aborted ? "程序停止，任务已暂停" : null,
+        messages: [
+          ...initialMessages,
+          ...llmMessages,
+          { role: "assistant", timestamp: Date.now(), blocks: [{ type: "text", text: summaryText }] },
+        ],
+      });
+      emitUpdate();
+    }
+
+    return {
+      decision: finalDecision,
+      eligibility,
+      frozenOpenIds,
+      woundDownActiveIds,
+      terminatedActiveIds,
+      preservedIds,
+      escalatedToLlm,
+      ...(agentId ? { agentId } : {}),
+    };
+  }
+
+  /**
    * Possibilities that should be dispatched next, after filtering out
    * candidates that structurally duplicate active lines or higher-priority picks.
    */
@@ -549,7 +907,7 @@ export class SupervisorRuntime {
     respectPreferredDispatch = false,
   ): { selected: PossibilityWithSources[]; droppedDuplicates: DroppedCandidate[] } {
     const open = possibilities.filter(
-      (p) => !p.toFactId && !p.toGoalId && !p.owner && !p.supersededAt,
+      (p) => !p.toFactId && !p.toGoalId && !p.owner && !p.supersededAt && !p.dormantAt,
     );
     const historicalPossibilities = possibilities.filter(
       (p) => Boolean(p.concludedAt || p.toFactId || (p.supersededAt && p.claimedAt)),

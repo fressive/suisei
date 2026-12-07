@@ -308,8 +308,8 @@ describe("possibility cost checklist parsing & weighted scoring", () => {
       conflictStrategy: "rename",
     });
     const impProj = importedEnv.graph.getProject(res.project.id)!;
-    expect(impProj.settings.taskCostBudgetUsd).toBe(1.5);
-    expect(impProj.settings.taskTokenBudgetM).toBe(0.75);
+    expect(impProj.settings.hardCostBudgetUsd).toBe(1.5);
+    expect(impProj.settings.hardTokenBudgetM).toBe(0.75);
     expect(impProj.settings.possibilitySelectionMode).toBe("programmatic_cost");
     const impTasks = importedEnv.graph.listTasks(res.project.id);
     const impPoss = importedEnv.graph.listPossibilities(impTasks[0]!.id)[0];
@@ -319,20 +319,26 @@ describe("possibility cost checklist parsing & weighted scoring", () => {
   it("layers cost settings and mode switching across global and project configuration", () => {
     const { repos, graph } = createEnv();
     expect(DEFAULT_RUNTIME_SETTINGS.possibilitySelectionMode).toBe("llm");
-    expect(DEFAULT_RUNTIME_SETTINGS.taskCostBudgetUsd).toBe(0);
-    expect(DEFAULT_RUNTIME_SETTINGS.taskTokenBudgetM).toBe(0);
-    expect(CONCURRENCY_SETTING_KEYS).toContain("taskCostBudgetUsd");
-    expect(CONCURRENCY_SETTING_KEYS).toContain("taskTokenBudgetM");
+    expect(DEFAULT_RUNTIME_SETTINGS.softCostBudgetUsd).toBe(0);
+    expect(DEFAULT_RUNTIME_SETTINGS.hardCostBudgetUsd).toBe(0);
+    expect(DEFAULT_RUNTIME_SETTINGS.softTokenBudgetM).toBe(0);
+    expect(DEFAULT_RUNTIME_SETTINGS.hardTokenBudgetM).toBe(0);
+    expect(CONCURRENCY_SETTING_KEYS).toContain("softCostBudgetUsd");
+    expect(CONCURRENCY_SETTING_KEYS).toContain("hardCostBudgetUsd");
+    expect(CONCURRENCY_SETTING_KEYS).toContain("softTokenBudgetM");
+    expect(CONCURRENCY_SETTING_KEYS).toContain("hardTokenBudgetM");
     expect(CONCURRENCY_SETTING_KEYS).toContain("possibilitySelectionMode");
 
     const saved = saveRuntimeSettings(repos.settings, {
-      taskCostBudgetUsd: 2.5,
-      taskTokenBudgetM: 1.2,
+      softCostBudgetUsd: 1.0,
+      hardCostBudgetUsd: 2.5,
+      softTokenBudgetM: 0.5,
+      hardTokenBudgetM: 1.2,
       possibilitySelectionMode: "programmatic_cost",
     });
     expect(loadRuntimeSettings(repos.settings).possibilitySelectionMode).toBe("programmatic_cost");
-    expect(() => saveRuntimeSettings(repos.settings, { taskCostBudgetUsd: -0.1 })).toThrow(
-      /taskCostBudgetUsd/,
+    expect(() => saveRuntimeSettings(repos.settings, { hardCostBudgetUsd: -0.1 })).toThrow(
+      /hardCostBudgetUsd/,
     );
     expect(() =>
       saveRuntimeSettings(repos.settings, {
@@ -341,17 +347,19 @@ describe("possibility cost checklist parsing & weighted scoring", () => {
     ).toThrow(/possibilitySelectionMode/);
 
     const exported = exportConcurrencyConfig(saved);
-    expect(exported.concurrency.taskCostBudgetUsd).toBe(2.5);
-    expect(exported.concurrency.taskTokenBudgetM).toBe(1.2);
+    expect(exported.concurrency.softCostBudgetUsd).toBe(1.0);
+    expect(exported.concurrency.hardCostBudgetUsd).toBe(2.5);
+    expect(exported.concurrency.softTokenBudgetM).toBe(0.5);
+    expect(exported.concurrency.hardTokenBudgetM).toBe(1.2);
     expect(exported.concurrency.possibilitySelectionMode).toBe("programmatic_cost");
     const importedPatch = parseConcurrencyConfigImport({
-      concurrency: { possibilitySelectionMode: "llm", taskCostBudgetUsd: 5 },
+      concurrency: { possibilitySelectionMode: "llm", hardCostBudgetUsd: 5 },
     });
     expect(importedPatch.possibilitySelectionMode).toBe("llm");
 
-    expect(resolveTaskCostBudgetUsd(saved, { taskCostBudgetUsd: null })).toBe(2.5);
-    expect(resolveTaskCostBudgetUsd(saved, { taskCostBudgetUsd: 0 })).toBe(0);
-    expect(resolveTaskTokenBudgetM(saved, { taskTokenBudgetM: 0.4 })).toBe(0.4);
+    expect(resolveTaskCostBudgetUsd(saved, { hardCostBudgetUsd: null })).toBe(2.5);
+    expect(resolveTaskCostBudgetUsd(saved, { hardCostBudgetUsd: 0 })).toBe(0);
+    expect(resolveTaskTokenBudgetM(saved, { hardTokenBudgetM: 0.4 })).toBe(0.4);
     expect(resolvePossibilitySelectionMode(saved, { possibilitySelectionMode: null })).toBe(
       "programmatic_cost",
     );
@@ -360,14 +368,14 @@ describe("possibility cost checklist parsing & weighted scoring", () => {
     const p = graph.createProject("Layer Clear", {
       settings: {
         possibilitySelectionMode: "llm",
-        taskCostBudgetUsd: 1.0,
+        hardCostBudgetUsd: 1.0,
       },
     });
     const cleared = graph.updateProject(p.id, {
-      settings: { possibilitySelectionMode: null, taskCostBudgetUsd: null },
+      settings: { possibilitySelectionMode: null, hardCostBudgetUsd: null },
     });
     expect(cleared.settings.possibilitySelectionMode).toBeUndefined();
-    expect(cleared.settings.taskCostBudgetUsd).toBeUndefined();
+    expect(cleared.settings.hardCostBudgetUsd).toBeUndefined();
   });
 });
 
@@ -1625,5 +1633,261 @@ describe("TaskRunner mode switch (llm vs programmatic_cost) and Task Cost/Token 
     ]);
     expect(plannerCalls).toBe(3);
     expect(summary.subagentsDispatched).toBe(4);
+  });
+
+  it("isolates repeated failures by normalized sub-path so untried sibling possibilities stay unsaturated", () => {
+    const { repos, graph } = createEnv();
+    const project = graph.createProject("Subpath Failure Isolation");
+    const task = graph.createTask({ projectId: project.id, title: "iso", origin: "http://web-a" });
+    const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+
+    for (let i = 1; i <= 3; i++) {
+      const pOld = graph.declarePossibility({
+        taskId: task.id,
+        description: `Weak pass brute #${i}`,
+        from: [origin.id],
+        path: "auth/weak-pass",
+      });
+      const negFact = graph.addFact({
+        taskId: task.id,
+        content: `Weak pass #${i} failed`,
+        path: "negative/auth/weak-pass",
+        origin: "agent",
+      })!;
+      repos.possibilities.claim(pOld.id, `ag_wp_${i}`, now());
+      repos.possibilities.conclude(pOld.id, { factId: negFact.id }, now());
+    }
+
+    const sameSubpath = graph.declarePossibility({
+      taskId: task.id,
+      description: "Retry weak password list",
+      from: [origin.id],
+      path: "auth/weak-pass",
+    });
+    const siblingAuth = graph.declarePossibility({
+      taskId: task.id,
+      description: "Test JWT alg=none signature bypass",
+      from: [origin.id],
+      path: "auth/jwt-none",
+    });
+
+    const ranked = rankOpenPossibilitiesByCost({
+      possibilities: graph.listPossibilities(task.id),
+      facts: graph.listFacts(task.id),
+      goals: graph.listGoals(task.id),
+    });
+
+    const sameRow = ranked.ranked.find((r) => r.possibilityId === sameSubpath.id)!;
+    const siblingRow = ranked.ranked.find((r) => r.possibilityId === siblingAuth.id)!;
+    expect(sameRow.failureCount).toBe(3);
+    expect(sameRow.saturated).toBe(true);
+    expect(siblingRow.failureCount).toBe(0);
+    expect(siblingRow.saturated).toBe(false);
+    expect(ranked.readyOrderedIds[0]).toBe(siblingAuth.id);
+  });
+
+  it("maintains fixed sliding window in programmatic_cost, backfills freed slots without Planner, and wakes Planner every N settled subagents", async () => {
+    const env = createEnv();
+    const project = env.graph.createProject("Sliding Window Cadence", {
+      settings: { possibilitySelectionMode: "programmatic_cost" },
+    });
+    const task = env.graph.createTask({
+      projectId: project.id,
+      title: "window-cadence",
+      origin: "http://target",
+      goals: [{ description: "Find flag", checkerKind: "manual", criteria: "flag" }],
+    });
+    const origin = env.graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+
+    let plannerCalls = 0;
+    const plannerReceivedMaxDispatch: number[] = [];
+    const plannerSawDispatchedCount: number[] = [];
+    let dispatchedCount = 0;
+    let inFlightCount = 0;
+    let maxObservedInFlight = 0;
+    const dispatchedPaths: string[] = [];
+
+    const planner: Planner = {
+      plan: async (input): Promise<Plan> => {
+        plannerCalls += 1;
+        plannerReceivedMaxDispatch.push(input.maxDispatch ?? 0);
+        plannerSawDispatchedCount.push(dispatchedCount);
+        if (plannerCalls === 1) {
+          return {
+            declare: [
+              {
+                description: "Probe surface 1 (empty fast)",
+                from: [origin.id],
+                path: "surface/s1",
+                costProfile: { expectedCost: "easy", preconditionsMet: true, directSignalStrength: "strong", goalProximity: "pivot" },
+              },
+              {
+                description: "Probe surface 2 (slow empty)",
+                from: [origin.id],
+                path: "surface/s2",
+                costProfile: { expectedCost: "easy", preconditionsMet: true, directSignalStrength: "strong", goalProximity: "pivot" },
+              },
+              {
+                description: "Probe surface 3 (backfill 1)",
+                from: [origin.id],
+                path: "file/f1",
+                costProfile: { expectedCost: "easy", preconditionsMet: true, directSignalStrength: "medium", goalProximity: "pivot" },
+              },
+              {
+                description: "Probe surface 4 (backfill 2)",
+                from: [origin.id],
+                path: "inject/i1",
+                costProfile: { expectedCost: "middle", preconditionsMet: true, directSignalStrength: "medium", goalProximity: "pivot" },
+              },
+            ],
+            dispatch: [],
+            reasoning: "seed 4 possibilities for window=2",
+          };
+        }
+        if (plannerCalls === 2) {
+          return {
+            declare: [
+              {
+                description: "Follow-up exploit after 3 settled subagents",
+                from: [origin.id],
+                path: "exploit/e1",
+                costProfile: { expectedCost: "easy", preconditionsMet: true, directSignalStrength: "strong", goalProximity: "direct_goal" },
+              },
+            ],
+            dispatch: [],
+            reasoning: "periodic planner wake after 3 settled",
+          };
+        }
+        return { declare: [], dispatch: [], reasoning: "done" };
+      },
+    };
+
+    env.orchestrator.dispatch = (async ({ possibility }: { possibility: { id: string; path: string } }) => {
+      dispatchedCount += 1;
+      inFlightCount += 1;
+      maxObservedInFlight = Math.max(maxObservedInFlight, inFlightCount);
+      dispatchedPaths.push(possibility.path);
+      env.repos.possibilities.claim(possibility.id, `ag_${possibility.path}`, now());
+      try {
+        // Make `s1` finish first, `f1` second, `s2` third, `i1` slow so window keeps rolling!
+        const delayMs =
+          possibility.path === "surface/s1"
+            ? 15
+            : possibility.path === "file/f1"
+              ? 25
+              : possibility.path === "surface/s2"
+                ? 45
+                : possibility.path === "inject/i1"
+                  ? 140
+                  : 15;
+        await new Promise((r) => setTimeout(r, delayMs));
+        // Conclude non-exploit runs with negative facts (zero positive breakthrough) to prove
+        // dynamicSubagentBudget does NOT shrink programmatic_cost window down to 1!
+        const factPath =
+          possibility.path === "exploit/e1"
+            ? `res/${possibility.path}`
+            : `negative/${possibility.path}`;
+        const f = env.graph.addFact({
+          taskId: task.id,
+          content: `done ${possibility.path}`,
+          path: factPath,
+          origin: "agent",
+        })!;
+        env.repos.possibilities.conclude(possibility.id, { factId: f.id }, now());
+        return {
+          agentKey: `ag_${possibility.path}`,
+          possibilityId: possibility.id,
+          committed: [f],
+          newPossibilities: [],
+          claimedGoalIds: [],
+        };
+      } finally {
+        inFlightCount -= 1;
+      }
+    }) as typeof env.orchestrator.dispatch;
+
+    const runner = new TaskRunner({
+      graph: env.graph,
+      repos: env.repos,
+      checker: env.checker,
+      orchestrator: env.orchestrator,
+      planner,
+      maxSubagents: 10,
+      maxDispatchPerRound: 4,
+      maxConcurrentPerTask: 2,
+      dynamicSubagentBudget: true,
+      plannerIntervalSubagents: 3,
+      watchdogIntervalMs: 0,
+      resolvePossibilitySelectionMode: () => "programmatic_cost",
+    });
+
+    const summary = await runner.run(task.id);
+    // Window cap is min(maxDispatchPerRound=4, maxConcurrentPerTask=2) = 2 despite dynamicSubagentBudget=true.
+    expect(maxObservedInFlight).toBe(2);
+    // Planner #1 seeds 4 candidates ordered by A* score: file/f1 < surface/s1 < surface/s2 < inject/i1.
+    // Round 1 starts [file/f1, surface/s1]; Round 2 (s1 settled, settled=1/3) fast-backfills surface/s2;
+    // Round 3 (f1 settled, settled=2/3) fast-backfills inject/i1; Round 4 (s2 settled, settled=3/3)
+    // wakes Planner #2 which declares exploit/e1 while inject/i1 is still in-flight!
+    expect(dispatchedPaths).toEqual([
+      "file/f1",
+      "surface/s1",
+      "surface/s2",
+      "inject/i1",
+      "exploit/e1",
+    ]);
+    expect(plannerCalls).toBeGreaterThanOrEqual(3);
+    expect(plannerReceivedMaxDispatch.slice(0, 2)).toEqual([2, 2]);
+    // Second Planner call happened right after 4 dispatches and 3 settled (before inject/i1 finished)!
+    expect(plannerSawDispatchedCount[1]).toBe(4);
+    expect(summary.subagentsDispatched).toBe(5);
+  });
+
+  it("persists plannerIntervalSubagents in runtime settings and concurrency config export", () => {
+    const { repos } = createEnv();
+    expect(loadRuntimeSettings(repos.settings).plannerIntervalSubagents).toBe(0);
+    const saved = saveRuntimeSettings(repos.settings, { plannerIntervalSubagents: 6 });
+    expect(saved.plannerIntervalSubagents).toBe(6);
+    expect(loadRuntimeSettings(repos.settings).plannerIntervalSubagents).toBe(6);
+  });
+
+  it("defers shared root/service-restarting state mutations behind isolated non-destructive candidates", () => {
+    const { graph } = createEnv();
+    const project = graph.createProject("Disruption Gate");
+    const task = graph.createTask({ projectId: project.id, title: "disrupt", origin: "http://target" });
+    const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+
+    const destructiveRoot = graph.declarePossibility({
+      taskId: task.id,
+      description: "最后关头方案：修改根 context docBase 后 stop 并 restart 应用自身上下文",
+      from: [origin.id],
+      path: "exploit/root-context-restart",
+      costProfile: {
+        expectedCost: "easy",
+        requiresStateMutation: true,
+        preconditionsMet: true,
+        directSignalStrength: "strong",
+        goalProximity: "direct_goal",
+      },
+    });
+    const isolatedContext = graph.declarePossibility({
+      taskId: task.id,
+      description: "新建独立子 Context 映射静态资源目录读取文件（非破坏性）",
+      from: [origin.id],
+      path: "exploit/isolated-context-read",
+      costProfile: {
+        expectedCost: "easy",
+        requiresStateMutation: true,
+        preconditionsMet: true,
+        directSignalStrength: "strong",
+        goalProximity: "direct_goal",
+      },
+    });
+
+    const ranked = rankOpenPossibilitiesByCost({
+      possibilities: graph.listPossibilities(task.id),
+      facts: graph.listFacts(task.id),
+      goals: graph.listGoals(task.id),
+    });
+    expect(ranked.orderedIds).toEqual([isolatedContext.id, destructiveRoot.id]);
   });
 });

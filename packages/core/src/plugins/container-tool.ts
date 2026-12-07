@@ -34,10 +34,13 @@ import type {
  */
 
 const containerSchema = Type.Object({
-  action: Type.Union([Type.Literal("start"), Type.Literal("close"), Type.Literal("hint")], {
-    description:
-      "start = 启动靶场容器拿入口地址；close = 关闭容器释放资源；hint = 获取提示（会扣分）",
-  }),
+  action: Type.Union(
+    [Type.Literal("start"), Type.Literal("close"), Type.Literal("recreate"), Type.Literal("hint")],
+    {
+      description:
+        "start = 启动靶场容器拿入口地址；close = 关闭容器释放资源；recreate = 强制关闭并重建容器实例（仅当确认目标应用进程僵死/全路径异常且无法恢复时使用）；hint = 获取提示（会扣分）",
+    },
+  ),
   detail: Type.Optional(
     Type.String({
       description: "补充说明，会记录进 Fact（可选）",
@@ -65,10 +68,14 @@ export interface ContainerToolOptions {
   recordAddresses?: (taskId: string, addresses: string[]) => void;
   /** Optional guard returning an error message when closing would disrupt concurrent work. */
   canClose?: (taskId: string) => string | undefined;
+  /** Optional guard (e.g. cooldown) preventing rapid concurrent recreate storms. */
+  canRecreate?: (taskId: string) => string | undefined;
   /** Optional short-circuit message when all Goals are already covered and main agent is closing the container. */
   shouldShortCircuitClose?: (taskId: string) => string | undefined;
   /** Optional hook invoked after a container closes cleanly. */
   onClosed?: (taskId: string) => void;
+  /** Optional hook invoked after `recreate` completes cleanly. */
+  onRecreated?: (taskId: string) => void;
   /** Optional hook invoked when `container(start)` fails because the platform run already ended. */
   onPlatformRunFinished?: (taskId: string, reason: string) => void;
   /**
@@ -134,7 +141,7 @@ export function createContainerTool(
     name: "container",
     label: "Container",
     description:
-      "操作靶场容器：start 启动并返回入口地址，close 关闭释放资源，" +
+      "操作靶场容器：start 启动并返回入口地址，close 关闭释放资源，recreate 关闭损坏/僵死实例并重建拉起新容器，" +
       "hint 获取提示（**会按比例扣分，是最后手段**）。" +
       "入口地址只有容器启动后才有 —— 拿到地址才能攻击目标。" +
       "hint 只应在自己多轮推进仍无突破、且题目分值较高时才用；工具会在时机不合适时拒绝并说明原因。" +
@@ -207,6 +214,51 @@ export function createContainerTool(
               },
             ],
             details: { ok: true, ...result },
+          };
+        }
+
+        if (params.action === "recreate") {
+          const shortCircuitMsg = options.shouldShortCircuitClose?.(taskId);
+          if (shortCircuitMsg) {
+            return {
+              content: [{ type: "text", text: shortCircuitMsg }],
+              details: { ok: true, recreated: false, shortCircuited: true },
+            };
+          }
+          const recreateBlockedReason = options.canRecreate?.(taskId);
+          if (recreateBlockedReason) {
+            return fail(recreateBlockedReason, "container recreate throttled");
+          }
+          if (!plugin.startContainer) {
+            return fail(`平台 "${provider.label}" 不支持启动容器。`, "containers unsupported");
+          }
+          if (plugin.closeContainer) {
+            const closeRes = await plugin.closeContainer(externalId);
+            if (closeRes.closed) {
+              const task = options.graph.getTask(options.taskId);
+              if (task) {
+                markContainerAssetsStopped(options.graph, task);
+              }
+              options.onClosed?.(options.taskId);
+            }
+          }
+          const startRes = await plugin.startContainer(externalId);
+          if (startRes.addresses.length > 0) {
+            options.recordAddresses?.(taskId, startRes.addresses);
+          }
+          options.onRecreated?.(options.taskId);
+          return {
+            content: [
+              {
+                type: "text",
+                text:
+                  startRes.addresses.length > 0
+                    ? `旧容器已关闭并重建新实例，新入口地址: ${startRes.addresses.join(", ")}` +
+                      (params.detail ? `\n${params.detail}` : "")
+                    : "已请求关闭并重建容器，但平台尚未返回入口地址（请稍后重试 start）。",
+              },
+            ],
+            details: { ok: true, recreated: true, ...startRes },
           };
         }
 

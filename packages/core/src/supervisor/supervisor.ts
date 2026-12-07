@@ -57,6 +57,12 @@ export interface SupervisorDecision {
   keep: string[];
   /** Possibility ids that have stalled. */
   stalled: string[];
+  /** Non-breakthrough open Possibility ids soft-frozen into the dormant pool. */
+  freezeOpen?: string[];
+  /** Non-breakthrough active Possibility ids steered to wrap up and exit cleanly. */
+  windDownActive?: string[];
+  /** Complementary active/open Possibility ids explicitly preserved across a breakthrough pivot. */
+  preserveIds?: string[];
   /** Whether the exploration needs re-planning. */
   replan: boolean;
   /** Goals that no line is currently pushing. */
@@ -286,7 +292,7 @@ export function decide(input: SupervisorInput, overlapThreshold = 0.5): Supervis
     (p) => !terminate.includes(p.id) && !stalled.includes(p.id),
   );
   const openUnclaimed = (input.openPossibilities ?? []).filter(
-    (p) => !p.owner && !p.toFactId && !p.toGoalId && !p.supersededAt,
+    (p) => !p.owner && !p.toFactId && !p.toGoalId && !p.supersededAt && !p.dormantAt,
   );
 
   // Identify Goals that have no live or pending line pushing them.

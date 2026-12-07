@@ -2,6 +2,7 @@ import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { sanitizeFactAssetDetails } from "../graph/asset-meta.ts";
 import type { GraphService } from "../graph/graph-service.ts";
+import { isAcceptedValidationFact } from "../metrics/causal-difficulty.ts";
 import type { Asset, AssetComponent, EdgeOperation, Fact } from "../types.ts";
 
 /**
@@ -47,6 +48,12 @@ const factSchema = Type.Object({
   stateSetup: Type.Optional(
     Type.Boolean({
       description: "dynamic 的兼容别名：设为 true 等同于 dynamic: true。",
+    }),
+  ),
+  milestone: Type.Optional(
+    Type.Boolean({
+      description:
+        "可选（默认 false）：仅当该发现是经实际输出实证的高价值关键突破时设为 true（例如已实测取得高权限/管理员会话、命令执行或任意读写原语、关键内部凭据/跨服务跳板、直接锁定未满足 Goal 的核心通路）。严禁将自注册普通低权限测试账号、常规路由列表或未经实测的理论推测/CVE 描述标为 true。",
     }),
   ),
   product: Type.Optional(
@@ -107,6 +114,7 @@ export interface RecordFactInput {
   basedOn?: readonly string[];
   dynamic?: boolean;
   stateSetup?: boolean;
+  milestone?: boolean;
   containerEpoch?: number;
   captureOperations?: (options?: { stateSetupHint?: boolean }) => EdgeOperation[] | undefined;
   product?: string | null;
@@ -192,6 +200,37 @@ function isNonDynamicFactPath(path: string): boolean {
     path.startsWith("hint/") ||
     path.startsWith("state/restored-epoch-")
   );
+}
+
+function isNonBreakthroughPath(path: string): boolean {
+  const low = path.trim().toLowerCase();
+  return (
+    low.startsWith("negative/") ||
+    low.startsWith("blocked/") ||
+    low.startsWith("infra/") ||
+    low.startsWith("__") ||
+    low.startsWith("asset/") ||
+    low.startsWith("container/") ||
+    low.startsWith("state/")
+  );
+}
+
+/**
+ * Determine whether a Fact represents a verified breakthrough suitable for
+ * downstream A* cost reduction and one-time Subagent bonus derivation.
+ *
+ * Intentionally avoids trusting bare prefixes (`vuln/*`, `cred/*`) alone,
+ * requiring either explicit `milestone: true` on non-negative Facts or an
+ * accepted checker/platform validation Verdict.
+ */
+export function isBreakthroughFact(
+  fact: Pick<Fact, "path" | "milestone" | "content">,
+): boolean {
+  if (isNonBreakthroughPath(fact.path)) return false;
+  if (fact.path.trim().toLowerCase().startsWith("validation/")) {
+    return isAcceptedValidationFact(fact as Fact);
+  }
+  return fact.milestone === true;
 }
 
 /**
@@ -300,6 +339,7 @@ export async function recordAgentFact(input: RecordFactInput): Promise<RecordFac
     origin: "agent",
     discoveredBy: input.agentKey,
     dynamic: isDynamic,
+    ...(input.milestone === true && !isNonBreakthroughPath(path) ? { milestone: true } : {}),
     ...(input.containerEpoch !== undefined ? { containerEpoch: input.containerEpoch } : {}),
   });
   if (outcome.created && outcome.fact) {
@@ -343,7 +383,7 @@ export function createFactTool(options: FactToolOptions): ToolDefinition<typeof 
     description:
       "每确认一条可独立复核的客观新发现时立即调用，将单个 Fact 实时写入事实图谱并返回短 id（可用于后续 basedOn 或 possibilities 引用）。不要把所有发现攒到最后才写；已在上下文已知的凭据、漏洞、指纹或同一接口的等价复测不要重复记录，只写增量差异。",
     promptSnippet:
-      "record_fact(content, path, asset?, basedOn?, dynamic?, product?, version?, banner?, components?)",
+      "record_fact(content, path, asset?, basedOn?, dynamic?, milestone?, product?, version?, banner?, components?)",
     parameters: factSchema,
     async execute(_toolCallId, params, signal) {
       if (options.signal?.aborted || signal?.aborted) {
@@ -372,6 +412,7 @@ export function createFactTool(options: FactToolOptions): ToolDefinition<typeof 
         ...(params.basedOn !== undefined ? { basedOn: params.basedOn } : {}),
         ...(params.dynamic !== undefined ? { dynamic: params.dynamic } : {}),
         ...(params.stateSetup !== undefined ? { stateSetup: params.stateSetup } : {}),
+        ...(params.milestone !== undefined ? { milestone: params.milestone } : {}),
         ...(options.captureOperations ? { captureOperations: options.captureOperations } : {}),
         ...(params.product !== undefined ? { product: params.product } : {}),
         ...(params.version !== undefined ? { version: params.version } : {}),

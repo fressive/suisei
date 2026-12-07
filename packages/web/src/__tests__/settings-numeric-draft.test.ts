@@ -31,9 +31,11 @@ const BASE_RUNTIME: RuntimeSettings = {
 };
 
 describe("SettingsModal numeric draft validation", () => {
-  it("does not immediately clamp empty inputs to 1 in JSX onChange handlers", () => {
+  it("does not immediately clamp empty inputs to 1 in JSX onChange handlers or cap single-agent timeout at 900s", () => {
     const src = readFileSync(new URL("../components/SettingsModal.tsx", import.meta.url), "utf8");
     expect(src).not.toMatch(/Math\.max\(1,\s*Number\(e\.target\.value\)/);
+    expect(src).not.toMatch(/timeoutSecNum\s*>\s*900/);
+    expect(src).not.toMatch(/max=\{900\}/);
   });
 
   it("rejects cleared empty integer drafts instead of falling back to stale values", () => {

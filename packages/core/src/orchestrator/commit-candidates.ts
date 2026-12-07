@@ -79,6 +79,7 @@ export async function commitCandidates(options: CommitOptions): Promise<CommitRe
       path: candidate.path,
       asset: candidate.asset ?? null,
       ...(candidate.dynamic !== undefined ? { dynamic: candidate.dynamic } : {}),
+      ...(candidate.milestone !== undefined ? { milestone: candidate.milestone } : {}),
       product: candidate.product ?? null,
       version: candidate.version ?? null,
       banner: candidate.banner ?? null,
@@ -107,7 +108,7 @@ export async function commitCandidates(options: CommitOptions): Promise<CommitRe
   const ignoredSourceIds = originFactIds(allFacts);
   const allTaskPossibilities = repos.possibilities.listByTaskWithSources(taskId);
   const activeOrOpen: PossibilityWithSources[] = allTaskPossibilities.filter(
-    (p) => !p.toFactId && !p.toGoalId && !p.supersededAt,
+    (p) => !p.toFactId && !p.toGoalId && !p.supersededAt && !p.dormantAt,
   );
   const historicalPossibilities: PossibilityWithSources[] = allTaskPossibilities.filter(
     (p) => Boolean(p.concludedAt || p.toFactId || (p.supersededAt && p.claimedAt)),

@@ -58,9 +58,11 @@ import {
   encodeConfigCompact,
   exportConcurrencyConfig,
   loadRuntimeSettings,
+  normalizeLegacyProjectBudgets,
   parseConcurrencyConfigImport,
   saveRuntimeSettings,
 } from "../settings.ts";
+import { buildTaskSoftBudgetResetMeta } from "../plugins/auto-hint.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import { summarizeAgentRun } from "../repositories/sqlite/mappers.ts";
 import {
@@ -775,7 +777,7 @@ export class ApiServer {
         }
       }
       if (items.length === 0) {
-        throw new HttpError(400, "当前项目暂无已生成的报告，请先为已完成任务生成报告");
+        throw new HttpError(400, "当前项目暂无已生成的报告，请先为任务生成报告");
       }
 
       const { filename, asciiFallback } = buildProjectReportsDownloadNames(project.title, format);
@@ -1334,9 +1336,6 @@ export class ApiServer {
       const taskId = ctx.params["tid"] as string;
       const task = this.options.graph.getTask(taskId);
       if (!task) throw new HttpError(404, "task not found");
-      if (task.status !== "finished" && task.status !== "completed") {
-        throw new HttpError(409, `仅可为 finished/completed 任务生成报告，当前状态为 ${task.status}`);
-      }
       const body = (ctx.body as { template?: string; wait?: boolean } | undefined) ?? {};
       const wait = body.wait === true || ctx.query.get("wait") === "1";
       const templateOverride =
@@ -1665,7 +1664,10 @@ export class ApiServer {
       }
       this.options.graph.setTaskStatus(taskId, status);
       if (prevTask.status === "stopped" && (status === "active" || status === "pending")) {
-        this.options.graph.updateTaskMeta(taskId, { timeBudgetResetAt: now() });
+        this.options.graph.updateTaskMeta(
+          taskId,
+          buildTaskSoftBudgetResetMeta(this.options.repos, taskId, now()),
+        );
       }
       // Any status other than `running` means the container should go back
       // to the platform.
@@ -2151,16 +2153,22 @@ export class ApiServer {
         },
         // Which filesystem isolation layer Subagent shell commands run under.
         // Reported so a degraded environment is visible instead of silent.
-        sandbox: {
-          sandboxBackend: runtime.sandboxBackend ?? "local",
-          isolationLayer:
-            runtime.sandboxBackend === "docker" ? "docker" : probeIsolationLayer(),
-          bwrapAvailable: supportsBwrap(),
-          landlockAvailable: supportsLandlock(),
-          dockerAvailable: this.options.runtime?.getDockerSandboxAvailable
+        sandbox: await (async () => {
+          const dockerAvailable = this.options.runtime?.getDockerSandboxAvailable
             ? await this.options.runtime.getDockerSandboxAvailable()
-            : false,
-        },
+            : false;
+          const sandboxBackend = runtime.sandboxBackend ?? "local";
+          return {
+            sandboxBackend,
+            isolationLayer:
+              sandboxBackend === "docker" && dockerAvailable
+                ? "docker"
+                : probeIsolationLayer(),
+            bwrapAvailable: supportsBwrap(),
+            landlockAvailable: supportsLandlock(),
+            dockerAvailable,
+          };
+        })(),
       };
     });
 
@@ -2807,14 +2815,29 @@ export class ApiServer {
       if (body.maxConcurrentLocalTasks !== undefined) {
         patch.maxConcurrentLocalTasks = body.maxConcurrentLocalTasks;
       }
-      if (body.taskTimeBudgetMinutes !== undefined) {
-        patch.taskTimeBudgetMinutes = body.taskTimeBudgetMinutes;
+      if (body.softTimeBudgetMinutes !== undefined) {
+        patch.softTimeBudgetMinutes = body.softTimeBudgetMinutes;
+      } else if (body.taskTimeBudgetMinutes !== undefined) {
+        patch.softTimeBudgetMinutes = body.taskTimeBudgetMinutes;
       }
-      if (body.taskCostBudgetUsd !== undefined) {
-        patch.taskCostBudgetUsd = body.taskCostBudgetUsd;
+      if (body.hardTimeBudgetMinutes !== undefined) {
+        patch.hardTimeBudgetMinutes = body.hardTimeBudgetMinutes;
       }
-      if (body.taskTokenBudgetM !== undefined) {
-        patch.taskTokenBudgetM = body.taskTokenBudgetM;
+      if (body.softCostBudgetUsd !== undefined) {
+        patch.softCostBudgetUsd = body.softCostBudgetUsd;
+      }
+      if (body.hardCostBudgetUsd !== undefined) {
+        patch.hardCostBudgetUsd = body.hardCostBudgetUsd;
+      } else if (body.taskCostBudgetUsd !== undefined) {
+        patch.hardCostBudgetUsd = body.taskCostBudgetUsd;
+      }
+      if (body.softTokenBudgetM !== undefined) {
+        patch.softTokenBudgetM = body.softTokenBudgetM;
+      }
+      if (body.hardTokenBudgetM !== undefined) {
+        patch.hardTokenBudgetM = body.hardTokenBudgetM;
+      } else if (body.taskTokenBudgetM !== undefined) {
+        patch.hardTokenBudgetM = body.taskTokenBudgetM;
       }
       if (body.possibilitySelectionMode !== undefined) {
         patch.possibilitySelectionMode = body.possibilitySelectionMode;
@@ -3635,8 +3658,14 @@ function normalizeProjectSettings(settings: ProjectSettings): ProjectSettings {
   if ("reportTemplate" in next && typeof next.reportTemplate === "string") {
     next.reportTemplate = next.reportTemplate.trim();
   }
-  const normalizeOptionalNumber = (
+  const validateOptionalNumber = (
     field:
+      | "softTimeBudgetMinutes"
+      | "hardTimeBudgetMinutes"
+      | "softCostBudgetUsd"
+      | "hardCostBudgetUsd"
+      | "softTokenBudgetM"
+      | "hardTokenBudgetM"
       | "taskTimeBudgetMinutes"
       | "taskCostBudgetUsd"
       | "taskTokenBudgetM"
@@ -3648,7 +3677,6 @@ function normalizeProjectSettings(settings: ProjectSettings): ProjectSettings {
     if (!(field in next)) return;
     const raw = (next as unknown as Record<string, unknown>)[field];
     if (raw === undefined || raw === null) {
-      next[field] = undefined;
       return;
     }
     if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
@@ -3656,12 +3684,39 @@ function normalizeProjectSettings(settings: ProjectSettings): ProjectSettings {
     }
     next[field] = integerOnly ? Math.floor(raw) : raw;
   };
-  normalizeOptionalNumber("taskTimeBudgetMinutes", false);
-  normalizeOptionalNumber("taskCostBudgetUsd", false);
-  normalizeOptionalNumber("taskTokenBudgetM", false);
-  normalizeOptionalNumber("autoHintAfterMinutes", false);
-  normalizeOptionalNumber("autoHintAfterRounds", true);
-  normalizeOptionalNumber("autoHintAfterTokensM", false);
+  validateOptionalNumber("softTimeBudgetMinutes", false);
+  validateOptionalNumber("hardTimeBudgetMinutes", false);
+  validateOptionalNumber("softCostBudgetUsd", false);
+  validateOptionalNumber("hardCostBudgetUsd", false);
+  validateOptionalNumber("softTokenBudgetM", false);
+  validateOptionalNumber("hardTokenBudgetM", false);
+  validateOptionalNumber("taskTimeBudgetMinutes", false);
+  validateOptionalNumber("taskCostBudgetUsd", false);
+  validateOptionalNumber("taskTokenBudgetM", false);
+  validateOptionalNumber("autoHintAfterMinutes", false);
+  validateOptionalNumber("autoHintAfterRounds", true);
+  validateOptionalNumber("autoHintAfterTokensM", false);
+
+  const migrated = normalizeLegacyProjectBudgets(next);
+  for (const field of [
+    "softTimeBudgetMinutes",
+    "hardTimeBudgetMinutes",
+    "softCostBudgetUsd",
+    "hardCostBudgetUsd",
+    "softTokenBudgetM",
+    "hardTokenBudgetM",
+    "autoHintAfterMinutes",
+    "autoHintAfterRounds",
+    "autoHintAfterTokensM",
+  ] as const) {
+    if (field in migrated && migrated[field] === null) {
+      migrated[field] = undefined;
+    }
+  }
+  Object.assign(next, migrated);
+  delete next.taskTimeBudgetMinutes;
+  delete next.taskCostBudgetUsd;
+  delete next.taskTokenBudgetM;
 
   if ("possibilitySelectionMode" in next) {
     const rawMode = (next as unknown as Record<string, unknown>)["possibilitySelectionMode"];

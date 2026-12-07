@@ -164,7 +164,7 @@ describe("SUISEI_CONFIG & unified global config export/import", () => {
     expect(destRuntime.thinkingLevel).toBe("high");
     expect(destRuntime.possibilitySelectionMode).toBe("programmatic_cost");
     expect(destRuntime.maxSubagents).toBe(24);
-    expect(destRuntime.taskTokenBudgetM).toBe(12);
+    expect(destRuntime.hardTokenBudgetM).toBe(12);
     expect(destRuntime.factDedupEnabled).toBe(false);
     expect(destRuntime.webAccessEnabled).toBe(false);
     expect(destRuntime.vollectionEnabled).toBe(false);
@@ -313,7 +313,7 @@ describe("SUISEI_CONFIG & unified global config export/import", () => {
     expect(rt.thinkingLevel).toBe("high");
     expect(rt.possibilitySelectionMode).toBe("programmatic_cost");
     expect(rt.maxSubagents).toBe(22);
-    expect(rt.taskTokenBudgetM).toBe(14);
+    expect(rt.hardTokenBudgetM).toBe(14);
     expect(rt.factDedupEnabled).toBe(false);
     expect(rt.webAccessEnabled).toBe(false);
     expect(rt.vollectionBaseUrl).toBe("http://127.0.0.1:8090");
@@ -503,7 +503,9 @@ describe("SUISEI_CONFIG & unified global config export/import", () => {
       body: `${budgetEntry.envVar}=${budgetEntry.value}\n`,
     });
     expect(budgetImportRes.status).toBe(200);
-    expect(dest.getRuntimeSettings().taskTimeBudgetMinutes).toBe(18);
+    expect(dest.getRuntimeSettings().softTimeBudgetMinutes).toBe(18);
+    expect(dest.getRuntimeSettings().hardCostBudgetUsd).toBe(1.5);
+    expect(dest.getRuntimeSettings().hardTokenBudgetM).toBe(25);
     expect(dest.getRuntimeSettings().factDedupEnabled).toBe(false);
 
     // Full .env import via POST /api/settings/import
@@ -539,7 +541,9 @@ describe("SUISEI_CONFIG & unified global config export/import", () => {
     expect(envImportBody.importedProviders).toContain("compactgw");
     expect(envImportBody.webAccessUpdated).toBe(true);
     expect(envImportBody.runtime.agentModel).toBe("compactgw/flash-pro");
-    expect(envImportBody.runtime.taskTimeBudgetMinutes).toBe(18);
+    expect(envImportBody.runtime.softTimeBudgetMinutes).toBe(18);
+    expect(envImportBody.runtime.hardCostBudgetUsd).toBe(1.5);
+    expect(envImportBody.runtime.hardTokenBudgetM).toBe(25);
     expect(envImportBody.runtime.maxConcurrentTasks).toBe(3);
     expect(envImportBody.runtime.webAccessEnabled).toBe(false);
     expect(envImportBody.runtime.vollectionMode).toBe("offline");
@@ -602,7 +606,9 @@ describe("SUISEI_CONFIG & unified global config export/import", () => {
 
     const rt = cliVerifyApp.getRuntimeSettings();
     expect(rt.agentModel).toBe("compactgw/flash-pro");
-    expect(rt.taskTimeBudgetMinutes).toBe(18);
+    expect(rt.softTimeBudgetMinutes).toBe(18);
+    expect(rt.hardCostBudgetUsd).toBe(1.5);
+    expect(rt.hardTokenBudgetM).toBe(25);
     expect(rt.factDedupEnabled).toBe(false);
     expect(rt.maxConcurrentTasks).toBe(3);
     expect(rt.vollectionBaseUrl).toBe("http://127.0.0.1:8090");

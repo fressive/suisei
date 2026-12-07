@@ -11,6 +11,7 @@ import type {
   PossibilitySelectionMode,
   ProjectSettings,
   RuntimeSettings,
+  TaskMeta,
 } from "../types.ts";
 import { resolveTaskPlatform } from "./sync.ts";
 import type { PluginRegistry } from "./types.ts";
@@ -102,37 +103,95 @@ function pickLayeredThreshold(
   return integerOnly ? Math.floor(raw) : raw;
 }
 
+function pickLegacyOrNew(
+  primary: number | null | undefined,
+  legacy: number | null | undefined,
+): number | null | undefined {
+  return primary !== undefined ? primary : legacy;
+}
+
+export { normalizeLegacyProjectBudgets } from "../settings.ts";
+
 /**
- * Resolve effective task time budget (in minutes) by layering per-project overrides
- * over global runtime settings (`null`/`undefined` on project inherits global;
- * `0` explicitly disables the budget for the project).
+ * Resolve effective soft task time budget (in minutes, `0` disables / unlimited).
  */
-export function resolveTaskTimeBudgetMinutes(
-  runtime?: Partial<Pick<RuntimeSettings, "taskTimeBudgetMinutes">>,
-  project?: Partial<Pick<ProjectSettings, "taskTimeBudgetMinutes">>,
+export function resolveSoftTimeBudgetMinutes(
+  runtime?: Partial<Pick<RuntimeSettings, "softTimeBudgetMinutes" | "taskTimeBudgetMinutes">>,
+  project?: Partial<Pick<ProjectSettings, "softTimeBudgetMinutes" | "taskTimeBudgetMinutes">>,
 ): number {
-  return pickLayeredThreshold(project?.taskTimeBudgetMinutes, runtime?.taskTimeBudgetMinutes, false);
+  return pickLayeredThreshold(
+    pickLegacyOrNew(project?.softTimeBudgetMinutes, project?.taskTimeBudgetMinutes),
+    runtime?.softTimeBudgetMinutes ?? runtime?.taskTimeBudgetMinutes,
+    false,
+  );
 }
 
 /**
- * Resolve effective task cumulative USD cost budget (`0` disables / unlimited).
+ * Resolve effective hard task cumulative active time cap (in minutes, `0` disables / unlimited).
  */
-export function resolveTaskCostBudgetUsd(
-  runtime?: Partial<Pick<RuntimeSettings, "taskCostBudgetUsd">>,
-  project?: Partial<Pick<ProjectSettings, "taskCostBudgetUsd">>,
+export function resolveHardTimeBudgetMinutes(
+  runtime?: Partial<Pick<RuntimeSettings, "hardTimeBudgetMinutes">>,
+  project?: Partial<Pick<ProjectSettings, "hardTimeBudgetMinutes">>,
 ): number {
-  return pickLayeredThreshold(project?.taskCostBudgetUsd, runtime?.taskCostBudgetUsd, false);
+  return pickLayeredThreshold(project?.hardTimeBudgetMinutes, runtime?.hardTimeBudgetMinutes, false);
 }
 
 /**
- * Resolve effective task cumulative token budget in millions (`M`, `0` disables / unlimited).
+ * Resolve effective soft task USD cost budget (`0` disables / unlimited).
  */
-export function resolveTaskTokenBudgetM(
-  runtime?: Partial<Pick<RuntimeSettings, "taskTokenBudgetM">>,
-  project?: Partial<Pick<ProjectSettings, "taskTokenBudgetM">>,
+export function resolveSoftCostBudgetUsd(
+  runtime?: Partial<Pick<RuntimeSettings, "softCostBudgetUsd">>,
+  project?: Partial<Pick<ProjectSettings, "softCostBudgetUsd">>,
 ): number {
-  return pickLayeredThreshold(project?.taskTokenBudgetM, runtime?.taskTokenBudgetM, false);
+  return pickLayeredThreshold(project?.softCostBudgetUsd, runtime?.softCostBudgetUsd, false);
 }
+
+/**
+ * Resolve effective hard task cumulative USD cost cap (`0` disables / unlimited).
+ */
+export function resolveHardCostBudgetUsd(
+  runtime?: Partial<Pick<RuntimeSettings, "hardCostBudgetUsd" | "taskCostBudgetUsd">>,
+  project?: Partial<Pick<ProjectSettings, "hardCostBudgetUsd" | "taskCostBudgetUsd">>,
+): number {
+  return pickLayeredThreshold(
+    pickLegacyOrNew(project?.hardCostBudgetUsd, project?.taskCostBudgetUsd),
+    runtime?.hardCostBudgetUsd ?? runtime?.taskCostBudgetUsd,
+    false,
+  );
+}
+
+/**
+ * Resolve effective soft task token budget in millions (`M`, `0` disables / unlimited).
+ */
+export function resolveSoftTokenBudgetM(
+  runtime?: Partial<Pick<RuntimeSettings, "softTokenBudgetM">>,
+  project?: Partial<Pick<ProjectSettings, "softTokenBudgetM">>,
+): number {
+  return pickLayeredThreshold(project?.softTokenBudgetM, runtime?.softTokenBudgetM, false);
+}
+
+/**
+ * Resolve effective hard task cumulative token cap in millions (`M`, `0` disables / unlimited).
+ */
+export function resolveHardTokenBudgetM(
+  runtime?: Partial<Pick<RuntimeSettings, "hardTokenBudgetM" | "taskTokenBudgetM">>,
+  project?: Partial<Pick<ProjectSettings, "hardTokenBudgetM" | "taskTokenBudgetM">>,
+): number {
+  return pickLayeredThreshold(
+    pickLegacyOrNew(project?.hardTokenBudgetM, project?.taskTokenBudgetM),
+    runtime?.hardTokenBudgetM ?? runtime?.taskTokenBudgetM,
+    false,
+  );
+}
+
+/** @deprecated Use `resolveSoftTimeBudgetMinutes`. */
+export const resolveTaskTimeBudgetMinutes = resolveSoftTimeBudgetMinutes;
+
+/** @deprecated Use `resolveHardCostBudgetUsd`. */
+export const resolveTaskCostBudgetUsd = resolveHardCostBudgetUsd;
+
+/** @deprecated Use `resolveHardTokenBudgetM`. */
+export const resolveTaskTokenBudgetM = resolveHardTokenBudgetM;
 
 /**
  * Resolve effective open-Possibility selection policy (`"llm"` or `"programmatic_cost"`).
@@ -342,6 +401,68 @@ export function measureTaskCostUsage(
     backgroundTaskDurationMs: bg.durationMs,
     backgroundTaskCostUsd: bg.costUsd,
     backgroundTaskEquivalentTokens: bg.equivalentTokens,
+  };
+}
+
+/**
+ * Measure USD cost and tokens consumed since the latest soft-budget window reset
+ * by subtracting the recorded cumulative baseline (`softCostBaselineUsd`, `softTokenBaseline`).
+ */
+export function measureTaskSoftCostUsage(
+  repos: Repositories,
+  taskId: string,
+  taskMeta?: Pick<TaskMeta, "softCostBaselineUsd" | "softTokenBaseline">,
+  options: {
+    backgroundTasks?: readonly BackgroundTaskCostRecord[];
+    nowMs?: number;
+  } = {},
+): {
+  softCostUsd: number;
+  softTokens: number;
+  softTokensM: number;
+  cumulative: ReturnType<typeof measureTaskCostUsage>;
+} {
+  const cumulative = measureTaskCostUsage(repos, taskId, options);
+  const baselineUsd =
+    typeof taskMeta?.softCostBaselineUsd === "number" &&
+    Number.isFinite(taskMeta.softCostBaselineUsd) &&
+    taskMeta.softCostBaselineUsd >= 0
+      ? taskMeta.softCostBaselineUsd
+      : 0;
+  const baselineTokens =
+    typeof taskMeta?.softTokenBaseline === "number" &&
+    Number.isFinite(taskMeta.softTokenBaseline) &&
+    taskMeta.softTokenBaseline >= 0
+      ? taskMeta.softTokenBaseline
+      : 0;
+  const softCostUsd = Math.max(0, cumulative.totalCostUsd - baselineUsd);
+  const softTokens = Math.max(0, cumulative.totalTokens - baselineTokens);
+  return {
+    softCostUsd,
+    softTokens,
+    softTokensM: softTokens / 1_000_000,
+    cumulative,
+  };
+}
+
+/**
+ * Snapshot cumulative cost/token baselines and soft-budget reset timestamps so the
+ * next scheduled slice receives a fresh soft-budget window across time, cost, and tokens.
+ */
+export function buildTaskSoftBudgetResetMeta(
+  repos: Repositories,
+  taskId: string,
+  timestamp: string,
+): Pick<
+  TaskMeta,
+  "timeBudgetResetAt" | "costBudgetResetAt" | "softCostBaselineUsd" | "softTokenBaseline"
+> {
+  const cumulative = measureTaskCostUsage(repos, taskId);
+  return {
+    timeBudgetResetAt: timestamp,
+    costBudgetResetAt: timestamp,
+    softCostBaselineUsd: cumulative.totalCostUsd,
+    softTokenBaseline: cumulative.totalTokens,
   };
 }
 

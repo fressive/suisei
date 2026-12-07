@@ -11,6 +11,7 @@ import { GraphService } from "../graph/graph-service.ts";
 import { CheckerService } from "../checker/checker-service.ts";
 import { CheckerRegistry } from "../checker/types.ts";
 import { Orchestrator } from "../orchestrator/orchestrator.ts";
+import { DockerSandboxManager } from "../agent/docker-sandbox.ts";
 import { WorkspaceManager } from "../orchestrator/workspace.ts";
 import { computeFactId } from "../ids.ts";
 import { computeDelta, computeScope } from "../context/context.ts";
@@ -67,6 +68,7 @@ vi.mock("../agent/pi-runtime.ts", () => {
         tools?: string[];
         model?: string;
         thinkingLevel?: string;
+        sandbox?: { docker?: unknown };
       }) => {
         const customTools = options.customTools ?? [];
         const sessionMessages: unknown[] = [];
@@ -2622,7 +2624,7 @@ describe("causal graph connectivity & multi-target integration", () => {
         maxToolCallsWithoutFact: 3,
         maxTotalToolCalls: 4,
         maxTotalTokens: 100_000,
-        timeoutMs: 45 * 60 * 1000, // Clamped internally to <= 30m
+        timeoutMs: 45 * 60 * 1000, // Uncapped single-agent timeout
         summaryTimeoutMs: 1_000,
         forceStopFactGraceMs: 25,
         log: () => undefined,
@@ -2690,7 +2692,7 @@ describe("causal graph connectivity & multi-target integration", () => {
         round: 1,
         agentKey: "agent-tool-cap",
       });
-      expect(observedBudgetMinutes).toContain("本轮限 30m");
+      expect(observedBudgetMinutes).toContain("本轮限 45m");
       expect(resToolCap.stopReason).toBe("turn_budget_exhausted");
       expect(resToolCap.error).toContain("总调用次数硬上限");
       expect(repos.agentRuns.get("agent-tool-cap")?.status).toBe("failed");
@@ -3216,6 +3218,92 @@ describe("causal graph connectivity & multi-target integration", () => {
         "发现 /admin-backup/export 接口返回 200（暂存配置摘要）",
       );
       expect(graph.getPossibility(p1.id)?.toFactId).toBe(res.committed[0]!.id);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to local sandbox isolation when sandboxBackend='docker' but Docker daemon is unreachable", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-docker-fallback-"));
+    try {
+      const db = new Database(":memory:");
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const checker = new CheckerService(graph, repos, new CheckerRegistry());
+      const workspaces = new WorkspaceManager(tempDir);
+      const dockerCalls: string[][] = [];
+      const dockerSandbox = new DockerSandboxManager({}, async (_bin, args) => {
+        dockerCalls.push(args);
+        throw new Error("Cannot connect to the Docker daemon at unix:///var/run/docker.sock");
+      });
+      const warnLogs: string[] = [];
+
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        concurrency: { maxConcurrentSubagents: 1, maxConcurrentPerTask: 1 },
+        dockerSandbox,
+        getSandboxBackend: () => "docker",
+        onTaskLog: (_taskId, level, message) => {
+          if (level === "warn") warnLogs.push(message);
+        },
+        log: () => undefined,
+      });
+
+      const project = graph.createProject("DockerFallback");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "Fallback Test",
+        origin: "http://10.0.0.1:8080",
+        goals: [{ description: "Find flag", checkerKind: "llm" }],
+      });
+      const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+      const p1 = graph.declarePossibility({
+        taskId: task.id,
+        description: "Probe target",
+        from: [origin.id],
+        path: "recon/http",
+      });
+
+      let bgResult: unknown;
+      runPromptHook = async (tools) => {
+        try {
+          const bgTool = tools.find((t) => t.name === "background_process");
+          if (!bgTool) {
+            bgResult = { error: "missing background_process", names: tools.map((t) => t.name) };
+          } else {
+            bgResult = await bgTool.execute(
+              "call_local_fallback",
+              { action: "start", command: "ls", label: "fallback-check" },
+              new AbortController().signal,
+            );
+          }
+        } catch (err) {
+          bgResult = { thrown: err instanceof Error ? err.message : String(err) };
+        }
+        return JSON.stringify({ facts: [], possibilities: [] });
+      };
+
+      const dispatchRes = await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: p1,
+        agentKey: "agent-docker-fallback",
+      });
+
+      const { createSubagentSession } = await import("../agent/pi-runtime.ts");
+      const lastCall = vi.mocked(createSubagentSession).mock.calls.at(-1)?.[0] as
+        | { sandbox?: { docker?: unknown } }
+        | undefined;
+      expect(dispatchRes.error).toBeUndefined();
+      expect(lastCall?.sandbox?.docker).toBeUndefined();
+      expect((bgResult as { isError?: boolean } | undefined)?.isError).toBeFalsy();
+      expect(bgResult).toMatchObject({ details: { ok: true } });
+      expect(dockerCalls).toHaveLength(1);
+      expect(dockerCalls[0]).toContain("info");
+      expect(dockerCalls.some((args) => args[0] === "run")).toBe(false);
+      expect(warnLogs.some((msg) => msg.includes("自动回退至本地沙盒隔离"))).toBe(true);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

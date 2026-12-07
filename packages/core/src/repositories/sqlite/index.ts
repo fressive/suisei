@@ -464,8 +464,8 @@ class SqliteFactRepository implements FactRepository {
   /** Insert. Returns false when the id already exists (content-addressed dedup). */
   insert(fact: Fact): boolean {
     const result = this.db.run(
-      `INSERT INTO facts (id, task_id, content, path, asset_id, origin, discovered_by, created_at, dynamic, container_epoch, seq)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO facts (id, task_id, content, path, asset_id, origin, discovered_by, created_at, dynamic, milestone, container_epoch, seq)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(id) DO NOTHING`,
       fact.id,
       fact.taskId,
@@ -476,6 +476,7 @@ class SqliteFactRepository implements FactRepository {
       fact.discoveredBy,
       fact.createdAt,
       fact.dynamic ? 1 : 0,
+      fact.milestone ? 1 : 0,
       fact.containerEpoch ?? null,
       fact.seq,
     );
@@ -584,8 +585,8 @@ class SqlitePossibilityRepository implements PossibilityRepository {
 
   insert(possibility: Possibility): void {
     this.db.run(
-      `INSERT INTO possibilities (id, task_id, description, creator, owner, claimed_at, last_seen_at, to_fact_id, to_goal_id, path, created_at, concluded_at, superseded_at, seq, operations_json, cost_profile_json)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO possibilities (id, task_id, description, creator, owner, claimed_at, last_seen_at, to_fact_id, to_goal_id, path, created_at, concluded_at, superseded_at, dormant_at, dormant_by_fact_id, dormant_reason, seq, operations_json, cost_profile_json)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       possibility.id,
       possibility.taskId,
       possibility.description,
@@ -599,6 +600,9 @@ class SqlitePossibilityRepository implements PossibilityRepository {
       possibility.createdAt,
       possibility.concludedAt,
       possibility.supersededAt,
+      possibility.dormantAt ?? null,
+      possibility.dormantByFactId ?? null,
+      possibility.dormantReason ?? null,
       possibility.seq,
       serializeEdgeOperations(possibility.operations),
       serializePossibilityCostProfile(possibility.costProfile),
@@ -659,7 +663,7 @@ class SqlitePossibilityRepository implements PossibilityRepository {
   listUnclaimed(taskId: string): Possibility[] {
     return this.db
       .all(
-        "SELECT * FROM possibilities WHERE task_id = ? AND owner IS NULL AND to_fact_id IS NULL AND to_goal_id IS NULL AND superseded_at IS NULL ORDER BY created_at ASC",
+        "SELECT * FROM possibilities WHERE task_id = ? AND owner IS NULL AND to_fact_id IS NULL AND to_goal_id IS NULL AND superseded_at IS NULL AND dormant_at IS NULL ORDER BY created_at ASC",
         taskId,
       )
       .map(toPossibility);
@@ -683,7 +687,7 @@ class SqlitePossibilityRepository implements PossibilityRepository {
     const keep = new Set(keepIds);
     const candidates = this.db
       .all(
-        "SELECT id FROM possibilities WHERE task_id = ? AND owner IS NULL AND to_fact_id IS NULL AND to_goal_id IS NULL AND superseded_at IS NULL",
+        "SELECT id FROM possibilities WHERE task_id = ? AND owner IS NULL AND to_fact_id IS NULL AND to_goal_id IS NULL AND superseded_at IS NULL AND dormant_at IS NULL",
         taskId,
       )
       .map((row) => String(row["id"]))
@@ -727,6 +731,68 @@ class SqlitePossibilityRepository implements PossibilityRepository {
       id,
     );
     return result > 0;
+  }
+
+  freeze(id: string, at: string, byFactId: string | null, reason: string | null): boolean {
+    const result = this.db.run(
+      "UPDATE possibilities SET owner = NULL, claimed_at = NULL, dormant_at = ?, dormant_by_fact_id = ?, dormant_reason = ? WHERE id = ? AND to_fact_id IS NULL AND to_goal_id IS NULL AND superseded_at IS NULL AND dormant_at IS NULL",
+      at,
+      byFactId,
+      reason,
+      id,
+    );
+    return result > 0;
+  }
+
+  unfreeze(
+    taskId: string,
+    options: { ids?: readonly string[]; byFactId?: string } = {},
+  ): string[] {
+    let candidates: Array<{ id: string }>;
+    if (options.ids && options.ids.length > 0) {
+      const idSet = new Set(options.ids);
+      candidates = this.db
+        .all(
+          "SELECT id FROM possibilities WHERE task_id = ? AND to_fact_id IS NULL AND to_goal_id IS NULL AND superseded_at IS NULL AND dormant_at IS NOT NULL",
+          taskId,
+        )
+        .map((r) => ({ id: String(r["id"]) }))
+        .filter((r) => idSet.has(r.id));
+    } else if (options.byFactId) {
+      candidates = this.db
+        .all(
+          "SELECT id FROM possibilities WHERE task_id = ? AND to_fact_id IS NULL AND to_goal_id IS NULL AND superseded_at IS NULL AND dormant_at IS NOT NULL AND dormant_by_fact_id = ?",
+          taskId,
+          options.byFactId,
+        )
+        .map((r) => ({ id: String(r["id"]) }));
+    } else {
+      candidates = this.db
+        .all(
+          "SELECT id FROM possibilities WHERE task_id = ? AND to_fact_id IS NULL AND to_goal_id IS NULL AND superseded_at IS NULL AND dormant_at IS NOT NULL",
+          taskId,
+        )
+        .map((r) => ({ id: String(r["id"]) }));
+    }
+    if (candidates.length === 0) return [];
+    const thawed: string[] = [];
+    for (const row of candidates) {
+      const updated = this.db.run(
+        "UPDATE possibilities SET dormant_at = NULL, dormant_by_fact_id = NULL, dormant_reason = NULL WHERE id = ? AND dormant_at IS NOT NULL",
+        row.id,
+      );
+      if (updated > 0) thawed.push(row.id);
+    }
+    return thawed;
+  }
+
+  listDormant(taskId: string): Possibility[] {
+    return this.db
+      .all(
+        "SELECT * FROM possibilities WHERE task_id = ? AND to_fact_id IS NULL AND to_goal_id IS NULL AND superseded_at IS NULL AND dormant_at IS NOT NULL ORDER BY seq ASC",
+        taskId,
+      )
+      .map(toPossibility);
   }
 
   touch(id: string, at: string): void {

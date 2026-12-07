@@ -23,6 +23,7 @@ export interface CandidateFact {
   path: string;
   asset?: string | null;
   dynamic?: boolean;
+  milestone?: boolean;
   product?: string | null;
   version?: string | null;
   banner?: string | null;
@@ -224,11 +225,14 @@ function parseCandidateFact(entry: unknown): CandidateFact | null {
   const componentsRaw = normalizeAssetComponents(obj["components"] ?? obj["assetComponents"]);
   const dynamicRaw = obj["dynamic"] ?? obj["stateSetup"];
   const dynamic = typeof dynamicRaw === "boolean" ? dynamicRaw : undefined;
+  const milestoneRaw = obj["milestone"] ?? obj["breakthrough"];
+  const milestone = typeof milestoneRaw === "boolean" ? milestoneRaw : undefined;
   return {
     content,
     path,
     asset: asset || null,
     ...(dynamic !== undefined ? { dynamic } : {}),
+    ...(milestone !== undefined ? { milestone } : {}),
     ...(productRaw ? { product: productRaw } : {}),
     ...(versionRaw ? { version: versionRaw } : {}),
     ...(bannerRaw ? { banner: bannerRaw } : {}),

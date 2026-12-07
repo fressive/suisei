@@ -20,8 +20,16 @@ export interface DockerSandboxConfig {
   pidsLimit?: number;
   /** Explicit host path backing `dataRoot` when control plane itself runs inside Docker. */
   hostDataDir?: string;
+  /** Explicit host IP/interface targets can connect back to (`SUISEI_CALLBACK_HOST`). */
+  callbackHost?: string;
   /** Docker CLI binary path (default `"docker"`). */
   dockerBin?: string;
+}
+
+export interface DockerTaskCallbackEndpoint {
+  host: string;
+  port: number;
+  altPort: number;
 }
 
 export interface DockerTaskContainerSpec {
@@ -31,6 +39,8 @@ export interface DockerTaskContainerSpec {
   sharedArtifactsDir?: string;
   dataRoot?: string;
   extraReadOnlyPaths?: readonly string[];
+  /** Primary target host/address used to resolve the reachable host callback IP. */
+  targetHostHint?: string;
 }
 
 export interface DockerCommandResult {
@@ -53,6 +63,8 @@ const DEFAULT_SANDBOX_IMAGE = "suisei-sandbox:latest";
 const DEFAULT_SANDBOX_MEMORY = "2g";
 const DEFAULT_SANDBOX_CPUS = 2;
 const DEFAULT_SANDBOX_PIDS_LIMIT = 256;
+const DEFAULT_SANDBOX_FSIZE_BYTES = 256 * 1024 * 1024;
+const DEFAULT_SANDBOX_TMPFS_SPEC = "/tmp:rw,nosuid,size=512m";
 const DOCKER_CMD_TIMEOUT_MS = 30_000;
 
 async function defaultDockerRunner(
@@ -100,6 +112,29 @@ function normalizeMemoryArg(raw: string | undefined): string {
   return /^[0-9]+(?:\.[0-9]+)?[bkmgBKMG]?$/.test(trimmed) ? trimmed : DEFAULT_SANDBOX_MEMORY;
 }
 
+function extractTargetIpv4(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  let host = trimmed;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(host)) {
+    try {
+      host = new URL(host).hostname;
+    } catch {
+      return undefined;
+    }
+  } else {
+    host = host.replace(/\/.*$/, "").replace(/:\d+$/, "");
+  }
+  host = host.replace(/^\[|\]$/g, "").trim();
+  if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return undefined;
+  if (host.startsWith("127.") || host === "0.0.0.0") return undefined;
+  return host;
+}
+
+function isDockerBridgeDefaultIp(ip: string): boolean {
+  return ip.startsWith("172.17.");
+}
+
 /** Build a `docker exec` shell invocation for running a command inside a Task container. */
 export function buildDockerExecShellCommand(options: {
   containerName: string;
@@ -136,9 +171,19 @@ export function buildDockerExecShellCommand(options: {
 export class DockerSandboxManager {
   private readonly getConfig: () => DockerSandboxConfig;
   private readonly runner: DockerExecRunner;
-  private readonly activeContainers = new Map<string, { containerName: string; signature: string }>();
+  private readonly activeContainers = new Map<
+    string,
+    { containerName: string; signature: string; callback?: DockerTaskCallbackEndpoint }
+  >();
   private readonly inFlightStarts = new Map<string, Promise<string>>();
+  private readonly callbackHostCache = new Map<string, string | null>();
   private selfMountsPromise: Promise<ContainerMountInfo[]> | undefined;
+  private lastProbe:
+    | { result: { available: boolean; reason?: string }; checkedAtMs: number }
+    | undefined;
+  private inFlightProbe:
+    | Promise<{ available: boolean; reason?: string }>
+    | undefined;
 
   constructor(
     configOrGetter: DockerSandboxConfig | (() => DockerSandboxConfig) = {},
@@ -161,6 +206,34 @@ export class DockerSandboxManager {
         reason: err instanceof Error ? err.message : String(err),
       };
     }
+  }
+
+  /**
+   * Probe Docker daemon availability with short TTL caching and in-flight
+   * deduplication so concurrent Subagent dispatches do not repeatedly spawn `docker info`.
+   */
+  async probeAvailableCached(
+    ttlMs = 15_000,
+  ): Promise<{ available: boolean; reason?: string }> {
+    const now = Date.now();
+    if (this.lastProbe && now - this.lastProbe.checkedAtMs < ttlMs) {
+      return this.lastProbe.result;
+    }
+    if (this.inFlightProbe) {
+      return this.inFlightProbe;
+    }
+    const probePromise = this.probeAvailable()
+      .then((result) => {
+        this.lastProbe = { result, checkedAtMs: Date.now() };
+        return result;
+      })
+      .finally(() => {
+        if (this.inFlightProbe === probePromise) {
+          this.inFlightProbe = undefined;
+        }
+      });
+    this.inFlightProbe = probePromise;
+    return probePromise;
   }
 
   private async getSelfContainerMounts(): Promise<ContainerMountInfo[]> {
@@ -253,6 +326,90 @@ export class DockerSandboxManager {
     return mounts;
   }
 
+  /** Return the host-reachable callback endpoint published for a Task sandbox, if active. */
+  getTaskCallbackEndpoint(taskId: string): DockerTaskCallbackEndpoint | undefined {
+    return this.activeContainers.get(taskId)?.callback;
+  }
+
+  private async resolveCallbackHost(
+    cfg: DockerSandboxConfig,
+    bin: string,
+    image: string,
+    network: string,
+    targetHostHint?: string,
+  ): Promise<string | undefined> {
+    const explicit = cfg.callbackHost?.trim() || process.env["SUISEI_CALLBACK_HOST"]?.trim();
+    if (explicit) return explicit;
+    if (network === "host" || network === "none") return undefined;
+
+    const targetIp = extractTargetIpv4(targetHostHint);
+    if (!targetIp) return undefined;
+    const prefixKey = targetIp.split(".").slice(0, 2).join(".");
+    if (this.callbackHostCache.has(prefixKey)) {
+      return this.callbackHostCache.get(prefixKey) ?? undefined;
+    }
+
+    try {
+      const { stdout } = await this.runner(
+        bin,
+        ["run", "--rm", "--network", "host", image, "ip", "-4", "route", "get", targetIp],
+        5_000,
+      );
+      const match = /\bsrc\s+(\d{1,3}(?:\.\d{1,3}){3})\b/.exec(stdout);
+      const srcIp = match?.[1];
+      if (
+        srcIp &&
+        !srcIp.startsWith("127.") &&
+        (!isDockerBridgeDefaultIp(srcIp) || isDockerBridgeDefaultIp(targetIp))
+      ) {
+        this.callbackHostCache.set(prefixKey, srcIp);
+        return srcIp;
+      }
+    } catch {
+      // Target route detection failed (e.g. stripped image or isolated test runner).
+    }
+    this.callbackHostCache.set(prefixKey, null);
+    return undefined;
+  }
+
+  private async allocateCallbackPorts(
+    taskId: string,
+    bin: string,
+  ): Promise<{ port: number; altPort: number }> {
+    const used = new Set<number>();
+    for (const entry of this.activeContainers.values()) {
+      if (entry.callback) {
+        used.add(entry.callback.port);
+        used.add(entry.callback.altPort);
+      }
+    }
+    try {
+      const { stdout } = await this.runner(
+        bin,
+        ["ps", "--filter", "label=suisei.sandbox=true", "--format", "{{.Ports}}"],
+        5_000,
+      );
+      const portRe = /:(\d+)->/g;
+      let m: RegExpExecArray | null;
+      while ((m = portRe.exec(stdout)) !== null) {
+        const p = Number(m[1]);
+        if (Number.isInteger(p) && p > 0) used.add(p);
+      }
+    } catch {
+      // Non-fatal in mocked or restricted environments.
+    }
+
+    let candidate = 36000 + (shortHash(taskId).split("").reduce((acc, ch) => acc * 31 + ch.charCodeAt(0), 0) % 6000) * 2;
+    if (candidate < 36000 || candidate >= 48000) candidate = 36000;
+    for (let step = 0; step < 500; step += 1) {
+      const p = 36000 + ((candidate - 36000 + step * 2) % 12000);
+      if (!used.has(p) && !used.has(p + 1)) {
+        return { port: p, altPort: p + 1 };
+      }
+    }
+    return { port: candidate, altPort: candidate + 1 };
+  }
+
   /**
    * Ensure the Task's sandbox container is running and return its container name.
    * Concurrent calls for the same `taskId` share one startup promise.
@@ -285,12 +442,20 @@ export class DockerSandboxManager {
         : DEFAULT_SANDBOX_PIDS_LIMIT;
     const network = cfg.network?.trim() || "";
     const containerName = dockerSandboxContainerName(spec.taskId);
+    const callbackHost = await this.resolveCallbackHost(
+      cfg,
+      bin,
+      image,
+      network,
+      spec.targetHostHint,
+    );
     const signature = JSON.stringify({
       image,
       memory,
       cpus,
       pidsLimit,
       network,
+      callbackHost: callbackHost ?? "",
       taskRoot: spec.taskRoot ? resolve(spec.taskRoot) : resolve(spec.cwd),
     });
 
@@ -319,7 +484,7 @@ export class DockerSandboxManager {
         "{{.State.Running}}",
         containerName,
       ]);
-      if (stdout.trim() === "true" && (!cached || cached.signature === signature)) {
+      if (stdout.trim() === "true" && (!cached || cached.signature === signature) && !callbackHost) {
         this.activeContainers.set(spec.taskId, { containerName, signature });
         return containerName;
       }
@@ -327,6 +492,14 @@ export class DockerSandboxManager {
     } catch {
       // Container does not exist yet.
     }
+
+    const callback: DockerTaskCallbackEndpoint | undefined =
+      callbackHost && network !== "host" && network !== "none"
+        ? {
+            host: callbackHost,
+            ...(await this.allocateCallbackPorts(spec.taskId, bin)),
+          }
+        : undefined;
 
     const mounts = await this.computeBindMounts(spec);
     const runArgs: string[] = [
@@ -347,6 +520,10 @@ export class DockerSandboxManager {
       String(cpus),
       "--pids-limit",
       String(pidsLimit),
+      "--ulimit",
+      `fsize=${DEFAULT_SANDBOX_FSIZE_BYTES}:${DEFAULT_SANDBOX_FSIZE_BYTES}`,
+      "--tmpfs",
+      DEFAULT_SANDBOX_TMPFS_SPEC,
       "--cap-drop=ALL",
       "--cap-add=NET_RAW",
       "--cap-add=NET_BIND_SERVICE",
@@ -361,6 +538,20 @@ export class DockerSandboxManager {
       "-e",
       "PATH=/opt/ctf-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     ];
+    if (callback) {
+      runArgs.push(
+        "-p",
+        `${callback.host}:${callback.port}:${callback.port}`,
+        "-p",
+        `${callback.host}:${callback.altPort}:${callback.altPort}`,
+        "-e",
+        `SUISEI_CALLBACK_HOST=${callback.host}`,
+        "-e",
+        `SUISEI_CALLBACK_PORT=${callback.port}`,
+        "-e",
+        `SUISEI_CALLBACK_PORT_ALT=${callback.altPort}`,
+      );
+    }
     if (network) {
       runArgs.push("--network", network);
     }
@@ -370,7 +561,11 @@ export class DockerSandboxManager {
     runArgs.push(image, "sleep", "infinity");
 
     await this.runner(bin, runArgs, 60_000);
-    this.activeContainers.set(spec.taskId, { containerName, signature });
+    this.activeContainers.set(spec.taskId, {
+      containerName,
+      signature,
+      ...(callback ? { callback } : {}),
+    });
     return containerName;
   }
 

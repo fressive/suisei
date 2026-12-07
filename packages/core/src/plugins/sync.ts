@@ -352,9 +352,12 @@ export function recordContainerAddresses(
         .filter((host): host is string => Boolean(host));
       const stalePattern =
         /(?:\b172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+\b|\/tmp\/\S+|relay\d*\.(?:php|pl|py)|127\.0\.0\.1:\d{4,5})/;
+      const staleControlPlanePattern =
+        /(?:^|\/)(?:instance-restart|platform-control-plane|gateway-recovery)(?:\/|$)/i;
       const unclaimed = repos.possibilities.listUnclaimed(task.id);
       const keepIds = unclaimed
         .filter((p) => {
+          if (staleControlPlanePattern.test(p.path)) return false;
           const text = `${p.path} ${p.description}`;
           if (stalePattern.test(text)) return false;
           if (prevAddrTokens.some((host) => text.includes(host))) return false;

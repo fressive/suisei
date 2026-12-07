@@ -224,7 +224,8 @@ export type SchedulePolicy =
   | "solves_desc"
   | "solves_asc"
   | "difficulty_asc"
-  | "difficulty_desc";
+  | "difficulty_desc"
+  | "adaptive_cost";
 
 /** Extensible per-Task scheduling and challenge metadata. */
 export interface TaskMeta {
@@ -255,8 +256,14 @@ export interface TaskMeta {
   lastContainerAddresses?: string[];
   /** ISO timestamp of the latest container restart/reset. */
   containerRestartedAt?: string;
-  /** ISO timestamp resetting the active time-budget window after time-budget rotation. */
+  /** ISO timestamp resetting the active soft time-budget window after soft-budget rotation. */
   timeBudgetResetAt?: string;
+  /** ISO timestamp resetting the soft cost/token-budget window after soft-budget rotation. */
+  costBudgetResetAt?: string;
+  /** Cumulative USD cost snapshot at the latest soft-budget reset. */
+  softCostBaselineUsd?: number;
+  /** Cumulative token snapshot at the latest soft-budget reset. */
+  softTokenBaseline?: number;
   /**
    * Optional per-task override controlling automatic ReportAgent generation
    * when this Task reaches `finished` (`undefined` inherits Project's `autoReportEnabled`).
@@ -319,11 +326,23 @@ export interface ProjectSettings {
   autoReportEnabled?: boolean;
   /** Custom Markdown report template for Tasks in this Project (uses built-in default when omitted/empty). */
   reportTemplate?: string;
-  /** Project override: hard task-level active execution time budget in minutes (`null`/`undefined` inherits global, `0` disables). */
-  taskTimeBudgetMinutes?: number | null;
+  /** Project override: soft task-level active execution time budget in minutes (`null`/`undefined` inherits global, `0` disables). */
+  softTimeBudgetMinutes?: number | null;
+  /** Project override: hard task-level cumulative active execution time cap in minutes (`null`/`undefined` inherits global, `0` disables). */
+  hardTimeBudgetMinutes?: number | null;
+  /** Project override: soft task-level USD cost budget (`null`/`undefined` inherits global, `0` disables). */
+  softCostBudgetUsd?: number | null;
   /** Project override: hard task-level cumulative USD cost limit (`null`/`undefined` inherits global, `0` disables). */
-  taskCostBudgetUsd?: number | null;
+  hardCostBudgetUsd?: number | null;
+  /** Project override: soft task-level token budget in millions (`M`) (`null`/`undefined` inherits global, `0` disables). */
+  softTokenBudgetM?: number | null;
   /** Project override: hard task-level cumulative token limit in millions (`M`) (`null`/`undefined` inherits global, `0` disables). */
+  hardTokenBudgetM?: number | null;
+  /** @deprecated Legacy alias for `softTimeBudgetMinutes`. */
+  taskTimeBudgetMinutes?: number | null;
+  /** @deprecated Legacy alias for `hardCostBudgetUsd`. */
+  taskCostBudgetUsd?: number | null;
+  /** @deprecated Legacy alias for `hardTokenBudgetM`. */
   taskTokenBudgetM?: number | null;
   /** Project override: how open Possibilities are selected for dispatch (`"llm"` or `"programmatic_cost"`; `null`/`undefined` inherits global). */
   possibilitySelectionMode?: PossibilitySelectionMode | null;
@@ -408,14 +427,31 @@ export interface RuntimeSettings {
   maxDispatchPerRound: number;
   /** Automatically dispatch queued Tasks within concurrency limits. */
   autoScheduleEnabled: boolean;
-  /** Global task-level active execution time budget in minutes (`0` disables / unlimited). */
+  /** Global task-level soft active execution time budget in minutes (`0` disables / unlimited). */
+  softTimeBudgetMinutes?: number;
+  /** Global task-level hard cumulative active execution time cap in minutes (`0` disables / unlimited). */
+  hardTimeBudgetMinutes?: number;
+  /** Global task-level soft USD cost budget (`0` disables / unlimited). */
+  softCostBudgetUsd?: number;
+  /** Global task-level hard cumulative USD cost cap (`0` disables / unlimited). */
+  hardCostBudgetUsd?: number;
+  /** Global task-level soft token budget in millions (`M`, `0` disables / unlimited). */
+  softTokenBudgetM?: number;
+  /** Global task-level hard cumulative token cap in millions (`M`, `0` disables / unlimited). */
+  hardTokenBudgetM?: number;
+  /** @deprecated Legacy alias for `softTimeBudgetMinutes` (accepted on patch/import). */
   taskTimeBudgetMinutes?: number;
-  /** Global task-level cumulative USD cost cap (`0` disables / unlimited). */
+  /** @deprecated Legacy alias for `hardCostBudgetUsd` (accepted on patch/import). */
   taskCostBudgetUsd?: number;
-  /** Global task-level cumulative token cap in millions (`M`, `0` disables / unlimited). */
+  /** @deprecated Legacy alias for `hardTokenBudgetM` (accepted on patch/import). */
   taskTokenBudgetM?: number;
   /** Possibility selection policy: `"llm"` (default, uses `plan.dispatch`) or `"programmatic_cost"` (A* minimum-cost). */
   possibilitySelectionMode?: PossibilitySelectionMode;
+  /**
+   * In `programmatic_cost` mode, wake Planner to generate fresh possibilities after this many
+   * settled Subagents since the last Planner call (`0` = automatic `2 × windowSize`).
+   */
+  plannerIntervalSubagents?: number;
   /** Re-queue an unfinished Task to the tail of the scheduler queue when it exhausts `maxSubagents`. */
   requeueOnMaxSubagents?: boolean;
   /** @deprecated Legacy alias for `requeueOnMaxSubagents` (accepted on patch/import). */
@@ -586,6 +622,12 @@ export interface Fact {
    * Static facts (`cred/*`, leaks, vulns) omit this / stay `false`.
    */
   dynamic?: boolean;
+  /**
+   * True when this Fact records a practically verified major breakthrough
+   * (e.g., privileged session/secret, verified execution/R/W primitive, internal pivot)
+   * eligible for downstream A* cost discount and one-time Subagent bonus quota.
+   */
+  milestone?: boolean;
   /** Container epoch active when this Fact was recorded. */
   containerEpoch?: number;
   /**
@@ -663,6 +705,15 @@ export interface Possibility {
    * every direction ever thought of.
    */
   supersededAt: string | null;
+  /**
+   * Set when a Possibility is temporarily parked (soft-frozen) while the runner
+   * focuses on a Breakthrough Fact's derivation chain. Unlike `supersededAt`, a
+   * dormant Possibility may be thawed back into the open pool if the primary
+   * breakthrough chain exhausts or stalls.
+   */
+  dormantAt?: string | null;
+  dormantByFactId?: string | null;
+  dormantReason?: string | null;
   /** Insertion sequence — total order against Facts. */
   seq: number;
   /** Structured forward operations executed along this edge to produce its target Fact(s). */

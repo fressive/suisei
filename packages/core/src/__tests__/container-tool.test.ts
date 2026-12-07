@@ -234,6 +234,60 @@ describe("container tool", () => {
     expect((result.content[0] as { text: string }).text).toContain("没有绑定平台");
   });
 
+  it("supports container(action='recreate') to close and rebuild an unresponsive instance with cooldown", async () => {
+    const { task, project } = setup();
+    let throttled = false;
+    let recreatedCount = 0;
+    const t = createContainerTool({
+      graph,
+      providers: registry.providers,
+      taskId: task.id,
+      resolveConfig: () => ({
+        kind: "tsec-benchmark",
+        config: { baseUrl: "https://x", token: "t" },
+      }),
+      resolveExternalId: () => graph.getTask(task.id)?.externalId ?? undefined,
+      canRecreate: () => (throttled ? "容器刚刚已重建过，请等待冷却" : undefined),
+      onRecreated: () => {
+        recreatedCount += 1;
+        throttled = true;
+      },
+      recordAddresses: (id, addresses) => {
+        for (const address of addresses) {
+          graph.createAsset({
+            projectId: project.id,
+            taskId: id,
+            kind: "host",
+            name: address,
+          });
+        }
+      },
+    });
+
+    const first = await t.execute(
+      "r1",
+      { action: "recreate", detail: "service returned 404 everywhere" },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect(first.isError).toBeFalsy();
+    expect(closed).toEqual(["web_sql_injection_01"]);
+    expect(started).toEqual(["web_sql_injection_01"]);
+    expect(recreatedCount).toBe(1);
+    expect((first.content[0] as { text: string }).text).toContain("重建新实例");
+
+    const second = await t.execute(
+      "r2",
+      { action: "recreate" },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect(second.isError).toBe(true);
+    expect((second.content[0] as { text: string }).text).toContain("冷却");
+  });
+
   /**
    * The hint gate.
    *

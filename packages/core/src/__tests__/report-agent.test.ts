@@ -284,15 +284,23 @@ describe("reporting & ReportAgent", () => {
         goals: Array<{ id: string }>;
       };
 
-      // Non-finished task cannot invoke ReportAgent
+      // Non-finished (active) task can also invoke ReportAgent manually for an interim report
       const earlyReportRes = await fetch(`${base}/api/tasks/${task1.id}/report`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ wait: true }),
       });
-      expect(earlyReportRes.status).toBe(409);
+      expect(earlyReportRes.status).toBe(200);
+      const earlyReportJson = (await earlyReportRes.json()) as {
+        ok: boolean;
+        report: { status: string; markdown: string };
+      };
+      expect(earlyReportJson.ok).toBe(true);
+      expect(earlyReportJson.report.status).toBe("ready");
+      expect(capturedPrompts[0]).toContain("阶段性报告说明");
+      expect(capturedPrompts[0]).toContain("状态为 `pending`");
 
-      // Mark finished via PATCH /status -> closes container & triggers auto ReportAgent asynchronously
+      // Mark finished via checker check -> closes container & triggers auto ReportAgent asynchronously
       await new Promise<void>((resolve) => {
         reportDelayResolve = resolve;
         void fetch(`${base}/api/tasks/${task1.id}/goals/${detail1.goals[0]!.id}/check`, {
@@ -304,7 +312,7 @@ describe("reporting & ReportAgent", () => {
         });
       });
 
-      // Poll until report1 becomes ready
+      // Poll until report1 becomes ready after the post-finish auto regeneration
       let report1Status = "";
       for (let i = 0; i < 30; i += 1) {
         const res = (await fetch(`${base}/api/tasks/${task1.id}/report`).then((r) => r.json())) as {
@@ -312,7 +320,7 @@ describe("reporting & ReportAgent", () => {
           effectiveAutoReport: boolean;
           hasCustomTemplate: boolean;
         };
-        if (res.report?.status === "ready") {
+        if (res.report?.status === "ready" && capturedPrompts.length >= 2) {
           report1Status = res.report.status;
           expect(res.effectiveAutoReport).toBe(true);
           expect(res.hasCustomTemplate).toBe(true);
@@ -322,7 +330,8 @@ describe("reporting & ReportAgent", () => {
         await new Promise((r) => setTimeout(r, 25));
       }
       expect(report1Status).toBe("ready");
-      expect(capturedPrompts[0]).toContain("自定义模板报告");
+      expect(capturedPrompts[1]).toContain("自定义模板报告");
+      expect(capturedPrompts[1]).not.toContain("阶段性报告说明");
 
       // Task 2: explicit per-task generateReport = false skips auto-report, then manual trigger succeeds
       const task2 = (await fetch(`${base}/api/tasks`, {
@@ -460,5 +469,53 @@ describe("reporting & ReportAgent", () => {
       "2026-11-24T12:00:00.000Z",
     );
     expect(combined).toContain("Demo");
+  });
+
+  it("generates interim reports for stopped/pending/active tasks using fallback progress steps and facts", async () => {
+    const db = new Database(":memory:");
+    const repos = createSqliteRepositories(db);
+    const graph = new GraphService(repos);
+
+    const project = graph.createProject("Interim Proj");
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "stopped-midway",
+      origin: "Target http://10.0.0.9:8080",
+      status: "stopped",
+      goals: [{ description: "Get admin shell", checkerKind: "manual" }],
+    });
+    const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+    const p1 = graph.declarePossibility({
+      taskId: task.id,
+      description: "Inspect exposed /actuator/env",
+      from: [origin.id],
+      path: "recon/actuator",
+    });
+    const f1 = graph.addFact({
+      taskId: task.id,
+      content: "Found Spring Boot actuator env exposing DB creds",
+      path: "recon/actuator",
+      origin: "agent",
+    })!;
+    graph.concludePossibility({ possibilityId: p1.id, factIds: [f1.id] });
+
+    let capturedPrompt = "";
+    const agent = new ReportAgent({
+      repos,
+      runPrompt: async ({ prompt }) => {
+        capturedPrompt = prompt;
+        return { text: "# stopped-midway 阶段性报告\n\n已发现 actuator 敏感信息。", modelRef: "mock/r" };
+      },
+    });
+
+    const report = await agent.generateTaskReport({ taskId: task.id, reason: "manual" });
+    expect(report.status).toBe("ready");
+    expect(report.markdown).toContain("阶段性报告");
+    expect(capturedPrompt).toContain("阶段性报告说明");
+    expect(capturedPrompt).toContain("状态为 `stopped`");
+    expect(capturedPrompt).toContain("## 阶段性推进步骤");
+    expect(capturedPrompt).toContain("Inspect exposed /actuator/env");
+    expect(capturedPrompt).toContain("Found Spring Boot actuator env exposing DB creds");
+    db.close();
   });
 });

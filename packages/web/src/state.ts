@@ -76,6 +76,7 @@ export interface UiPreferences {
   showAssets: boolean;
   showReserved: boolean;
   showUnclaimed: boolean;
+  onlyBreakthroughPaths: boolean;
   taskSortField: TaskSortField;
   taskSortDirection: TaskSortDirection;
 }
@@ -88,6 +89,7 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   showAssets: true,
   showReserved: true,
   showUnclaimed: true,
+  onlyBreakthroughPaths: false,
   taskSortField: "default",
   taskSortDirection: "asc",
 };
@@ -135,6 +137,10 @@ export function loadUiPreferences(): UiPreferences {
         typeof parsed.showUnclaimed === "boolean"
           ? parsed.showUnclaimed
           : DEFAULT_UI_PREFERENCES.showUnclaimed,
+      onlyBreakthroughPaths:
+        typeof parsed.onlyBreakthroughPaths === "boolean"
+          ? parsed.onlyBreakthroughPaths
+          : DEFAULT_UI_PREFERENCES.onlyBreakthroughPaths,
       taskSortField:
         parsed.taskSortField === "default" ||
         parsed.taskSortField === "title" ||

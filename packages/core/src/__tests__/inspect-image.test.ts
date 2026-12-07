@@ -220,7 +220,7 @@ img.save(${JSON.stringify(outsidePngPath)}, format="PNG")
         },
       });
 
-      // 1. Auto-preprocess .bmp -> converted PNG (3x upscaled) sent to vision model
+      // 1. Auto-preprocess .bmp -> converted raw_3x + clean_3x PNG sent to vision model
       const bmpResult = await tool.execute(
         "call_1",
         { path: "cap.bmp", prompt: "Transcribe the 4 characters." },
@@ -233,7 +233,7 @@ img.save(${JSON.stringify(outsidePngPath)}, format="PNG")
         .map((c) => c.text)
         .join("\n");
       expect(bmpText).toContain("model=openai/gpt-4.1");
-      expect(bmpText).toContain("mode=upscaled_3x_png");
+      expect(bmpText).toContain("mode=raw_3x+clean_3x_png");
       expect(bmpText).toContain("Exact characters: AB12");
       expect(capturedCalls[0]?.prompt).toBe("Transcribe the 4 characters.");
       expect(capturedCalls[0]?.mimeType).toBe("image/png");
@@ -287,6 +287,47 @@ img.save(${JSON.stringify(outsidePngPath)}, format="PNG")
         .map((c) => c.text)
         .join("\n");
       expect(textFileMsg).toContain("不是受支持的图片格式");
+
+      // 5. Explicit preprocess: "clean" runs morphological closing via preprocess_image.py --close
+      const cleanResult = await tool.execute(
+        "call_5",
+        { path: "cap.bmp", preprocess: "clean", prompt: "Transcribe cleanly." },
+        undefined,
+        undefined,
+        undefined as never,
+      );
+      const cleanText = cleanResult.content
+        .filter((c): c is { type: "text"; text: string } => c.type === "text")
+        .map((c) => c.text)
+        .join("\n");
+      expect(cleanText).toContain("mode=raw_3x+closed_3x_png");
+
+      // 6. Disabling prepScriptPath falls back cleanly to upscaled_3x_png
+      const fallbackTool = createInspectImageTool({
+        cwd: tempDir,
+        prepScriptPath: "",
+        sandbox: {
+          dataRoot: tempRoot,
+          taskRoot: tempDir,
+        },
+        resolveVisionModel: () => "openai/gpt-4.1",
+        completeVisionPrompt: async ({ model }) => ({
+          text: "AB12",
+          modelRef: model ?? "auto/vision",
+        }),
+      });
+      const fallbackResult = await fallbackTool.execute(
+        "call_6",
+        { path: "cap.bmp" },
+        undefined,
+        undefined,
+        undefined as never,
+      );
+      const fallbackText = fallbackResult.content
+        .filter((c): c is { type: "text"; text: string } => c.type === "text")
+        .map((c) => c.text)
+        .join("\n");
+      expect(fallbackText).toContain("mode=upscaled_3x_png");
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }

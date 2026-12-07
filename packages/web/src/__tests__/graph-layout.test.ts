@@ -1,6 +1,11 @@
 import cytoscape from "cytoscape";
 import { describe, expect, it } from "vitest";
-import { estimateLabelBounds, resolveNodeOverlaps } from "../components/GraphView.tsx";
+import { isBreakthroughFact } from "../api.ts";
+import {
+  estimateLabelBounds,
+  filterElementsByBreakthroughPaths,
+  resolveNodeOverlaps,
+} from "../components/GraphView.tsx";
 
 describe("GraphView Chinese label wrapping & de-overlap", () => {
   it("keeps wide Chinese DAG nodes and wrapped bottom labels non-overlapping in breadthfirst and cose", () => {
@@ -122,5 +127,127 @@ describe("GraphView Chinese label wrapping & de-overlap", () => {
 
       cy.destroy();
     }
+  });
+});
+
+describe("Breakthrough Fact highlighting & path filtering", () => {
+  it("recognizes explicit milestone facts and accepted validation facts while excluding negative/infra/reserved paths", () => {
+    expect(isBreakthroughFact({ path: "exploit/rce", content: "got shell", milestone: true })).toBe(
+      true,
+    );
+    expect(isBreakthroughFact({ path: "exploit/rce", content: "got shell" })).toBe(false);
+    expect(
+      isBreakthroughFact({ path: "negative/vuln/rce", content: "failed", milestone: true }),
+    ).toBe(false);
+    expect(
+      isBreakthroughFact({ path: "blocked/edge", content: "waf blocked", milestone: true }),
+    ).toBe(false);
+    expect(isBreakthroughFact({ path: "__origin__", content: "origin", milestone: true })).toBe(
+      false,
+    );
+    expect(
+      isBreakthroughFact({
+        path: "validation/goal_1",
+        content: "checker 判定 goal_1 已满足，获得 500 分",
+      }),
+    ).toBe(true);
+    expect(
+      isBreakthroughFact({
+        path: "validation/goal_1",
+        content: "checker 判定 goal_1 未满足，flag 错误",
+      }),
+    ).toBe(false);
+  });
+
+  it("keeps only ancestors, descendants, and attached assets on paths containing a breakthrough fact", () => {
+    const elements: Parameters<typeof filterElementsByBreakthroughPaths>[0] = [
+      {
+        group: "nodes",
+        data: { id: "fact:origin", kind: "fact", path: "__origin__", label: "Origin", detail: "" },
+      },
+      {
+        group: "nodes",
+        data: { id: "fact:recon", kind: "fact", path: "surface/api", label: "API", detail: "" },
+      },
+      {
+        group: "nodes",
+        data: { id: "pos:hub", kind: "possibility", path: "surface/probe", label: "Probe", detail: "", concluded: true },
+      },
+      {
+        group: "nodes",
+        data: {
+          id: "fact:bt",
+          kind: "fact",
+          path: "exploit/sqli",
+          label: "★ SQLi",
+          detail: "",
+          breakthrough: true,
+        },
+        classes: "breakthrough",
+      },
+      {
+        group: "nodes",
+        data: { id: "fact:dead_sibling", kind: "fact", path: "negative/xss", label: "No XSS", detail: "" },
+      },
+      {
+        group: "nodes",
+        data: { id: "fact:noise_branch", kind: "fact", path: "surface/ports", label: "Ports", detail: "" },
+      },
+      {
+        group: "nodes",
+        data: { id: "pos:next", kind: "possibility", path: "exploit/dblink", label: "dblink", detail: "", claimed: true },
+      },
+      {
+        group: "nodes",
+        data: { id: "fact:down", kind: "fact", path: "cred/vault", label: "DB Creds", detail: "" },
+      },
+      {
+        group: "nodes",
+        data: { id: "goal:1", kind: "goal", path: "__goal__", label: "Flag", detail: "", satisfied: true },
+      },
+      {
+        group: "nodes",
+        data: { id: "goal:unreached", kind: "goal", path: "__goal__", label: "Other", detail: "", satisfied: false },
+      },
+      {
+        group: "nodes",
+        data: { id: "asset:target", kind: "asset", path: "", label: "target", detail: "" },
+      },
+      {
+        group: "nodes",
+        data: { id: "asset:noise", kind: "asset", path: "", label: "noise", detail: "" },
+      },
+      // Causal edges
+      { group: "edges", data: { id: "e1", source: "fact:origin", target: "fact:recon", path: "", label: "" } },
+      { group: "edges", data: { id: "e2", source: "fact:recon", target: "pos:hub", path: "", label: "", concluded: true } },
+      { group: "edges", data: { id: "e3", source: "pos:hub", target: "fact:bt", path: "", label: "", concluded: true } },
+      { group: "edges", data: { id: "e4", source: "pos:hub", target: "fact:dead_sibling", path: "", label: "", concluded: true } },
+      { group: "edges", data: { id: "e5", source: "fact:origin", target: "fact:noise_branch", path: "", label: "" } },
+      { group: "edges", data: { id: "e6", source: "fact:bt", target: "pos:next", path: "", label: "" } },
+      { group: "edges", data: { id: "e7", source: "pos:next", target: "fact:down", path: "", label: "" } },
+      { group: "edges", data: { id: "e8", source: "fact:down", target: "goal:1", path: "", label: "" } },
+      // Asset attachment edges (must follow kept facts, not act as causal bridges)
+      { group: "edges", data: { id: "asset-edge:recon", source: "fact:recon", target: "asset:target", path: "", label: "" } },
+      { group: "edges", data: { id: "asset-edge:noise", source: "fact:noise_branch", target: "asset:noise", path: "", label: "" } },
+    ];
+
+    const filtered = filterElementsByBreakthroughPaths(elements, new Set(["fact:bt"]));
+    const nodeIds = new Set(
+      filtered.filter((el) => el.group === "nodes").map((el) => el.data.id),
+    );
+    const edgeIds = new Set(
+      filtered.filter((el) => el.group === "edges").map((el) => el.data.id),
+    );
+
+    expect(nodeIds).toEqual(
+      new Set(["fact:origin", "fact:recon", "pos:hub", "fact:bt", "pos:next", "fact:down", "goal:1", "asset:target"]),
+    );
+    expect(edgeIds).toEqual(new Set(["e1", "e2", "e3", "e6", "e7", "e8", "asset-edge:recon"]));
+    expect(nodeIds.has("fact:dead_sibling")).toBe(false);
+    expect(nodeIds.has("fact:noise_branch")).toBe(false);
+    expect(nodeIds.has("goal:unreached")).toBe(false);
+    expect(nodeIds.has("asset:noise")).toBe(false);
+
+    expect(filterElementsByBreakthroughPaths(elements, new Set())).toEqual([]);
   });
 });

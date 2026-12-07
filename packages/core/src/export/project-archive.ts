@@ -7,6 +7,7 @@ import { parseEdgeOperations } from "../graph/edge-operations.ts";
 import { parsePossibilityCostProfile } from "../graph/possibility-cost.ts";
 import type { GraphService } from "../graph/graph-service.ts";
 import { computeFactId, newId, now, verifyFactId } from "../ids.ts";
+import { normalizeLegacyProjectBudgets } from "../settings.ts";
 import type { WorkspaceManager } from "../orchestrator/workspace.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import type {
@@ -1173,6 +1174,7 @@ function validateProjectBundle(raw: unknown): ProjectExportBundle {
               ? fObj["createdAt"]
               : task.createdAt,
           ...(fObj["dynamic"] === true ? { dynamic: true } : {}),
+          ...(fObj["milestone"] === true ? { milestone: true } : {}),
           ...(containerEpoch !== undefined ? { containerEpoch } : {}),
           seq: typeof fObj["seq"] === "number" && Number.isFinite(fObj["seq"]) ? fObj["seq"] : 0,
         };
@@ -1286,6 +1288,15 @@ function validateProjectBundle(raw: unknown): ProjectExportBundle {
             : task.createdAt,
         concludedAt: optionalStringOrNull(pObj["concludedAt"]),
         supersededAt: optionalStringOrNull(pObj["supersededAt"]),
+        ...(optionalStringOrNull(pObj["dormantAt"])
+          ? { dormantAt: optionalStringOrNull(pObj["dormantAt"]) }
+          : {}),
+        ...(optionalStringOrNull(pObj["dormantByFactId"])
+          ? { dormantByFactId: optionalStringOrNull(pObj["dormantByFactId"]) }
+          : {}),
+        ...(optionalStringOrNull(pObj["dormantReason"])
+          ? { dormantReason: optionalStringOrNull(pObj["dormantReason"]) }
+          : {}),
         seq: typeof pObj["seq"] === "number" && Number.isFinite(pObj["seq"]) ? pObj["seq"] : 0,
         ...(parsedOperations ? { operations: parsedOperations } : {}),
         ...(parsedCostProfile ? { costProfile: parsedCostProfile } : {}),
@@ -1495,6 +1506,12 @@ function validateProjectBundle(raw: unknown): ProjectExportBundle {
 function validateProjectSettings(settings: ProjectSettings): void {
   const normalizeOptionalNumber = (
     field:
+      | "softTimeBudgetMinutes"
+      | "hardTimeBudgetMinutes"
+      | "softCostBudgetUsd"
+      | "hardCostBudgetUsd"
+      | "softTokenBudgetM"
+      | "hardTokenBudgetM"
       | "taskTimeBudgetMinutes"
       | "taskCostBudgetUsd"
       | "taskTokenBudgetM"
@@ -1514,12 +1531,23 @@ function validateProjectSettings(settings: ProjectSettings): void {
     }
     settings[field] = integerOnly ? Math.floor(raw) : raw;
   };
+  normalizeOptionalNumber("softTimeBudgetMinutes", false);
+  normalizeOptionalNumber("hardTimeBudgetMinutes", false);
+  normalizeOptionalNumber("softCostBudgetUsd", false);
+  normalizeOptionalNumber("hardCostBudgetUsd", false);
+  normalizeOptionalNumber("softTokenBudgetM", false);
+  normalizeOptionalNumber("hardTokenBudgetM", false);
   normalizeOptionalNumber("taskTimeBudgetMinutes", false);
   normalizeOptionalNumber("taskCostBudgetUsd", false);
   normalizeOptionalNumber("taskTokenBudgetM", false);
   normalizeOptionalNumber("autoHintAfterMinutes", false);
   normalizeOptionalNumber("autoHintAfterRounds", true);
   normalizeOptionalNumber("autoHintAfterTokensM", false);
+  const migrated = normalizeLegacyProjectBudgets(settings);
+  delete settings.taskTimeBudgetMinutes;
+  delete settings.taskCostBudgetUsd;
+  delete settings.taskTokenBudgetM;
+  Object.assign(settings, migrated);
 
   if ("possibilitySelectionMode" in settings) {
     const rawMode = (settings as unknown as Record<string, unknown>)["possibilitySelectionMode"];

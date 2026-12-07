@@ -989,9 +989,12 @@ describe("api server", () => {
         timeoutMs: 600_000,
         maxSubagents: 15,
         maxDispatchPerRound: 4,
-        taskTimeBudgetMinutes: 0,
-        taskCostBudgetUsd: 0,
-        taskTokenBudgetM: 0,
+        softTimeBudgetMinutes: 0,
+        hardTimeBudgetMinutes: 0,
+        softCostBudgetUsd: 0,
+        hardCostBudgetUsd: 0,
+        softTokenBudgetM: 0,
+        hardTokenBudgetM: 0,
         possibilitySelectionMode: "llm",
         dynamicSubagentBudget: false,
         autoScheduleEnabled: false,
@@ -1028,7 +1031,7 @@ describe("api server", () => {
         importedKeys: string[];
         runtime: { maxConcurrentSubagents: number; agentModel: string; maxConcurrentRemoteTasks: number };
       };
-      expect(importConcJson.importedKeys).toHaveLength(27);
+      expect(importConcJson.importedKeys).toHaveLength(30);
       expect(importConcJson.runtime.maxConcurrentSubagents).toBe(12);
       expect(importConcJson.runtime.maxConcurrentRemoteTasks).toBe(3);
       expect(importConcJson.runtime.agentModel).toBe("corp-gateway/corp-gpt");

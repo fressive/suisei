@@ -11,7 +11,8 @@ export type SchedulePolicy =
   | "solves_desc"
   | "solves_asc"
   | "difficulty_asc"
-  | "difficulty_desc";
+  | "difficulty_desc"
+  | "adaptive_cost";
 
 export interface TaskMeta {
   requiresContainer?: boolean;
@@ -87,6 +88,12 @@ export interface ProjectSettings {
   scope?: string;
   autoReportEnabled?: boolean;
   reportTemplate?: string;
+  softTimeBudgetMinutes?: number | null;
+  hardTimeBudgetMinutes?: number | null;
+  softCostBudgetUsd?: number | null;
+  hardCostBudgetUsd?: number | null;
+  softTokenBudgetM?: number | null;
+  hardTokenBudgetM?: number | null;
   taskTimeBudgetMinutes?: number | null;
   taskCostBudgetUsd?: number | null;
   taskTokenBudgetM?: number | null;
@@ -549,8 +556,39 @@ export interface Fact {
   discoveredBy: string | null;
   createdAt: string;
   dynamic?: boolean;
+  milestone?: boolean;
   containerEpoch?: number;
   seq: number;
+}
+
+const NON_BREAKTHROUGH_FACT_PREFIXES = [
+  "negative/",
+  "blocked/",
+  "infra/",
+  "__",
+  "asset/",
+  "container/",
+  "state/",
+] as const;
+
+const ACCEPTED_VALIDATION_RE = /接受|已接收|已满足|部分成果已提交/;
+const REJECTED_VALIDATION_RE = /平台拒绝|未满足|flag 错误/;
+
+/**
+ * Mirror backend `isBreakthroughFact` semantics so GraphView, Inspector, and
+ * Timeline highlight the exact Facts treated as verified breakthroughs.
+ */
+export function isBreakthroughFact(
+  fact: Pick<Fact, "path" | "milestone" | "content">,
+): boolean {
+  const low = fact.path.trim().toLowerCase();
+  if (NON_BREAKTHROUGH_FACT_PREFIXES.some((prefix) => low.startsWith(prefix))) {
+    return false;
+  }
+  if (low.startsWith("validation/")) {
+    return !REJECTED_VALIDATION_RE.test(fact.content) && ACCEPTED_VALIDATION_RE.test(fact.content);
+  }
+  return fact.milestone === true;
 }
 
 export interface PossibilityCostProfile {
@@ -581,6 +619,9 @@ export interface Possibility {
   createdAt: string;
   concludedAt: string | null;
   supersededAt?: string | null;
+  dormantAt?: string | null;
+  dormantByFactId?: string | null;
+  dormantReason?: string | null;
   seq: number;
   sources?: string[];
   targets?: string[];
@@ -638,10 +679,17 @@ export interface RuntimeSettings {
   maxSubagents: number;
   maxRounds?: number;
   maxDispatchPerRound: number;
+  softTimeBudgetMinutes?: number;
+  hardTimeBudgetMinutes?: number;
+  softCostBudgetUsd?: number;
+  hardCostBudgetUsd?: number;
+  softTokenBudgetM?: number;
+  hardTokenBudgetM?: number;
   taskTimeBudgetMinutes?: number;
   taskCostBudgetUsd?: number;
   taskTokenBudgetM?: number;
   possibilitySelectionMode?: PossibilitySelectionMode;
+  plannerIntervalSubagents?: number;
   autoScheduleEnabled: boolean;
   requeueOnMaxSubagents?: boolean;
   requeueOnMaxRounds?: boolean;

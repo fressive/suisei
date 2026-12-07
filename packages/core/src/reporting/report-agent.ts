@@ -52,12 +52,14 @@ export function buildReportPrompt(context: GoalReportContext, template: string):
     winningFacts,
     fallbackFacts,
     winningSteps,
+    fallbackSteps,
     goalSections,
     assets,
     acceptedFlags,
     evidenceSnippets,
   } = context;
 
+  const isTaskFinished = task.status === "finished" || task.status === "completed";
   const satisfiedCount = goals.filter((g) => g.satisfied).length;
   const goalSummary = `${satisfiedCount}/${goals.length} 已满足`;
 
@@ -75,6 +77,11 @@ export function buildReportPrompt(context: GoalReportContext, template: string):
     "1. **严守事实边界**：只能陈述下方已验证事实、资产、Flag 与命令证据中真实出现的内容，禁止编造任何 URL、IP、端口号、口令、命令或未验收的 Flag。",
     "2. **围绕 Goal 路径提炼**：优先按 Goal 因果链条（从初始入口 → 中间突破 → Goal 达成）组织逻辑，自动剔除无效试错与重复探索噪音。",
     "3. **严格遵循模板**：保留模板的一级/二级章节结构与格式风格；把模板里的 `{{...}}` 占位符替换为真实内容；直接输出完整 Markdown 正文（不要用额外说明包裹）。",
+    ...(isTaskFinished
+      ? []
+      : [
+          `4. **阶段性报告说明**：当前任务尚未完成（状态为 \`${task.status}\`），请客观总结截至目前已完成目标、阶段性突破线索、已发现资产与待推进方向，明确标注未达成 Goal 的现状，严禁虚构尚未取得的成果。`,
+        ]),
     "",
     "## 报告模板",
     "```markdown",
@@ -129,6 +136,16 @@ export function buildReportPrompt(context: GoalReportContext, template: string):
       ),
     );
   }
+  if (fallbackSteps.length > 0) {
+    lines.push(
+      "",
+      "## 阶段性推进步骤",
+      ...fallbackSteps.map(
+        (step) =>
+          `- [${step.path || "step"}] ${step.description}（前驱: ${step.sourceFactIds.map((id) => `\`${id.slice(0, 8)}\``).join(", ")}）`,
+      ),
+    );
+  }
 
   const keyFacts = (winningFacts.length > 0 ? winningFacts : fallbackFacts).slice(
     -MAX_PROMPT_WINNING_FACTS,
@@ -141,6 +158,10 @@ export function buildReportPrompt(context: GoalReportContext, template: string):
         : `## 关键非负结论 Fact (${keyFacts.length})`,
       ...keyFacts.map(renderFactLine),
     );
+  }
+  if (winningFacts.length > 0 && fallbackFacts.length > 0) {
+    const extraFacts = fallbackFacts.slice(-MAX_PROMPT_WINNING_FACTS);
+    lines.push("", `## 其他阶段性非负发现 (${extraFacts.length})`, ...extraFacts.map(renderFactLine));
   }
 
   if (evidenceSnippets.length > 0) {
@@ -220,11 +241,6 @@ export class ReportAgent {
     const task = repos.tasks.get(input.taskId);
     if (!task) {
       throw new Error(`task ${input.taskId} does not exist`);
-    }
-    if (task.status !== "finished" && task.status !== "completed") {
-      throw new Error(
-        `仅可为已完成 (finished/completed) 的任务生成报告，当前状态为 ${task.status}`,
-      );
     }
 
     const project = repos.projects.get(task.projectId);

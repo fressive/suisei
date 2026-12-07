@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
+  isBreakthroughFact,
   type AgentKind,
   type AgentMessageBlock,
   type AgentRunDetail,
@@ -887,17 +888,24 @@ export function AgentsPanel({
                         </button>
                       )}
 
-                      {detail?.producedFacts.map((fact) => (
-                        <button
-                          key={fact.id}
-                          type="button"
-                          onClick={() => onLocateGraphNode?.({ kind: "fact", id: fact.id })}
-                          className="cursor-pointer rounded border border-[var(--color-ok)]/40 bg-[var(--color-ok)]/10 px-2 py-0.5 font-mono text-[10px] text-[var(--color-ok)] hover:bg-[var(--color-ok)]/20"
-                          title={fact.content}
-                        >
-                          +Fact [{fact.path}]
-                        </button>
-                      ))}
+                      {detail?.producedFacts.map((fact) => {
+                        const breakthrough = isBreakthroughFact(fact);
+                        return (
+                          <button
+                            key={fact.id}
+                            type="button"
+                            onClick={() => onLocateGraphNode?.({ kind: "fact", id: fact.id })}
+                            className={`cursor-pointer rounded border px-2 py-0.5 font-mono text-[10px] ${
+                              breakthrough
+                                ? "border-[var(--color-warn)]/55 bg-[var(--color-warn)]/15 font-semibold text-[var(--color-warn)] hover:bg-[var(--color-warn)]/25"
+                                : "border-[var(--color-ok)]/40 bg-[var(--color-ok)]/10 text-[var(--color-ok)] hover:bg-[var(--color-ok)]/20"
+                            }`}
+                            title={fact.content}
+                          >
+                            {breakthrough ? `★ +Fact [${fact.path}]` : `+Fact [${fact.path}]`}
+                          </button>
+                        );
+                      })}
 
                       {detail?.childAgents.map((child) => (
                         <button

@@ -1,10 +1,12 @@
 import { now } from "../ids.ts";
 import type { GraphService } from "../graph/graph-service.ts";
+import { buildTaskSoftBudgetResetMeta } from "../plugins/auto-hint.ts";
 import { isPlatformRunFinishedError } from "../plugins/sync.ts";
 import { tripTargetCircuitBreaker } from "../plugins/target-circuit-breaker.ts";
 import type { PlatformProvider } from "../plugins/types.ts";
 import type { Repositories, StoredQueueEntry } from "../repositories/interfaces.ts";
 import { parseDifficultyLabelRank } from "./dynamic-budget.ts";
+import { estimateTaskScheduleCost } from "./task-schedule-cost.ts";
 import type {
   Asset,
   RuntimeSettings,
@@ -52,6 +54,8 @@ export interface TaskSchedulerOptions {
   llmMaxRetryBackoffMs?: number;
   /** Global scheduler cooldown (ms) when provider quota/billing limit is exhausted (default 60s). */
   llmQuotaCooldownMs?: number;
+  /** Called when new tasks enter the queue or scheduler limits change so running tasks can re-check soft budgets. */
+  onQueuePressureChanged?: () => void;
 }
 
 export interface EnqueueTasksResult {
@@ -132,16 +136,24 @@ function difficultyValue(meta: TaskMeta | undefined, unknownRank: number): numbe
  * and difficulty comparators when selected.
  */
 export function sortQueuedEntries<
-  T extends { position: number; meta?: TaskMeta; requeueCount?: number },
+  T extends { position: number; meta?: TaskMeta; requeueCount?: number; scheduleCost?: number },
 >(items: readonly T[], policy: SchedulePolicy): T[] {
   const copy = [...items];
   copy.sort((a, b) => {
-    if (policy !== "fifo") {
+    if (policy !== "fifo" && policy !== "adaptive_cost") {
       const ra = a.requeueCount ?? 0;
       const rb = b.requeueCount ?? 0;
       if (ra !== rb) return ra - rb;
     }
-    if (policy === "solves_desc") {
+    if (policy === "adaptive_cost") {
+      const ca = typeof (a as { scheduleCost?: number }).scheduleCost === "number"
+        ? (a as { scheduleCost: number }).scheduleCost
+        : Number.MAX_SAFE_INTEGER;
+      const cb = typeof (b as { scheduleCost?: number }).scheduleCost === "number"
+        ? (b as { scheduleCost: number }).scheduleCost
+        : Number.MAX_SAFE_INTEGER;
+      if (Math.abs(ca - cb) > 1e-6) return ca - cb;
+    } else if (policy === "solves_desc") {
       const sa = typeof a.meta?.solveCount === "number" ? a.meta.solveCount : -1;
       const sb = typeof b.meta?.solveCount === "number" ? b.meta.solveCount : -1;
       if (sa !== sb) return sb - sa;
@@ -679,6 +691,7 @@ export class TaskScheduler {
       this.clearRemoteCapacityPause();
       this.clearRemotePreparePause();
       this.pump();
+      this.options.onQueuePressureChanged?.();
       this.emitState();
     }
 
@@ -773,10 +786,60 @@ export class TaskScheduler {
     this.pump();
   }
 
-  private resetTaskTimeBudgetWindow(taskId: string, timestamp = now()): void {
+  private countQueuedAndRunningTasks(includeTaskId?: string): number {
+    const ids = new Set<string>();
+    const addIfNonTerminal = (taskId: string): void => {
+      const task = this.options.graph.getTask(taskId);
+      if (task && !isTerminalTaskStatus(task.status)) {
+        ids.add(taskId);
+      }
+    };
+    for (const id of this.options.listRunningTaskIds()) {
+      addIfNonTerminal(id);
+    }
+    for (const id of this.preparing.keys()) {
+      addIfNonTerminal(id);
+    }
+    for (const entry of this.options.repos.schedulerQueue.list()) {
+      const task = this.options.graph.getTask(entry.taskId);
+      if (!task || isTerminalTaskStatus(task.status)) continue;
+      if (isRunnableTaskStatus(task.status) || entry.status === "dispatched") {
+        ids.add(entry.taskId);
+      }
+    }
+    if (includeTaskId) {
+      addIfNonTerminal(includeTaskId);
+    }
+    return ids.size;
+  }
+
+  /**
+   * Whether a running Task exceeding its soft budget should turn ACTIVE and
+   * rotate back to the scheduler queue. Returns false when total non-terminal
+   * queued/running tasks (including `taskId`) <= `maxConcurrentTasks`.
+   */
+  shouldRotateOnSoftBudget(taskId: string): boolean {
+    if (this.disposed) return false;
+    const task = this.options.graph.getTask(taskId);
+    if (!task || isTerminalTaskStatus(task.status)) {
+      return false;
+    }
+    const settings = this.options.getSettings();
+    const existing = this.options.repos.schedulerQueue.get(taskId);
+    if (!existing && !settings.autoScheduleEnabled) {
+      return false;
+    }
+    const limit = Math.max(1, settings.maxConcurrentTasks);
+    return this.countQueuedAndRunningTasks(taskId) > limit;
+  }
+
+  private resetTaskSoftBudgetWindows(taskId: string, timestamp = now()): void {
     try {
       if (typeof this.options.graph.updateTaskMeta === "function") {
-        this.options.graph.updateTaskMeta(taskId, { timeBudgetResetAt: timestamp });
+        this.options.graph.updateTaskMeta(
+          taskId,
+          buildTaskSoftBudgetResetMeta(this.options.repos, taskId, timestamp),
+        );
       }
     } catch {
       /* ignore deleted task */
@@ -811,7 +874,7 @@ export class TaskScheduler {
     this.requeueCounts.set(task.id, (this.requeueCounts.get(task.id) ?? 0) + 1);
     this.resetLlmDeferralCount(task.id);
     this.clearLlmDeferral(task.id);
-    this.resetTaskTimeBudgetWindow(task.id, timestamp);
+    this.resetTaskSoftBudgetWindows(task.id, timestamp);
     this.options.onLog?.("info", message(task.title), {
       taskId: task.id,
       projectId: task.projectId,
@@ -827,6 +890,8 @@ export class TaskScheduler {
       deferToBack?: boolean;
       requeueOnMaxSubagents?: boolean;
       requeueOnMaxRounds?: boolean;
+      requeueOnSoftBudget?: boolean;
+      softBudgetKind?: "time" | "cost";
       requeueOnTimeBudget?: boolean;
       llmQuotaExhausted?: boolean;
       preserveOnShutdown?: boolean;
@@ -856,7 +921,7 @@ export class TaskScheduler {
           addedAt: timestamp,
         });
         this.requeueCounts.set(task.id, (this.requeueCounts.get(task.id) ?? 0) + 1);
-        this.resetTaskTimeBudgetWindow(task.id, timestamp);
+        this.resetTaskSoftBudgetWindows(task.id, timestamp);
         if (options.hadProgress) {
           this.resetLlmDeferralCount(task.id);
         }
@@ -888,10 +953,13 @@ export class TaskScheduler {
     }
 
     if (
-      options?.requeueOnTimeBudget &&
+      (options?.requeueOnSoftBudget || options?.requeueOnTimeBudget) &&
       this.rotateTaskToQueueBack(
         taskId,
-        (title) => `任务 "${title}" 已达单任务总时间预算，已移至调度队列末尾等待继续运行`,
+        (title) =>
+          options.softBudgetKind === "cost"
+            ? `任务 "${title}" 已达软费用/Token 预算，已转为 active 并移至调度队列末尾等待继续运行`
+            : `任务 "${title}" 已达软时间预算，已转为 active 并移至调度队列末尾等待继续运行`,
         false,
       )
     ) {
@@ -927,6 +995,7 @@ export class TaskScheduler {
     // platform slot; reclaim it before the first dispatch attempt deadlocks.
     this.reclaimOrphanedRemoteContainers();
     this.pump();
+    this.options.onQueuePressureChanged?.();
     this.emitState();
   }
 
@@ -985,12 +1054,15 @@ export class TaskScheduler {
 
     const allEntries = this.options.repos.schedulerQueue.list();
     const staleIds: string[] = [];
+    const useAdaptiveCost = settings.schedulePolicy === "adaptive_cost";
+    const nowMs = Date.now();
     const candidates: Array<{
       entry: StoredQueueEntry;
       position: number;
       requeueCount: number;
       task: Task;
       meta?: TaskMeta;
+      scheduleCost?: number;
     }> = [];
 
     for (const entry of allEntries) {
@@ -1012,12 +1084,30 @@ export class TaskScheduler {
         }
         this.clearLlmDeferral(task.id);
       }
+      const requeueCount = this.requeueCounts.get(task.id) ?? 0;
+      let scheduleCost: number | undefined;
+      if (useAdaptiveCost) {
+        const queuedAtMs = Date.parse(entry.addedAt);
+        const estimate = estimateTaskScheduleCost({
+          task,
+          goals: this.options.graph.listGoals(task.id),
+          facts: this.options.repos.facts.listByTask(task.id),
+          possibilities: this.options.repos.possibilities.listByTaskWithSources(task.id),
+          runs: this.options.repos.agentRuns.listByTask(task.id),
+          retractedFactIds: new Set(this.options.repos.facts.listRetractedIds(task.id)),
+          requeueCount,
+          ...(Number.isFinite(queuedAtMs) ? { queuedAtMs } : {}),
+          nowMs,
+        });
+        scheduleCost = estimate.score;
+      }
       candidates.push({
         entry,
         position: entry.position,
-        requeueCount: this.requeueCounts.get(task.id) ?? 0,
+        requeueCount,
         task,
         ...(task.meta ? { meta: task.meta } : {}),
+        ...(scheduleCost !== undefined ? { scheduleCost } : {}),
       });
     }
 
@@ -1129,7 +1219,7 @@ export class TaskScheduler {
         return;
       }
       if ((this.requeueCounts.get(task.id) ?? 0) > 0) {
-        this.resetTaskTimeBudgetWindow(task.id);
+        this.resetTaskSoftBudgetWindows(task.id);
       }
       this.options.startTask(task.id);
     } catch (err) {

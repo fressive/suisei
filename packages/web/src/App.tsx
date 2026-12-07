@@ -37,9 +37,6 @@ const BackgroundTasksPanel = lazy(() =>
 const ReportTab = lazy(() =>
   import("./components/ReportTab.tsx").then((m) => ({ default: m.ReportTab })),
 );
-const ModelsModal = lazy(() =>
-  import("./components/ModelsModal.tsx").then((m) => ({ default: m.ModelsModal })),
-);
 const ProjectModal = lazy(() =>
   import("./components/ProjectModal.tsx").then((m) => ({ default: m.ProjectModal })),
 );
@@ -81,7 +78,6 @@ import {
   IconChevronDown,
   IconChevronRight,
   IconClose,
-  IconCpu,
   IconFolder,
   IconGraph,
   IconPlay,
@@ -226,7 +222,6 @@ export function App(): React.ReactElement {
   const [taskModalOpen, setTaskModalOpen] = useState(false);
   const [reopenTaskAfterProject, setReopenTaskAfterProject] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
-  const [modelsModalOpen, setModelsModalOpen] = useState(false);
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const [deleteTaskConfirmOpen, setDeleteTaskConfirmOpen] = useState(false);
   const [deletingTask, setDeletingTask] = useState(false);
@@ -291,10 +286,10 @@ export function App(): React.ReactElement {
   }, [refreshModelCatalog]);
 
   useEffect(() => {
-    if (settingsModalOpen || modelsModalOpen || projectModal.open || taskCenterTab === "agents") {
+    if (settingsModalOpen || projectModal.open || taskCenterTab === "agents") {
       void ensureModelCatalog();
     }
-  }, [ensureModelCatalog, modelsModalOpen, projectModal.open, settingsModalOpen, taskCenterTab]);
+  }, [ensureModelCatalog, projectModal.open, settingsModalOpen, taskCenterTab]);
 
   const loadOverview = useCallback(async () => {
     try {
@@ -1358,17 +1353,8 @@ export function App(): React.ReactElement {
               <Button
                 size="sm"
                 variant="ghost"
-                onClick={() => setModelsModalOpen(true)}
-                title="模型、Provider 与 API Key 管理"
-              >
-                <IconCpu size={13} />
-                <span>模型</span>
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
                 onClick={() => setSettingsModalOpen(true)}
-                title="系统与运行设置"
+                title="系统与模型设置"
               >
                 <IconSettings size={13} />
                 <span>设置</span>
@@ -1426,17 +1412,6 @@ export function App(): React.ReactElement {
                         <span className="truncate">当前项目设置</span>
                       </button>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMobileMoreOpen(false);
-                        setModelsModalOpen(true);
-                      }}
-                      className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[var(--color-text)] hover:bg-[var(--color-panel-2)]"
-                    >
-                      <IconCpu size={12} className="text-[var(--color-muted)]" />
-                      <span>模型管理</span>
-                    </button>
                     <button
                       type="button"
                       onClick={() => {
@@ -2594,21 +2569,7 @@ export function App(): React.ReactElement {
             onSettingsSaved={setSettingsMeta}
             onRefreshSettings={refreshSettings}
             onRefreshCatalog={refreshModelCatalog}
-            onOpenModels={() => setModelsModalOpen(true)}
             onClose={() => setSettingsModalOpen(false)}
-          />
-        </Suspense>
-      )}
-
-      {modelsModalOpen && (
-        <Suspense fallback={null}>
-          <ModelsModal
-            open={modelsModalOpen}
-            catalog={modelCatalog}
-            settingsMeta={settingsMeta}
-            onRefreshCatalog={refreshModelCatalog}
-            onSettingsSaved={setSettingsMeta}
-            onClose={() => setModelsModalOpen(false)}
           />
         </Suspense>
       )}

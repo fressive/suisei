@@ -3,6 +3,7 @@ import {
   api,
   formatAssetComponent,
   getAssetDetails,
+  isBreakthroughFact,
   type AgentRunSummary,
   type Asset,
   type AssetComponent,
@@ -156,7 +157,7 @@ export function InspectorPanel({
 
   const satisfiedCount = graph.goals.filter((g) => g.satisfied).length;
   const openPosCount = graph.possibilities.filter(
-    (p) => !p.toFactId && !p.toGoalId && !p.supersededAt,
+    (p) => !p.toFactId && !p.toGoalId && !p.supersededAt && !p.dormantAt,
   ).length;
   const taskAssetCount = filterTaskAssets(task, graph).length;
 
@@ -454,18 +455,40 @@ function SelectedNodeCard({
       p.sources?.includes(fact.id),
     );
     const pathTone = getPathToneColor(fact.path);
-    badge = fact.dynamic
-      ? fact.containerEpoch
-        ? `FACT · DYNAMIC (E${fact.containerEpoch})`
-        : "FACT · DYNAMIC"
-      : "FACT 详情";
-    badgeColor = fact.dynamic ? "var(--color-warn)" : pathTone;
+    const breakthrough = isBreakthroughFact(fact);
+    badge = breakthrough
+      ? fact.dynamic
+        ? fact.containerEpoch
+          ? `★ FACT · 突破 · DYNAMIC (E${fact.containerEpoch})`
+          : "★ FACT · 突破 · DYNAMIC"
+        : "★ FACT · 突破"
+      : fact.dynamic
+        ? fact.containerEpoch
+          ? `FACT · DYNAMIC (E${fact.containerEpoch})`
+          : "FACT · DYNAMIC"
+        : "FACT 详情";
+    badgeColor = breakthrough
+      ? "var(--color-warn)"
+      : fact.dynamic
+        ? "var(--color-warn)"
+        : pathTone;
     body = (
       <div className="space-y-3">
         {/* Main content card */}
-        <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)]/70 p-3">
+        <div
+          className={`rounded-lg border p-3 ${
+            breakthrough
+              ? "border-[var(--color-warn)]/45 bg-[var(--color-warn)]/8"
+              : "border-[var(--color-border)] bg-[var(--color-bg)]/70"
+          }`}
+        >
           <div className="mb-2 flex items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5">
+              {breakthrough && (
+                <span className="rounded border border-[var(--color-warn)]/50 bg-[var(--color-warn)]/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--color-warn)]">
+                  ★ Breakthrough
+                </span>
+              )}
               <button
                 type="button"
                 onClick={() => onFilterPathAndBack?.(fact.path)}
@@ -634,9 +657,11 @@ function SelectedNodeCard({
                   ? "已结题"
                   : p.supersededAt
                     ? "已替代"
-                    : p.owner
-                      ? "执行中"
-                      : "待派发";
+                    : p.dormantAt
+                      ? "已冻结"
+                      : p.owner
+                        ? "执行中"
+                        : "待派发";
                 return (
                   <li key={p.id}>
                     <button
@@ -669,6 +694,7 @@ function SelectedNodeCard({
       p.targets && p.targets.length > 0 ? p.targets : p.toFactId ? [p.toFactId] : [];
     const concluded = targetFactIds.length > 0 || Boolean(p.toGoalId);
     const superseded = Boolean(!concluded && p.supersededAt);
+    const dormant = Boolean(!concluded && !superseded && p.dormantAt);
     const pathTone = getPathToneColor(p.path || "");
     const checklistTags = describeCostProfileBadges(p.costProfile);
     const checklistEst = computeChecklistEstimate(p.costProfile);
@@ -677,12 +703,14 @@ function SelectedNodeCard({
       ? "POSSIBILITY · 已结题"
       : superseded
         ? "POSSIBILITY · 已替代"
-        : p.owner
-          ? "POSSIBILITY · 执行中"
-          : "POSSIBILITY · 待派发";
+        : dormant
+          ? "POSSIBILITY · 已冻结"
+          : p.owner
+            ? "POSSIBILITY · 执行中"
+            : "POSSIBILITY · 待派发";
     badgeColor = concluded
       ? "var(--color-ok)"
-      : superseded
+      : superseded || dormant
         ? "var(--color-muted)"
         : p.owner
           ? "var(--color-warn)"
@@ -771,14 +799,22 @@ function SelectedNodeCard({
           </div>
           <div>
             <div className="text-[var(--color-muted)]">
-              {concluded ? "收敛时间" : superseded ? "替代时间" : "认领时间"}
+              {concluded
+                ? "收敛时间"
+                : superseded
+                  ? "替代时间"
+                  : dormant
+                    ? "冻结时间"
+                    : "认领时间"}
             </div>
             <div className="mt-0.5 font-mono text-[11px] text-[var(--color-text)]">
               {concluded
                 ? formatLocalDateTime(p.concludedAt)
                 : superseded
                   ? formatLocalDateTime(p.supersededAt)
-                  : formatLocalDateTime(p.claimedAt)}
+                  : dormant
+                    ? formatLocalDateTime(p.dormantAt)
+                    : formatLocalDateTime(p.claimedAt)}
             </div>
           </div>
         </div>
@@ -1588,7 +1624,7 @@ function CheckerNameInput({
   );
 }
 
-type FactFilter = "all" | "positive" | "dynamic" | "negative" | "reserved";
+type FactFilter = "all" | "breakthrough" | "positive" | "dynamic" | "negative" | "reserved";
 
 function FactsTab({
   task,
@@ -1643,17 +1679,19 @@ function FactsTab({
   }, [graph.possibilities]);
 
   const factCounts = useMemo(() => {
+    let breakthrough = 0;
     let dynamic = 0;
     let negative = 0;
     let reserved = 0;
     let positive = 0;
     for (const f of graph.facts) {
+      if (isBreakthroughFact(f)) breakthrough += 1;
       if (f.dynamic) dynamic += 1;
       if (f.path.startsWith("__")) reserved += 1;
       else if (isNegativeOrBlockedFactPath(f.path)) negative += 1;
       else positive += 1;
     }
-    return { all: graph.facts.length, positive, dynamic, negative, reserved };
+    return { all: graph.facts.length, breakthrough, positive, dynamic, negative, reserved };
   }, [graph.facts]);
 
   const filteredFacts = useMemo(() => {
@@ -1661,6 +1699,7 @@ function FactsTab({
       .filter((f) => (!pathFilter ? true : f.path === pathFilter))
       .filter((f) => {
         if (categoryFilter === "all") return true;
+        if (categoryFilter === "breakthrough") return isBreakthroughFact(f);
         if (categoryFilter === "dynamic") return Boolean(f.dynamic);
         if (categoryFilter === "reserved") return f.path.startsWith("__");
         if (categoryFilter === "negative") return isNegativeOrBlockedFactPath(f.path);
@@ -1771,6 +1810,7 @@ function FactsTab({
           {(
             [
               { key: "all", label: `全部 (${factCounts.all})` },
+              { key: "breakthrough", label: `★ 突破 (${factCounts.breakthrough})` },
               { key: "positive", label: `正向 (${factCounts.positive})` },
               { key: "dynamic", label: `动态 (${factCounts.dynamic})` },
               { key: "negative", label: `排除/拦截 (${factCounts.negative})` },
@@ -2174,16 +2214,19 @@ function PossibilityRow({
   const targetCount = possibility.targets?.length || (possibility.toFactId ? 1 : 0);
   const concluded = Boolean(possibility.toFactId || possibility.toGoalId || targetCount > 0);
   const superseded = Boolean(!concluded && possibility.supersededAt);
+  const dormant = Boolean(!concluded && !superseded && possibility.dormantAt);
   const stateLabel = concluded
     ? "已结题"
     : superseded
       ? "已替代"
-      : possibility.owner
-        ? "执行中"
-        : "待派发";
+      : dormant
+        ? "已冻结"
+        : possibility.owner
+          ? "执行中"
+          : "待派发";
   const stateColor = concluded
     ? "var(--color-ok)"
-    : superseded
+    : superseded || dormant
       ? "var(--color-muted)"
       : possibility.owner
         ? "var(--color-warn)"
@@ -2300,17 +2343,25 @@ function FactRow({
     source && (source.toolCallId !== null || source.messageIndex !== null),
   );
   const pathTone = getPathToneColor(fact.path);
+  const breakthrough = isBreakthroughFact(fact);
   return (
     <li>
       <div
         className={`w-full rounded-lg border px-2.5 py-2 text-left transition-all ${
           selected
             ? "border-[var(--color-accent)] bg-[var(--color-panel-2)] shadow-xs"
-            : "border-[var(--color-border)] bg-[var(--color-panel-2)]/25 hover:border-[var(--color-muted)]/50 hover:bg-[var(--color-panel-2)]/60"
+            : breakthrough
+              ? "border-[var(--color-warn)]/45 bg-[var(--color-warn)]/8 hover:border-[var(--color-warn)]/70 hover:bg-[var(--color-warn)]/12"
+              : "border-[var(--color-border)] bg-[var(--color-panel-2)]/25 hover:border-[var(--color-muted)]/50 hover:bg-[var(--color-panel-2)]/60"
         }`}
       >
         <div className="mb-1 flex flex-wrap items-center justify-between gap-1">
           <div className="flex min-w-0 flex-wrap items-center gap-1">
+            {breakthrough && (
+              <span className="rounded border border-[var(--color-warn)]/50 bg-[var(--color-warn)]/15 px-1 py-0.2 font-mono text-[9px] font-semibold text-[var(--color-warn)]">
+                ★ 突破
+              </span>
+            )}
             <button
               type="button"
               onClick={() => onFilterPath?.(fact.path)}

@@ -79,6 +79,7 @@ interface ProjectViewProps {
 
 const POLICY_LABELS: Record<SchedulePolicy, string> = {
   fifo: "FIFO 队列",
+  adaptive_cost: "动态成本",
   solves_desc: "解题数 ↓",
   solves_asc: "解题数 ↑",
   difficulty_asc: "难度 ↑",

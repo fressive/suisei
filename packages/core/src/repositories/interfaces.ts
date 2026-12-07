@@ -162,6 +162,15 @@ export interface PossibilityRepository {
   release(id: string): void;
   /** Mark a single unconcluded Possibility as superseded (retired from open pool) and release any claim. */
   supersede(id: string, at: string): boolean;
+  /** Soft-freeze an unconcluded Possibility into the dormant pool while preserving its identity and edges. */
+  freeze?(id: string, at: string, byFactId: string | null, reason: string | null): boolean;
+  /** Thaw dormant Possibilities back into the active open pool, returning thawed Possibility ids. */
+  unfreeze?(
+    taskId: string,
+    options?: { ids?: readonly string[]; byFactId?: string },
+  ): string[];
+  /** List currently dormant (frozen, unconcluded, unsuperseded) Possibilities for a Task. */
+  listDormant?(taskId: string): Possibility[];
   /** Keep-alive for stall detection. */
   touch(id: string, at: string): void;
   /**

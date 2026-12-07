@@ -380,6 +380,83 @@ export function resolveRequeuedMaxSubagents(
   };
 }
 
+export interface DynamicTaskTimeBudgetInput {
+  baseMinutes: number;
+  expectedFlags: number;
+  hasPriorRun?: boolean;
+  priorCausal?: Pick<
+    CausalDifficultyMetrics,
+    | "tier"
+    | "currentMaxCausalDepth"
+    | "independentOpenBranches"
+    | "expectedFlagCount"
+    | "acceptedFlagCount"
+  >;
+  priorWasteRatio?: number;
+  priorAgentFactCount?: number;
+}
+
+export interface DynamicTaskTimeBudgetResult {
+  minutes: number;
+  scaled: boolean;
+  reason?: string;
+}
+
+/**
+ * Dynamically scale per-run time budget for multi-flag and steadily progressing
+ * long tasks without inflating budgets for low-yield or sub-minute test timeouts.
+ */
+export function resolveDynamicTaskTimeBudgetMinutes(
+  input: DynamicTaskTimeBudgetInput,
+): DynamicTaskTimeBudgetResult {
+  const base = input.baseMinutes;
+  if (!Number.isFinite(base) || base <= 0) {
+    return { minutes: 0, scaled: false };
+  }
+  const flags = Math.max(1, Math.floor(input.expectedFlags || 1));
+  if (base < 1 && flags === 1) {
+    return { minutes: base, scaled: false };
+  }
+
+  const multiFlagMultiplier = flags > 1 ? Math.min(2.5, 1 + 0.5 * (flags - 1)) : 1.0;
+
+  let progressMultiplier = 1.0;
+  const wasteRatio = input.priorWasteRatio ?? 0;
+  if (input.hasPriorRun && input.priorCausal) {
+    const pc = input.priorCausal;
+    if (pc.acceptedFlagCount > 0 && pc.acceptedFlagCount < flags) {
+      progressMultiplier = 1.4;
+    } else if (
+      pc.tier === "high" ||
+      (pc.currentMaxCausalDepth >= 3 && wasteRatio < 0.6)
+    ) {
+      progressMultiplier = 1.3;
+    } else if (
+      pc.currentMaxCausalDepth >= 2 &&
+      (input.priorAgentFactCount ?? 0) > 0 &&
+      wasteRatio < 0.45
+    ) {
+      progressMultiplier = 1.2;
+    }
+  }
+
+  const maxMultiplier = Math.max(2.5, multiFlagMultiplier * 1.25);
+  const multiplier = Math.min(maxMultiplier, multiFlagMultiplier * progressMultiplier);
+  if (multiplier <= 1.0001) {
+    return { minutes: base, scaled: false };
+  }
+
+  const minutes = Math.round(base * multiplier * 100) / 100;
+  const reasons: string[] = [];
+  if (multiFlagMultiplier > 1) reasons.push(`多Flag(${flags})×${multiFlagMultiplier.toFixed(2)}`);
+  if (progressMultiplier > 1) reasons.push(`有效进展×${progressMultiplier.toFixed(2)}`);
+  return {
+    minutes,
+    scaled: true,
+    reason: `动态拉长单轮时间预算 ${base}m → ${minutes}m（${reasons.join(" + ")}）`,
+  };
+}
+
 /** @deprecated Legacy alias of `DynamicMaxSubagentsPlan`. */
 export interface DynamicMaxRoundsPlan {
   enabled: boolean;
@@ -459,5 +536,50 @@ export function resolveRequeuedMaxRounds(
     escalated: res.escalated,
     maxRounds: res.maxSubagents,
     ...(res.reason ? { reason: res.reason } : {}),
+  };
+}
+
+export interface BreakthroughBonusInput {
+  meta?: Pick<TaskMeta, "difficulty" | "level"> | undefined;
+  causalTier?: DifficultyTier;
+}
+
+export interface BreakthroughBonusResult {
+  bonusSubagents: number;
+  difficultyRank: number;
+  reason: string;
+}
+
+/**
+ * Compute one-time Subagent quota reward granted upon a verified breakthrough
+ * Fact, scaled by task difficulty with a strict floor of 2.
+ */
+export function resolveBreakthroughBonusSubagents(
+  input: BreakthroughBonusInput,
+): BreakthroughBonusResult {
+  const explicitLabel = parseDifficultyLabelRank(input.meta?.difficulty);
+  const explicitNumeric =
+    typeof input.meta?.level === "number" && Number.isFinite(input.meta.level)
+      ? Math.max(0, Math.min(4, Math.round(input.meta.level)))
+      : undefined;
+  const staticRank = resolveStaticDifficultyRank(input.meta);
+
+  let effectiveRank = staticRank;
+  if (explicitLabel === undefined && explicitNumeric === undefined) {
+    effectiveRank =
+      input.causalTier === "high" ? 3 : input.causalTier === "medium" ? 2 : 1;
+  } else if (input.causalTier === "high" && effectiveRank < 3) {
+    effectiveRank = 3;
+  }
+
+  const bonusSubagents =
+    effectiveRank >= 3 ? 4 : effectiveRank === 2 ? 3 : 2;
+  const label =
+    input.meta?.difficulty?.trim() ||
+    (explicitNumeric !== undefined ? `level=${explicitNumeric}` : input.causalTier ?? "default");
+  return {
+    bonusSubagents,
+    difficultyRank: effectiveRank,
+    reason: `按任务难度 (${label}, rank=${effectiveRank}) 奖励 +${bonusSubagents} 个专项 Subagent 额度`,
   };
 }

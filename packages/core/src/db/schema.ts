@@ -8,7 +8,7 @@
  * Never edit an applied migration in place.
  */
 
-export const SCHEMA_VERSION = 17;
+export const SCHEMA_VERSION = 20;
 
 export const MIGRATIONS: string[] = [
   // --- v1: initial schema -------------------------------------------------
@@ -373,5 +373,77 @@ ALTER TABLE facts ADD COLUMN container_epoch INTEGER;
   // --- v17: structured LLM cost_profile checklist on Possibilities ----------
   `
 ALTER TABLE possibilities ADD COLUMN cost_profile_json TEXT;
+`,
+  // --- v18: split task budgets into explicit soft & hard thresholds ---------
+  `
+INSERT OR IGNORE INTO app_settings (key, value, updated_at)
+SELECT 'runtime.softTimeBudgetMinutes', value, updated_at
+FROM app_settings
+WHERE key = 'runtime.taskTimeBudgetMinutes';
+
+DELETE FROM app_settings WHERE key = 'runtime.taskTimeBudgetMinutes';
+
+INSERT OR IGNORE INTO app_settings (key, value, updated_at)
+SELECT 'runtime.hardCostBudgetUsd', value, updated_at
+FROM app_settings
+WHERE key = 'runtime.taskCostBudgetUsd';
+
+DELETE FROM app_settings WHERE key = 'runtime.taskCostBudgetUsd';
+
+INSERT OR IGNORE INTO app_settings (key, value, updated_at)
+SELECT 'runtime.hardTokenBudgetM', value, updated_at
+FROM app_settings
+WHERE key = 'runtime.taskTokenBudgetM';
+
+DELETE FROM app_settings WHERE key = 'runtime.taskTokenBudgetM';
+
+UPDATE projects
+SET settings = json_remove(
+  CASE
+    WHEN json_type(settings, '$.taskTimeBudgetMinutes') IN ('integer', 'real')
+      AND json_type(settings, '$.softTimeBudgetMinutes') IS NULL
+    THEN json_set(settings, '$.softTimeBudgetMinutes', json_extract(settings, '$.taskTimeBudgetMinutes'))
+    ELSE settings
+  END,
+  '$.taskTimeBudgetMinutes'
+)
+WHERE json_valid(settings)
+  AND json_type(settings, '$.taskTimeBudgetMinutes') IS NOT NULL;
+
+UPDATE projects
+SET settings = json_remove(
+  CASE
+    WHEN json_type(settings, '$.taskCostBudgetUsd') IN ('integer', 'real')
+      AND json_type(settings, '$.hardCostBudgetUsd') IS NULL
+    THEN json_set(settings, '$.hardCostBudgetUsd', json_extract(settings, '$.taskCostBudgetUsd'))
+    ELSE settings
+  END,
+  '$.taskCostBudgetUsd'
+)
+WHERE json_valid(settings)
+  AND json_type(settings, '$.taskCostBudgetUsd') IS NOT NULL;
+
+UPDATE projects
+SET settings = json_remove(
+  CASE
+    WHEN json_type(settings, '$.taskTokenBudgetM') IN ('integer', 'real')
+      AND json_type(settings, '$.hardTokenBudgetM') IS NULL
+    THEN json_set(settings, '$.hardTokenBudgetM', json_extract(settings, '$.taskTokenBudgetM'))
+    ELSE settings
+  END,
+  '$.taskTokenBudgetM'
+)
+WHERE json_valid(settings)
+  AND json_type(settings, '$.taskTokenBudgetM') IS NOT NULL;
+`,
+  // --- v19: explicit milestone breakthrough tagging on Facts ----------------
+  `
+ALTER TABLE facts ADD COLUMN milestone INTEGER NOT NULL DEFAULT 0;
+`,
+  // --- v20: reversible dormant freezing on Possibilities --------------------
+  `
+ALTER TABLE possibilities ADD COLUMN dormant_at TEXT;
+ALTER TABLE possibilities ADD COLUMN dormant_by_fact_id TEXT;
+ALTER TABLE possibilities ADD COLUMN dormant_reason TEXT;
 `,
 ];

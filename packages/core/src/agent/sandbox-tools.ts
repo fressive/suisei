@@ -104,8 +104,10 @@ export interface SubagentSandboxOptions {
   maxOutputChars?: number;
   /** Overall Subagent run deadline (`Date.now()` ms) to clamp command timeouts against. */
   deadlineMs?: number;
-  /** Optional predicate returning true once all Task Goals are satisfied. */
+  /** Optional predicate returning true once exploration should halt (goals met, paused, stopped, or timed out). */
   shouldStopExploring?: () => boolean;
+  /** Optional contextual stop explanation shown instead of the generic Goal-satisfied text when halted for pause/budget/stop. */
+  stopExploringReason?: () => string | undefined;
   /**
    * Optional callback invoked when a validated `bash` command starts running,
    * emits streaming output, stays active across heartbeat intervals, or ends.
@@ -907,7 +909,8 @@ export function wrapSandboxedShellCommand(
     return { layer, wrappedCommand: `exec ${landlockArgs.map(shellQuote).join(" ")}` };
   }
   const bwrapArgs = buildBwrapArgs(cwd, sandbox);
-  const wrappedCommand = `exec ${["bwrap", ...bwrapArgs, "--", "bash", "-c", command].map(shellQuote).join(" ")}`;
+  const fsizeCappedCommand = `ulimit -f 262144 2>/dev/null || true\n${command}`;
+  const wrappedCommand = `exec ${["bwrap", ...bwrapArgs, "--", "bash", "-c", fsizeCappedCommand].map(shellQuote).join(" ")}`;
   return { layer, wrappedCommand };
 }
 
@@ -1004,12 +1007,14 @@ export function createSandboxedBuiltinTools(
 ): ToolDefinition[] {
   const loopDetector =
     sandbox.searchMode === "bfs" ? new BashLoopDetector(2) : new BashLoopDetector();
+  const resolveStopMessage = (fallback: string): string =>
+    sandbox.stopExploringReason?.()?.trim() || fallback;
   const checkRead = (absolutePath: string) => {
     assertSandboxPathAllowed(absolutePath, "read", cwd, sandbox);
   };
   const checkWrite = (absolutePath: string) => {
     if (sandbox.shouldStopExploring?.()) {
-      throw new Error("全部 Goal 已达成，请立即停止修改文件并输出最终 JSON 总结。");
+      throw new Error(resolveStopMessage("全部 Goal 已达成，请立即停止修改文件并输出最终 JSON 总结。"));
     }
     assertSandboxPathAllowed(absolutePath, "write", cwd, sandbox);
   };
@@ -1219,7 +1224,9 @@ export function createSandboxedBuiltinTools(
     description: `${baseBash.description} Default timeout is ${defaultSec}s; maximum allowed timeout is ${maxSec}s.`,
     async execute(toolCallId, params, signal, onUpdate, ctx) {
       if (sandbox.shouldStopExploring?.()) {
-        return failTool("全部 Goal 已达成，请立即停止执行新命令并直接输出最终 JSON 总结。");
+        return failTool(
+          resolveStopMessage("全部 Goal 已达成，请立即停止执行新命令并直接输出最终 JSON 总结。"),
+        );
       }
       const unsafeReason = detectUnsafeBashCommand(params.command, ctx?.cwd || cwd, sandbox);
       if (unsafeReason) {

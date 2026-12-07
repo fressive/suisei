@@ -91,6 +91,17 @@ export interface PlanInput {
   supervisorFeedback?: SupervisorDecision;
   /** Selection mode governing how Possibilities are prioritized (`"llm"` vs `"programmatic_cost"`). */
   possibilitySelectionMode?: PossibilitySelectionMode;
+  /** Newly verified breakthrough Facts eligible for one-time bonus derivation. */
+  breakthroughFocus?: {
+    facts: Fact[];
+    minCount: number;
+    targetCount: number;
+  };
+  /** Summary of soft-frozen scopes / trimmed side-branch facts while focusing on breakthroughs. */
+  dormantContext?: {
+    frozenScopes: string[];
+    omittedFactCount: number;
+  };
   /** Optional signal used to abort an in-flight planning call on pause/stop. */
   signal?: AbortSignal;
 }
@@ -337,7 +348,7 @@ export function buildPlanPrompt(
     "4. **代价清单 (`cost_profile`)**：为每条 `declare` 填写客观属性清单以便加权算分：`expected_cost`(easy/middle/hard)、`scope`(single_target/multi_step/broad_scan)、`need_bruteforce`(bool)、`need_heavy_analysis`(bool)、`estimated_turns`(few/moderate/many)、`preconditions_met`(bool)、`requires_state_mutation`(bool)、`requires_external_dependency`(bool)、`reproducibility`(high/medium/low)、`direct_signal_strength`(strong/medium/weak)、`goal_proximity`(direct_goal/pivot/discovery)、`search_mode`(bfs/dfs)。",
     isBinary
       ? "5. **BFS/DFS 模式与路径组织**：二进制/逆向任务默认 `search_mode: \"dfs\"` 深挖单一分析/利用线；仅需快速盘点多入口或服务功能面时用 `bfs` 并按 `surface/<模块或接口>` 组织路径，通过 `from` 精确引用直接前置 fact id。"
-      : `5. **起步多 BFS 并行 + BFS/DFS 混合并发与按面分层路径**：首轮探索或同时存在多个独立未测绘功能模块时（当并发配额允许且需快速扫面），主动拆出 ${maxDispatch >= 2 ? `2~${Math.min(maxDispatch, 4)}` : "多"} 条互不重叠的 \`surface/<模块或接口>\` 方向并设 \`search_mode: "bfs"\`（如路由与公开暴露、认证与会话机制、各自独立业务功能域/端口）并发快筛；而同一单个接口内部的多维度假设仍合并给 1 个 BFS Agent 横向扫清（勿拆碎同一端点）。一旦确认明确漏洞征兆、凭据或高价值 Sink，即按 \`surface/<功能或接口>/<假设或Sink>\`、\`vuln/*\` 或 \`exploit/*\` 派生 \`search_mode: "dfs"\` 与其余新面 BFS **并行调度**，\`from\` 精确指向直接前置 fact id。`,
+      : `5. **起步多 BFS 并行 + BFS/DFS 混合并发与按面分层路径**：当并发配额允许且存在多个尚未测绘的独立入口、服务或功能域时，依据当前目标实际上下文拆出 ${maxDispatch >= 2 ? `2~${Math.min(maxDispatch, 4)}` : "多"} 条职责互斥的 \`surface/<入口或模块>\` 方向并设 \`search_mode: "bfs"\` 并行测绘；同一单个接口内部的多维度假设仍合并由 1 个 BFS Agent 横向过筛（勿拆碎单一端点）。一旦发现明确征兆、凭据或高价值 Sink，即按 \`surface/<功能或接口>/<假设或Sink>\`、\`vuln/*\` 或 \`exploit/*\` 派生 \`search_mode: "dfs"\` 与其余新面 BFS **并行调度**，\`from\` 精确指向直接前置 fact id。`,
   ];
   const exampleJson = `{ "declare": [{ "description": "...", "from": ["fact_id"], "path": "${isBinary ? "binary/analysis" : "cred/ssh"}", "cost_profile": { "expected_cost": "easy", "scope": "single_target", "need_bruteforce": false, "need_heavy_analysis": false, "estimated_turns": "few", "preconditions_met": true, "requires_state_mutation": false, "requires_external_dependency": false, "reproducibility": "high", "direct_signal_strength": "strong", "goal_proximity": "pivot", "search_mode": "dfs" } }], "dispatch": ["${isProgrammaticCost ? "" : "@new:0"}"], "reasoning": "..." }`;
 
@@ -436,6 +447,19 @@ export function buildPlanPrompt(
     lines.push(["## 最近进展 (progress.log)", body].join("\n"));
   }
 
+  if (input.breakthroughFocus && input.breakthroughFocus.facts.length > 0) {
+    lines.push(
+      [
+        `## 重大突破奖励配额（必须基于突破 Fact 派生 ${input.breakthroughFocus.minCount}~${input.breakthroughFocus.targetCount} 个后续方向）`,
+        `- 系统已授予一次性 **+${input.breakthroughFocus.targetCount}** 个额外 Subagent 额度专门深化该突破方向。`,
+        "- 请立即在本轮 `declare` 派生至少上述数量的后继 `Possibility`：**每条派生方向的 `from` 数组必须包含下列突破 Fact id 之一**（可同时结合其他辅助 Fact 如入口路由、资产或凭证，但不能脱离突破 Fact 单独派生），并在 `dispatch` 中置于最前优先派发：",
+        ...input.breakthroughFocus.facts.map(
+          (fact) => `  - \`${fact.id.slice(0, 8)}\` (${fact.path}): ${fact.content}`,
+        ),
+      ].join("\n"),
+    );
+  }
+
   if (input.goals.length > 0) {
     const validationSummary = summarizeValidationProgress(input.facts);
     lines.push(
@@ -454,7 +478,7 @@ export function buildPlanPrompt(
   }
 
   const activeInFlight = input.possibilities.filter(
-    (p) => !p.toFactId && !p.toGoalId && !p.supersededAt && Boolean(p.owner),
+    (p) => !p.toFactId && !p.toGoalId && !p.supersededAt && !p.dormantAt && Boolean(p.owner),
   );
   if (activeInFlight.length > 0) {
     lines.push(
@@ -478,6 +502,28 @@ export function buildPlanPrompt(
         : ["（暂无）"]),
     ].join("\n"),
   );
+
+  const dormant = input.possibilities.filter(
+    (p) => !p.toFactId && !p.toGoalId && !p.supersededAt && Boolean(p.dormantAt),
+  );
+  if (dormant.length > 0 || (input.dormantContext?.frozenScopes.length ?? 0) > 0) {
+    const scopeLabels = input.dormantContext?.frozenScopes ?? [];
+    const omittedNote =
+      (input.dormantContext?.omittedFactCount ?? 0) > 0
+        ? `；已折叠 ${input.dormantContext!.omittedFactCount} 条纯旁路中间 Fact`
+        : "";
+    lines.push(
+      [
+        `## 已冻结待命分支 (${dormant.length} 条 · 聚焦突破主链期间暂停，主链受阻将自动解冻；严禁重复声明以下同域旁路${omittedNote})`,
+        ...dormant.slice(0, 12).map(
+          (p) =>
+            `- [DORMANT] \`${p.id.slice(0, 8)}\` (${p.path || "general"}): ${p.description.slice(0, 90)}${p.dormantReason ? ` — ${p.dormantReason}` : ""}`,
+        ),
+        ...(dormant.length > 12 ? [`- …其余 ${dormant.length - 12} 条冻结分支同上`] : []),
+        ...(scopeLabels.length > 0 ? [`- 已冻结域前缀: ${scopeLabels.join(", ")}`] : []),
+      ].join("\n"),
+    );
+  }
 
   if (input.backgroundTasks && input.backgroundTasks.length > 0) {
     lines.push(

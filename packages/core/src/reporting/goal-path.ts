@@ -43,6 +43,7 @@ export interface GoalReportContext {
   winningFacts: Fact[];
   fallbackFacts: Fact[];
   winningSteps: GoalPathStep[];
+  fallbackSteps: GoalPathStep[];
   goalSections: GoalReportSection[];
   assets: Asset[];
   acceptedFlags: string[];
@@ -213,16 +214,56 @@ export function extractGoalReportContext(input: {
       sealsGoalId: p.toGoalId,
     }));
 
-  // Fallback when a task was marked finished manually without full causal edges.
+  const isTaskFinished = task.status === "finished" || task.status === "completed";
+  // Fallback when no Goal causal path exists yet, or when generating an interim
+  // report for an unfinished task that has additional non-winning discoveries.
   const fallbackFacts =
     winningFacts.length === 0
       ? facts
           .filter((f) => !f.path.startsWith("__") && !f.path.startsWith("negative/"))
           .sort((a, b) => a.seq - b.seq)
           .slice(-40)
-      : [];
+      : !isTaskFinished
+        ? facts
+            .filter(
+              (f) =>
+                !winningFactSet.has(f.id) &&
+                !f.path.startsWith("__") &&
+                !f.path.startsWith("negative/"),
+            )
+            .sort((a, b) => a.seq - b.seq)
+            .slice(-25)
+        : [];
 
-  const targetFactsForEvidence = winningFacts.length > 0 ? winningFacts : fallbackFacts;
+  const fallbackFactIdSet = new Set(fallbackFacts.map((f) => f.id));
+  const fallbackSteps = possibilities
+    .filter((p) => {
+      if (winningPossibilitySet.has(p.id)) return false;
+      if (p.path.startsWith("negative/")) return false;
+      const produced = [
+        ...(p.toFactId ? [p.toFactId] : []),
+        ...(p.targets ?? []),
+      ];
+      return produced.some((id) => fallbackFactIdSet.has(id));
+    })
+    .sort((a, b) => a.seq - b.seq)
+    .map<GoalPathStep>((p) => ({
+      possibilityId: p.id,
+      description: p.description,
+      path: p.path,
+      sourceFactIds: p.sources,
+      producedFactIds: Array.from(
+        new Set([...(p.toFactId ? [p.toFactId] : []), ...(p.targets ?? [])]),
+      ),
+      sealsGoalId: p.toGoalId,
+    }));
+
+  const targetFactsForEvidence =
+    winningFacts.length > 0 && fallbackFacts.length === 0
+      ? winningFacts
+      : winningFacts.length > 0
+        ? [...winningFacts, ...fallbackFacts]
+        : fallbackFacts;
   const linksByFactId = resolveTaskFactSources(targetFactsForEvidence, runs);
   const runById = new Map<string, AgentRunRecord>(runs.map((r) => [r.id, r]));
   const evidenceSnippets: WinningEvidenceSnippet[] = [];
@@ -262,6 +303,7 @@ export function extractGoalReportContext(input: {
     winningFacts,
     fallbackFacts,
     winningSteps,
+    fallbackSteps,
     goalSections,
     assets: [...assets],
     acceptedFlags,

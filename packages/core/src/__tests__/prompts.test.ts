@@ -924,5 +924,25 @@ describe("interrupted summary prompt", () => {
     expect(seededPrompt).toContain("billing");
     expect(seededPrompt).toContain("internal-store");
     expect(seededPrompt).toContain("alice");
+    expect(seededPrompt).not.toContain("本分支强匹配技能");
+
+    const skillPrompt = buildDiscoveryPrompt({
+      possibility,
+      taskId: "task_1",
+      context: emptyContext,
+      goals: [goal],
+      assets: [],
+      workspace: "/tmp/ws",
+      progressLogPath: "/tmp/ws/progress.log",
+      recommendedSkills: [
+        {
+          name: "config-path-fuzz",
+          skillMdPath: "/opt/suisei-skills/config-path-fuzz/SKILL.md",
+          reason: "涉及受限文件读取/路径盲猜且无法直接列目录",
+        },
+      ],
+    });
+    expect(skillPrompt).toContain("本分支强匹配技能（先读后做）");
+    expect(skillPrompt).toContain('read("/opt/suisei-skills/config-path-fuzz/SKILL.md")');
   });
 });

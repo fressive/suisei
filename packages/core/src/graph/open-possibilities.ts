@@ -5,11 +5,19 @@ import type { Possibility } from "../types.ts";
  * Possibilities within a Task.
  */
 
-export type PossibilityOpenState = Pick<Possibility, "toFactId" | "toGoalId" | "supersededAt">;
+export type PossibilityOpenState = Pick<
+  Possibility,
+  "toFactId" | "toGoalId" | "supersededAt" | "dormantAt"
+>;
 
-/** True when a Possibility has neither been concluded (`toFactId`/`toGoalId`) nor superseded. */
+/** True when a Possibility has neither been concluded (`toFactId`/`toGoalId`), superseded, nor frozen dormant. */
 export function isOpenPossibility(possibility: PossibilityOpenState): boolean {
-  return !possibility.toFactId && !possibility.toGoalId && !possibility.supersededAt;
+  return (
+    !possibility.toFactId &&
+    !possibility.toGoalId &&
+    !possibility.supersededAt &&
+    !possibility.dormantAt
+  );
 }
 
 /** Filter a list down to currently open Possibilities, preserving input order. */

@@ -15,6 +15,7 @@ import {
   summarizeAssetEnrichmentMeta,
 } from "../graph/asset-meta.ts";
 import { isBinaryCategory } from "../orchestrator/category.ts";
+import type { RecommendedSkillHint } from "../orchestrator/skill-loader.ts";
 import { extractTaskContainerScope } from "./network-scope.ts";
 
 export { loadAgentToolReference } from "./tool-reference.ts";
@@ -182,9 +183,10 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
     `- 仅将经输出明确证实的新结论通过 \`record_fact\` 逐条落库（含准确组件/版本指纹，禁写猜测或重复前情）；大文件先检索定位再局部读取，大输出存 \`artifacts/\`。`,
     `- 图谱与路径结构：围绕独立功能/接口/点位按 \`surface/<功能或接口>/<假设或Sink>\` 组织路径（如接口侧面测绘 \`surface/<接口>\`、具体假设/点位 \`surface/<接口>/<假设>\`、确认利用 \`vuln/*\` / \`exploit/*\`），新 Fact 通过 \`basedOn\` 指向其直接前置事实，形成清晰的分层路径树。`,
     `- 静态真值（如 \`cred/*\` 硬凭据、源码泄露、接口路径与漏洞原理）保持默认静态记录；仅容器重启即失效的运行态前置（已登录 Cookie/Session/JWT、临时注册账号、运行期写入状态）传 \`dynamic: true\`，并将易失 Cookie/Token 原文存入共享 \`artifacts/\` 后在 Fact 写明文件路径与刷新方式（禁硬编码长 Token 原文）。`,
+    `- 关键突破标注：仅当获得经实测输出确认的决定性突破（如高权限会话、命令执行或任意读写原语、关键内部凭据/跳板、直接锁定 Goal 的通路）时传入 \`milestone: true\`；普通自注册低权限账号、理论描述或常规枚举严禁标为 \`milestone: true\`。`,
     "- 验证失败或前置条件冲突的方向最多尝试有限次适配即记录 `negative/*` 并止损，避免破坏有状态服务。",
     "- 先验条件与正负对照即时止损：执行任何漏洞验证或批量探针前，必须先核实（1）必备前置物件已实际存在（如签名密钥测试须已取得真实 Cookie/Token 样本，鉴权内接口须已取得有效会话），且（2）正负对照基线（Oracle）能明确区分有效与无效响应；若缺少前置样本、入口恒定报错（如全方法 500）致对照失效、或小样本初探零差异命中，立即停止并调用 `record_fact` 写入 `negative/<原路径>`（注明缺失的前置或失效基线），严禁升级为成千上万次无 Oracle 在线字典盲猜；通用框架指纹仅作栈上下文参考，不无征兆盲打框架套路。",
-    "- 区分本地沙盒与远端靶机：`bash` / `write` 均运行在隔离本地沙盒（非目标靶机本身），切勿将沙盒本地文件/进程误判为靶机状态。",
+    "- 区分本地沙盒与远端靶机：`bash` / `write` 均运行在隔离本地沙盒（非目标靶机本身），切勿将沙盒本地文件/进程误判为靶机状态；沙盒默认私网网卡（如 `172.17.x.x`）处于 NAT 后，目标通常无法直接回连——若下发了「可达回调端点」或 `$SUISEI_CALLBACK_HOST`/`$SUISEI_CALLBACK_PORT` 则监听 `0.0.0.0:<分配端口>` 并使用该地址接收回调，无该端点且确认目标不出网时勿盲目下载隧道工具；同任务并发 Subagent 共享沙盒网络，起临时本地服务优先用分配端口或随机空闲高端口并及时清理，勿强占同一固定端口。",
   ];
 
   // The tool routing table goes BEFORE the intel hints: hints come from plugin
@@ -299,6 +301,10 @@ export interface PromptInput {
   activeBackgroundProcesses?: PromptBackgroundProcess[];
   /** Exploration mode ("bfs" shallow multi-hypothesis sweep vs "dfs" deep verification/exploitation). */
   searchMode?: PossibilitySearchMode;
+  /** Host-reachable callback endpoint published from the task's Docker sandbox, if available. */
+  callbackEndpoint?: { host: string; port: number; altPort: number };
+  /** Skills matched to this specific branch; require calling `read` on `SKILL.md` before ad-hoc scripting. */
+  recommendedSkills?: RecommendedSkillHint[];
 }
 
 /**
@@ -441,6 +447,17 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
     parts.push(["## 已知漏洞库优先原则", ...activeIntelHints].join("\n"));
   }
 
+  if (input.callbackEndpoint) {
+    const ep = input.callbackEndpoint;
+    parts.push(
+      [
+        "## 沙盒可达回调端点",
+        `- 已为本任务预发布宿主机侧端口转发：**对外回调地址 \`http://${ep.host}:${ep.port}\`（备用 \`http://${ep.host}:${ep.altPort}\`）**。`,
+        `- 在沙盒内监听 \`0.0.0.0:${ep.port}\`（或 \`${ep.altPort}\` / 环境变量 \`$SUISEI_CALLBACK_PORT\`）即可接收目标侧发往 \`${ep.host}:${ep.port}\` 的回连流量；严禁将沙盒内网 \`172.17.x.x\` 作为回调目标。`,
+      ].join("\n"),
+    );
+  }
+
   if ((input.containerEpoch ?? 1) > 1 || taskContainerScope.stoppedEntrypoints.length > 0) {
     parts.push(
       [
@@ -540,6 +557,18 @@ export function buildDiscoveryPrompt(input: PromptInput): string {
     );
   }
 
+  if (input.recommendedSkills && input.recommendedSkills.length > 0) {
+    parts.push(
+      [
+        "## 本分支强匹配技能（先读后做）",
+        "检测到当前分支直接命中以下专业 Skill；**严禁跳过规范只凭手工枚举几十条路径/字典即尝试或下负结论**。执行相关探测或批量脚本前，请**先用 `read` 读取对应 `SKILL.md`** 获取生成器参数、Oracle 标定与分波次限流策略：",
+        ...input.recommendedSkills.map(
+          (skill) => `- \`${skill.name}\`: 先 \`read("${skill.skillMdPath}")\`（${skill.reason}）`,
+        ),
+      ].join("\n"),
+    );
+  }
+
   parts.push(
     [
       `## 你的任务\n\n${input.possibility.description}`,
@@ -556,6 +585,8 @@ export type InterruptedStopReason =
   | "supervisor_terminated"
   | "turn_budget_exhausted"
   | "task_time_budget_exhausted"
+  | "task_hard_time_budget_exhausted"
+  | "task_soft_cost_budget_exhausted"
   | "task_cost_budget_exhausted"
   | "task_stopped";
 
@@ -694,9 +725,13 @@ function describeStopReason(reason: InterruptedStopReason): string {
     case "turn_budget_exhausted":
       return "连续多步未产出新 Fact 触发收敛回收";
     case "task_time_budget_exhausted":
-      return "已达到任务总时间预算，终止探索并沉淀已有发现";
+      return "已达到任务软时间预算，暂存进度并准备重新入列";
+    case "task_hard_time_budget_exhausted":
+      return "已达到任务硬时间预算上限，强制终止探索并沉淀已有发现";
+    case "task_soft_cost_budget_exhausted":
+      return "已达到任务软费用/Token 预算，暂存进度并准备重新入列";
     case "task_cost_budget_exhausted":
-      return "已达到任务费用/Token 预算上限，终止探索";
+      return "已达到任务硬费用/Token 预算上限，终止探索";
     case "task_stopped":
       return "任务被手动停止";
   }

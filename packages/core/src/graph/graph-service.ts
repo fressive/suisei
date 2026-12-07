@@ -1,5 +1,6 @@
 import type { Repositories } from "../repositories/interfaces.ts";
 import { computeFactId, newId, now } from "../ids.ts";
+import { normalizeLegacyProjectBudgets } from "../settings.ts";
 import {
   applyMergedAssetMeta,
   mergeAssetComponents,
@@ -648,6 +649,7 @@ export class GraphService {
     origin?: Fact["origin"];
     discoveredBy?: string | null;
     dynamic?: boolean;
+    milestone?: boolean;
     containerEpoch?: number;
     createdAt?: string;
   }): Fact | undefined {
@@ -668,6 +670,7 @@ export class GraphService {
     origin?: Fact["origin"];
     discoveredBy?: string | null;
     dynamic?: boolean;
+    milestone?: boolean;
     containerEpoch?: number;
     createdAt?: string;
   }): Promise<{ fact?: Fact; duplicateOf?: Fact; created: boolean }> {
@@ -723,6 +726,7 @@ export class GraphService {
     origin?: Fact["origin"];
     discoveredBy?: string | null;
     dynamic?: boolean;
+    milestone?: boolean;
     containerEpoch?: number;
     createdAt?: string;
   }): Promise<Fact | undefined> {
@@ -743,6 +747,7 @@ export class GraphService {
     origin?: Fact["origin"];
     discoveredBy?: string | null;
     dynamic?: boolean;
+    milestone?: boolean;
     containerEpoch?: number;
     createdAt?: string;
     from?: string[];
@@ -810,6 +815,7 @@ export class GraphService {
       origin?: Fact["origin"];
       discoveredBy?: string | null;
       dynamic?: boolean;
+      milestone?: boolean;
       containerEpoch?: number;
       createdAt?: string;
     },
@@ -817,6 +823,13 @@ export class GraphService {
   ): Fact | undefined {
     const taskEpoch = input.containerEpoch ?? this.repos.tasks.get(input.taskId)?.meta?.containerEpoch;
     const isDynamic = Boolean(input.dynamic);
+    const lowPath = input.path.trim().toLowerCase();
+    const isMilestone =
+      Boolean(input.milestone) &&
+      !lowPath.startsWith("negative/") &&
+      !lowPath.startsWith("blocked/") &&
+      !lowPath.startsWith("infra/") &&
+      !lowPath.startsWith("__");
     const fact: Fact = {
       id: computeFactId(input.taskId, content),
       taskId: input.taskId,
@@ -827,6 +840,7 @@ export class GraphService {
       discoveredBy: input.discoveredBy ?? null,
       createdAt: input.createdAt ?? now(),
       ...(isDynamic ? { dynamic: true } : {}),
+      ...(isMilestone ? { milestone: true } : {}),
       ...(taskEpoch !== undefined ? { containerEpoch: taskEpoch } : {}),
       seq: this.nextSeq(),
     };
@@ -996,6 +1010,9 @@ export class GraphService {
     path?: string;
     creator?: string;
     costProfile?: PossibilityCostProfile;
+    dormantAt?: string | null;
+    dormantByFactId?: string | null;
+    dormantReason?: string | null;
   }): Possibility {
     if (input.from.length === 0) {
       throw new Error("a possibility must have at least one source fact");
@@ -1021,6 +1038,9 @@ export class GraphService {
       createdAt: at,
       concludedAt: null,
       supersededAt: null,
+      ...(input.dormantAt ? { dormantAt: input.dormantAt } : {}),
+      ...(input.dormantByFactId ? { dormantByFactId: input.dormantByFactId } : {}),
+      ...(input.dormantReason ? { dormantReason: input.dormantReason } : {}),
       seq: this.nextSeq(),
       ...(input.costProfile && Object.keys(input.costProfile).length > 0
         ? { costProfile: input.costProfile }
@@ -1070,6 +1090,24 @@ export class GraphService {
    */
   supersedePossibility(id: string): boolean {
     return this.repos.possibilities.supersede(id, now());
+  }
+
+  /** Soft-freeze an unconcluded Possibility into the dormant backup pool. */
+  freezePossibility(id: string, byFactId: string | null, reason: string | null): boolean {
+    return this.repos.possibilities.freeze?.(id, now(), byFactId, reason) ?? false;
+  }
+
+  /** Restore dormant Possibilities back into the active open dispatch pool. */
+  unfreezePossibilities(
+    taskId: string,
+    options?: { ids?: readonly string[]; byFactId?: string },
+  ): string[] {
+    return this.repos.possibilities.unfreeze?.(taskId, options) ?? [];
+  }
+
+  /** List currently dormant Possibilities for a Task. */
+  listDormantPossibilities(taskId: string): Possibility[] {
+    return this.repos.possibilities.listDormant?.(taskId) ?? [];
   }
 
   touchPossibility(id: string): void {
@@ -1514,17 +1552,22 @@ export function resolveReferences(knownIds: string[], references: string[]): str
 }
 
 function mergeProjectSettings(existing: ProjectSettings, patch: ProjectSettings): ProjectSettings {
-  const next: ProjectSettings = { ...existing, ...patch };
+  const normExisting = normalizeLegacyProjectBudgets(existing);
+  const normPatch = normalizeLegacyProjectBudgets(patch);
+  const next: ProjectSettings = { ...normExisting, ...normPatch };
   for (const field of [
-    "taskTimeBudgetMinutes",
-    "taskCostBudgetUsd",
-    "taskTokenBudgetM",
+    "softTimeBudgetMinutes",
+    "hardTimeBudgetMinutes",
+    "softCostBudgetUsd",
+    "hardCostBudgetUsd",
+    "softTokenBudgetM",
+    "hardTokenBudgetM",
     "possibilitySelectionMode",
     "autoHintAfterMinutes",
     "autoHintAfterRounds",
     "autoHintAfterTokensM",
   ] as const) {
-    if (field in patch && (patch[field] === null || patch[field] === undefined)) {
+    if (field in normPatch && (normPatch[field] === null || normPatch[field] === undefined)) {
       delete next[field];
     }
   }

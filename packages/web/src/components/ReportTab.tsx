@@ -494,13 +494,9 @@ export function ReportTab({
           <Button
             size="xs"
             variant="primary"
-            disabled={!isFinished || isGenerating}
+            disabled={isGenerating}
             onClick={() => void handleTriggerReport()}
-            title={
-              isFinished
-                ? "基于 Goal 因果路径手动召唤 ReportAgent 生成/更新报告"
-                : "仅支持为 finished 状态的任务召唤 ReportAgent"
-            }
+            title="基于当前图谱中的 Fact、Possibility 与 Goal 进展手动召唤 ReportAgent 生成/更新报告"
           >
             <IconRefresh size={11} className={isGenerating ? "animate-spin" : ""} />
             <span>
@@ -535,9 +531,9 @@ export function ReportTab({
 
         {!isFinished && (
           <div className="rounded border border-[var(--color-border)]/70 bg-[var(--color-panel)]/50 px-2 py-1.5 text-[10px] text-[var(--color-muted)]">
-            任务当前状态为 <span className="font-mono">{task.status}</span>。进入{" "}
-            <span className="font-mono">finished</span> 并释放容器/调度占位后可自动或手动进入
-            ReportAgent。
+            任务当前状态为 <span className="font-mono">{task.status}</span>，可随时手动召唤{" "}
+            ReportAgent 基于当前进展生成阶段性报告；进入{" "}
+            <span className="font-mono">finished</span> 并释放容器/调度占位后也可按策略自动生成。
           </div>
         )}
 
@@ -610,10 +606,8 @@ export function ReportTab({
         </div>
       ) : !isGenerating ? (
         <div className="rounded-lg border border-dashed border-[var(--color-border)] p-4 text-center text-[11px] text-[var(--color-muted)]">
-          尚未生成任务报告。
-          {isFinished
-            ? "点击上方「召唤 ReportAgent」，将沿 Goal 因果路径提炼解题复盘报告。"
-            : "等待任务进入 finished 状态后生成。"}
+          尚未生成任务报告。点击上方「召唤 ReportAgent」，将结合当前 Goal 与图谱发现提炼
+          {isFinished ? "解题复盘报告。" : "阶段性进展报告。"}
         </div>
       ) : null}
     </div>

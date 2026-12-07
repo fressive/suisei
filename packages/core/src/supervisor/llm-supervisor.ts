@@ -29,6 +29,13 @@ const SUPERVISOR_SYSTEM_PROMPT =
  * Pi session is woken up on demand with read-only context.
  */
 
+export interface LlmBreakthroughPivotContext {
+  breakthroughFacts: Fact[];
+  protectedIds: string[];
+  eligibleOpenIds: string[];
+  eligibleActiveIds: string[];
+}
+
 export interface LlmSupervisorInput {
   taskId: string;
   taskTitle: string;
@@ -42,6 +49,8 @@ export interface LlmSupervisorInput {
   agentId?: string;
   parentAgentId?: string | null;
   activeExecutionHints?: Record<string, string>;
+  /** When set, runs focused breakthrough-pivot adjudication instead of routine watchdog review. */
+  breakthroughPivot?: LlmBreakthroughPivotContext;
   model?: string;
   thinkingLevel?: ThinkingLevel;
   signal?: AbortSignal;
@@ -50,6 +59,9 @@ export interface LlmSupervisorInput {
 export interface LlmSupervisorVerdict {
   terminate: string[];
   stalled: string[];
+  freezeOpen?: string[];
+  windDownActive?: string[];
+  preserveIds?: string[];
   replan: boolean;
   unaddressedGoals: string[];
   reasoning: string;
@@ -253,22 +265,41 @@ export function buildSupervisorPrompt(
   // and place volatile per-tick active status (`lastSeen`, `activeCmd`, `ruleDecision`)
   // at the end so watchdog inspections share a stable prefix across ticks.
   const hasAmbiguousOverlap = (input.ruleDecision.ambiguousPairs?.length ?? 0) > 0;
-  parts.push(
-    [
-      "你是 Suisei 的 supervisor-agent，负责判定活跃探索线是否停滞或有未覆盖 Goal（不做具体图规划）。",
-      "## 判定要求（宁漏勿误杀，避免打断正常推进）",
-      hasAmbiguousOverlap
-        ? "1. `terminate`（严格去重）：仅当灰色重叠列表中两条活跃线攻打同一组件、同一端点且采用相同利用向量时，保留信息更充分者、将其余 id 放入 `terminate`；不同攻击面、互补阶段或刚产出 Fact 收尾中的线严禁终止。"
-        : "1. `terminate`：本次无待复核重复对，固定输出空数组 `[]`，禁止以“重复”为由终止已在运行的探索线。",
-      "2. `stalled`（严格停滞）：结合 `lastSeen`/`activeCmd`/`recentTool`/`progress.log` 判断；凡带有 `activeCmd=` 或 `recentTool=` 且工具持续推进、或 `lastSeen` 较新，均为正常执行中，严禁放入 `stalled`；仅当长时间无任何进展、进程僵死或已证伪前提后持续死循环空转时才放入 `stalled`。",
-      "3. `replan`：仅当活跃线全停或未满足 Goal 长期无人推进时设为 `true`。所有 id 须精确来自下方列表；无问题返回空数组。",
-      "",
-      "只输出 JSON:",
-      "```json",
-      '{ "terminate": [], "stalled": [], "unaddressedGoals": [], "replan": false, "reasoning": "..." }',
-      "```",
-    ].join("\n"),
-  );
+  if (input.breakthroughPivot) {
+    parts.push(
+      [
+        "你是 Suisei 的 supervisor-agent，当前处于「突破聚焦裁决 (Breakthrough Pivot)」，负责判断在已有关键突破 Fact 的前提下，其余非突破分支应当冻结待命、优雅收尾还是保留互补（不做图规划）。",
+        "## 裁决准则（聚焦主链、严防误伤多目标/互补支撑线）",
+        "1. `freezeOpen`: 仅从「可裁决 open 方向」中挑选被当前突破覆盖、不再需要继续横向猜想的 id 移入休眠冻结池（`dormant`，主链受阻会自动解冻）。",
+        "2. `windDownActive`: 对正在运行且失去主链价值、但可能持有半成品线索的活跃线，下发优雅收尾提醒（写完当前已知 Fact 后尽快结束，不再新开探测）。",
+        "3. `terminate`: 仅对刚起步、零有效产出且明确被突破取代的低效重复/盲扫活跃线放入 `terminate`（带 15s 宽限后中止并移入冻结池）。",
+        "4. `preserveIds`: 若某条可裁决的活跃/待派发线对突破后段**互补有用**（例如正在提取端点、密钥或源码契约，或覆盖另一独立业务面），放入 `preserveIds` 显式保留。",
+        "5. 标注 `[PROTECTED]` 的多 Goal / 未完成初探独立资产线与突破衍生线严禁冻结或中止。",
+        "",
+        "只输出 JSON:",
+        "```json",
+        '{ "freezeOpen": [], "windDownActive": [], "terminate": [], "preserveIds": [], "replan": false, "reasoning": "..." }',
+        "```",
+      ].join("\n"),
+    );
+  } else {
+    parts.push(
+      [
+        "你是 Suisei 的 supervisor-agent，负责判定活跃探索线是否停滞或有未覆盖 Goal（不做具体图规划）。",
+        "## 判定要求（宁漏勿误杀，避免打断正常推进）",
+        hasAmbiguousOverlap
+          ? "1. `terminate`（严格去重）：仅当灰色重叠列表中两条活跃线攻打同一组件、同一端点且采用相同利用向量时，保留信息更充分者、将其余 id 放入 `terminate`；不同攻击面、互补阶段或刚产出 Fact 收尾中的线严禁终止。"
+          : "1. `terminate`：本次无待复核重复对，固定输出空数组 `[]`，禁止以“重复”为由终止已在运行的探索线。",
+        "2. `stalled`（严格停滞）：结合 `lastSeen`/`activeCmd`/`recentTool`/`progress.log` 判断；凡带有 `activeCmd=` 或 `recentTool=` 且工具持续推进、或 `lastSeen` 较新，均为正常执行中，严禁放入 `stalled`；仅当长时间无任何进展、进程僵死或已证伪前提后持续死循环空转时才放入 `stalled`。",
+        "3. `replan`：仅当活跃线全停或未满足 Goal 长期无人推进时设为 `true`。所有 id 须精确来自下方列表；无问题返回空数组。",
+        "",
+        "只输出 JSON:",
+        "```json",
+        '{ "terminate": [], "stalled": [], "unaddressedGoals": [], "replan": false, "reasoning": "..." }',
+        "```",
+      ].join("\n"),
+    );
+  }
 
   parts.push(`## 任务: ${input.taskTitle} (${input.taskId})`);
 
@@ -292,11 +323,12 @@ export function buildSupervisorPrompt(
     );
   }
 
-  if (input.openPossibilities.length > 0) {
+  const openList = input.openPossibilities ?? [];
+  if (openList.length > 0) {
     parts.push(
       [
         "## 未认领方向 (open)",
-        ...input.openPossibilities.map(
+        ...openList.map(
           (p) => `- \`${p.id}\` [${p.path || "未分类"}] ${p.description}`,
         ),
       ].join("\n"),
@@ -323,6 +355,24 @@ export function buildSupervisorPrompt(
         : ["（无）"]),
     ].join("\n"),
   );
+
+  if (input.breakthroughPivot && input.breakthroughPivot.breakthroughFacts.length > 0) {
+    const bp = input.breakthroughPivot;
+    const protectedSet = new Set(bp.protectedIds);
+    const eligibleOpenSet = new Set(bp.eligibleOpenIds);
+    const eligibleActiveSet = new Set(bp.eligibleActiveIds);
+    parts.push(
+      [
+        "## 新确认的关键突破 (Breakthrough Facts)",
+        ...bp.breakthroughFacts.map(
+          (f) => `- \`${f.id.slice(0, 8)}\` (${f.path}): ${f.content}`,
+        ),
+        `- 可裁决 open 方向 (${eligibleOpenSet.size}): ${bp.eligibleOpenIds.join(", ") || "无"}`,
+        `- 可裁决活跃方向 (${eligibleActiveSet.size}): ${bp.eligibleActiveIds.join(", ") || "无"}`,
+        `- 受保护方向 [PROTECTED] (${protectedSet.size}): ${bp.protectedIds.join(", ") || "无"}`,
+      ].join("\n"),
+    );
+  }
 
   parts.push(
     [
@@ -356,17 +406,25 @@ function resolveKnownId(candidate: string, allowedIds: readonly string[]): strin
 }
 
 const isSupervisorCandidate = (obj: Record<string, unknown>): boolean =>
-  "terminate" in obj || "replan" in obj || "stalled" in obj || "unaddressedGoals" in obj;
+  "terminate" in obj ||
+  "replan" in obj ||
+  "stalled" in obj ||
+  "unaddressedGoals" in obj ||
+  "freezeOpen" in obj ||
+  "windDownActive" in obj;
 
 export function parseSupervisorOutput(
   text: string,
-  input: Pick<LlmSupervisorInput, "active" | "goals">,
+  input: Pick<LlmSupervisorInput, "active" | "openPossibilities" | "goals" | "breakthroughPivot">,
 ): Omit<LlmSupervisorVerdict, "messages" | "model"> {
   const raw = extractJsonObject(text, isSupervisorCandidate);
   if (!raw || typeof raw !== "object") {
     return {
       terminate: [],
       stalled: [],
+      ...(input.breakthroughPivot
+        ? { freezeOpen: [], windDownActive: [], preserveIds: [] }
+        : {}),
       replan: false,
       unaddressedGoals: [],
       reasoning: text.trim().slice(0, 300) || "LLM Supervisor 输出未包含有效 JSON",
@@ -375,6 +433,8 @@ export function parseSupervisorOutput(
 
   const obj = raw as Record<string, unknown>;
   const activeIds = input.active.map((p) => p.id);
+  const openIds = (input.openPossibilities ?? []).map((p) => p.id);
+  const allCandidateIds = [...new Set([...activeIds, ...openIds])];
   const openGoalIds = input.goals.filter((g) => !g.satisfied).map((g) => g.id);
 
   const collectIds = (field: unknown, allowed: readonly string[]): string[] => {
@@ -390,17 +450,32 @@ export function parseSupervisorOutput(
 
   let terminate = collectIds(obj["terminate"], activeIds);
   // Guardrail: never let semantic overlap terminate every single active line at once.
-  if (activeIds.length > 0 && terminate.length >= activeIds.length) {
+  if (!input.breakthroughPivot && activeIds.length > 0 && terminate.length >= activeIds.length) {
     terminate = terminate.slice(1);
   }
   const stalled = collectIds(obj["stalled"], activeIds).filter((id) => !terminate.includes(id));
+  const preserveIds = input.breakthroughPivot
+    ? collectIds(obj["preserveIds"], allCandidateIds)
+    : [];
+  const preserveSet = new Set(preserveIds);
+  const freezeOpen = input.breakthroughPivot
+    ? collectIds(obj["freezeOpen"], openIds).filter((id) => !preserveSet.has(id))
+    : [];
+  const windDownActive = input.breakthroughPivot
+    ? collectIds(obj["windDownActive"], activeIds).filter(
+        (id) => !preserveSet.has(id) && !terminate.includes(id),
+      )
+    : [];
   const unaddressedGoals = collectIds(obj["unaddressedGoals"], openGoalIds);
   const replan = Boolean(obj["replan"]);
   const reasoning = typeof obj["reasoning"] === "string" ? obj["reasoning"].trim() : "";
 
   return {
-    terminate,
+    terminate: input.breakthroughPivot
+      ? terminate.filter((id) => !preserveSet.has(id))
+      : terminate,
     stalled,
+    ...(input.breakthroughPivot ? { freezeOpen, windDownActive, preserveIds } : {}),
     replan,
     unaddressedGoals,
     reasoning,

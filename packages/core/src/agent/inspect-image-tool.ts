@@ -7,6 +7,7 @@ import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import {
   assertSandboxPathAllowed,
+  detectRepoRoot,
   type SubagentSandboxOptions,
 } from "./sandbox-tools.ts";
 
@@ -87,6 +88,15 @@ function detectMimeFromBuffer(buf: Buffer): string | undefined {
   return undefined;
 }
 
+function resolveDefaultPrepScriptPath(repoRoot?: string): string | undefined {
+  const candidates = ["/opt/suisei-skills/ocr/scripts/preprocess_image.py"];
+  const root = repoRoot ?? detectRepoRoot();
+  if (root) {
+    candidates.push(join(root, "skills", "ocr", "scripts", "preprocess_image.py"));
+  }
+  return candidates.find((p) => existsSync(p));
+}
+
 async function runInlineUpscaleToPng(imagePath: string): Promise<VisionImageInput[] | undefined> {
   const tempDir = mkdtempSync(join(tmpdir(), "suisei-vision-prep-"));
   const outPng = join(tempDir, "upscaled_3x.png");
@@ -148,7 +158,10 @@ async function runPreprocessToPngs(
  * and returning concise text back to the main Subagent.
  */
 export function createInspectImageTool(options: CreateInspectImageToolOptions): ToolDefinition {
-  const prepScriptPath = options.prepScriptPath;
+  const prepScriptPath =
+    options.prepScriptPath !== undefined
+      ? options.prepScriptPath || undefined
+      : resolveDefaultPrepScriptPath(options.sandbox?.repoRoot);
 
   return {
     name: "inspect_image",

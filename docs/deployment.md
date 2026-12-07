@@ -324,6 +324,37 @@ registry 按内容寻址存储层，未变化的层远端已有，不会重复�
 
 镜像 ref 可用 `SUISEI_IMAGE_REF` / `SUISEI_SANDBOX_IMAGE` 覆盖，部署脚本会自动传入。
 
+### 在远端自建 registry
+
+如果远端没有可用的 registry，可以在远端起一个只监听回环地址的私有 registry，
+再通过 SSH 隧道推送。两边用的 ref 完全一致（都是 `localhost:5000/...`），
+registry 不暴露到网络：
+
+```bash
+# 在远端启动 registry（幂等）
+scripts/registry-up.sh --remote user@host
+
+# 用这个地址发布（脚本会自动开 SSH 隧道）
+scripts/build-and-deploy.sh --remote user@host --registry localhost:5000/suisei
+```
+
+`registry-up.sh` 做的事：
+
+- 在远端跑一个 `registry:2` 容器，`-p 127.0.0.1:5000:5000`，`--restart unless-stopped`
+- 存储落在具名卷 `suisei-registry`，registry 重启后镜像仍在
+- 轮询 `/v2/` 直到 registry 响应，并打印可用的发布命令
+
+引用 registry 时如果地址以 `localhost` 或 `127.0.0.1` 开头，部署脚本会自动建立
+SSH 隧道（`ssh -N -L`）把本地端口转发到远端回环地址，推送结束后关闭隧道。
+用远端 IP 或域名时则直连，不需要隧道。
+
+registry 里会累积历史镜像层，需要定期清理：
+
+```bash
+ssh user@host 'docker exec suisei-registry \
+  bin/registry garbage-collect /etc/docker/registry/config.yml'
+```
+
 ### 数据卷
 
 | 卷 | 内容 |

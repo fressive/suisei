@@ -336,12 +336,62 @@ registry_ref() {
   printf '%s/%s:%s' "${REGISTRY}" "${repo}" "${DEPLOY_TAG}"
 }
 
+# A registry on the remote's loopback interface is reached from here through
+# an SSH tunnel. The ref stays `localhost:<port>/...` on both sides, so the
+# remote pulls exactly the image that was pushed.
+TUNNEL_PID=""
+open_registry_tunnel() {
+  local port="$1"
+  log "Opening SSH tunnel for localhost:${port} ..."
+  ssh -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=8 \
+    -N -L "127.0.0.1:${port}:127.0.0.1:${port}" "${REMOTE_HOST}" &
+  TUNNEL_PID=$!
+  # Wait for the tunnel to accept connections.
+  local i
+  for i in $(seq 1 20); do
+    if ! kill -0 "${TUNNEL_PID}" 2>/dev/null; then
+      echo "Error: SSH tunnel failed to start." >&2
+      TUNNEL_PID=""
+      exit 1
+    fi
+    if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
+      exec 3>&- 2>/dev/null || true
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "Error: SSH tunnel did not become ready." >&2
+  kill "${TUNNEL_PID}" 2>/dev/null || true
+  TUNNEL_PID=""
+  exit 1
+}
+
+close_registry_tunnel() {
+  if [[ -n "${TUNNEL_PID}" ]]; then
+    kill "${TUNNEL_PID}" 2>/dev/null || true
+    wait "${TUNNEL_PID}" 2>/dev/null || true
+    TUNNEL_PID=""
+  fi
+}
+
 if [[ -n "${REGISTRY}" ]]; then
   if [[ -z "${DEPLOY_TAG}" ]]; then
     DEPLOY_TAG="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || true)"
   fi
   if [[ -z "${DEPLOY_TAG}" ]]; then
     DEPLOY_TAG="latest"
+  fi
+
+  REGISTRY_HOST="${REGISTRY%%/*}"
+  REGISTRY_PORT="${REGISTRY_HOST##*:}"
+  if [[ "${REGISTRY_HOST}" == "${REGISTRY_PORT}" ]]; then
+    # No port in the registry address.
+    REGISTRY_PORT="5000"
+  fi
+  REGISTRY_HOST_NAME="${REGISTRY_HOST%%:*}"
+  if [[ "${REGISTRY_HOST_NAME}" == "localhost" || "${REGISTRY_HOST_NAME}" == "127.0.0.1" ]]; then
+    open_registry_tunnel "${REGISTRY_PORT}"
+    trap close_registry_tunnel EXIT
   fi
 
   log "Publishing images to ${REGISTRY} with tag ${DEPLOY_TAG}..."
@@ -352,6 +402,8 @@ if [[ -n "${REGISTRY}" ]]; then
     docker push "${ref}"
     docker push "${REGISTRY}/$(image_repo "${img}"):latest"
   done
+  close_registry_tunnel
+  trap - EXIT
 
   log "Pulling images on ${REMOTE_HOST}..."
   for img in "${CANDIDATES[@]}"; do

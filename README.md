@@ -78,26 +78,20 @@ Suisei 把**完成判定放在 Fact 图之外**。Agent 只说做了什么，判
 
 ## 架构
 
-```
-┌──────────────────────────────────────────────────────────────┐
-│                      Suisei Core                              │
-│                                                              │
-│  ┌────────────┐   声明/认领   ┌──────────────────────────┐  │
-│  │  主 Agent  │◄─────────────►│    Fact 图 (SQLite)      │  │
-│  │Orchestrator│              │      唯一真相源            │  │
-│  └─────┬──────┘               └───────────▲──────────────┘  │
-│        │ 派发任务                            │ 增量读取        │
-│        ▼                                    │                │
-│  ┌─────────────────────────────┐           │                │
-│  │      Subagent Runtime       │           │                │
-│  │  ├─ discovery-agent (Pi)    │───────────┘                │
-│  │  └─ supervisor-agent        │                            │
-│  └─────────────────────────────┘                            │
-│                                                              │
-│  ┌────────────────────────────────────────────────────────┐  │
-│  │ Plugins: 输入侧(题目/资产) │ 输出侧(提交/编排) │ Checker│  │
-│  └────────────────────────────────────────────────────────┘  │
-└──────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TB
+    subgraph core["Suisei Core"]
+        orch["主 Agent<br/>Orchestrator"]
+        graph[("Fact 图 (SQLite)<br/>唯一真相源")]
+        sub["Subagent Runtime<br/>discovery-agent (Pi)<br/>supervisor-agent"]
+        plugins["Plugins<br/>输入侧(题目/资产) · 输出侧(提交/编排) · Checker"]
+    end
+
+    orch <-->|"声明 / 认领"| graph
+    orch -->|"派发任务"| sub
+    sub -->|"增量读取"| graph
+    sub -.-> plugins
+    plugins -.-> orch
 ```
 
 ---

@@ -185,6 +185,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     DEFAULT_CREDS_LIST=/usr/share/wordlists/default-creds/all.txt \
     CTF_MICRO_WORDLISTS=/usr/share/wordlists/ctf-micro \
     SUISEI_TOOLS_FILE=/tools.txt \
+    SUISEI_KNOWLEDGE_DIR=/opt/knowledge \
     NUCLEI_TEMPLATES_DIR=/usr/share/nuclei-templates \
     SUISEI_NEKOZUKI_BUNDLE_DIR=/opt/suisei-nekozuki \
     SUISEI_VOLLECTION_BUNDLE_DIR=/opt/suisei-vollection \
@@ -687,6 +688,18 @@ RUN chmod 0755 /usr/local/bin/install-wordlists.sh \
     && test -s /usr/share/wordlists/ctf-micro/sqli.txt \
     && test -s /usr/share/wordlists/ctf-micro/lfi.txt \
     && test -s /usr/share/wordlists/ctf-micro/flag_hunting.txt
+
+# Offline knowledge baseline: HackTricks methodology, PayloadsAllTheThings
+# technique/payload references, and a curated SecLists subset. Read-only
+# reference material for attack work, searchable with `pentest-knowledge-lookup`.
+COPY scripts/install-knowledge-baseline.sh /usr/local/bin/install-knowledge-baseline.sh
+COPY scripts/pentest-knowledge-lookup.sh /usr/local/bin/pentest-knowledge-lookup
+RUN chmod 0755 /usr/local/bin/install-knowledge-baseline.sh /usr/local/bin/pentest-knowledge-lookup \
+    && GITHUB_MIRROR="${GITHUB_MIRROR}" install-knowledge-baseline.sh \
+    && test -s /opt/knowledge/hacktricks/src/SUMMARY.md \
+    && test -s "/opt/knowledge/payloads-all-the-things/SQL Injection/README.md" \
+    && test -s /opt/knowledge/wordlists/web/common.txt \
+    && pentest-knowledge-lookup --list >/dev/null
 
 # Standalone per-task sandbox image (`docker build --target sandbox -t suisei-sandbox:latest .`):
 # shares the lightweight Debian pentest/reverse toolchain + skills without Node.js,

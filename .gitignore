@@ -27,6 +27,11 @@ coverage/
 *.log
 !packages/*/progress.log
 
+# Local scratch artifacts (debug dumps, run exports, temp tarballs)
+.trash/
+analysis/
+agent.tar.gz
+
 # Editor / OS
 .DS_Store
 .idea/

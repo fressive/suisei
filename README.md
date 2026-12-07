@@ -40,15 +40,13 @@
 
 ## 为什么是 Suisei
 
-Suisei 借鉴了 Cairn 的 Fact 图模型，但做了一个关键调整：**把完成判定从图内移到了图外**。
+Suisei 把**完成判定放在 Fact 图之外**。Agent 只说做了什么，判定由独立的 checker 给出。
 
-| | Cairn | Suisei |
-| --- | --- | --- |
-| 完成判定 | Agent 自己判断后调用 `complete` | 独立的 checker 判定（程序化 / LLM 评判 / 人工） |
-| 判定失败 | —— | 记为 Fact，排除该方向，继续探索 |
-| 任务划分 | 按 Project 分区 | 按 Task 分区，一道题一个作用域 |
-| 资产维度 | 无 | Fact 显式引用 Asset（product / version / banner） |
-| 上下文 | —— | 作用域 + 增量 + 三级裁剪，Agent 不读全图 |
+- **判定独立** —— 完成判定交给独立 checker（程序化 / LLM 评判 / 人工）。判定失败不会丢，
+  记为 Fact 并排除该方向，继续探索。
+- **作用域隔离** —— 按 Task 分区，一道题一个作用域。
+- **资产维度** —— Fact 显式引用 Asset（product / version / banner）。
+- **上下文克制** —— 作用域 + 增量 + 三级裁剪，Agent 不读全图。
 
 > **Checker 的结论权威，Agent 的判断不权威。** LLM 评判必须使用独立的 session、
 > 不同的 model/provider，并且必须显式给出判定标准 —— 否则就是自证通关。

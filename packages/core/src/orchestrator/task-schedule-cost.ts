@@ -96,7 +96,7 @@ function isPositiveAgentFact(
   if (fact.path.startsWith("validation/")) {
     return isAcceptedValidationFact(fact);
   }
-  return fact.origin === "agent" || fact.origin === "subagent";
+  return fact.origin === "agent";
 }
 
 function isVerifiedCapabilityFact(fact: Fact): boolean {
@@ -120,7 +120,7 @@ export function estimateTaskScheduleCost(
   input: EstimateTaskScheduleCostInput,
 ): TaskScheduleCostEstimate {
   const { task, goals, facts, possibilities, runs, retractedFactIds } = input;
-  const category = inferTaskCategory(task, facts);
+  const category = inferTaskCategory({ meta: task.meta, facts });
   const causal = computeCausalDifficulty({ task, goals, facts, possibilities });
   const metrics = computeTaskMetrics({
     task,

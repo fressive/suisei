@@ -183,6 +183,31 @@ export interface TaskRunInfo {
   lastMessage?: string;
   /** True when the run was manually started by the operator (e.g. after `finished`). */
   manualControl?: boolean;
+  /**
+   * Live budget state, refreshed on every progress tick.
+   *
+   * `null` means the budget is not enforced for this Task, which is different
+   * from `0` ("exhausted"). Keeping them distinct stops a run with no configured
+   * time budget from rendering as though it were out of time.
+   *
+   * Soft budget is per-round and renews while the run keeps producing progress;
+   * hard budget is cumulative across the Task's whole life and never renews.
+   */
+  budget?: TaskRunBudget;
+}
+
+/** Live time-budget snapshot for a running Task. */
+export interface TaskRunBudget {
+  /** Soft budget granted for this round, in ms, or `null` when unenforced. */
+  softBudgetMs: number | null;
+  /** Soft budget still available right now, or `null` when unenforced. */
+  remainingSoftMs: number | null;
+  /** Hard ceiling for the Task's cumulative runtime, or `null` when unenforced. */
+  hardBudgetMs: number | null;
+  /** Hard budget still available right now, or `null` when unenforced. */
+  remainingHardMs: number | null;
+  /** Cumulative active runtime already consumed, in ms. */
+  elapsedMs: number;
 }
 
 /** How a Goal's completion is judged. */

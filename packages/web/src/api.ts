@@ -362,6 +362,16 @@ export interface TaskRunInfo {
   phase: TaskRunPhase;
   lastMessage?: string;
   manualControl?: boolean;
+  /** Live time-budget snapshot; absent until the run starts enforcing budgets. */
+  budget?: TaskRunBudget;
+}
+
+export interface TaskRunBudget {
+  softBudgetMs: number | null;
+  remainingSoftMs: number | null;
+  hardBudgetMs: number | null;
+  remainingHardMs: number | null;
+  elapsedMs: number;
 }
 
 export interface Task {

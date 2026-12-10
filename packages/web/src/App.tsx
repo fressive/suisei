@@ -15,10 +15,12 @@ import {
   type TaskGraph,
   type TaskPlatformInfo,
   type TaskReport,
+  type TaskRunBudget,
   type TaskRunInfo,
   type TaskStatus,
   type TokenUsageSummary,
 } from "./api.ts";
+import { describeBudgetTone, formatBudgetCountdown } from "./components/budgetDisplay.ts";
 import { ErrorBoundary } from "./components/ErrorBoundary.tsx";
 import { GraphView } from "./components/GraphView.tsx";
 import { InspectorPanel, type LogEntry } from "./components/InspectorPanel.tsx";
@@ -91,6 +93,37 @@ const SettingsModal = lazyWithReload(() =>
 const TaskModal = lazyWithReload(() =>
   import("./components/TaskModal.tsx").then((m) => ({ default: m.TaskModal })),
 );
+/**
+ * Live time-budget indicator.
+ *
+ * Shows what is actually left, not what was granted: the soft budget is the
+ * current round's remaining grant, the hard budget is what is left of the
+ * Task's cumulative ceiling. A `null` side is unenforced and renders as `—`,
+ * never `0`, so a Task with no budget does not look doomed.
+ */
+function BudgetIndicator({ budget }: { budget: TaskRunBudget }): React.ReactElement {
+  const tone = describeBudgetTone(budget.remainingSoftMs, budget.remainingHardMs);
+  const color =
+    tone === "exhausted"
+      ? "text-[var(--color-danger,#ef4444)]"
+      : tone === "warning"
+        ? "text-[var(--color-warn)]"
+        : "text-[var(--color-muted)]";
+  const soft = formatBudgetCountdown(budget.remainingSoftMs);
+  const hard = formatBudgetCountdown(budget.remainingHardMs);
+  return (
+    <span
+      className={`inline-flex items-center gap-1 font-mono text-[10px] tabular-nums ${color}`}
+      title={`软预算剩余 ${soft}（本轮配额 ${formatBudgetCountdown(budget.softBudgetMs)}）；硬预算剩余 ${hard}（累计上限 ${formatBudgetCountdown(budget.hardBudgetMs)}）；已用时 ${formatBudgetCountdown(budget.elapsedMs)}`}
+    >
+      <IconTimeline size={10} className="opacity-70" />
+      <span>软 {soft}</span>
+      <span className="opacity-40">/</span>
+      <span>硬 {hard}</span>
+    </span>
+  );
+}
+
 const TaskTimelinePanel = lazyWithReload(() =>
   import("./components/TaskTimelinePanel.tsx").then((m) => ({ default: m.TaskTimelinePanel })),
 );
@@ -1324,6 +1357,7 @@ export function App(): React.ReactElement {
                         : "运行中"}
                   </span>
                 )}
+                {taskRunInfo?.budget && <BudgetIndicator budget={taskRunInfo.budget} />}
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
                 {(activeTask.status === "active" ||

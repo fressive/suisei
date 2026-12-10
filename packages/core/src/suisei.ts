@@ -1181,6 +1181,7 @@ export class Suisei {
             subagentsDispatched: progress.subagentsDispatched,
             activeSubagents: progress.activeSubagents,
             maxSubagents: progress.maxSubagents,
+            ...(progress.budget ? { budget: progress.budget } : {}),
           });
         },
       });

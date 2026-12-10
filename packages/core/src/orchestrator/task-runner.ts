@@ -10,6 +10,7 @@ import type {
   PossibilityWithSources,
   RuntimeSettings,
   TaskBudgetEventKind,
+  TaskRunBudget,
   TaskRunPhase,
 } from "../types.ts";
 import type {
@@ -191,6 +192,8 @@ export interface TaskRunnerOptions {
     subagentsDispatched: number;
     activeSubagents: number;
     maxSubagents: number;
+    /** Live budget snapshot; omitted before the run starts enforcing budgets. */
+    budget?: TaskRunBudget;
   }) => void;
   onAgentUpdate?: (run: AgentRunRecord) => void;
 }
@@ -235,6 +238,8 @@ export interface TaskRunCallbacks {
     subagentsDispatched: number;
     activeSubagents: number;
     maxSubagents: number;
+    /** Live budget snapshot; omitted before the run starts enforcing budgets. */
+    budget?: TaskRunBudget;
   }) => void;
 }
 
@@ -631,15 +636,70 @@ export class TaskRunner {
     const settledQueue: InFlightDispatch[] = [];
     let notifySettled: (() => void) | null = null;
 
+    /**
+     * Snapshot the live time budget for the UI.
+     *
+     * Soft budget is what remains of this round's grant; hard budget is what
+     * remains of the Task's cumulative ceiling. Both resolve to `null` when
+     * unenforced so "no budget configured" never renders as "exhausted".
+     */
+    const snapshotBudget = (): TaskRunBudget => {
+      const softMs = resolveSoftTimeBudgetMs();
+      const hardMs = resolveHardTimeBudgetMs();
+      const elapsedMs =
+        hardMs > 0
+          ? measureTaskActiveElapsedMs(this.options.repos, taskId, {
+              currentRunStartedAtMs: runStartedAtMs,
+              backgroundTasks: listBgCostRecords(),
+            })
+          : 0;
+      const hardRemainingMs = hardMs > 0 ? Math.max(0, hardMs - elapsedMs) : null;
+      let softRemainingMs: number | null = null;
+      if (softMs > 0) {
+        // A mercy renewal pushes the soft deadline past the original grant; the
+        // deadline is the source of truth while the grace window is open.
+        softRemainingMs =
+          softBudgetMercyDeadlineMs > 0
+            ? Math.max(0, softBudgetMercyDeadlineMs - Date.now())
+            : Math.max(0, softMs - elapsedMs);
+      }
+      return {
+        softBudgetMs: softMs > 0 ? softMs : null,
+        remainingSoftMs: softBudgetExhausted ? 0 : softRemainingMs,
+        hardBudgetMs: hardMs > 0 ? hardMs : null,
+        remainingHardMs: hardBudgetExhausted ? 0 : hardRemainingMs,
+        elapsedMs,
+      };
+    };
+
     const emitProgress = (): void => {
       const progress = {
         round: rounds,
         subagentsDispatched: dispatchedSubagents,
         activeSubagents: inFlight.size,
         maxSubagents,
+        budget: snapshotBudget(),
       };
       this.options.onProgress?.(progress);
       runOptions?.onProgress?.(progress);
+    };
+
+    // `emitProgress` fires on dispatch and settlement, so a long-running
+    // Subagent would freeze the countdown between ticks. A cheap heartbeat keeps
+    // the displayed remaining budget moving while work is in flight.
+    let budgetHeartbeatTimer: NodeJS.Timeout | undefined;
+    const startBudgetHeartbeat = (): void => {
+      if (budgetHeartbeatTimer) return;
+      budgetHeartbeatTimer = setInterval(() => {
+        if (inFlight.size === 0 || softBudgetExhausted || hardBudgetExhausted) return;
+        emitProgress();
+      }, 10_000);
+      budgetHeartbeatTimer.unref?.();
+    };
+    const stopBudgetHeartbeat = (): void => {
+      if (!budgetHeartbeatTimer) return;
+      clearInterval(budgetHeartbeatTimer);
+      budgetHeartbeatTimer = undefined;
     };
 
     // Track auto-hint checks across the entire `executeRun` session (planning,
@@ -1399,6 +1459,7 @@ export class TaskRunner {
     syncCostBudget();
     syncAutoHintDeadline();
     emitProgress();
+    startBudgetHeartbeat();
 
     const collectSatisfiedGoals = (): void => {
       for (const goal of graph.listGoals(taskId)) {
@@ -3386,6 +3447,7 @@ export class TaskRunner {
       await triggerAutoHintCheck(rounds, "check");
     }
     } finally {
+      stopBudgetHeartbeat();
       budgetCheckSet.delete(recheckBudget);
       if (budgetCheckSet.size === 0) {
         this.activeBudgetChecks.delete(taskId);

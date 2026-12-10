@@ -95,6 +95,7 @@ import type {
   PossibilitySearchMode,
   PossibilityWithSources,
   Task,
+  TaskBudgetEventKind,
   ThinkingLevel,
   TokenUsageSummary,
 } from "../types.ts";
@@ -471,6 +472,47 @@ export interface RecoverAgentOptions {
 }
 
 export class Orchestrator {
+  /**
+   * Record a budget grant or cutoff on the Task's timeline.
+   *
+   * Budget decisions used to live only in log lines, so a finished run could
+   * not explain why it ran past its soft budget. Recording them keeps the
+   * remaining budget and the justification attached to the moment they were
+   * decided.
+   *
+   * Never throws: this is audit data, and failing to persist it must not abort
+   * the dispatch that produced it.
+   */
+  private recordBudgetEvent(input: {
+    taskId: string;
+    kind: TaskBudgetEventKind;
+    grantedMs: number;
+    remainingHardMs?: number | null;
+    reason: string;
+    agentKey?: string | null;
+  }): void {
+    try {
+      this.options.repos.taskBudgetEvents.insert({
+        id: newId("budget"),
+        taskId: input.taskId,
+        kind: input.kind,
+        grantedMs: Math.max(0, Math.round(input.grantedMs)),
+        remainingSoftMs: null,
+        remainingHardMs:
+          input.remainingHardMs !== undefined &&
+          input.remainingHardMs !== null &&
+          Number.isFinite(input.remainingHardMs)
+            ? Math.round(input.remainingHardMs)
+            : null,
+        reason: input.reason,
+        agentKey: input.agentKey ?? null,
+        createdAt: now(),
+      });
+    } catch {
+      /* audit data only */
+    }
+  }
+
   private readonly limiter: ConcurrencyLimiter;
   private readonly log: (level: "info" | "warn" | "error", message: string) => void;
   private readonly activeByTask = new Map<string, Map<string, ActiveSubagent>>();
@@ -3304,6 +3346,14 @@ export class Orchestrator {
                       "info",
                       `agent ${agentKey}: 进展租约续期 #${leaseRenewalCount} (+${leaseSec}s; +${deltaFacts} Facts, +${deltaDistinctOps} 新操作)`,
                     );
+                    this.recordBudgetEvent({
+                      taskId: possibility.taskId,
+                      kind: "agent_lease_renew",
+                      grantedMs: grantMs,
+                      remainingHardMs: hardRemainingMs ?? null,
+                      reason: `进展租约续期 #${leaseRenewalCount}：+${deltaFacts} Facts，+${deltaDistinctOps} 个新操作，判定为持续推进`,
+                      agentKey,
+                    });
                     if (toolCallsSinceLastFact >= 12 && typeof entry.steer === "function") {
                       void Promise.resolve(
                         entry.steer(
@@ -3360,6 +3410,16 @@ export class Orchestrator {
                   "info",
                   `agent ${agentKey}: 达到基础超时上限 (${Math.round(agentTimeoutMs / 1000)}s)，检测到活跃进展，触发 Mercy Timeout 宽限 +${mercySec}s 完成验证与落盘`,
                 );
+                this.recordBudgetEvent({
+                  taskId: possibility.taskId,
+                  kind: "agent_mercy_grant",
+                  grantedMs: grantMs,
+                  remainingHardMs: hardRemainingMs ?? null,
+                  reason: budgetTailClamped
+                    ? `基础超时已到但仍有活跃操作，且任务额外预算尚有余量，给予一次性宽限`
+                    : `基础超时已到但仍有活跃操作（未落盘的工作会丢失），给予一次性宽限收尾`,
+                  agentKey,
+                });
                 if (typeof entry.steer === "function") {
                   void Promise.resolve(
                     entry.steer(

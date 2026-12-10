@@ -9,6 +9,7 @@ import {
   type Task,
   type TaskGraph,
 } from "../api.ts";
+import type { TaskBudgetEvent } from "../api.ts";
 import type { SelectedNode } from "../state.ts";
 import {
   buildTaskDerivationTimeline,
@@ -92,6 +93,8 @@ export function TaskTimelinePanel({
     } else if (item.kind === "agent_misc") {
       hay.push(item.agent.kind, item.agent.id, item.agent.error ?? "");
       for (const f of item.facts) hay.push(f.content, f.path);
+    } else if (item.kind === "budget_event") {
+      hay.push(item.event.kind, item.event.reason, item.event.agentKey ?? "", "预算 加时 剩余");
     }
     return hay.some((entry) => entry.toLowerCase().includes(query));
   };
@@ -345,6 +348,15 @@ function StatPill({
   );
 }
 
+const BUDGET_EVENT_LABELS: Record<TaskBudgetEvent["kind"], string> = {
+  soft_mercy_renew: "软预算续期",
+  soft_budget_exhausted: "软预算耗尽",
+  hard_budget_exhausted: "硬预算耗尽",
+  agent_lease_renew: "进展租约续期",
+  agent_mercy_grant: "Mercy 宽限",
+  agent_lease_expired: "租约到期",
+};
+
 function nodeDotColor(item: TimelineItem): string {
   if (item.kind === "goal_milestone") return "var(--color-ok)";
   if (item.onWinningPath) return "var(--color-ok)";
@@ -367,6 +379,8 @@ function nodeDotColor(item: TimelineItem): string {
             : "var(--color-muted)";
     case "fact_event":
       return item.isNegativeOrBlocked ? "var(--color-muted)" : "var(--color-accent)";
+    case "budget_event":
+      return item.isGrant ? "var(--color-warn)" : "var(--color-danger, #ef4444)";
     case "supervisor":
     case "agent_misc":
       return "var(--color-muted)";
@@ -653,6 +667,65 @@ function TimelineItemCard({
         </div>
       )}
 
+      {item.kind === "budget_event" && (
+        <div
+          className={`rounded-lg border p-2.5 text-xs ${
+            item.isGrant
+              ? "border-[var(--color-warn)]/40 bg-[var(--color-warn)]/5"
+              : "border-[var(--color-danger,#ef4444)]/40 bg-[var(--color-danger,#ef4444)]/5"
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={`rounded border px-1.5 py-0.5 font-mono text-[9px] uppercase ${
+                  item.isGrant
+                    ? "border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 text-[var(--color-warn)]"
+                    : "border-[var(--color-danger,#ef4444)]/40 bg-[var(--color-danger,#ef4444)]/10 text-[var(--color-danger,#ef4444)]"
+                }`}
+              >
+                {BUDGET_EVENT_LABELS[item.event.kind]}
+              </span>
+              <span className="font-mono text-[10px] text-[var(--color-muted)]">
+                {formatTimelineTime(item.timestamp)}
+              </span>
+              {item.event.grantedMs > 0 && (
+                <span className="font-mono text-[10px] font-semibold text-[var(--color-warn)]">
+                  +{formatTimelineDuration(item.event.grantedMs)}
+                </span>
+              )}
+              {item.event.agentKey && (
+                <span className="font-mono text-[9px] text-[var(--color-muted)]">
+                  {item.event.agentKey.slice(0, 10)}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-2 font-mono text-[9px] text-[var(--color-muted)] tabular-nums">
+              <span title="该事件发生后剩余的软时间预算">
+                软剩余{" "}
+                <strong className="text-[var(--color-text)]">
+                  {item.event.remainingSoftMs === null
+                    ? "—"
+                    : formatTimelineDuration(item.event.remainingSoftMs)}
+                </strong>
+              </span>
+              <span title="该事件发生后剩余的硬时间预算">
+                硬剩余{" "}
+                <strong className="text-[var(--color-text)]">
+                  {item.event.remainingHardMs === null
+                    ? "—"
+                    : formatTimelineDuration(item.event.remainingHardMs)}
+                </strong>
+              </span>
+            </div>
+          </div>
+          {item.event.reason && (
+            <p className="mt-1.5 text-[10px] leading-relaxed text-[var(--color-muted)]">
+              {item.event.reason}
+            </p>
+          )}
+        </div>
+      )}
       {item.kind === "agent_misc" && (
         <div className={`rounded-lg border p-2.5 text-xs ${winningBorder}`}>
           <div className="flex flex-wrap items-center justify-between gap-2">

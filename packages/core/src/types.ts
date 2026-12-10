@@ -400,6 +400,52 @@ export interface TaskReport {
   updatedAt: string;
 }
 
+/**
+ * Why a Task's time budget changed.
+ *
+ * - `soft_mercy_renew`: the soft budget was extended because the run produced
+ *   new positive Facts or sealed a Goal.
+ * - `soft_budget_exhausted`: the soft budget ran out and no progress justified
+ *   another extension.
+ * - `hard_budget_exhausted`: the hard ceiling was reached.
+ * - `agent_lease_renew`: one Subagent's progress lease was extended because it
+ *   kept making forward progress.
+ * - `agent_mercy_grant`: a Subagent hit its base timeout but was still doing
+ *   active work, so it got a one-shot grace window to finish and record.
+ * - `agent_lease_expired`: a Subagent's lease ran out without forward velocity.
+ */
+export type TaskBudgetEventKind =
+  | "soft_mercy_renew"
+  | "soft_budget_exhausted"
+  | "hard_budget_exhausted"
+  | "agent_lease_renew"
+  | "agent_mercy_grant"
+  | "agent_lease_expired";
+
+/**
+ * One budget grant or cutoff on a Task's timeline.
+ *
+ * `remainingSoftMs` / `remainingHardMs` are captured at the moment of the
+ * event, so the timeline can show how much budget was left when a decision was
+ * made rather than recomputing it from clocks that have since moved.
+ */
+export interface TaskBudgetEvent {
+  id: string;
+  taskId: string;
+  kind: TaskBudgetEventKind;
+  /** Extra time granted by this event, in ms. `0` for cutoffs. */
+  grantedMs: number;
+  /** Soft budget still available after this event, or `null` when unenforced. */
+  remainingSoftMs: number | null;
+  /** Hard budget still available after this event, or `null` when unenforced. */
+  remainingHardMs: number | null;
+  /** Human-readable justification, e.g. "+2 Facts, +1 Goal". */
+  reason: string;
+  /** The Subagent this event belongs to, when it is agent-scoped. */
+  agentKey: string | null;
+  createdAt: string;
+}
+
 /** Runtime mode for the Vollection vulnerability/PoC knowledge plugin. */
 export type VollectionLookupMode = "auto" | "online" | "offline";
 
@@ -808,6 +854,11 @@ export interface TaskGraph {
   branches: Branch[];
   refs: Ref[];
   goals: Goal[];
+  /**
+   * Budget grants and cutoffs, oldest first. Optional so callers holding a
+   * graph from an older API or a partial fixture keep type-checking.
+   */
+  budgetEvents?: TaskBudgetEvent[];
 }
 
 // ---------------------------------------------------------------------------

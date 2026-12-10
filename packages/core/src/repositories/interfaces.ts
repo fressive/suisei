@@ -19,6 +19,7 @@ import type {
   Ref,
   ReflogEntry,
   Task,
+  TaskBudgetEvent,
   TaskMeta,
   TaskReport,
   TaskStatus,
@@ -289,6 +290,12 @@ export interface SchedulerQueueRepository {
   markQueued(taskId: string): void;
 }
 
+export interface TaskBudgetEventRepository {
+  insert(event: TaskBudgetEvent): void;
+  listByTask(taskId: string): TaskBudgetEvent[];
+  deleteByTask(taskId: string): number;
+}
+
 export interface TaskReportRepository {
   get(taskId: string): TaskReport | undefined;
   listByProject(projectId: string): TaskReport[];
@@ -314,6 +321,7 @@ export interface Repositories {
   agentRuns: AgentRunRepository;
   schedulerQueue: SchedulerQueueRepository;
   taskReports: TaskReportRepository;
+  taskBudgetEvents: TaskBudgetEventRepository;
   /** Run multiple repository mutations inside a single atomic transaction when supported. */
   transaction?: <T>(fn: () => T) => T;
 }

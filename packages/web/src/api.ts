@@ -666,6 +666,26 @@ export interface ReflogEntry {
   at: string;
 }
 
+export type TaskBudgetEventKind =
+  | "soft_mercy_renew"
+  | "soft_budget_exhausted"
+  | "hard_budget_exhausted"
+  | "agent_lease_renew"
+  | "agent_mercy_grant"
+  | "agent_lease_expired";
+
+export interface TaskBudgetEvent {
+  id: string;
+  taskId: string;
+  kind: TaskBudgetEventKind;
+  grantedMs: number;
+  remainingSoftMs: number | null;
+  remainingHardMs: number | null;
+  reason: string;
+  agentKey: string | null;
+  createdAt: string;
+}
+
 export interface TaskGraph {
   facts: Fact[];
   possibilities: Possibility[];
@@ -673,6 +693,7 @@ export interface TaskGraph {
   branches: Branch[];
   refs: Ref[];
   goals: Goal[];
+  budgetEvents?: TaskBudgetEvent[];
 }
 
 export interface RuntimeSettings {

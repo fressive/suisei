@@ -24,6 +24,8 @@ import type {
   ReflogEntry,
   Task,
   TaskMeta,
+  TaskBudgetEvent,
+  TaskBudgetEventKind,
   TaskReport,
   TaskStatus,
   TokenUsageSummary,
@@ -40,6 +42,7 @@ import type {
   Repositories,
   SchedulerQueueRepository,
   SeenFactRepository,
+  TaskBudgetEventRepository,
   TaskReportRepository,
   SettingsRepository,
   StoredQueueEntry,
@@ -1651,6 +1654,61 @@ class SqliteSchedulerQueueRepository implements SchedulerQueueRepository {
   }
 }
 
+class SqliteTaskBudgetEventRepository implements TaskBudgetEventRepository {
+  private readonly db: Database;
+
+  constructor(db: Database) {
+    this.db = db;
+  }
+
+  insert(event: TaskBudgetEvent): void {
+    this.db.run(
+      `INSERT INTO task_budget_events (
+        id, task_id, kind, granted_ms, remaining_soft_ms, remaining_hard_ms,
+        reason, agent_key, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      event.id,
+      event.taskId,
+      event.kind,
+      event.grantedMs,
+      event.remainingSoftMs,
+      event.remainingHardMs,
+      event.reason,
+      event.agentKey,
+      event.createdAt,
+    );
+  }
+
+  listByTask(taskId: string): TaskBudgetEvent[] {
+    return this.db
+      .all(
+        "SELECT * FROM task_budget_events WHERE task_id = ? ORDER BY created_at ASC, rowid ASC",
+        taskId,
+      )
+      .map(toTaskBudgetEvent);
+  }
+
+  deleteByTask(taskId: string): number {
+    return this.db.run("DELETE FROM task_budget_events WHERE task_id = ?", taskId);
+  }
+}
+
+function toTaskBudgetEvent(row: Record<string, unknown>): TaskBudgetEvent {
+  const num = (v: unknown): number | null =>
+    v === null || v === undefined ? null : Number(v);
+  return {
+    id: String(row.id),
+    taskId: String(row.task_id),
+    kind: String(row.kind) as TaskBudgetEventKind,
+    grantedMs: Number(row.granted_ms ?? 0),
+    remainingSoftMs: num(row.remaining_soft_ms),
+    remainingHardMs: num(row.remaining_hard_ms),
+    reason: String(row.reason ?? ""),
+    agentKey: row.agent_key === null || row.agent_key === undefined ? null : String(row.agent_key),
+    createdAt: String(row.created_at),
+  };
+}
+
 class SqliteTaskReportRepository implements TaskReportRepository {
   private readonly db: Database;
 
@@ -1720,6 +1778,7 @@ export function createSqliteRepositories(db: Database): Repositories {
     agentRuns: new SqliteAgentRunRepository(db),
     schedulerQueue: new SqliteSchedulerQueueRepository(db),
     taskReports: new SqliteTaskReportRepository(db),
+    taskBudgetEvents: new SqliteTaskBudgetEventRepository(db),
     transaction: <T>(fn: () => T) => db.transaction(fn),
   };
 }

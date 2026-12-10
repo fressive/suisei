@@ -1947,7 +1947,13 @@ export class ApiServer {
       if (!this.options.graph.getTask(taskId)) {
         throw new HttpError(404, "task not found");
       }
-      return this.options.graph.getGraph(taskId);
+      return {
+        ...this.options.graph.getGraph(taskId),
+        // Budget events live outside the Fact graph — they are not discoveries
+        // and must not become causal nodes — so they are joined in here rather
+        // than in `getGraph`.
+        budgetEvents: this.options.repos.taskBudgetEvents.listByTask(taskId),
+      };
     });
 
     this.route("GET", "/api/tasks/:tid/reflog", (ctx) =>

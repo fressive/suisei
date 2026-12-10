@@ -8,6 +8,7 @@ import type {
   Possibility,
   PossibilityCostProfile,
   Task,
+  TaskBudgetEvent,
   TaskGraph,
 } from "../api.ts";
 
@@ -19,6 +20,7 @@ export type TimelineItemKind =
   | "supervisor"
   | "fact_event"
   | "goal_milestone"
+  | "budget_event"
   | "agent_misc";
 
 export interface TimelineItemBase {
@@ -86,6 +88,13 @@ export interface TimelineMiscAgentItem extends TimelineItemBase {
   facts: Fact[];
 }
 
+export interface TimelineBudgetEventItem extends TimelineItemBase {
+  kind: "budget_event";
+  event: TaskBudgetEvent;
+  /** `true` when the event granted extra time rather than cutting it off. */
+  isGrant: boolean;
+}
+
 export type TimelineItem =
   | TimelineSetupItem
   | TimelineRecoverItem
@@ -94,6 +103,7 @@ export type TimelineItem =
   | TimelineSupervisorItem
   | TimelineFactEventItem
   | TimelineGoalMilestoneItem
+  | TimelineBudgetEventItem
   | TimelineMiscAgentItem;
 
 export interface TimelineSection {
@@ -247,6 +257,8 @@ function itemOrderWeight(kind: TimelineItemKind): number {
       return 6;
     case "goal_milestone":
       return 7;
+    case "budget_event":
+      return 8;
   }
 }
 
@@ -654,6 +666,26 @@ export function buildTaskDerivationTimeline(input: {
       onWinningPath: true,
       goal,
       evidenceFact: evFact,
+    });
+  }
+
+  // 6. Budget grants and cutoffs.
+  //
+  // These explain the run's pacing: why a task kept going past its soft budget
+  // and how much time was left when it was finally cut off. They are not
+  // discoveries, so they carry no winning-path flag and never affect the
+  // positive-progress filters.
+  for (const event of graph.budgetEvents ?? []) {
+    const roundNum = inferRoundByTimestamp(event.createdAt);
+    const section = getSectionForRound(roundNum, event.createdAt);
+    section.items.push({
+      id: `budget-${event.id}`,
+      kind: "budget_event",
+      timestamp: event.createdAt,
+      round: roundNum,
+      onWinningPath: false,
+      event,
+      isGrant: event.grantedMs > 0,
     });
   }
 

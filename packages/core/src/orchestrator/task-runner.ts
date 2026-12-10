@@ -9,6 +9,7 @@ import type {
   PossibilitySelectionMode,
   PossibilityWithSources,
   RuntimeSettings,
+  TaskBudgetEventKind,
   TaskRunPhase,
 } from "../types.ts";
 import type {
@@ -856,6 +857,39 @@ export class TaskRunner {
         });
         return hardMs - elapsed;
       };
+      /**
+       * Record a task-level budget grant or cutoff on the timeline.
+       *
+       * Budget decisions previously existed only as log lines, so a finished
+       * run could not answer "how much time was left when this was decided" or
+       * "what justified the extension". Never throws: this is audit data and
+       * must not disturb the budget enforcement that produced it.
+       */
+      const recordBudgetEvent = (input: {
+        kind: TaskBudgetEventKind;
+        grantedMs: number;
+        remainingSoftMs: number | null;
+        remainingHardMs: number | null;
+        reason: string;
+      }): void => {
+        try {
+          const round = (v: number | null): number | null =>
+            v === null || !Number.isFinite(v) ? null : Math.round(v);
+          this.options.repos.taskBudgetEvents.insert({
+            id: newId("budget"),
+            taskId,
+            kind: input.kind,
+            grantedMs: Math.max(0, Math.round(input.grantedMs)),
+            remainingSoftMs: round(input.remainingSoftMs),
+            remainingHardMs: round(input.remainingHardMs),
+            reason: input.reason,
+            agentKey: null,
+            createdAt: now(),
+          });
+        } catch {
+          /* audit data only */
+        }
+      };
       const finalizeSoftBudgetStop = (kind: "time" | "cost", reasonText: string): void => {
         softBudgetExhausted = true;
         softBudgetKind = kind;
@@ -872,6 +906,13 @@ export class TaskRunner {
             ? `task ${taskId} 已达到任务软 Cost/Token 预算 (${reasonText})，结束本轮占用并转为 active 移至队尾`
             : `task ${taskId} 已达到任务时间预算（软预算: ${reasonText}），结束本轮占用并转为 active 移至队尾`,
         );
+        recordBudgetEvent({
+          kind: "soft_budget_exhausted",
+          grantedMs: 0,
+          remainingSoftMs: 0,
+          remainingHardMs: hardRemainingTimeMs() ?? null,
+          reason: `软${kind === "cost" ? "费用/Token" : "时间"}预算耗尽：${reasonText}；Mercy 宽限期内未再产生新进展，不再续期`,
+        });
         orchestrator.stopTaskAgents(taskId, stopReason);
         runController.abort(stopReason);
       };
@@ -965,6 +1006,13 @@ export class TaskRunner {
                       "info",
                       `task ${taskId} 软预算 Mercy 租约检测到新进展 (+${deltaFacts} Facts, +${deltaGoals} Goals)，自动续期 #${mercyRenewals} (+${renewSec}s)`,
                     );
+                    recordBudgetEvent({
+                      kind: "soft_mercy_renew",
+                      grantedMs: renewMs,
+                      remainingSoftMs: 0,
+                      remainingHardMs: hardRemNow ?? null,
+                      reason: `软预算已用尽，但宽限期内检测到新进展（+${deltaFacts} 条正向 Fact，+${deltaGoals} 个 Goal 封口），第 ${mercyRenewals} 次续期`,
+                    });
                     armSoftMercyTimer(renewMs);
                     return;
                   }
@@ -1026,6 +1074,13 @@ export class TaskRunner {
             "warn",
             `task ${taskId} 已达到任务时间预算（硬时间预算: ${(cumulativeElapsedMs / 60_000).toFixed(2)}/${(hardBudgetMs / 60_000).toFixed(2)} 分钟），强制中止并停止任务`,
           );
+          recordBudgetEvent({
+            kind: "hard_budget_exhausted",
+            grantedMs: 0,
+            remainingSoftMs: 0,
+            remainingHardMs: 0,
+            reason: `硬时间预算耗尽：已用 ${(cumulativeElapsedMs / 60_000).toFixed(2)}m / 上限 ${(hardBudgetMs / 60_000).toFixed(2)}m，不可续期`,
+          });
           orchestrator.stopTaskAgents(taskId, "task_hard_time_budget_exhausted");
           runController.abort("task_hard_time_budget_exhausted");
           return true;

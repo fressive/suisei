@@ -8,7 +8,7 @@
  * Never edit an applied migration in place.
  */
 
-export const SCHEMA_VERSION = 20;
+export const SCHEMA_VERSION = 21;
 
 export const MIGRATIONS: string[] = [
   // --- v1: initial schema -------------------------------------------------
@@ -445,5 +445,25 @@ ALTER TABLE facts ADD COLUMN milestone INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE possibilities ADD COLUMN dormant_at TEXT;
 ALTER TABLE possibilities ADD COLUMN dormant_by_fact_id TEXT;
 ALTER TABLE possibilities ADD COLUMN dormant_reason TEXT;
+`,
+  // --- v21: budget timeline events ------------------------------------------
+  //
+  // Budget grants and cutoffs used to exist only as log lines, so the timeline
+  // could not explain why a run kept going past its soft budget or why it was
+  // cut off. Recording them makes "how much time is left" and "why was more
+  // time granted" answerable after the fact instead of only in a live log.
+  `
+CREATE TABLE task_budget_events (
+    id                 TEXT PRIMARY KEY,
+    task_id            TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    kind               TEXT NOT NULL,
+    granted_ms         INTEGER NOT NULL DEFAULT 0,
+    remaining_soft_ms  INTEGER,
+    remaining_hard_ms  INTEGER,
+    reason             TEXT NOT NULL DEFAULT '',
+    agent_key          TEXT,
+    created_at         TEXT NOT NULL
+);
+CREATE INDEX idx_task_budget_events_task ON task_budget_events(task_id, created_at);
 `,
 ];

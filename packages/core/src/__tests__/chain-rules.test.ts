@@ -141,6 +141,50 @@ describe("chain rule classification", () => {
     expect(pathToKind("harvest/exec")).toBe("execution");
     expect(pathToKind("unknown/x")).toBeNull();
   });
+
+  it("reads an accepted authz bypass as a privilege, not as a credential", () => {
+    // The live failure: a run confirmed the bypass in several Facts and then
+    // stopped, because nothing proposed converting it into the objective.
+    expect(
+      classifyFact(
+        fact(
+          '【鉴权绕过】JWT 校验未强制算法：将 token 头部改为 {"alg":"none"} 并把 payload role 改为 operator、去掉签名段，服务端直接接受。实测 POST /api/federation/prepare 返回 200，即从 guest 提升为 operator。',
+          "vuln/auth/jwt-alg-none",
+        ),
+      ),
+    ).toBe("privilege");
+  });
+
+  it("reads a forged identity the target honoured as a privilege", () => {
+    expect(
+      classifyFact(
+        fact(
+          '用 HS256 secret="vault" 伪造 {"sub":"op-2","role":"operator"} 的 token，POST /api/federation/prepare 返回 200 并正常发放 nonce，证明服务端仅凭 payload.role 判权。',
+          "vuln/auth/jwt-weak-secret",
+        ),
+      ),
+    ).toBe("privilege");
+  });
+
+  it("does not read a bypass attempt that failed as a privilege", () => {
+    expect(
+      classifyFact(
+        fact("20 个越权载荷均返回 403，未能绕过鉴权。", "negative/surface/auth/bypass"),
+      ),
+    ).toBeNull();
+    expect(
+      classifyFact(fact("伪造 token 尝试绕过认证失败，全部 401。", "vuln/auth/token")),
+    ).toBeNull();
+  });
+
+  it("still reads a bare credential as a credential, not a privilege", () => {
+    // A discovered secret is not yet an honoured elevation.
+    expect(classifyFact(fact("在 /login 爆破得到弱口令 admin:ofbiz"))).toBe("credential");
+  });
+
+  it("maps an exploit path back onto the privilege family", () => {
+    expect(pathToKind("exploit/auth-jwt-alg-none")).toBe("privilege");
+  });
 });
 
 describe("chain rule application", () => {
@@ -365,4 +409,5 @@ describe("chain rule application", () => {
     });
     expect(spawned.length).toBeGreaterThanOrEqual(1);
   });
+
 });

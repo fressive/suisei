@@ -114,4 +114,50 @@ describe("concurrency limiter", () => {
     await expect(limiter.acquire("t1", "p1", controller.signal)).rejects.toThrow();
     expect(limiter.stats().global).toBe(0);
   });
+  it("serializes rate-sensitive work on one target via exclusiveKey", () => {
+    // Plenty of room on every existing layer: only the target-side key blocks.
+    const limiter = new ConcurrencyLimiter({
+      maxConcurrentSubagents: 10,
+      maxConcurrentPerTask: 10,
+      maxConcurrentPerProvider: 10,
+    });
+    expect(limiter.tryAcquire("t1", "p1", undefined, "t1\0assetA")).toBe(true);
+    // A second rate-sensitive line against the same target must wait, otherwise
+    // both share one egress address and merge into the target's 429 counter.
+    expect(limiter.tryAcquire("t1", "p1", undefined, "t1\0assetA")).toBe(false);
+    // A different target is unaffected.
+    expect(limiter.tryAcquire("t1", "p1", undefined, "t1\0assetB")).toBe(true);
+    // Non-exclusive work is unaffected.
+    expect(limiter.tryAcquire("t1", "p1")).toBe(true);
+
+    limiter.release("t1", "p1", "t1\0assetA");
+    expect(limiter.tryAcquire("t1", "p1", undefined, "t1\0assetA")).toBe(true);
+  });
+
+  it("releases an exclusive slot even when the caller omits the key", () => {
+    const limiter = new ConcurrencyLimiter({
+      maxConcurrentSubagents: 10,
+      maxConcurrentPerTask: 10,
+      maxConcurrentPerProvider: 10,
+    });
+    expect(limiter.tryAcquire("t1", "p1", undefined, "t1\0assetA")).toBe(true);
+    expect(limiter.stats().exclusive["t1\0assetA"]).toBe("t1");
+
+    limiter.release("t1", "p1");
+    expect(limiter.stats().exclusive["t1\0assetA"]).toBeUndefined();
+    expect(limiter.tryAcquire("t2", "p1", undefined, "t1\0assetA")).toBe(true);
+  });
+
+  it("keeps exclusive and non-exclusive slots independent", () => {
+    const limiter = new ConcurrencyLimiter({
+      maxConcurrentSubagents: 10,
+      maxConcurrentPerTask: 10,
+      maxConcurrentPerProvider: 10,
+    });
+    limiter.tryAcquire("t1", "p1", undefined, "keyA");
+    // Releasing an unrelated non-exclusive slot must not free the exclusive key.
+    limiter.tryAcquire("t2", "p1");
+    limiter.release("t2", "p1");
+    expect(limiter.stats().exclusive["keyA"]).toBe("t1");
+  });
 });

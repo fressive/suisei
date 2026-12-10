@@ -46,6 +46,7 @@ import { isBruteForceFailure } from "./brute-force.ts";
 export type ChainRuleKind =
   | "credential" // a secret was found -> authenticate with it
   | "session" // an authenticated session exists -> enumerate behind it
+  | "privilege" // an authz/authn bypass already works -> drive it into a high-value sink
   | "execution" // code execution -> harvest the objective
   | "read" // arbitrary file read -> harvest the objective
   | "audit" // frontend JS bundle or leaked source discovered -> audit it before blind probing
@@ -96,8 +97,28 @@ const SESSION_HINT =
  */
 const SESSION_NEGATIVE_HINT =
   /(登录页|登录界面|登录框|登录表单|登录入口|登录失败|尝试登录|准备登录|登录成功(?:后|则|跳转))/;
-const EXECUTION_HINT =
-  /(命令执行|代码执行|\brce\b|\bgetshell\b|\bshell\b|反弹|\breverse shell\b|\bwebshell\b|写马|上传.{0,12}(?:成功|webshell)|\bwhoami\b|\buid=\d+|\b系统权限|命令回显)/i;
+/**
+ * A bypass that the target already *accepted*, not a hypothesis about one.
+ *
+ * This is the gap between "we found a flaw" and "we used it". A run can
+ * confirm an authn/authz bypass in several Facts — signature checks skipped,
+ * an unvalidated role claim honoured, a gateway header trusted — and then stop
+ * there, because converting a bypass into the objective is a *different* step
+ * that nobody proposed. Every alternative below therefore requires the target
+ * to have already honoured the elevated identity.
+ */
+const PRIVILEGE_HINT =
+  /(?:认证|鉴权|授权|身份|权限|签名|算法)(?:校验)?(?:绕过|失效|缺失|不(?:强制|校验|生效)|未(?:强制|校验|验证))|(?:绕过|跳过)(?:了)?\s*(?:401|403|认证|鉴权|授权|登录|NTLM)|越权|提权|权限提升|(?:alg|algorithm)["']?\s*[=:]\s*["']?none|["']?(?:role|isAdmin|is_admin)["']?\s*[=:]\s*["']?(?:admin|true|operator|root)|伪造[^。;；\n]{0,48}(?:token|会话|身份|签名)[^。;；\n]{0,32}(?:成功|生效|接受|返回\s*200)|(?:从|由)\s*\S{1,16}\s*(?:提升|升级)为\s*(?:admin|operator|root)/i;
+/**
+ * Rejected: an attempt that did *not* get through.
+ *
+ * Without this veto a Fact reporting "绕过失败" would license "drive the bypass
+ * into a sink" — proposing to exploit a bypass that does not exist.
+ */
+const PRIVILEGE_NEGATIVE_HINT =
+  /(?:测试为负|均(?:返回|为|被拒)|全部\s*(?:401|403)|未(?:能|能成功|成功)?(?:绕过|提权|越权)|无法(?:绕过|提权|越权)|(?:不|未)(?:构成|存在|发现)(?:绕过|提权|越权)|绕过(?:失败|无效|不成立))/i;
+
+const EXECUTION_HINT =  /(命令执行|代码执行|\brce\b|\bgetshell\b|\bshell\b|反弹|\breverse shell\b|\bwebshell\b|写马|上传.{0,12}(?:成功|webshell)|\bwhoami\b|\buid=\d+|\b系统权限|命令回显)/i;
 const EXECUTION_NEGATIVE_HINT =
   /(?:定向)?测试为负|(?:shell\s*历史文件|bash_history)[^，。;；]{0,12}不存在|未(?:发现|实现|取得)[^，。;；]{0,16}(?:命令执行|代码执行|rce|shell)/i;
 const READ_HINT =
@@ -141,6 +162,21 @@ export const CHAIN_RULES: readonly ChainRule[] = [
     path: () => "cred/use",
     describe: () =>
       "已获得凭据 —— 立即用这组凭据验证已发现的关联服务与入口，不要停在“已发现凭据”",
+  },
+  {
+    kind: "privilege",
+    matches: (fact) =>
+      // Only a Fact the agent already filed as a finding may license an
+      // exploit line. `surface/*` is survey output: route maps, WAF policy
+      // calibration, and negative probes whose path never got the `negative/`
+      // prefix all live there, and matching them turned 8 of 10 derivations
+      // on a real task into exploits of things that were never bypassed.
+      /^(?:vuln|cred|auth|privesc|lateral)\//i.test(fact.path) &&
+      PRIVILEGE_HINT.test(fact.content) &&
+      !PRIVILEGE_NEGATIVE_HINT.test(fact.content),
+    path: (fact) => `exploit/${slug(fact.path.replace(/^(?:vuln|cred|auth)\//, ""))}`,
+    describe: () =>
+      "已获得越权/提权身份且目标已接受 —— 立即在该身份下定位并打穿高价值 Sink（配置、凭据、文件、内部服务），不要停在「绕过成功」",
   },
   {
     kind: "execution",
@@ -386,6 +422,7 @@ export function openDirectionsByKind(
   const groups: Record<ChainRuleKind, PossibilityWithSources[]> = {
     credential: [],
     session: [],
+    privilege: [],
     execution: [],
     read: [],
     audit: [],
@@ -407,6 +444,8 @@ export function pathToKind(path: string): ChainRuleKind | null {
       return "credential";
     case "enum":
       return "session";
+    case "exploit":
+      return "privilege";
     case "harvest":
       return "execution";
     case "source":

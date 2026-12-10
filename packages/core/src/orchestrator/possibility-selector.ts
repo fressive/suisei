@@ -19,6 +19,7 @@ import type {
   PossibilityWithSources,
 } from "../types.ts";
 import { computeCoverage, resolveSurfaceFamilyId } from "./coverage.ts";
+import { isUnassessedAttempt } from "./rate-limit.ts";
 
 /**
  * Programmatic Weighted A* Possibility selector (`f(p) = g(p) + omega * h(p)`).
@@ -42,7 +43,20 @@ export interface AStarSelectorConfig {
   /** Consecutive fruitless `(asset, family)` attempts before marking `SATURATED`. */
   saturationThreshold: number;
   /** Penalty applied to `SATURATED` `(asset, family)` lines lacking newer positive facts. */
-  saturationPenalty: number;  /** Weight per DAG ancestor hop along `p.sources`. */
+  saturationPenalty: number;
+  /**
+   * Task-level ratio of assessed ended attempts that produced no positive Fact,
+   * above which only goal-directed or evidence-backed lines stay dispatchable.
+   *
+   * `(asset, family)` saturation alone cannot stop breadth drift: a planner can
+   * always mint a fresh third path segment, which resets that family's failure
+   * count to zero. The task-level ratio is immune to renaming because it counts
+   * outcomes, not path names. Set to `> 1` to disable.
+   */
+  fruitlessRatioThreshold: number;
+  /** Minimum assessed ended attempts before the ratio gate may engage. */
+  fruitlessRatioMinSamples: number;
+  /** Weight per DAG ancestor hop along `p.sources`. */
   ancestorDepthWeight: number;
   /** Weight per USD spent in ancestor `agent_runs` along `p.sources`. */
   ancestorUsdWeight: number;
@@ -58,6 +72,8 @@ export const DEFAULT_ASTAR_CONFIG: AStarSelectorConfig = {
   retryGamma: 2.0,
   saturationThreshold: 3,
   saturationPenalty: 30.0,
+  fruitlessRatioThreshold: 0.4,
+  fruitlessRatioMinSamples: 8,
   ancestorDepthWeight: 0.8,
   ancestorUsdWeight: 4.0,
   ancestorTokens100kWeight: 0.2,
@@ -87,6 +103,12 @@ export interface PossibilityScoreBreakdown {
   preconditionsUnmet: boolean;
   saturated: boolean;
   unfrozenByNewFact: boolean;
+  /**
+   * Whether any source Fact is a strong positive (`vuln/`, `cred/`, `exploit/`,
+   * `privesc/`, …). Read off the graph, unlike `directSignalStrength`, which is
+   * the planner's own rating of a direction it has not tried yet.
+   */
+  hasStrongPositiveSource: boolean;
   ancestorDepth: number;
   ancestorCostUsd: number;
   ancestorTokens: number;
@@ -124,6 +146,10 @@ export interface RankedPossibilitiesResult {
   readyOrderedIds: string[];
   /** Detailed breakdown aligned with `orderedIds`. */
   ranked: PossibilityScoreBreakdown[];
+  /** Task-level share of assessed ended attempts that yielded no positive Fact. */
+  fruitlessRatio: number;
+  /** Whether the fruitless-ratio gate narrowed `readyOrderedIds` this round. */
+  fruitlessGateActive: boolean;
 }
 
 interface FailureHistoryEntry {
@@ -174,7 +200,10 @@ export function resolvePossibilityAssetKey(
 ): string {
   // Prefer the most recent active source Fact's explicit `assetId`.
   let fallbackHost: string | null = null;
-  const sortedSources = [...possibility.sources].sort((a, b) => {
+  // Tolerate a caller that has not hydrated `sources` yet: dispatch paths pass
+  // a partially-built Possibility, and throwing here would fail the whole
+  // dispatch over a best-effort asset hint.
+  const sortedSources = [...(possibility.sources ?? [])].sort((a, b) => {
     const seqA = factsById.get(a)?.seq ?? 0;
     const seqB = factsById.get(b)?.seq ?? 0;
     return seqB - seqA;
@@ -256,9 +285,13 @@ function buildEndedPossibilityHistory(input: {
 }): {
   failureHistory: Map<string, FailureHistoryEntry>;
   fruitlessShallowBySource: Map<string, SourceFanoutHistoryEntry>;
+  assessedEnded: number;
+  fruitlessEnded: number;
 } {
   const failureHistory = new Map<string, FailureHistoryEntry>();
   const fruitlessShallowBySource = new Map<string, SourceFanoutHistoryEntry>();
+  let assessedEnded = 0;
+  let fruitlessEnded = 0;
 
   for (const p of input.possibilities) {
     if (p.supersededAt !== null) continue;
@@ -295,6 +328,7 @@ function buildEndedPossibilityHistory(input: {
           fact.path.startsWith("infra/"),
       );
     if (pureInfraOrEdge) continue;
+    if (isUnassessedAttempt(activeProducedFacts)) continue;
 
     // Skip runs aborted by task-wide budget cutoffs, operator pause, LLM outage, or
     // target circuit-breaker when no technical negative boundary was proven.
@@ -337,10 +371,12 @@ function buildEndedPossibilityHistory(input: {
 
     // A concluding attempt is fruitless if it sealed no Goal and either wrote
     // zero active non-retracted Facts or only wrote negative/blocked/infra boundaries.
+    assessedEnded++;
     const producedPositive =
       p.toGoalId !== null ||
       activeProducedFacts.some((fact) => !isNegativeOrBlockedPath(fact.path));
     if (producedPositive) continue;
+    fruitlessEnded++;
 
     const assetKey = resolvePossibilityAssetKey(p, input.factsById);
     const scopeKey = resolveFailureScopeKey(p.path || "general", input.category);
@@ -352,7 +388,7 @@ function buildEndedPossibilityHistory(input: {
     });
   }
 
-  return { failureHistory, fruitlessShallowBySource };
+  return { failureHistory, fruitlessShallowBySource, assessedEnded, fruitlessEnded };
 }
 
 interface AncestorCostSummary {
@@ -630,13 +666,18 @@ export function rankOpenPossibilitiesByCost(
     }
   }
 
-  const { failureHistory, fruitlessShallowBySource } = buildEndedPossibilityHistory({
-    possibilities: input.possibilities,
-    factsById,
-    retractedFactIds: input.retractedFactIds,
-    runsByPossibilityId,
-    category: input.category,
-  });
+  const { failureHistory, fruitlessShallowBySource, assessedEnded, fruitlessEnded } =
+    buildEndedPossibilityHistory({
+      possibilities: input.possibilities,
+      factsById,
+      retractedFactIds: input.retractedFactIds,
+      runsByPossibilityId,
+      category: input.category,
+    });
+
+  const fruitlessRatio = assessedEnded > 0 ? fruitlessEnded / assessedEnded : 0;
+  const fruitlessGateActive =
+    assessedEnded >= cfg.fruitlessRatioMinSamples && fruitlessRatio >= cfg.fruitlessRatioThreshold;
 
   const openCandidates = input.possibilities.filter((p) => isOpenPossibility(p));
   const scored: Array<{ breakdown: PossibilityScoreBreakdown; seq: number }> = [];
@@ -904,6 +945,7 @@ export function rankOpenPossibilitiesByCost(
         preconditionsUnmet,
         saturated,
         unfrozenByNewFact,
+        hasStrongPositiveSource: hasStrongPositiveFact,
         ancestorDepth: ancestor.depth,
         ancestorCostUsd: roundScore(ancestor.costUsd),
         ancestorTokens: ancestor.totalTokens,
@@ -927,11 +969,52 @@ export function rankOpenPossibilitiesByCost(
     return a.seq - b.seq;
   });
 
+  // Fruitless-ratio gate: once most assessed attempts on this task have ended
+  // without any positive Fact, further breadth lines are almost certainly
+  // renaming the same disproven surface. Keep only lines that can still change
+  // the outcome.
+  //
+  // `searchMode` is deliberately NOT a criterion. `resolvePossibilitySearchMode`
+  // falls through to `"dfs"` for anything it cannot classify, and `BFS_PATH_RE`
+  // only matches single-segment `surface/<x>`. So `surface/auth/login-injection`
+  // — the exact shape renaming produces — infers as `dfs` and would sail
+  // through. `goalProximity` is derived from the path's first segment and does
+  // not have that hole.
+  //
+  // `pivot` lines are admitted only when the graph already holds a strong
+  // positive Fact behind them. Blocking them outright would cut the `vuln/` →
+  // `exploit/` conversion off at the knees, because an exploit line consumes
+  // what a pivot line produces.
+  //
+  // The admission test reads the graph rather than `directSignalStrength`: that
+  // rating is the planner's own opinion about a direction it has not tried, and
+  // the whole point of this gate is that such opinions have stopped predicting
+  // outcomes. "A `vuln/` Fact exists upstream" is checkable.
+  //
+  // Never starve the scheduler: if the gate would leave nothing dispatchable,
+  // fall back to the ungated ready set so a task can always keep moving.
+  const passesFruitlessGate = (entry: { breakdown: PossibilityScoreBreakdown }): boolean => {
+    if (!fruitlessGateActive) return true;
+    const b = entry.breakdown;
+    return (
+      b.normalizedProfile.goalProximity === "direct_goal" ||
+      b.hasStrongPositiveSource ||
+      b.inheritsBreakthrough ||
+      b.unfrozenByNewFact
+    );
+  };
+
+  const readyEntries = scored.filter(
+    (entry) => !entry.breakdown.saturated && !entry.breakdown.preconditionsUnmet,
+  );
+  const gatedEntries = readyEntries.filter(passesFruitlessGate);
+  const effectiveReady = gatedEntries.length > 0 ? gatedEntries : readyEntries;
+
   return {
     orderedIds: scored.map((entry) => entry.breakdown.possibilityId),
-    readyOrderedIds: scored
-      .filter((entry) => !entry.breakdown.saturated && !entry.breakdown.preconditionsUnmet)
-      .map((entry) => entry.breakdown.possibilityId),
+    readyOrderedIds: effectiveReady.map((entry) => entry.breakdown.possibilityId),
     ranked: scored.map((entry) => entry.breakdown),
+    fruitlessRatio: roundScore(fruitlessRatio),
+    fruitlessGateActive: fruitlessGateActive && gatedEntries.length > 0,
   };
 }

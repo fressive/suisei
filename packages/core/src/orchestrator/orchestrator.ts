@@ -58,6 +58,8 @@ import { recordContainerAddresses } from "../plugins/sync.ts";
 import { tripTargetCircuitBreaker } from "../plugins/target-circuit-breaker.ts";
 import type { HintPolicy } from "../plugins/hint-policy.ts";
 import { extractTargetInstanceKeys } from "../supervisor/supervisor.ts";
+import { resolveRateSensitiveExclusiveKey } from "./rate-limit.ts";
+import { resolvePossibilityAssetKey } from "./possibility-selector.ts";
 import { AssetAutoEnricher, type AssetEnrichProbeRunner } from "./asset-enricher.ts";
 import { commitCandidates } from "./commit-candidates.ts";
 import { applyChainRules } from "./chain-rules.ts";
@@ -1990,6 +1992,20 @@ export class Orchestrator {
     entry.possibilityId = possibility.id;
     const shouldPersistRun = Boolean(repos.tasks.get(possibility.taskId));
     let slotAcquired = false;
+    // Rate-sensitive lines (spraying, broad sweeps) against one target must not
+    // overlap: they share an egress address, so concurrent batches merge into
+    // the target's own limiter and come back as `429` for work never evaluated.
+    // Resolve the target from the source Facts' asset, not from the description
+    // text, and leave the key unset when the target is unidentifiable — a
+    // task-wide fallback would serialize every spray in the Task.
+    const sourceFacts = repos.facts.getMany(possibility.sources ?? []);
+    const exclusiveKey = resolveRateSensitiveExclusiveKey(
+      possibility,
+      resolvePossibilityAssetKey(
+        possibility,
+        new Map(sourceFacts.map((f) => [f.id, f])),
+      ),
+    );
     let runPersisted = false;
     let handle: Awaited<ReturnType<typeof createSubagentSession>> | undefined;
     let untrack: (() => void) | undefined;
@@ -2107,6 +2123,7 @@ export class Orchestrator {
           provider,
           entry.controller.signal,
           options.taskLimitOverride,
+          exclusiveKey,
         );
         slotAcquired = true;
       } catch (error) {
@@ -3670,7 +3687,7 @@ export class Orchestrator {
       this.unregisterActiveAgent(entry);
       handle?.dispose();
       if (slotAcquired) {
-        this.limiter.release(possibility.taskId, provider);
+        this.limiter.release(possibility.taskId, provider, exclusiveKey);
       }
     }
   }

@@ -88,6 +88,15 @@ describe("discovery prompt", () => {
     expect(prompt).toContain("不写入图");
   });
 
+  it("requires following SKILL.md pointers into references/scripts, not just reading the index", () => {
+    const sysPrompt = buildDiscoverySystemPrompt({ taskId: "task_1" });
+    // A bare "read SKILL.md" rule was satisfied too early in practice: agents stopped at the index
+    // and rebuilt equivalent scripts, skipping the CLI flags / oracle calibration in references/.
+    expect(sysPrompt).toContain("必须继续 `read`／执行该 reference 或脚本");
+    expect(sysPrompt).toContain("`SKILL.md` 只是索引");
+    expect(sysPrompt).toContain("只读了 `SKILL.md` 不等于履行了约定");
+  });
+
   it("includes the platform commands when the agent needs them", () => {
     const prompt = build(
       [
@@ -942,7 +951,42 @@ describe("interrupted summary prompt", () => {
         },
       ],
     });
-    expect(skillPrompt).toContain("本分支强匹配技能（先读后做）");
+    expect(skillPrompt).toContain("本分支强匹配技能（先读后做，且必须跟到 references）");
     expect(skillPrompt).toContain('read("/opt/suisei-skills/config-path-fuzz/SKILL.md")');
+    // Two-step obligation: SKILL.md is only an index; the agent must follow through to references/scripts.
+    expect(skillPrompt).toContain("必须继续 `read`／执行");
+    expect(skillPrompt).toContain("只读了 `SKILL.md` 就自建等价脚本视为未履约");
+
+    const staleStoppedRendered = renderAsset({
+      id: "asset_stale_alive",
+      name: "10.0.175.120:80",
+      kind: "host",
+      state: "alive",
+      meta: { unique_code: "chal_1", container_status: "stopped" },
+    });
+    expect(staleStoppedRendered).toContain("(stopped)");
+    expect(staleStoppedRendered).not.toContain("(alive)");
+    expect(staleStoppedRendered).toContain("[已停用旧容器]");
+
+    const siblingPrompt = buildDiscoveryPrompt({
+      possibility,
+      taskId: "task_1",
+      context: emptyContext,
+      goals: [goal],
+      assets: [],
+      workspace: "/tmp/ws",
+      progressLogPath: "/tmp/ws/progress.log",
+      siblingPossibilities: [
+        {
+          id: "pos_running_1234",
+          path: "exploit/service-a/rce",
+          targetLabel: "10.0.177.241:5050",
+          status: "running",
+        },
+      ],
+    });
+    expect(siblingPrompt).toContain("同任务并发与待命方向（勿重复声明或越界撞车）");
+    expect(siblingPrompt).toContain("[运行中] `pos_runn` (exploit/service-a/rce) [目标: 10.0.177.241:5050]");
+    expect(siblingPrompt).toContain("勿再用 `record_fact` 重复写同一 flag 值");
   });
 });

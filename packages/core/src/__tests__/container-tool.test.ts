@@ -613,4 +613,83 @@ describe("submit_flag tool", () => {
     expect(finalText).toContain("全部 6 个 flag 已提交");
     expect(finalText).toContain("submit_result");
   });
+
+  it("serializes concurrent container(hint) calls so getHint executes at most once per task", async () => {
+    const db = new Database(":memory:");
+    const repos = createSqliteRepositories(db);
+    const graph = new GraphService(repos);
+    let hintCalls = 0;
+
+    const registry = createPluginRegistry();
+    registry.providers.set("tsec-benchmark", {
+      kind: "tsec-benchmark",
+      label: "TSec Benchmark",
+      supportsContainer: true,
+      supportsHint: true,
+      createPlugin: () => ({
+        name: "tsec-concurrent-hint",
+        listChallenges: async () => [],
+        getHint: async () => {
+          hintCalls += 1;
+          await new Promise((r) => setTimeout(r, 25));
+          return "Only fetch once";
+        },
+      }),
+    });
+
+    const project = graph.createProject("Concurrent Hint", {
+      settings: { platform: { kind: "tsec-benchmark", baseUrl: "https://x", token: "t" } },
+    });
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "chal-once",
+      origin: "http://target",
+      externalId: "chal_once",
+      meta: { score: 800 },
+    });
+    for (let i = 0; i < 2; i += 1) {
+      repos.agentRuns.create({
+        id: `run_c_${i}`,
+        taskId: task.id,
+        kind: "planner",
+        parentAgentId: null,
+        possibilityId: null,
+        round: i,
+        model: null,
+        status: "completed",
+        startedAt: "2026-01-01T00:00:00.000Z",
+        finishedAt: "2026-01-01T00:00:01.000Z",
+        error: null,
+        factIds: [],
+        spawnedPossibilityIds: [],
+        claimedGoalIds: [],
+        messages: [],
+      });
+    }
+
+    const tool = createContainerTool({
+      graph,
+      repos,
+      providers: registry.providers,
+      taskId: task.id,
+      resolveConfig: () => ({
+        kind: "tsec-benchmark",
+        config: { baseUrl: "https://x", token: "t" },
+      }),
+      resolveExternalId: () => task.externalId ?? undefined,
+      recordAddresses: () => {},
+      hintPolicy: { minAttempts: 2, minScore: 300 },
+    });
+
+    const [res1, res2] = await Promise.all([
+      tool.execute("h1", { action: "hint" }, undefined, undefined, undefined as never),
+      tool.execute("h2", { action: "hint" }, undefined, undefined, undefined as never),
+    ]);
+
+    expect(hintCalls).toBe(1);
+    expect(res1.isError).toBeFalsy();
+    expect(res2.isError).toBe(true);
+    expect((res2.content[0] as { text: string }).text).toContain("已经取过了");
+    db.close();
+  });
 });

@@ -898,4 +898,122 @@ describe("programmatic asset auto-enrichment (port + nuclei tech -> Asset + CVE 
       db.close();
     }
   });
+
+  it("blocks asset_update abuse as an unverified URL path scanner while allowing registered assets", async () => {
+    const db = new Database(":memory:");
+    try {
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const project = graph.createProject("asset-update-guard");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "guard",
+        origin: "10.20.0.5:3000",
+        goals: [],
+      });
+      const rootAsset = graph.createAsset({
+        projectId: project.id,
+        taskId: task.id,
+        kind: "url",
+        name: "http://10.20.0.5:3000",
+      });
+
+      let resolveCalls = 0;
+      let enrichCalls = 0;
+      const tool = createAssetUpdateTool({
+        graph,
+        taskId: task.id,
+        agentKey: "agent_guard",
+        resolveAsset: (ref, details) => {
+          resolveCalls += 1;
+          const existing = graph
+            .listTaskAssets(task.id)
+            .find((a) => a.id === ref || a.name === ref);
+          if (existing) {
+            return graph.updateAsset(existing.id, {
+              ...(details?.product ? { product: details.product } : {}),
+              ...(details?.version ? { version: details.version } : {}),
+              ...(details?.banner ? { banner: details.banner } : {}),
+              ...(details?.components ? { components: details.components } : {}),
+            });
+          }
+          return graph.createAsset({
+            projectId: project.id,
+            taskId: task.id,
+            kind: "url",
+            name: ref,
+            ...(details?.product ? { product: details.product } : {}),
+          });
+        },
+        enrichAsset: async () => {
+          enrichCalls += 1;
+        },
+      });
+
+      // 1. Calling asset_update with no fingerprint fields (only evidence) is rejected.
+      const noFields = await tool.execute(
+        "tc-no-fields",
+        {
+          asset: "http://10.20.0.5:3000",
+          evidence: "probe HTTP response",
+        },
+        undefined,
+        undefined,
+        {} as never,
+      );
+      expect(noFields.details).toMatchObject({ ok: false, reason: "missing_fingerprint_fields" });
+
+      // 2. Unregistered subpath/query URLs are rejected even when product/banner is set.
+      for (const probeUrl of [
+        "http://10.20.0.5:3000/nonexistent-probe-xyz123",
+        "http://10.20.0.5:3000/?id=1",
+        "10.20.0.5:3000/api/users",
+      ]) {
+        const probeRes = await tool.execute(
+          "tc-probe",
+          {
+            asset: probeUrl,
+            product: "Express",
+          },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        expect(probeRes.details).toMatchObject({ ok: false, reason: "disallowed_probe_url_asset" });
+      }
+      expect(resolveCalls).toBe(0);
+      expect(enrichCalls).toBe(0);
+      expect(graph.listTaskAssets(task.id)).toHaveLength(1);
+      expect(graph.listFacts(task.id).filter((f) => !f.path.startsWith("__"))).toHaveLength(0);
+
+      // 3. Updating a registered asset or adding a valid new root service asset succeeds.
+      const validExisting = await tool.execute(
+        "tc-valid-existing",
+        {
+          asset: rootAsset.name,
+          product: "Express",
+          version: "4.18.2",
+        },
+        undefined,
+        undefined,
+        {} as never,
+      );
+      expect(validExisting.details).toMatchObject({ ok: true });
+      const validNewRoot = await tool.execute(
+        "tc-valid-root",
+        {
+          asset: "http://10.20.0.5:8080/",
+          product: "Jetty",
+        },
+        undefined,
+        undefined,
+        {} as never,
+      );
+      expect(validNewRoot.details).toMatchObject({ ok: true });
+      expect(resolveCalls).toBe(2);
+      expect(enrichCalls).toBe(2);
+    } finally {
+      db.close();
+    }
+  });
 });

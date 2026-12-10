@@ -4,6 +4,7 @@ import {
   buildAssetElements,
   buildPossibilityElements,
   collectAncestorDerivationPath,
+  collectAncestorDerivationPaths,
   computeDerivationPathLayout,
   estimateLabelBounds,
   layoutDerivationPathNodes,
@@ -536,5 +537,41 @@ describe("layoutDerivationPathNodes", () => {
     const nodes = buildAssetElements([asset]);
     expect(nodes[0]?.data.detail).toContain("nginx+PostgreSQL");
     expect(nodes[0]?.data.detail).toContain("SENTINEL");
+  });
+
+  it("collects and lays out merged ancestor derivation paths for multiple selected facts", () => {
+    const elements = [
+      { group: "nodes" as const, data: { id: "fact:root", label: "Root", kind: "fact" as const, path: "origin", detail: "" } },
+      { group: "nodes" as const, data: { id: "fact:shared", label: "Shared", kind: "fact" as const, path: "recon", detail: "" } },
+      { group: "nodes" as const, data: { id: "fact:branchA", label: "Branch A", kind: "fact" as const, path: "vuln/a", detail: "" } },
+      { group: "nodes" as const, data: { id: "fact:branchB", label: "Branch B", kind: "fact" as const, path: "vuln/b", detail: "" } },
+      { group: "nodes" as const, data: { id: "fact:sideRoot", label: "Side Root", kind: "fact" as const, path: "recon/side", detail: "" } },
+      { group: "nodes" as const, data: { id: "fact:unrelated", label: "Unrelated", kind: "fact" as const, path: "noise", detail: "" } },
+      { group: "edges" as const, data: { id: "e_root_shared", source: "fact:root", target: "fact:shared", label: "probe", path: "recon" } },
+      { group: "edges" as const, data: { id: "e_shared_a", source: "fact:shared", target: "fact:branchA", label: "exploit a", path: "vuln/a" } },
+      { group: "edges" as const, data: { id: "e_shared_b", source: "fact:shared", target: "fact:branchB", label: "exploit b", path: "vuln/b" } },
+      { group: "edges" as const, data: { id: "e_side_b", source: "fact:sideRoot", target: "fact:branchB", label: "combine", path: "vuln/b" } },
+      { group: "edges" as const, data: { id: "e_unrelated", source: "fact:root", target: "fact:unrelated", label: "noise", path: "noise" } },
+    ];
+
+    const merged = collectAncestorDerivationPaths(elements, [
+      "fact:branchA",
+      "fact:branchB",
+      "fact:missing",
+    ]);
+
+    expect(merged.nodeIds).toEqual(
+      new Set(["fact:root", "fact:shared", "fact:branchA", "fact:branchB", "fact:sideRoot"]),
+    );
+    expect(merged.edgeIds).toEqual(
+      new Set(["e_root_shared", "e_shared_a", "e_shared_b", "e_side_b"]),
+    );
+    expect(merged.nodeIds.has("fact:unrelated")).toBe(false);
+
+    const layout = computeDerivationPathLayout(elements, merged.nodeIds, merged.edgeIds, "tb");
+    expect(layout.positions.size).toBe(5);
+    expect(layout.depthById.get("fact:root")!).toBeLessThan(layout.depthById.get("fact:shared")!);
+    expect(layout.depthById.get("fact:shared")!).toBeLessThan(layout.depthById.get("fact:branchA")!);
+    expect(layout.depthById.get("fact:shared")!).toBeLessThan(layout.depthById.get("fact:branchB")!);
   });
 });

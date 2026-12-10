@@ -9,6 +9,7 @@ import {
   type TokenUsageCounters,
 } from "../api.ts";
 import { Button, SectionTitle } from "./ui.tsx";
+import { TaskScheduleTimelineChart } from "./AnalyticsCharts.tsx";
 import { formatTokensExact } from "./TokenUsagePanel.tsx";
 import {
   buildTokenComparisonRows,
@@ -381,6 +382,22 @@ export function ProjectMetricsPanel({
             )}
           </div>
         </div>
+      </section>
+
+      {/* Task Scheduling Order Gantt Timeline */}
+      <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-panel)] p-3.5">
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <SectionTitle>任务调度时序图（纵轴：任务 · 横轴：时间）</SectionTitle>
+            <p className="mt-0.5 text-[11px] text-[var(--color-muted)]">
+              按首调先后展示各题执行时间段，多段横条对应软预算/队列轮转后的切出与恢复顺序；点击任务可打开工作台。
+            </p>
+          </div>
+        </div>
+        <TaskScheduleTimelineChart
+          tasks={metrics.tasks}
+          onSelectTask={(t) => onSelectTask(t.taskId)}
+        />
       </section>
 
       {/* Optional A/B Comparison Section */}

@@ -89,6 +89,23 @@ export type TaskOutlierReason =
   | "high_overhead"
   | "low_goodput";
 
+export interface TaskScheduleWindow {
+  /** ISO timestamp when this continuous execution window started. */
+  startedAt: string;
+  /** ISO timestamp when this window ended (or metrics snapshot time if still running). */
+  endedAt: string;
+  /** True when at least one run in this window is still active at snapshot time. */
+  running: boolean;
+  /** Total agent runs (planner, supervisor, subagent, etc.) in this window. */
+  runCount: number;
+  /** Subagent runs executed in this window. */
+  subagentCount: number;
+  /** Total tokens consumed within this window. */
+  tokens: number;
+  /** Outcome state of this scheduling window. */
+  outcome: "solved" | "running" | "timeout" | "ended";
+}
+
 export interface TaskMetrics {
   taskId: string;
   projectId: string;
@@ -110,6 +127,14 @@ export interface TaskMetrics {
   costBreakdown: TaskCostBreakdown;
   wallClockMs: number;
   ttffMs: number | null;
+  /** Earliest agent run start timestamp (ISO), or null if never scheduled yet. */
+  firstRunAt?: string | null;
+  /** Latest agent run end timestamp (ISO, or snapshot time if still running). */
+  lastRunAt?: string | null;
+  /** Earliest accepted flag validation timestamp (ISO), if any. */
+  firstFlagAt?: string | null;
+  /** Contiguous scheduled execution windows in chronological order. */
+  scheduleWindows?: TaskScheduleWindow[];
   rounds: number;
   subagentRuns: number;
   effectiveSubagentRuns: number;
@@ -158,6 +183,82 @@ function parseMs(iso: string | null | undefined): number | null {
   if (!iso) return null;
   const ms = Date.parse(iso);
   return Number.isFinite(ms) ? ms : null;
+}
+
+const SCHEDULE_WINDOW_GAP_MS = 45_000;
+
+interface RunIntervalEntry {
+  startMs: number;
+  endMs: number;
+  running: boolean;
+  isSubagent: boolean;
+  tokens: number;
+  timedOut: boolean;
+  claimedGoal: boolean;
+}
+
+function buildScheduleWindows(
+  intervals: readonly RunIntervalEntry[],
+  solved: boolean,
+): TaskScheduleWindow[] {
+  if (intervals.length === 0) return [];
+  const sorted = [...intervals].sort(
+    (a, b) => a.startMs - b.startMs || a.endMs - b.endMs,
+  );
+  const groups: Array<{
+    startMs: number;
+    endMs: number;
+    running: boolean;
+    runCount: number;
+    subagentCount: number;
+    tokens: number;
+    hasTimeout: boolean;
+    hasGoalClaim: boolean;
+  }> = [];
+
+  for (const item of sorted) {
+    const prev = groups[groups.length - 1];
+    if (!prev || item.startMs > prev.endMs + SCHEDULE_WINDOW_GAP_MS) {
+      groups.push({
+        startMs: item.startMs,
+        endMs: item.endMs,
+        running: item.running,
+        runCount: 1,
+        subagentCount: item.isSubagent ? 1 : 0,
+        tokens: item.tokens,
+        hasTimeout: item.timedOut,
+        hasGoalClaim: item.claimedGoal,
+      });
+    } else {
+      prev.endMs = Math.max(prev.endMs, item.endMs);
+      prev.running = prev.running || item.running;
+      prev.runCount += 1;
+      if (item.isSubagent) prev.subagentCount += 1;
+      prev.tokens += item.tokens;
+      if (item.timedOut) prev.hasTimeout = true;
+      if (item.claimedGoal) prev.hasGoalClaim = true;
+    }
+  }
+
+  return groups.map((g, idx) => {
+    const isLast = idx === groups.length - 1;
+    const outcome: TaskScheduleWindow["outcome"] = g.running
+      ? "running"
+      : g.hasGoalClaim || (isLast && solved)
+        ? "solved"
+        : g.hasTimeout
+          ? "timeout"
+          : "ended";
+    return {
+      startedAt: new Date(g.startMs).toISOString(),
+      endedAt: new Date(g.endMs).toISOString(),
+      running: g.running,
+      runCount: g.runCount,
+      subagentCount: g.subagentCount,
+      tokens: g.tokens,
+      outcome,
+    };
+  });
 }
 
 const CONVERGENCE_FAILURE_ERROR_RE =
@@ -304,6 +405,8 @@ export function computeTaskMetrics(input: ComputeTaskMetricsInput): TaskMetrics 
   let hasRunningRun = false;
 
   const toolFlagSubmissions: FlagSubmitEvent[] = [];
+  const runIntervals: RunIntervalEntry[] = [];
+  const snapshotNowMs = parseMs(nowIso) ?? Date.now();
 
   for (const run of runs) {
     const usage = run.tokenUsage ?? summarizeMessagesTokenUsage(run.messages, run.model);
@@ -325,6 +428,23 @@ export function computeTaskMetrics(input: ComputeTaskMetricsInput): TaskMetrics 
     }
     if (run.status === "running") {
       hasRunningRun = true;
+    }
+    if (startMs !== null) {
+      const effectiveEndMs =
+        run.status === "running"
+          ? Math.max(startMs, snapshotNowMs)
+          : Math.max(startMs, endMs ?? startMs);
+      runIntervals.push({
+        startMs,
+        endMs: effectiveEndMs,
+        running: run.status === "running",
+        isSubagent: run.kind === "subagent",
+        tokens: runTokens,
+        timedOut:
+          run.status === "timeout" ||
+          Boolean(run.error && /软.*预算|timeout|timed out|预算/i.test(run.error)),
+        claimedGoal: run.claimedGoalIds.length > 0,
+      });
     }
     if (run.status === "timeout") {
       timeoutRuns += 1;
@@ -529,6 +649,13 @@ export function computeTaskMetrics(input: ComputeTaskMetricsInput): TaskMetrics 
     llmErrorRuns.authError > 0 ||
     (!solved && llmErrorRuns.retryExhausted > 0);
 
+  const scheduleWindows = buildScheduleWindows(runIntervals, solved);
+  const firstRunAt = scheduleWindows[0]?.startedAt ?? null;
+  const lastRunAt =
+    scheduleWindows.length > 0 ? scheduleWindows[scheduleWindows.length - 1]!.endedAt : null;
+  const firstFlagAt =
+    firstAcceptedMs !== null ? new Date(firstAcceptedMs).toISOString() : null;
+
   return {
     taskId: task.id,
     projectId: task.projectId,
@@ -550,6 +677,10 @@ export function computeTaskMetrics(input: ComputeTaskMetricsInput): TaskMetrics 
     costBreakdown,
     wallClockMs,
     ttffMs,
+    firstRunAt,
+    lastRunAt,
+    firstFlagAt,
+    scheduleWindows,
     rounds,
     subagentRuns,
     effectiveSubagentRuns,

@@ -163,6 +163,7 @@ async function main(): Promise<number> {
       : {}),
     ...(config.nekozukiMode !== undefined ? { nekozukiMode: config.nekozukiMode } : {}),
     ...(config.sandboxBackend !== undefined ? { sandboxBackend: config.sandboxBackend } : {}),
+    ...(config.allowHostSandbox ? { allowHostSandbox: true } : {}),
     ...(config.sandboxDockerImage !== undefined
       ? { sandboxDockerImage: config.sandboxDockerImage }
       : {}),

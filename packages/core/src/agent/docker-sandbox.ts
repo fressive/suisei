@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
-export type SandboxBackend = "local" | "docker";
+export type SandboxBackend = "local" | "docker" | "host";
 
 export interface DockerSandboxConfig {
   /** Container image used for per-task sandboxes (default `suisei-sandbox:latest`). */
@@ -112,7 +112,7 @@ function normalizeMemoryArg(raw: string | undefined): string {
   return /^[0-9]+(?:\.[0-9]+)?[bkmgBKMG]?$/.test(trimmed) ? trimmed : DEFAULT_SANDBOX_MEMORY;
 }
 
-function extractTargetIpv4(raw: string | undefined): string | undefined {
+export function extractTargetIpv4(raw: string | undefined): string | undefined {
   const trimmed = raw?.trim();
   if (!trimmed) return undefined;
   let host = trimmed;
@@ -129,6 +129,62 @@ function extractTargetIpv4(raw: string | undefined): string | undefined {
   if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return undefined;
   if (host.startsWith("127.") || host === "0.0.0.0") return undefined;
   return host;
+}
+
+const DIRECT_CALLBACK_CACHE_TTL_MS = 15_000;
+const directTunnelCallbackCache = new Map<string, { host?: string; expiresAtMs: number }>();
+
+/**
+ * Resolve a target-reachable local callback IP when running inside the control
+ * container or host network namespace (e.g. OpenVPN `tun0` inside `suisei`),
+ * without hardcoding fixed ports.
+ */
+export async function resolveDirectTunnelCallbackHost(
+  targetHostHint?: string,
+  execIpRoute: (args: string[]) => Promise<{ stdout: string }> = (args) =>
+    execFileAsync("ip", args, { timeout: 1_500 }),
+): Promise<string | undefined> {
+  const explicit = process.env["SUISEI_CALLBACK_HOST"]?.trim();
+  if (explicit) return explicit;
+
+  const targetIp = extractTargetIpv4(targetHostHint);
+  if (!targetIp) return undefined;
+
+  const prefixKey = targetIp.split(".").slice(0, 2).join(".");
+  const nowMs = Date.now();
+  const cached = directTunnelCallbackCache.get(prefixKey);
+  if (cached && cached.expiresAtMs > nowMs) {
+    return cached.host;
+  }
+
+  try {
+    const { stdout } = await execIpRoute(["-4", "route", "get", targetIp]);
+    const devMatch = /\bdev\s+(\S+)/.exec(stdout);
+    const srcMatch = /\bsrc\s+(\d{1,3}(?:\.\d{1,3}){3})\b/.exec(stdout);
+    const dev = devMatch?.[1];
+    const srcIp = srcMatch?.[1];
+    if (
+      dev &&
+      /^(?:tun|tap|wg|vpn|utun)/i.test(dev) &&
+      srcIp &&
+      !srcIp.startsWith("127.") &&
+      !isDockerBridgeDefaultIp(srcIp)
+    ) {
+      directTunnelCallbackCache.set(prefixKey, {
+        host: srcIp,
+        expiresAtMs: nowMs + DIRECT_CALLBACK_CACHE_TTL_MS,
+      });
+      return srcIp;
+    }
+  } catch {
+    // Non-Linux or missing `ip` command: safely fall back to undefined.
+  }
+
+  directTunnelCallbackCache.set(prefixKey, {
+    host: undefined,
+    expiresAtMs: nowMs + DIRECT_CALLBACK_CACHE_TTL_MS,
+  });
+  return undefined;
 }
 
 function isDockerBridgeDefaultIp(ip: string): boolean {

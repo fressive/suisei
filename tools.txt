@@ -2,7 +2,7 @@ SUISEI AGENT TOOL REFERENCE
 ===========================
 Non-interactive/JSON output, explicit timeouts (`curl --max-time 8`), concurrency <= 10; outside Docker check `command -v`. For any tool's flags run `<tool> -h` / `--help`.
 
-SKILL SCRIPTS (MANDATORY: read the matching SKILL.md BEFORE writing ad-hoc fuzz/spray/exploit scripts — descriptions omit CLI flags, wave sizing & oracle steps)
+SKILL SCRIPTS (MANDATORY: read the matching SKILL.md to locate the relevant section, THEN read/run the `references/*.md` or `scripts/*` it points to BEFORE writing ad-hoc fuzz/spray/exploit scripts — SKILL.md is only an index; the reference holds CLI flags, wave sizing & oracle steps)
   asset-discovery: asset_fingerprint.py, nuclei_probe.py (/opt/suisei-skills/asset-discovery/scripts/)
   password-spray-fuzz: cred_fuzz_gen.py, ssh_spray.py (/opt/suisei-skills/password-spray-fuzz/scripts/)
   config-path-fuzz: config_path_gen.py (/opt/suisei-skills/config-path-fuzz/scripts/)
@@ -33,14 +33,14 @@ AD / WINDOWS / CLOUD
 OCR, MEDIA, ARCHIVES & BINARY
   OCR/Stego: tesseract, zbarimg, exiftool, identify, pngcheck, pngcrush, optipng, gifsicle, steghide, outguess, stegsnow, foremost, binwalk, ent, yara
   Archives/Text: file, xxd, rg, grep, sed, awk, jq, squashfs-tools (unsquashfs), 7z, unzip, zip, tar, bsdtar, cabextract, lz4, zstd, xz, cpio
-  Binary/Debug: readelf, objdump, strings, checksec, patchelf, elfutils, gdb, gdbserver, strace, ltrace, upx, gcc, g++, nasm, make, musl-gcc, python3
-  Java/JVM: java, javac, jar, jmod, cfr, ysoserial, ysoserial-net (mono), java-chains (chains), jndi-exploit, rmg, serdump
+  Binary/Debug: readelf, objdump, strings, checksec, patchelf, elfutils, gdb, gdbserver, strace, ltrace, upx, gcc, g++, nasm, make, musl-gcc, python3, php, pip/pip3
+  Java/Android/JVM: java, javac, jar, jmod, cfr, jadx, apktool, d2j-dex2jar, d2j-baksmali, d2j-smali, ysoserial, ysoserial-net (mono), java-chains (chains), jndi-exploit, rmg, serdump
 
-PYTHON (/opt/ctf-venv on PATH)
-  Web/Auth: requests, httpx, beautifulsoup4, lxml, pyjwt, flask-unsign, javaobj-py3, ten
+PYTHON (/opt/ctf-venv on PATH; pip install <pkg> available)
+  Web/Async/Auth: requests, httpx, aiohttp, websocket-client, websockets, beautifulsoup4, lxml, pyjwt, flask-unsign, javaobj-py3, ten
   PHP: see /opt/suisei-skills/php-exploits/scripts/ (cnext-exploit.py, blind-cnext-exploit.py, roundcube-exploit.py, cosmicsting-cnext-exploit.py, php_filter_chains_oracle_exploit/filters_chain_oracle_exploit.py)
   Pivot/DB: pymysql, redis, paramiko, impacket, scapy
-  AD/Rev: frida-tools, bloodyad, coercer, enum4linux-ng
-  Crypto/Solver: pycryptodome, cryptography, sympy, gmpy2, z3-solver, numpy, bitstring, construct
-  OCR/Img: ddddocr, cv2, PIL, pytesseract
-  Binary/Pwn: pwntools, ROPgadget, ropper, capstone, lief, pefile
+  AD/Android/Rev: androguard, frida-tools, bloodyad, coercer, enum4linux-ng
+  Crypto/Web3/Solver: pycryptodome, cryptography, ecdsa, web3 (eth_account, eth_abi), sympy, scipy, gmpy2, z3-solver, numpy, bitstring, construct
+  OCR/Img/ML: ddddocr, cv2, PIL, pytesseract, gguf, safetensors, dill
+  Binary/Pwn: pwntools, ROPgadget, ropper, capstone, keystone-engine (keystone), lief, pefile

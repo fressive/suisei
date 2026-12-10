@@ -400,4 +400,46 @@ describe("record_fact tool", () => {
       .find((f) => f.id === (optedOutRes.details as { factId: string }).factId);
     expect(optedOutFact?.dynamic).toBeUndefined();
   });
+
+  it("rejects milestone=true on pure recon/* and challenge/* paths", async () => {
+    const { graph, task, resolveAsset } = setup();
+    const tool = createFactTool({
+      graph,
+      taskId: task.id,
+      agentKey: "agent-recon",
+      resolveAsset,
+    });
+
+    const reconRes = await tool.execute(
+      "recon-milestone",
+      {
+        content: "探测到网关与框架版本指纹",
+        path: "recon/fingerprint",
+        milestone: true,
+      },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    const reconFact = graph
+      .listFacts(task.id)
+      .find((f) => f.id === (reconRes.details as { factId: string }).factId);
+    expect(reconFact?.milestone).toBeUndefined();
+
+    const chalRes = await tool.execute(
+      "challenge-milestone",
+      {
+        content: "题目提示信息汇总",
+        path: "challenge/meta",
+        milestone: true,
+      },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    const chalFact = graph
+      .listFacts(task.id)
+      .find((f) => f.id === (chalRes.details as { factId: string }).factId);
+    expect(chalFact?.milestone).toBeUndefined();
+  });
 });

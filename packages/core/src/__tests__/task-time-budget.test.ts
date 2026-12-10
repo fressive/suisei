@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -9,6 +9,7 @@ import { Database } from "../db/database.ts";
 import { GraphService } from "../graph/graph-service.ts";
 import { exportProjectBundle, importProjectBundle } from "../export/project-archive.ts";
 import { Orchestrator } from "../orchestrator/orchestrator.ts";
+import { TaskScheduler } from "../orchestrator/scheduler.ts";
 import { TaskRunner } from "../orchestrator/task-runner.ts";
 import { WorkspaceManager } from "../orchestrator/workspace.ts";
 import {
@@ -33,6 +34,7 @@ import type { AgentRunRecord } from "../types.ts";
 
 interface DriverContext {
   options: PiSessionOptions;
+  prompt: string;
   signal: AbortSignal;
   setLastText: (text: string | undefined) => void;
 }
@@ -47,8 +49,19 @@ function createDrivenSessionHandle(
   const messages: Array<Record<string, unknown>> = [];
   const abortController = new AbortController();
   let lastText: string | undefined;
+  const resumedMessageCount =
+    options.resumeSession && options.sessionFile && existsSync(options.sessionFile)
+      ? Math.max(
+          1,
+          readFileSync(options.sessionFile, "utf8")
+            .split("\n")
+            .filter((line) => line.trim().length > 0).length - 1,
+        )
+      : 0;
 
   return {
+    ...(options.sessionFile ? { sessionFile: options.sessionFile } : {}),
+    ...(resumedMessageCount > 0 ? { resumedMessageCount } : {}),
     session: {
       messages,
       subscribe: (listener: (event: Record<string, unknown>) => void) => {
@@ -57,10 +70,11 @@ function createDrivenSessionHandle(
           listeners.delete(listener);
         };
       },
-      prompt: async () => {
+      prompt: async (promptText: string) => {
         if (!driver) return;
         await driver({
           options,
+          prompt: promptText,
           signal: abortController.signal,
           setLastText: (text) => {
             lastText = text;
@@ -84,8 +98,8 @@ vi.mock("../agent/pi-runtime.ts", async (importOriginal) => {
       const driver = sessionQueue.shift();
       return createDrivenSessionHandle(options, driver);
     },
-    runPrompt: async (handle: AgentSessionHandle) => {
-      await handle.session.prompt("");
+    runPrompt: async (handle: AgentSessionHandle, promptText: string) => {
+      await handle.session.prompt(promptText);
       return handle.lastText() ?? "";
     },
   };
@@ -144,7 +158,7 @@ describe("task time budget", () => {
   it("persists, validates, exports/imports, and layers softTimeBudgetMinutes and hardTimeBudgetMinutes across global and project settings", () => {
     const { repos, graph } = setupDbHarness();
 
-    expect(DEFAULT_RUNTIME_SETTINGS.softTimeBudgetMinutes).toBe(0);
+    expect(DEFAULT_RUNTIME_SETTINGS.softTimeBudgetMinutes).toBe(15);
     expect(DEFAULT_RUNTIME_SETTINGS.hardTimeBudgetMinutes).toBe(0);
     expect(CONCURRENCY_SETTING_KEYS).toContain("softTimeBudgetMinutes");
     expect(CONCURRENCY_SETTING_KEYS).toContain("hardTimeBudgetMinutes");
@@ -854,5 +868,877 @@ describe("task time budget", () => {
     expect(migratedProj.settings.taskCostBudgetUsd).toBeUndefined();
     expect(migratedProj.settings.taskTokenBudgetM).toBeUndefined();
     expect(migratedProj.settings.possibilitySelectionMode).toBe("programmatic_cost");
+  });
+
+  it("grants soft-budget mercy timeout so active in-flight Subagents can finish & win without spawning new rounds", async () => {
+    const { dir, repos, graph } = setupDbHarness();
+    const project = graph.createProject("proj-soft-mercy-win");
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "mercy-win",
+      origin: "target.local",
+      goals: [
+        {
+          description: "Find flag",
+          checkerKind: "programmatic",
+          checkerName: "flag-check",
+          criteria: "flag{mercy_win}",
+        },
+      ],
+    });
+    const registry = new CheckerRegistry();
+    registry.register({
+      name: "flag-check",
+      async verify(ctx) {
+        return {
+          passed: String(ctx.result ?? "").includes("flag{mercy_win}"),
+          reason: "verified",
+        };
+      },
+    });
+    const checker = new CheckerService(graph, repos, registry);
+    const workspaces = new WorkspaceManager(dir);
+    const orchestrator = new Orchestrator({
+      graph,
+      repos,
+      checker,
+      workspaces,
+      agentModel: "mock/model",
+      timeoutMs: 10_000,
+    });
+
+    const goal = graph.listGoals(task.id)[0]!;
+    let plannerCalls = 0;
+    const logs: string[] = [];
+
+    sessionQueue.push(async ({ options, signal }) => {
+      // Simulate real work finishing ~260ms in: after 120ms soft budget expires, well inside 800ms mercy!
+      await new Promise((resolve) => setTimeout(resolve, 260));
+      expect(signal.aborted).toBe(false);
+      const submitTool = (options.customTools ?? []).find((t) => t.name === "submit_result")!;
+      await submitTool.execute(
+        "call_submit_mercy",
+        { goal_id: goal.id, result: "flag{mercy_win}" },
+        new AbortController().signal,
+        undefined,
+        undefined as never,
+      );
+    });
+
+    const runner = new TaskRunner({
+      graph,
+      repos,
+      checker,
+      orchestrator,
+      workspaces,
+      watchdogIntervalMs: 0,
+      resolveSoftTimeBudgetMinutes: () => 0.002, // ~120ms
+      softBudgetMercyMs: 800,
+      log: (_level, msg) => logs.push(msg),
+      planner: {
+        async plan() {
+          plannerCalls += 1;
+          return {
+            declare: [
+              { description: "In-flight exploit", path: "exploit/active", from: [] },
+              { description: "Queued secondary line", path: "recon/secondary", from: [] },
+            ],
+            dispatch: ["In-flight exploit"],
+            reasoning: "single active slot before soft budget",
+          };
+        },
+      },
+    });
+
+    const summary = await runner.run(task.id, { maxRounds: 5, maxDispatchPerRound: 1 });
+    expect(plannerCalls).toBe(1);
+    expect(summary.completed).toBe(true);
+    expect(summary.softBudgetExhausted).toBeUndefined();
+    expect(logs.some((m) => m.includes("Mercy Timeout"))).toBe(true);
+  });
+
+  it("forces soft-budget rotation once the mercy window expires if in-flight Subagents still have not finished", async () => {
+    const { dir, repos, graph } = setupDbHarness();
+    const project = graph.createProject("proj-soft-mercy-expire");
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "mercy-expire",
+      origin: "target.local",
+      goals: [{ description: "Find flag", checkerKind: "manual" }],
+    });
+    const checker = new CheckerService(graph, repos, new CheckerRegistry());
+    const workspaces = new WorkspaceManager(dir);
+    const orchestrator = new Orchestrator({
+      graph,
+      repos,
+      checker,
+      workspaces,
+      agentModel: "mock/model",
+      forceStopFactGraceMs: 20,
+    });
+
+    const logs: string[] = [];
+    let abortedAtMs = 0;
+    const startedAtMs = Date.now();
+    sessionQueue.push(async ({ signal }) => {
+      await new Promise<void>((resolve) => {
+        if (signal.aborted) {
+          abortedAtMs = Date.now();
+          resolve();
+          return;
+        }
+        signal.addEventListener(
+          "abort",
+          () => {
+            abortedAtMs = Date.now();
+            resolve();
+          },
+          { once: true },
+        );
+      });
+    });
+
+    const runner = new TaskRunner({
+      graph,
+      repos,
+      checker,
+      orchestrator,
+      workspaces,
+      watchdogIntervalMs: 0,
+      resolveSoftTimeBudgetMinutes: () => 0.002, // ~120ms
+      softBudgetMercyMs: 180,
+      log: (_level, msg) => logs.push(msg),
+      planner: {
+        async plan() {
+          return {
+            declare: [{ description: "Long hung exploit", path: "exploit/hung", from: [] }],
+            dispatch: ["Long hung exploit"],
+            reasoning: "test mercy expiration",
+          };
+        },
+      },
+    });
+
+    const summary = await runner.run(task.id, { maxRounds: 5 });
+    expect(abortedAtMs - startedAtMs).toBeGreaterThanOrEqual(250);
+    expect(summary.completed).toBe(false);
+    expect(summary.softBudgetExhausted).toBe(true);
+    expect(summary.timeBudgetExhausted).toBe(true);
+    expect(logs.some((m) => m.includes("Mercy Timeout"))).toBe(true);
+  });
+
+  it("renews soft-budget mercy lease while in-flight Subagent commits new Facts live, letting long chains win", async () => {
+    const { dir, repos, graph } = setupDbHarness();
+    const project = graph.createProject("proj-soft-mercy-lease-renew");
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "mercy-lease-renew",
+      origin: "target.local",
+      goals: [
+        {
+          description: "Find flag",
+          checkerKind: "programmatic",
+          checkerName: "flag-check",
+          criteria: "flag{lease_win}",
+        },
+      ],
+    });
+    const registry = new CheckerRegistry();
+    registry.register({
+      name: "flag-check",
+      async verify(ctx) {
+        return {
+          passed: String(ctx.result ?? "").includes("flag{lease_win}"),
+          reason: "verified",
+        };
+      },
+    });
+    const logs: string[] = [];
+    const checker = new CheckerService(graph, repos, registry);
+    const workspaces = new WorkspaceManager(dir);
+    const orchestrator = new Orchestrator({
+      graph,
+      repos,
+      checker,
+      workspaces,
+      agentModel: "mock/model",
+      timeoutMs: 10_000,
+      log: (_level, msg) => logs.push(msg),
+    });
+
+    const goal = graph.listGoals(task.id)[0]!;
+
+    // Soft budget = 120ms, Mercy Lease = 220ms (expires at ~340ms unless renewed).
+    // Subagent commits a live Fact at ~220ms (inside Mercy #1), triggering renewal #1 (extending to ~560ms),
+    // and finishes + submits at ~420ms cleanly!
+    sessionQueue.push(async ({ options, signal }) => {
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      expect(signal.aborted).toBe(false);
+      const recordFact = (options.customTools ?? []).find((t) => t.name === "record_fact")!;
+      await recordFact.execute(
+        "call_mercy_live_fact",
+        { content: "Intermediate exploit state captured", path: "exploit/stage1" },
+        new AbortController().signal,
+        undefined,
+        undefined as never,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 200)); // t ~ 420ms (> 340ms initial mercy expiry!)
+      expect(signal.aborted).toBe(false);
+      const submitTool = (options.customTools ?? []).find((t) => t.name === "submit_result")!;
+      await submitTool.execute(
+        "call_mercy_lease_submit",
+        { goal_id: goal.id, result: "flag{lease_win}" },
+        new AbortController().signal,
+        undefined,
+        undefined as never,
+      );
+    });
+
+    const runner = new TaskRunner({
+      graph,
+      repos,
+      checker,
+      orchestrator,
+      workspaces,
+      watchdogIntervalMs: 0,
+      resolveSoftTimeBudgetMinutes: () => 0.002, // ~120ms
+      softBudgetMercyMs: 220,
+      log: (_level, msg) => logs.push(msg),
+      planner: {
+        async plan() {
+          return {
+            declare: [{ description: "Multi-stage mercy chain", path: "exploit/chain", from: [] }],
+            dispatch: ["Multi-stage mercy chain"],
+            reasoning: "test task mercy lease renewal",
+          };
+        },
+      },
+    });
+
+    const summary = await runner.run(task.id, { maxRounds: 5 });
+    expect(summary.completed).toBe(true);
+    expect(summary.softBudgetExhausted).toBeUndefined();
+    expect(logs.some((m) => m.includes("软预算 Mercy 租约检测到新进展"))).toBe(true);
+  });
+
+  it("resumes interrupted Pi session and workspace across soft-budget rotation (Option 4)", async () => {
+    const { dir, repos, graph } = setupDbHarness();
+    const project = graph.createProject("proj-opt4-resume");
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "soft-budget-session-resume",
+      origin: "target.local",
+      goals: [
+        {
+          description: "Find flag",
+          checkerKind: "programmatic",
+          checkerName: "flag-check",
+          criteria: "flag{resumed_session_win}",
+        },
+      ],
+    });
+    const registry = new CheckerRegistry();
+    registry.register({
+      name: "flag-check",
+      async verify(ctx) {
+        return {
+          passed: String(ctx.result ?? "").includes("flag{resumed_session_win}"),
+          reason: "verified",
+        };
+      },
+    });
+    const logs: string[] = [];
+    const checker = new CheckerService(graph, repos, registry);
+    const workspaces = new WorkspaceManager(dir);
+    const orchestrator = new Orchestrator({
+      graph,
+      repos,
+      checker,
+      workspaces,
+      agentModel: "mock/model",
+      timeoutMs: 10_000,
+      log: (_level, msg) => logs.push(msg),
+    });
+
+    const goal = graph.listGoals(task.id)[0]!;
+    let firstWorkspace = "";
+    let secondWorkspace = "";
+    let secondPromptText = "";
+    let secondResumeFlag: boolean | undefined;
+    const seenPlannerAnnotations: Array<Record<string, string> | undefined> = [];
+
+    // Slice 1 driver: writes script in workspace + persists Pi JSONL session file, then hits soft budget stop.
+    sessionQueue.push(async ({ options, signal }) => {
+      firstWorkspace = options.cwd;
+      writeFileSync(join(options.cwd, "stage1_poc.py"), "print('stage1')\n", "utf8");
+      if (options.sessionFile) {
+        mkdirSync(workspaces.sessions(task.id), { recursive: true });
+        writeFileSync(
+          options.sessionFile,
+          [
+            JSON.stringify({
+              type: "session",
+              version: 3,
+              id: "sess-1",
+              timestamp: new Date().toISOString(),
+              cwd: options.cwd,
+            }),
+            JSON.stringify({
+              type: "message",
+              id: "m1",
+              parentId: null,
+              timestamp: new Date().toISOString(),
+              message: { role: "user", content: [{ type: "text", text: "explore" }], timestamp: 1 },
+            }),
+          ].join("\n") + "\n",
+          "utf8",
+        );
+      }
+      await new Promise<void>((resolve) => {
+        if (signal.aborted) {
+          resolve();
+          return;
+        }
+        signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+    });
+
+    // Slice 2 driver: verifies workspace & Pi session file were resumed, then submits flag.
+    sessionQueue.push(async ({ options, prompt }) => {
+      secondWorkspace = options.cwd;
+      secondPromptText = prompt;
+      secondResumeFlag = options.resumeSession;
+      expect(existsSync(join(options.cwd, "stage1_poc.py"))).toBe(true);
+      const submitTool = (options.customTools ?? []).find((t) => t.name === "submit_result")!;
+      await submitTool.execute(
+        "call_resume_submit",
+        { goal_id: goal.id, result: "flag{resumed_session_win}" },
+        new AbortController().signal,
+        undefined,
+        undefined as never,
+      );
+    });
+
+    const runner = new TaskRunner({
+      graph,
+      repos,
+      checker,
+      orchestrator,
+      workspaces,
+      watchdogIntervalMs: 0,
+      resolveSoftTimeBudgetMinutes: () => 0.002, // ~120ms for Slice 1
+      softBudgetMercyMs: 0,
+      log: (_level, msg) => logs.push(msg),
+      planner: {
+        async plan(input) {
+          seenPlannerAnnotations.push(input.openPossibilityAnnotations);
+          const openPos = input.possibilities.find(
+            (p) => !p.toFactId && !p.toGoalId && !p.supersededAt,
+          );
+          if (openPos) {
+            return {
+              declare: [],
+              dispatch: [openPos.id],
+              reasoning: "resume existing open possibility",
+            };
+          }
+          return {
+            declare: [{ description: "Deep chain paused by soft budget", path: "exploit/chain", from: [] }],
+            dispatch: ["Deep chain paused by soft budget"],
+            reasoning: "initial declaration",
+          };
+        },
+      },
+    });
+
+    const slice1 = await runner.run(task.id, { maxRounds: 5 });
+    expect(slice1.softBudgetExhausted).toBe(true);
+    expect(slice1.completed).toBe(false);
+
+    // Reset soft budget window (just like Scheduler does when resuming after rotation) and run Slice 2.
+    graph.updateTaskMeta(task.id, { timeBudgetResetAt: new Date(Date.now() + 1_000).toISOString() });
+    const slice2 = await runner.run(task.id, { maxRounds: 5, softTimeBudgetMinutes: 5 });
+    expect(slice2.completed).toBe(true);
+    expect(secondResumeFlag).toBe(true);
+    expect(secondWorkspace).toBe(firstWorkspace);
+    expect(secondPromptText).toContain("Session Resume");
+    expect(
+      Object.values(seenPlannerAnnotations[1] ?? {}).some((v) => v.includes("RESUMABLE_SESSION")),
+    ).toBe(true);
+    expect(logs.some((m) => m.includes("恢复 Pi Session 继续执行"))).toBe(true);
+  });
+
+  it("persists scheduleRound across rotation/restart and grants bounded +0.5x grace only on current-run progress", async () => {
+    const { dir, repos, graph } = setupDbHarness();
+    const project = graph.createProject("proj-round-grace");
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "high-progress-round-task",
+      origin: "target.local",
+      meta: { flagCount: 3 },
+      goals: [
+        { description: "Flag 1", checkerKind: "manual" },
+        { description: "Flag 2", checkerKind: "manual" },
+        { description: "Flag 3", checkerKind: "manual" },
+      ],
+    });
+    const goal1 = graph.listGoals(task.id)[0]!;
+    const goal2 = graph.listGoals(task.id)[1]!;
+    const flagFact = graph.addFact({
+      taskId: task.id,
+      content: "平台已接受 flag{part1}; 当前已解 1 / 3 个",
+      path: "validation/flag-1",
+      origin: "external",
+    });
+    graph.sealGoal({ goalId: goal1.id, factId: flagFact.id });
+
+    const checker = new CheckerService(graph, repos);
+    const workspaces = new WorkspaceManager(dir);
+    const orchestrator = new Orchestrator({
+      graph,
+      repos,
+      checker,
+      workspaces,
+      agentModel: "mock/model",
+      timeoutMs: 10_000,
+    });
+    const logs: string[] = [];
+    let plannerEnteredCount = 0;
+
+    // 1) Stale prior partial flag with ZERO current-run progress does NOT grant grace past 15m.
+    const now = Date.now();
+    graph.updateTaskMeta(task.id, {
+      scheduleRound: 0,
+      timeBudgetResetAt: new Date(now - 45 * 60_000).toISOString(),
+    });
+    repos.agentRuns.create(
+      makeRun({
+        id: "run-16m-stale",
+        taskId: task.id,
+        startedAt: new Date(now - 40 * 60_000).toISOString(),
+        finishedAt: new Date(now - 24 * 60_000).toISOString(),
+      }),
+    );
+
+    const staleRunner = new TaskRunner({
+      graph,
+      repos,
+      checker,
+      orchestrator,
+      workspaces,
+      watchdogIntervalMs: 0,
+      resolveSoftTimeBudgetMinutes: () => 15,
+      softBudgetMercyMs: 0,
+      log: (_level, msg) => logs.push(msg),
+      planner: {
+        async plan() {
+          plannerEnteredCount += 1;
+          return { declare: [], dispatch: [], reasoning: "should not enter without current-run progress" };
+        },
+      },
+    });
+    const staleSummary = await staleRunner.run(task.id, { maxRounds: 2 });
+    expect(staleSummary.softBudgetExhausted).toBe(true);
+    expect(staleSummary.exitReason).toBe("soft_time_budget");
+    expect(plannerEnteredCount).toBe(0);
+    expect(logs.some((m) => m.includes("触发一次性软时间顺延"))).toBe(false);
+
+    // 2) Current-run progress (sealing Flag 2 live in Round 0) grants non-stacking +0.5x (+7.5m = 22.5m total).
+    const activeTask = graph.createTask({
+      projectId: project.id,
+      title: "live-progress-grace-task",
+      origin: "active.local",
+      meta: { flagCount: 3, scheduleRound: 0 },
+      goals: [
+        { description: "Flag 1", checkerKind: "manual" },
+        { description: "Flag 2", checkerKind: "manual" },
+        { description: "Flag 3", checkerKind: "manual" },
+      ],
+    });
+    const aGoal1 = graph.listGoals(activeTask.id)[0]!;
+    const aGoal2 = graph.listGoals(activeTask.id)[1]!;
+    const aFlag1 = graph.addFact({
+      taskId: activeTask.id,
+      content: "平台已接受 flag{a1}; 当前已解 1 / 3 个",
+      path: "validation/flag-1",
+      origin: "external",
+    });
+    graph.sealGoal({ goalId: aGoal1.id, factId: aFlag1.id });
+    const winStartMs = Date.now() - 40 * 60_000;
+    graph.updateTaskMeta(activeTask.id, {
+      scheduleRound: 0,
+      timeBudgetResetAt: new Date(winStartMs).toISOString(),
+    });
+    logs.length = 0;
+    plannerEnteredCount = 0;
+    let planRound = 0;
+    const runner = new TaskRunner({
+      graph,
+      repos,
+      checker,
+      orchestrator,
+      workspaces,
+      watchdogIntervalMs: 0,
+      resolveSoftTimeBudgetMinutes: () => 15,
+      softBudgetMercyMs: 0,
+      log: (_level, msg) => logs.push(msg),
+      planner: {
+        async plan() {
+          plannerEnteredCount += 1;
+          planRound += 1;
+          if (planRound === 1) {
+            return {
+              declare: [{ description: "Exploit stage 2", path: "exploit/stage2", from: [] }],
+              dispatch: ["Exploit stage 2"],
+              reasoning: "seal flag 2 then push time past 15m",
+            };
+          }
+          if (planRound === 2) {
+            // Now total elapsed in window = 16m + 8m = 24m (> 15m + 7.5m non-stacking cap).
+            repos.agentRuns.create(
+              makeRun({
+                id: "run-active-extra-8m",
+                taskId: activeTask.id,
+                startedAt: new Date(winStartMs + 20 * 60_000).toISOString(),
+                finishedAt: new Date(winStartMs + 28 * 60_000).toISOString(),
+              }),
+            );
+          }
+          return { declare: [], dispatch: [], reasoning: "finish round" };
+        },
+      },
+    });
+    sessionQueue.push(async () => {
+      // Seal Goal 2 during this run, and add 16m elapsed -> triggers +7.5m grace so Round 2 enters!
+      const f2 = graph.addFact({
+        taskId: activeTask.id,
+        content: "平台已接受 flag{a2}; 当前已解 2 / 3 个",
+        path: "validation/flag-2",
+        origin: "external",
+      });
+      graph.sealGoal({ goalId: aGoal2.id, factId: f2.id });
+      repos.agentRuns.create(
+        makeRun({
+          id: "run-active-16m",
+          taskId: activeTask.id,
+          startedAt: new Date(winStartMs + 1_000).toISOString(),
+          finishedAt: new Date(winStartMs + 1_000 + 16 * 60_000).toISOString(),
+        }),
+      );
+    });
+
+    const activeSummary = await runner.run(activeTask.id, { maxSubagents: 4 });
+    expect(plannerEnteredCount).toBe(2);
+    expect(logs.filter((m) => m.includes("触发一次性软时间顺延 +7.5 分钟"))).toHaveLength(1);
+    expect(activeSummary.softBudgetExhausted).toBe(true);
+    expect(activeSummary.exitReason).toBe("soft_time_budget");
+
+    // 3) Rotate `activeTask` via TaskScheduler -> scheduleRound persists as 1 (2nd round = 1.25x = 18.75m for partial-flag harvest).
+    const peerTask = graph.createTask({
+      projectId: project.id,
+      title: "peer-round-0",
+      origin: "peer.local",
+      meta: { difficulty: "hard" },
+      goals: [{ description: "Flag", checkerKind: "manual" }],
+    });
+    const launchedOrder: string[] = [];
+    const runningSet = new Set<string>();
+    const scheduler = new TaskScheduler({
+      graph,
+      repos,
+      getSettings: () => ({
+        ...DEFAULT_RUNTIME_SETTINGS,
+        autoScheduleEnabled: true,
+        schedulePolicy: "adaptive_cost",
+        softTimeBudgetMinutes: 15,
+        maxConcurrentTasks: 1,
+        maxConcurrentLocalTasks: 1,
+        maxConcurrentRemoteTasks: 1,
+      }),
+      isTaskRunning: (id) => runningSet.has(id),
+      listRunningTaskIds: () => Array.from(runningSet),
+      startTask: (id) => {
+        launchedOrder.push(id);
+        runningSet.add(id);
+      },
+    });
+    cleanups.push(async () => scheduler.dispose());
+    scheduler.enqueue([peerTask.id, activeTask.id]);
+    await pollUntil(() => launchedOrder.length === 1);
+    expect(launchedOrder[0]).toBe(activeTask.id);
+
+    runningSet.delete(activeTask.id);
+    scheduler.onTaskRunFinished(activeTask.id, {
+      requeueOnSoftBudget: true,
+      softBudgetKind: "time",
+    });
+    await pollUntil(() => launchedOrder.length === 2);
+    expect(launchedOrder[1]).toBe(peerTask.id);
+    expect(graph.getTask(activeTask.id)?.meta?.scheduleRound).toBe(1);
+    expect(graph.getTask(activeTask.id)?.meta?.timeBudgetResetAt).toBeDefined();
+
+    // In Round 1 (scheduleRound=1), partial-flag harvest base = 18.75m (1.25x):
+    // Without new current-run progress at 19m, it stops cleanly without inflating to 22.5m or 45m!
+    const r1WindowMs = Date.now() - 25 * 60_000;
+    graph.updateTaskMeta(activeTask.id, {
+      timeBudgetResetAt: new Date(r1WindowMs).toISOString(),
+    });
+    logs.length = 0;
+    plannerEnteredCount = 0;
+    repos.agentRuns.create(
+      makeRun({
+        id: "run-r1-19m",
+        taskId: activeTask.id,
+        startedAt: new Date(r1WindowMs + 1_000).toISOString(),
+        finishedAt: new Date(r1WindowMs + 1_000 + 19 * 60_000).toISOString(),
+      }),
+    );
+    const r1Summary = await runner.run(activeTask.id, { maxSubagents: 2 });
+    expect(r1Summary.softBudgetExhausted).toBe(true);
+    expect(plannerEnteredCount).toBe(0);
+    expect(logs.some((m) => m.includes("轮次时间预算（部分得分续跑）第 2 轮 15m → 18.75m"))).toBe(true);
+  });
+
+  it("unfreezes dormant possibilities and attempts forced replan before stopping with no_candidates", async () => {
+    const { dir, repos, graph } = setupDbHarness();
+    const project = graph.createProject("proj-no-candidates-recovery");
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "dormant-recovery-task",
+      origin: "target.local",
+      meta: { scheduleRound: 1 },
+      goals: [{ description: "Flag", checkerKind: "manual" }],
+    });
+    const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+    const p1 = graph.declarePossibility({
+      taskId: task.id,
+      description: "Prior line already concluded",
+      from: [origin.id],
+      path: "surface/api/admin",
+    });
+    const f1 = graph.addAnchoredFact({
+      taskId: task.id,
+      content: "Prior line yielded inconclusive probe",
+      path: "negative/surface/api/admin",
+      from: [origin.id],
+      origin: "agent",
+    })!;
+    graph.concludePossibility({ possibilityId: p1.id, factId: f1.id });
+    repos.agentRuns.create(
+      makeRun({
+        id: "run-prior-r1",
+        taskId: task.id,
+        possibilityId: p1.id,
+        startedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+        finishedAt: new Date(Date.now() - 8 * 60_000).toISOString(),
+      }),
+    );
+
+    const checker = new CheckerService(graph, repos);
+    const workspaces = new WorkspaceManager(dir);
+    const orchestrator = new Orchestrator({
+      graph,
+      repos,
+      checker,
+      workspaces,
+      agentModel: "mock/model",
+      timeoutMs: 10_000,
+    });
+    const logs: string[] = [];
+    let planCalls = 0;
+
+    const runner = new TaskRunner({
+      graph,
+      repos,
+      checker,
+      orchestrator,
+      workspaces,
+      watchdogIntervalMs: 0,
+      log: (_level, msg) => logs.push(msg),
+      planner: {
+        async plan() {
+          planCalls += 1;
+          if (planCalls === 1) {
+            return { declare: [], dispatch: [], reasoning: "initial empty pass on rerun" };
+          }
+          if (planCalls === 2) {
+            return {
+              declare: [{ description: "Pivot to new attack surface", path: "surface/api/v2", from: [] }],
+              dispatch: ["Pivot to new attack surface"],
+              reasoning: "forced replan recovered alternative surface",
+            };
+          }
+          return { declare: [], dispatch: [], reasoning: "done after recovery" };
+        },
+      },
+    });
+    sessionQueue.push(async ({ options, signal }) => {
+      const recordFact = (options.customTools ?? []).find((t) => t.name === "record_fact")!;
+      await recordFact.execute(
+        "call_recover_fact",
+        { content: "Recovered v2 endpoint", path: "surface/api/v2/result" },
+        signal,
+        undefined,
+        undefined as never,
+      );
+    });
+
+    const summary = await runner.run(task.id, { maxSubagents: 2 });
+    expect(planCalls).toBe(3);
+    expect(summary.subagentsDispatched).toBe(1);
+    expect(summary.exitReason).toBe("no_candidates");
+    expect(logs.some((m) => m.includes("触发一次强制重规划以防止早退"))).toBe(true);
+  });
+
+  it("does not grant +1x soft-budget grace on shallow depth-2 or negative-only facts, and caps soft mercy renewals", async () => {
+    const { dir, repos, graph } = setupDbHarness();
+    const project = graph.createProject("proj-no-false-grace");
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "stalled-depth2-task",
+      origin: "target.local",
+      meta: { flagCount: 3 },
+      goals: [{ description: "Find 3 flags", checkerKind: "manual" }],
+    });
+    const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+    const p1 = graph.declarePossibility({
+      taskId: task.id,
+      description: "Map surface",
+      from: [origin.id],
+      path: "surface/api/run",
+    });
+    const f1 = graph.addFact({
+      taskId: task.id,
+      content: "POST /api/run observed",
+      path: "surface/api/run",
+      origin: "agent",
+    });
+    graph.concludePossibility({ possibilityId: p1.id, factId: f1.id });
+    const p2 = graph.declarePossibility({
+      taskId: task.id,
+      description: "SSRF line",
+      from: [f1.id],
+      path: "surface/api/run/ssrf",
+    });
+    const f2 = graph.addFact({
+      taskId: task.id,
+      content: "SSRF echos 405",
+      path: "surface/api/run/ssrf",
+      origin: "agent",
+    });
+    graph.concludePossibility({ possibilityId: p2.id, factId: f2.id });
+    // Now depth is >= 2 with an open DFS candidate and negative-only follow-up facts.
+    graph.declarePossibility({
+      taskId: task.id,
+      description: "Blind symlink exploit",
+      from: [f2.id],
+      path: "exploit/archive/symlink",
+    });
+    graph.addFact({
+      taskId: task.id,
+      content: "Callback unreachable from target",
+      path: "negative/surface/api/run/callback",
+      origin: "agent",
+    });
+
+    const checker = new CheckerService(graph, repos);
+    const workspaces = new WorkspaceManager(dir);
+    const orchestrator = new Orchestrator({
+      graph,
+      repos,
+      checker,
+      workspaces,
+      agentModel: "mock/model",
+      timeoutMs: 10_000,
+    });
+    const logs: string[] = [];
+    let plannerEnteredCount = 0;
+
+    const runner = new TaskRunner({
+      graph,
+      repos,
+      checker,
+      orchestrator,
+      workspaces,
+      watchdogIntervalMs: 0,
+      resolveSoftTimeBudgetMinutes: () => 15,
+      softBudgetMercyMs: 0,
+      log: (_level, msg) => logs.push(msg),
+      planner: {
+        async plan() {
+          plannerEnteredCount += 1;
+          return { declare: [], dispatch: [], reasoning: "should not enter past 15m" };
+        },
+      },
+    });
+
+    const now = Date.now();
+    graph.updateTaskMeta(task.id, {
+      scheduleRound: 0,
+      timeBudgetResetAt: new Date(now - 20 * 60_000).toISOString(),
+    });
+    repos.agentRuns.create(
+      makeRun({
+        id: "run-depth2-16m",
+        taskId: task.id,
+        startedAt: new Date(now - 18 * 60_000).toISOString(),
+        finishedAt: new Date(now - 2 * 60_000).toISOString(),
+      }),
+    );
+
+    const summary = await runner.run(task.id, { maxRounds: 1 });
+    expect(summary.softBudgetExhausted).toBe(true);
+    expect(plannerEnteredCount).toBe(0);
+    expect(logs.some((m) => m.includes("触发一次性软时间顺延"))).toBe(false);
+
+    // Part 2: Soft-budget mercy lease caps renewals at 2 and ignores negative/ facts.
+    const mercyTask = graph.createTask({
+      projectId: project.id,
+      title: "mercy-cap-task",
+      origin: "target.local",
+      goals: [{ description: "Find flag", checkerKind: "manual" }],
+    });
+    const mercyLogs: string[] = [];
+    sessionQueue.push(async ({ options, signal }) => {
+      const recordFact = (options.customTools ?? []).find((t) => t.name === "record_fact")!;
+      // First negative-only fact should NOT renew mercy at ~160ms; keep sleeping until aborted.
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      await recordFact.execute(
+        "call_neg_mercy",
+        { content: "Port unreachable", path: "negative/port-scan" },
+        new AbortController().signal,
+        undefined,
+        undefined as never,
+      );
+      await new Promise((resolve) => {
+        if (signal.aborted) resolve(undefined);
+        else signal.addEventListener("abort", () => resolve(undefined), { once: true });
+      });
+    });
+
+    const mercyRunner = new TaskRunner({
+      graph,
+      repos,
+      checker,
+      orchestrator,
+      workspaces,
+      watchdogIntervalMs: 0,
+      resolveSoftTimeBudgetMinutes: () => 0.001, // ~60ms
+      softBudgetMercyMs: 90,
+      log: (_level, msg) => mercyLogs.push(msg),
+      planner: {
+        async plan() {
+          return {
+            declare: [{ description: "Negative spin line", path: "exploit/neg-mercy", from: [] }],
+            dispatch: ["Negative spin line"],
+            reasoning: "verify negative facts do not renew mercy",
+          };
+        },
+      },
+    });
+
+    const mercySummary = await mercyRunner.run(mercyTask.id, { maxRounds: 2 });
+    expect(mercySummary.softBudgetExhausted).toBe(true);
+    expect(mercyLogs.some((m) => m.includes("软预算 Mercy 租约检测到新进展"))).toBe(false);
   });
 });

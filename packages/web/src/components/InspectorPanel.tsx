@@ -22,7 +22,7 @@ import {
   type TaskGraph,
 } from "../api.ts";
 import { copyTextToClipboard } from "../clipboard.ts";
-import { resolveFactJumpTarget, type SelectedNode } from "../state.ts";
+import { resolveFactJumpTarget, summarizeMultiFactPaths, type SelectedNode } from "../state.ts";
 import {
   computeChecklistEstimate,
   getPathToneColor,
@@ -54,7 +54,14 @@ interface InspectorPanelProps {
   onJumpToToolCall?: (source: FactSourceLink) => void;
   onJumpToAgentRun?: (agentId: string) => void;
   selectedNode: SelectedNode;
+  selectedFactIds?: readonly string[];
+  multiFactInspectOpen?: boolean;
   onSelectNode: (node: SelectedNode) => void;
+  onToggleFactSelection?: (factId: string, opts?: { openInspector?: boolean }) => void;
+  onSelectFactIds?: (factIds: string[], opts?: { openInspector?: boolean }) => void;
+  onOpenMultiFactInspect?: () => void;
+  onCloseMultiFactInspect?: () => void;
+  onClearSelection?: () => void;
   pathFilter: string;
   onChangePathFilter: (path: string) => void;
   settingsMeta: SettingsResponse | null;
@@ -65,6 +72,7 @@ interface InspectorPanelProps {
 
 const EMPTY_FACT_SOURCES: Record<string, FactSourceLink> = {};
 const EMPTY_AGENTS: AgentRunSummary[] = [];
+const EMPTY_SELECTED_FACT_IDS: readonly string[] = [];
 
 function formatAgentSourceLabel(source: FactSourceLink): string {
   const kindLabel =
@@ -128,7 +136,14 @@ export function InspectorPanel({
   onJumpToToolCall,
   onJumpToAgentRun,
   selectedNode,
+  selectedFactIds = EMPTY_SELECTED_FACT_IDS,
+  multiFactInspectOpen = false,
   onSelectNode,
+  onToggleFactSelection,
+  onSelectFactIds,
+  onOpenMultiFactInspect,
+  onCloseMultiFactInspect,
+  onClearSelection,
   pathFilter,
   onChangePathFilter,
   settingsMeta,
@@ -182,7 +197,19 @@ export function InspectorPanel({
           onJumpToToolCall={onJumpToToolCall}
           onJumpToAgentRun={onJumpToAgentRun}
           selectedNode={selectedNode}
+          selectedFactIds={selectedFactIds}
           onSelectNode={onSelectNode}
+          onContinueMultiSelect={
+            onSelectFactIds
+              ? (factId) => {
+                  const next = selectedFactIds.includes(factId)
+                    ? [...selectedFactIds]
+                    : [...selectedFactIds, factId];
+                  onSelectFactIds(next, { openInspector: false });
+                  setTab("facts");
+                }
+              : undefined
+          }
           onFilterPathAndBack={(nextPath) => {
             onChangePathFilter(nextPath);
             setTab(selectedNode.kind === "possibility" ? "possibilities" : "facts");
@@ -191,6 +218,29 @@ export function InspectorPanel({
           onDeclareFromFact={handleJumpDeclareFromFact}
           onGraphMutated={onGraphMutated}
           onError={setActionError}
+        />
+      </div>
+    );
+  }
+
+  if (multiFactInspectOpen && selectedFactIds.length > 1) {
+    return (
+      <div className="flex h-full min-h-0 flex-col overflow-hidden">
+        {actionError && (
+          <div className="shrink-0 border-b border-[var(--color-danger)]/30 bg-[var(--color-danger)]/10 px-3 py-1.5 text-[11px] text-[var(--color-danger)]">
+            {actionError}
+          </div>
+        )}
+        <MultiFactSelectionCard
+          graph={graph}
+          selectedFactIds={selectedFactIds}
+          onSelectNode={onSelectNode}
+          onToggleFactSelection={onToggleFactSelection}
+          onBackToFactsList={() => {
+            onCloseMultiFactInspect?.();
+            setTab("facts");
+          }}
+          onClearSelection={() => (onClearSelection ? onClearSelection() : onSelectNode(null))}
         />
       </div>
     );
@@ -266,7 +316,16 @@ export function InspectorPanel({
             factSources={factSources}
             onJumpToToolCall={onJumpToToolCall}
             selectedNode={selectedNode}
+            selectedFactIds={selectedFactIds}
             onSelectNode={onSelectNode}
+            onToggleFactSelection={(factId) =>
+              onToggleFactSelection?.(factId, { openInspector: false })
+            }
+            onSelectFactIds={(factIds) =>
+              onSelectFactIds?.(factIds, { openInspector: false })
+            }
+            onOpenMultiFactInspect={onOpenMultiFactInspect}
+            onClearSelection={onClearSelection}
             pathFilter={pathFilter}
             onChangePathFilter={onChangePathFilter}
             onGraphMutated={onGraphMutated}
@@ -364,7 +423,9 @@ function SelectedNodeCard({
   onJumpToToolCall,
   onJumpToAgentRun,
   selectedNode,
+  selectedFactIds = EMPTY_SELECTED_FACT_IDS,
   onSelectNode,
+  onContinueMultiSelect,
   onFilterPathAndBack,
   onDeclareFromFact,
   onGraphMutated,
@@ -376,7 +437,9 @@ function SelectedNodeCard({
   onJumpToToolCall?: (source: FactSourceLink) => void;
   onJumpToAgentRun?: (agentId: string) => void;
   selectedNode: NonNullable<SelectedNode>;
+  selectedFactIds?: readonly string[];
   onSelectNode: (node: SelectedNode) => void;
+  onContinueMultiSelect?: (factId: string) => void;
   onFilterPathAndBack?: (path: string) => void;
   onDeclareFromFact: (factId: string) => void;
   onGraphMutated: (nextGraph: TaskGraph) => void;
@@ -613,6 +676,18 @@ function SelectedNodeCard({
             <Button size="xs" variant="primary" onClick={() => onDeclareFromFact(fact.id)}>
               + 基于此 Fact 声明方向
             </Button>
+            {onContinueMultiSelect && (
+              <Button
+                size="xs"
+                variant="secondary"
+                onClick={() => onContinueMultiSelect(fact.id)}
+                title="保留该 Fact 路径选中状态，返回 Facts 列表继续勾选更多 Fact 叠加展示"
+              >
+                {selectedFactIds.length > 1 && selectedFactIds.includes(fact.id)
+                  ? `✓ 继续多选 (${selectedFactIds.length})`
+                  : "+ 多选路径对比"}
+              </Button>
+            )}
           </div>
         </div>
 
@@ -1164,6 +1239,202 @@ function SelectedNodeCard({
   );
 }
 
+function MultiFactSelectionCard({
+  graph,
+  selectedFactIds,
+  onSelectNode,
+  onToggleFactSelection,
+  onBackToFactsList,
+  onClearSelection,
+}: {
+  graph: TaskGraph;
+  selectedFactIds: readonly string[];
+  onSelectNode: (node: SelectedNode) => void;
+  onToggleFactSelection?: (factId: string, opts?: { openInspector?: boolean }) => void;
+  onBackToFactsList: () => void;
+  onClearSelection: () => void;
+}): React.ReactElement {
+  const summary = useMemo(
+    () => summarizeMultiFactPaths(graph, selectedFactIds),
+    [graph, selectedFactIds],
+  );
+  const targetIdSet = useMemo(
+    () => new Set(summary.targetFacts.map((f) => f.id)),
+    [summary.targetFacts],
+  );
+  const sharedIdSet = useMemo(
+    () => new Set(summary.sharedAncestorFacts.map((f) => f.id)),
+    [summary.sharedAncestorFacts],
+  );
+
+  return (
+    <div className="flex h-full min-h-0 flex-col overflow-hidden">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--color-border)] bg-[var(--color-panel)] px-3 py-2 sm:px-3.5">
+        <div className="flex min-w-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={onBackToFactsList}
+            className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)]/60 px-2 py-0.5 text-[11px] text-[var(--color-text)] transition-colors hover:border-[var(--color-muted)]/60 hover:bg-[var(--color-panel-2)]"
+            title="返回 Facts 列表继续勾选"
+          >
+            <span>←</span>
+            <span>列表</span>
+          </button>
+          <span className="truncate rounded-full border border-[var(--color-accent)]/40 bg-[var(--color-accent)]/12 px-2 py-0.5 font-mono text-[9px] font-semibold tracking-wide text-[var(--color-accent)]">
+            联合路径 · {summary.targetFacts.length} Fact
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={onClearSelection}
+          className="cursor-pointer rounded px-2 py-0.5 font-mono text-[10px] text-[var(--color-muted)] transition-colors hover:bg-[var(--color-panel-2)] hover:text-[var(--color-text)]"
+        >
+          清除选中
+        </button>
+      </div>
+
+      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overflow-x-hidden p-3 sm:p-3.5">
+        <div className="grid grid-cols-3 gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-panel-2)]/40 p-2.5 text-center">
+          <div>
+            <div className="font-mono text-sm font-semibold text-[var(--color-accent)] tabular-nums">
+              {summary.targetFacts.length}
+            </div>
+            <div className="text-[10px] text-[var(--color-muted)]">已选目标</div>
+          </div>
+          <div>
+            <div className="font-mono text-sm font-semibold text-[var(--color-text)] tabular-nums">
+              {summary.allFacts.length}
+            </div>
+            <div className="text-[10px] text-[var(--color-muted)]">路径 Fact</div>
+          </div>
+          <div>
+            <div className="font-mono text-sm font-semibold text-[var(--color-warn)] tabular-nums">
+              {summary.sharedAncestorFacts.length}
+            </div>
+            <div className="text-[10px] text-[var(--color-muted)]">共同节点</div>
+          </div>
+        </div>
+
+        <div className="space-y-1.5">
+          <SectionTitle>已选目标 Fact ({summary.targetFacts.length})</SectionTitle>
+          <ul className="space-y-1.5">
+            {summary.targetFacts.map((fact) => {
+              const pathTone = getPathToneColor(fact.path);
+              return (
+                <li
+                  key={fact.id}
+                  className="rounded-lg border border-[var(--color-accent)]/45 bg-[var(--color-panel-2)]/60 px-2.5 py-2"
+                >
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <span
+                      className="truncate rounded px-1.5 py-0.2 font-mono text-[9px]"
+                      style={{
+                        color: pathTone,
+                        border: `1px solid color-mix(in srgb, ${pathTone} 35%, transparent)`,
+                        backgroundColor: `color-mix(in srgb, ${pathTone} 10%, transparent)`,
+                      }}
+                    >
+                      #{fact.seq} · {fact.path}
+                    </span>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => onSelectNode({ kind: "fact", id: fact.id })}
+                        className="cursor-pointer font-mono text-[10px] text-[var(--color-accent)] hover:underline"
+                      >
+                        详情
+                      </button>
+                      {onToggleFactSelection && (
+                        <button
+                          type="button"
+                          onClick={() => onToggleFactSelection(fact.id, { openInspector: true })}
+                          className="cursor-pointer rounded px-1 font-mono text-[11px] text-[var(--color-muted)] hover:bg-[var(--color-panel)] hover:text-[var(--color-text)]"
+                          title="移出多选"
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <p className="line-clamp-2 text-[11px] leading-relaxed text-[var(--color-text)]">
+                    {fact.content}
+                  </p>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+
+        {summary.sharedAncestorFacts.length > 0 && (
+          <div className="space-y-1.5">
+            <SectionTitle>共同前置 / 分叉节点 ({summary.sharedAncestorFacts.length})</SectionTitle>
+            <ul className="space-y-1">
+              {summary.sharedAncestorFacts.map((fact) => (
+                <li key={fact.id}>
+                  <button
+                    type="button"
+                    onClick={() => onSelectNode({ kind: "fact", id: fact.id })}
+                    className="w-full cursor-pointer rounded-md border border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 px-2.5 py-1.5 text-left transition-colors hover:border-[var(--color-warn)]/70"
+                  >
+                    <div className="flex items-center justify-between gap-2 font-mono text-[10px]">
+                      <span className="truncate text-[var(--color-warn)]">
+                        #{fact.seq} · {fact.path}
+                      </span>
+                      <span className="shrink-0 text-[var(--color-muted)]">查看 →</span>
+                    </div>
+                    <p className="mt-0.5 line-clamp-2 text-[11px] text-[var(--color-text)]">
+                      {fact.content}
+                    </p>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        <div className="space-y-1.5">
+          <SectionTitle>
+            联合推导节点 ({summary.allFacts.length} Fact · {summary.possibilities.length} 步)
+          </SectionTitle>
+          <ul className="space-y-1">
+            {summary.allFacts.map((fact) => {
+              const isTarget = targetIdSet.has(fact.id);
+              const isShared = sharedIdSet.has(fact.id);
+              return (
+                <li key={fact.id}>
+                  <button
+                    type="button"
+                    onClick={() => onSelectNode({ kind: "fact", id: fact.id })}
+                    className={`w-full cursor-pointer rounded-md border px-2.5 py-1.5 text-left transition-colors ${
+                      isTarget
+                        ? "border-[var(--color-accent)]/55 bg-[var(--color-accent)]/10"
+                        : isShared
+                          ? "border-[var(--color-warn)]/40 bg-[var(--color-warn)]/8"
+                          : "border-[var(--color-border)] bg-[var(--color-panel-2)]/30 hover:border-[var(--color-muted)]/60"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 font-mono text-[9px]">
+                      <span className="truncate text-[var(--color-muted)]">
+                        #{fact.seq} · {fact.path}
+                      </span>
+                      <span className="shrink-0 text-[var(--color-accent)]">
+                        {isTarget ? "目标" : isShared ? "共祖" : "前置"}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 line-clamp-2 text-[11px] text-[var(--color-text)]">
+                      {fact.content}
+                    </p>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function GoalsTab({
   task,
   graph,
@@ -1633,7 +1904,12 @@ function FactsTab({
   factSources,
   onJumpToToolCall,
   selectedNode,
+  selectedFactIds = EMPTY_SELECTED_FACT_IDS,
   onSelectNode,
+  onToggleFactSelection,
+  onSelectFactIds,
+  onOpenMultiFactInspect,
+  onClearSelection,
   pathFilter,
   onChangePathFilter,
   onGraphMutated,
@@ -1645,7 +1921,12 @@ function FactsTab({
   factSources: Record<string, FactSourceLink>;
   onJumpToToolCall?: (source: FactSourceLink) => void;
   selectedNode: SelectedNode;
+  selectedFactIds?: readonly string[];
   onSelectNode: (node: SelectedNode) => void;
+  onToggleFactSelection?: (factId: string) => void;
+  onSelectFactIds?: (factIds: string[]) => void;
+  onOpenMultiFactInspect?: () => void;
+  onClearSelection?: () => void;
   pathFilter: string;
   onChangePathFilter: (path: string) => void;
   onGraphMutated: (nextGraph: TaskGraph) => void;
@@ -1833,8 +2114,58 @@ function FactsTab({
         </div>
       </div>
 
+      {selectedFactIds.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--color-accent)]/45 bg-[var(--color-accent)]/10 px-2.5 py-2 text-[11px]">
+          <span className="font-mono text-[10px] font-medium text-[var(--color-accent)]">
+            已选 {selectedFactIds.length} 个 Fact（图谱同步展示路径）
+          </span>
+          <div className="flex items-center gap-1.5">
+            {selectedFactIds.length >= 2 && onOpenMultiFactInspect && (
+              <button
+                type="button"
+                onClick={onOpenMultiFactInspect}
+                className="cursor-pointer rounded border border-[var(--color-accent)]/50 bg-[var(--color-accent)]/20 px-2 py-0.5 font-mono text-[10px] font-medium text-[var(--color-accent)] hover:bg-[var(--color-accent)]/30"
+              >
+                联合路径摘要
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => (onClearSelection ? onClearSelection() : onSelectNode(null))}
+              className="cursor-pointer rounded border border-[var(--color-border)] bg-[var(--color-panel)] px-2 py-0.5 font-mono text-[10px] text-[var(--color-muted)] hover:text-[var(--color-text)]"
+            >
+              清空
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="space-y-1.5">
-        <SectionTitle>Facts ({filteredFacts.length})</SectionTitle>
+        <div className="flex items-center justify-between gap-2">
+          <SectionTitle>Facts ({filteredFacts.length})</SectionTitle>
+          {filteredFacts.length > 1 && onSelectFactIds && (
+            <button
+              type="button"
+              onClick={() => {
+                const filteredIds = filteredFacts.map((f) => f.id);
+                const allSelected = filteredIds.every((id) => selectedFactIds.includes(id));
+                if (allSelected) {
+                  const filteredSet = new Set(filteredIds);
+                  onSelectFactIds(selectedFactIds.filter((id) => !filteredSet.has(id)));
+                } else {
+                  const merged = new Set([...selectedFactIds, ...filteredIds]);
+                  onSelectFactIds([...merged]);
+                }
+              }}
+              className="cursor-pointer font-mono text-[10px] text-[var(--color-accent)] hover:underline"
+              title="勾选当前筛选结果中的全部 Fact 以叠加展示路径"
+            >
+              {filteredFacts.every((f) => selectedFactIds.includes(f.id))
+                ? "取消全选当前"
+                : `全选当前 (${filteredFacts.length})`}
+            </button>
+          )}
+        </div>
         {filteredFacts.length === 0 ? (
           <p className="text-[11px] text-[var(--color-muted)]">暂无匹配的 Fact。</p>
         ) : (
@@ -1847,6 +2178,10 @@ function FactsTab({
                 branchCount={branchCountByFactId.get(fact.id) ?? 0}
                 source={resolveFactJumpTarget(fact, factSources, agents)}
                 selected={selectedNode?.kind === "fact" && selectedNode.id === fact.id}
+                multiSelected={selectedFactIds.includes(fact.id)}
+                onToggleMultiSelect={
+                  onToggleFactSelection ? () => onToggleFactSelection(fact.id) : undefined
+                }
                 onSelect={() => onSelectNode({ kind: "fact", id: fact.id })}
                 onFilterPath={(path) => onChangePathFilter(pathFilter === path ? "" : path)}
                 onJumpToToolCall={onJumpToToolCall}
@@ -2326,6 +2661,8 @@ function FactRow({
   branchCount,
   source,
   selected,
+  multiSelected = false,
+  onToggleMultiSelect,
   onSelect,
   onFilterPath,
   onJumpToToolCall,
@@ -2335,6 +2672,8 @@ function FactRow({
   branchCount: number;
   source: FactSourceLink | null;
   selected: boolean;
+  multiSelected?: boolean;
+  onToggleMultiSelect?: () => void;
   onSelect: () => void;
   onFilterPath?: (path: string) => void;
   onJumpToToolCall?: (source: FactSourceLink) => void;
@@ -2344,11 +2683,12 @@ function FactRow({
   );
   const pathTone = getPathToneColor(fact.path);
   const breakthrough = isBreakthroughFact(fact);
+  const highlighted = selected || multiSelected;
   return (
     <li>
       <div
         className={`w-full rounded-lg border px-2.5 py-2 text-left transition-all ${
-          selected
+          highlighted
             ? "border-[var(--color-accent)] bg-[var(--color-panel-2)] shadow-xs"
             : breakthrough
               ? "border-[var(--color-warn)]/45 bg-[var(--color-warn)]/8 hover:border-[var(--color-warn)]/70 hover:bg-[var(--color-warn)]/12"
@@ -2357,6 +2697,26 @@ function FactRow({
       >
         <div className="mb-1 flex flex-wrap items-center justify-between gap-1">
           <div className="flex min-w-0 flex-wrap items-center gap-1">
+            {onToggleMultiSelect && (
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={multiSelected}
+                aria-label={`多选 Fact #${fact.seq}`}
+                title={multiSelected ? "从多选路径中移出" : "加入多选路径（可勾选多个同时查看）"}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onToggleMultiSelect();
+                }}
+                className={`inline-flex h-3.5 w-3.5 shrink-0 cursor-pointer items-center justify-center rounded border text-[9px] transition-colors ${
+                  multiSelected
+                    ? "border-[var(--color-accent)] bg-[var(--color-accent)] text-[#091018]"
+                    : "border-[var(--color-muted)]/60 bg-[var(--color-bg)]/70 text-transparent hover:border-[var(--color-accent)]"
+                }`}
+              >
+                <IconCheck size={9} />
+              </button>
+            )}
             {breakthrough && (
               <span className="rounded border border-[var(--color-warn)]/50 bg-[var(--color-warn)]/15 px-1 py-0.2 font-mono text-[9px] font-semibold text-[var(--color-warn)]">
                 ★ 突破
@@ -2394,7 +2754,20 @@ function FactRow({
           </span>
         </div>
 
-        <button type="button" onClick={onSelect} className="w-full cursor-pointer text-left">
+        <button
+          type="button"
+          onClick={(event) => {
+            if (
+              onToggleMultiSelect &&
+              (event.shiftKey || event.ctrlKey || event.metaKey)
+            ) {
+              onToggleMultiSelect();
+              return;
+            }
+            onSelect();
+          }}
+          className="w-full cursor-pointer text-left"
+        >
           <p className="line-clamp-3 text-[11px] leading-relaxed text-[var(--color-text)]">
             {fact.content}
           </p>

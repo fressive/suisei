@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, unlinkSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import {
@@ -88,6 +88,14 @@ export interface PiSessionOptions {
   disableAmbientSkills?: boolean;
   /** Whether to persist the session to disk. Defaults to false. */
   persist?: boolean;
+  /** Optional directory storing persisted Pi session JSONL files. */
+  sessionDir?: string;
+  /** Explicit Pi session JSONL path for persistence and soft-budget / pause resume. */
+  sessionFile?: string;
+  /** True when reopening `sessionFile` to continue an interrupted Subagent session. */
+  resumeSession?: boolean;
+  /** Automatically compact oversized histories on session resume (defaults to true when `resumeSession` is true). */
+  compactOnResume?: boolean;
 }
 
 let cachedPiWebAccessPath: string | null | undefined;
@@ -118,6 +126,10 @@ export interface AgentSessionHandle {
   session: AgentSession;
   /** Whether the resolved session model declares `"image"` input capability (`undefined` if unknown). */
   supportsImages?: boolean;
+  /** Persisted Pi session JSONL file path when session persistence is enabled. */
+  sessionFile?: string;
+  /** Number of prior messages restored when resuming an existing session (`0` for fresh sessions). */
+  resumedMessageCount?: number;
   /** The last assistant text, used as the structured-output carrier. */
   lastText(): string | undefined;
   /** Abort the current run and wait for the session to go idle. */
@@ -134,7 +146,29 @@ export interface AgentSessionHandle {
 export async function createSubagentSession(
   options: PiSessionOptions,
 ): Promise<AgentSessionHandle> {
-  const sessionManager = options.persist ? undefined : SessionManager.inMemory();
+  let sessionManager: SessionManager | undefined;
+  if (options.sessionFile) {
+    try {
+      sessionManager = SessionManager.open(options.sessionFile, options.sessionDir, options.cwd);
+    } catch {
+      if (options.resumeSession && existsSync(options.sessionFile)) {
+        try {
+          unlinkSync(options.sessionFile);
+        } catch {
+          // Best-effort cleanup of corrupt session trace before recreating.
+        }
+        try {
+          sessionManager = SessionManager.open(options.sessionFile, options.sessionDir, options.cwd);
+        } catch {
+          sessionManager = SessionManager.inMemory();
+        }
+      } else {
+        sessionManager = SessionManager.inMemory();
+      }
+    }
+  } else {
+    sessionManager = options.persist ? undefined : SessionManager.inMemory();
+  }
   const needsCustomResolution = Boolean(!options.resolvedModel && options.model);
   const modelRuntime =
     options.modelRuntime ??
@@ -164,7 +198,6 @@ export async function createSubagentSession(
     resolvedThinking = capThinkingLevel(resolvedThinking, options.maxThinkingLevel);
   }
 
-  let resourceLoader: DefaultResourceLoader | undefined;
   const trimmedSystemPrompt = options.systemPrompt?.trim();
   const disableTools = Array.isArray(options.tools) && options.tools.length === 0;
   const extensionPaths: string[] = [];
@@ -185,38 +218,33 @@ export async function createSubagentSession(
       }
     }
   }
-  if (
-    trimmedSystemPrompt ||
-    disableTools ||
-    extensionPaths.length > 0 ||
-    skillPaths.length > 0 ||
-    options.disableAmbientSkills
-  ) {
-    resourceLoader = new DefaultResourceLoader({
-      cwd: options.cwd,
-      agentDir: getAgentDir(),
-      ...(disableTools
-        ? {
-            noExtensions: true,
-            noSkills: true,
-            // Tool-less reasoning sessions (Planner / Supervisor / Summarizer) never read files;
-            // replacing Pi's coding-harness preamble, SDK docs, and per-task `<cwd>` with a fixed
-            // system prompt keeps their system prefix 100% cacheable across tasks and turns.
-            systemPromptOverride: () =>
-              trimmedSystemPrompt ||
-              "You are a focused reasoning assistant. Follow the user instructions carefully and output strictly in the requested format.",
-          }
-        : {
-            ...(options.disableAmbientSkills ? { noSkills: true } : {}),
-            ...(extensionPaths.length > 0 ? { additionalExtensionPaths: extensionPaths } : {}),
-            ...(skillPaths.length > 0 ? { additionalSkillPaths: skillPaths } : {}),
-            ...(trimmedSystemPrompt
-              ? { appendSystemPromptOverride: (base) => [...base, trimmedSystemPrompt] }
-              : {}),
-          }),
-    });
-    await resourceLoader.reload();
-  }
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: options.cwd,
+    agentDir: getAgentDir(),
+    ...(disableTools
+      ? {
+          noExtensions: true,
+          noSkills: true,
+          // Tool-less reasoning sessions (Planner / Supervisor / Summarizer) never read files;
+          // replacing Pi's coding-harness preamble, SDK docs, and per-task `<cwd>` with a fixed
+          // system prompt keeps their system prefix 100% cacheable across tasks and turns.
+          systemPromptOverride: () =>
+            trimmedSystemPrompt ||
+            "You are a focused reasoning assistant. Follow the user instructions carefully and output strictly in the requested format.",
+        }
+      : {
+          ...(options.disableAmbientSkills ? { noSkills: true } : {}),
+          ...(extensionPaths.length > 0 ? { additionalExtensionPaths: extensionPaths } : {}),
+          ...(skillPaths.length > 0 ? { additionalSkillPaths: skillPaths } : {}),
+          // Replace Pi's generic coding-harness preamble & `<docs>` SDK documentation block
+          // on tool-enabled Subagent sessions while preserving `<skills>` (`<available_skills>`)
+          // and `<cwd>` automatically built by Pi.
+          systemPromptOverride: () =>
+            trimmedSystemPrompt ||
+            "You are an autonomous execution assistant. Use the available tools concisely and follow all workspace boundaries.",
+        }),
+  });
+  await resourceLoader.reload();
 
   const useSandboxedBuiltins = Boolean(options.sandbox && options.tools === undefined);
   const customTools = useSandboxedBuiltins
@@ -256,14 +284,39 @@ export async function createSubagentSession(
     }
   }
 
+  const restoredMessageCount =
+    options.resumeSession && Array.isArray(session.messages) ? session.messages.length : 0;
+
+  if (
+    options.resumeSession &&
+    restoredMessageCount > 0 &&
+    options.compactOnResume !== false &&
+    typeof (session as { compact?: (instructions?: string) => Promise<unknown> }).compact ===
+      "function"
+  ) {
+    const approxChars = JSON.stringify(session.messages).length;
+    if (restoredMessageCount >= 24 || approxChars >= 240_000) {
+      try {
+        await session.compact(
+          "保留所有已确认端点、凭据、利用条件、脚本与产物路径及当前阻塞点，压缩早期冗余工具输出以便断点恢复后直接继续验证。",
+        );
+      } catch {
+        // Non-fatal: continue with restored uncompacted messages if provider compaction fails.
+      }
+    }
+  }
+
   const activeModel = resolvedModel ?? session.model;
   const supportsImages = Array.isArray(activeModel?.input)
     ? activeModel.input.includes("image")
     : undefined;
+  const resolvedSessionFile = sessionManager?.getSessionFile();
 
   return {
     session,
     ...(supportsImages !== undefined ? { supportsImages } : {}),
+    ...(resolvedSessionFile ? { sessionFile: resolvedSessionFile } : {}),
+    ...(restoredMessageCount > 0 ? { resumedMessageCount: restoredMessageCount } : {}),
     lastText: () => session.getLastAssistantText(),
     abort: async () => {
       await session.abort();

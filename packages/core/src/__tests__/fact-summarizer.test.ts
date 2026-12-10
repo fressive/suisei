@@ -573,4 +573,134 @@ describe("LlmFactSummarizer & Planner/TaskRunner integration", () => {
       runPromptHook = undefined;
     }
   });
+
+  it("skips summarization when factSummaryEnabled / isEnabled is false and clears cached summary on mid-task disable", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-fact-sum-toggle-"));
+    try {
+      const { repos, graph, checker, workspaces, updates, logs, task, orchestrator } =
+        setupEnv(tempDir);
+      const originFact = graph.listFacts(task.id)[0]!;
+      const extraFacts: Fact[] = [];
+      for (let i = 1; i <= 15; i++) {
+        const f = graph.addFact({
+          taskId: task.id,
+          content: `Observed service endpoint #${i}`,
+          path: `recon/endpoint-${i}`,
+          origin: "agent",
+        });
+        if (f) extraFacts.push(f);
+      }
+
+      let llmCalls = 0;
+      runPromptHook = async () => {
+        llmCalls += 1;
+        return "### 已确立入口与利用链\n- summary";
+      };
+
+      let enabled = false;
+      const summarizer = new LlmFactSummarizer({
+        repos,
+        minFactsToSummarize: 5,
+        isEnabled: () => enabled,
+      });
+
+      const disabledRes = await summarizer.summarize({
+        taskId: task.id,
+        taskTitle: task.title,
+        facts: extraFacts,
+        goals: graph.listGoals(task.id),
+        round: 1,
+      });
+      expect(disabledRes).toBeUndefined();
+      expect(llmCalls).toBe(0);
+
+      enabled = true;
+      const enabledRes = await summarizer.summarize({
+        taskId: task.id,
+        taskTitle: task.title,
+        facts: extraFacts,
+        goals: graph.listGoals(task.id),
+        round: 2,
+      });
+      expect(enabledRes?.summary).toContain("summary");
+      expect(llmCalls).toBe(1);
+
+      // Verify TaskRunner clears stale lastFactSummary when toggled off between rounds.
+      const p1 = graph.declarePossibility({
+        taskId: task.id,
+        description: "Probe port 80",
+        from: [originFact.id],
+        path: "recon/http",
+      });
+      const p2 = graph.declarePossibility({
+        taskId: task.id,
+        description: "Probe port 22",
+        from: [originFact.id],
+        path: "recon/ssh",
+      });
+
+      let runnerSummaryEnabled = true;
+      const summarizeCalls: number[] = [];
+      const plannerInputs: PlanInput[] = [];
+      const dynamicSummarizer: FactSummarizer = {
+        isEnabled: () => runnerSummaryEnabled,
+        async summarize(input) {
+          summarizeCalls.push(input.round);
+          return {
+            summary: `Summary round ${input.round}`,
+            coveredUpToSeq: input.facts.at(-1)?.seq ?? 0,
+            coveredCount: input.facts.length,
+          };
+        },
+      };
+      const planner: Planner = {
+        async plan(input): Promise<Plan> {
+          plannerInputs.push(input);
+          if (input.round === 1) {
+            runnerSummaryEnabled = false;
+          }
+          return {
+            declare: [],
+            dispatch: input.round === 1 ? [p1.id] : [p2.id],
+            reasoning: `Round ${input.round}`,
+          };
+        },
+      };
+      runPromptHook = async () =>
+        JSON.stringify({ facts: ["Discovered extra detail"], possibilities: [] });
+
+      const supervisor = new SupervisorRuntime({
+        graph,
+        orchestrator,
+        repos,
+        workspaces,
+        onAgentUpdate: (run) => updates.push(run),
+        log: (level, message) => logs.push({ level, message }),
+      });
+      const runner = new TaskRunner({
+        graph,
+        repos,
+        checker,
+        orchestrator,
+        planner,
+        factSummarizer: dynamicSummarizer,
+        supervisor,
+        maxRounds: 2,
+        maxDispatchPerRound: 1,
+        watchdogIntervalMs: 0,
+        onAgentUpdate: (run) => updates.push(run),
+        log: (level, message) => logs.push({ level, message }),
+      });
+
+      await runner.run(task.id);
+
+      expect(summarizeCalls).toEqual([1]);
+      expect(plannerInputs).toHaveLength(2);
+      expect(plannerInputs[0]?.factSummary?.summary).toBe("Summary round 1");
+      expect(plannerInputs[1]?.factSummary).toBeUndefined();
+    } finally {
+      runPromptHook = undefined;
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -6,16 +6,23 @@ import {
   ANALYTICS_PALETTE,
   buildCrossProjectTaskMatrix,
   buildProjectAnalyticsPoints,
+  buildSingleTaskBarItems,
   extractProjectMetricValue,
   extractTaskMetricValue,
   formatCompactDuration,
   formatCompactTokens,
   formatPct,
+  stepFocusedTaskMatchKey,
   type AnalyticsMetricKey,
   type CrossTaskSortKey,
   type ProjectAggregateScope,
 } from "./analyticsData.ts";
-import { MultiSeriesLineChart, ProjectTokenCompositionBars } from "./AnalyticsCharts.tsx";
+import {
+  MultiSeriesLineChart,
+  ProjectTokenCompositionBars,
+  SingleTaskProjectBarChart,
+  TaskScheduleTimelineChart,
+} from "./AnalyticsCharts.tsx";
 import { IconAnalytics, IconChevronDown, IconRefresh } from "./icons.tsx";
 import { Button, SectionTitle } from "./ui.tsx";
 
@@ -53,9 +60,9 @@ export function AnalyticsView({
 
   const [onlySharedTasks, setOnlySharedTasks] = useState(true);
   const [taskSortBy, setTaskSortBy] = useState<CrossTaskSortKey>("variance");
-  const [taskChartLimit, setTaskChartLimit] = useState<15 | 30 | 0>(15);
   const [taskQuery, setTaskQuery] = useState("");
   const [focusedMatchKey, setFocusedMatchKey] = useState<string | null>(null);
+  const [scheduleProjectId, setScheduleProjectId] = useState<string>("");
 
   const [metricsCache, setMetricsCache] = useState<Record<string, ProjectMetrics>>({});
   const [loadingMap, setLoadingMap] = useState<Record<string, boolean>>({});
@@ -265,23 +272,29 @@ export function AnalyticsView({
     ],
   );
 
-  const chartedTaskRows = useMemo(
-    () => (taskChartLimit > 0 ? crossTaskRows.slice(0, taskChartLimit) : crossTaskRows),
-    [crossTaskRows, taskChartLimit],
-  );
+  const scheduleProject = useMemo(() => {
+    if (orderedSelectedProjects.length === 0) return null;
+    if (scheduleProjectId) {
+      const hit = orderedSelectedProjects.find((p) => p.id === scheduleProjectId);
+      if (hit) return hit;
+    }
+    if (focusedProjectId) {
+      const hit = orderedSelectedProjects.find((p) => p.id === focusedProjectId);
+      if (hit) return hit;
+    }
+    return orderedSelectedProjects[orderedSelectedProjects.length - 1] ?? null;
+  }, [focusedProjectId, orderedSelectedProjects, scheduleProjectId]);
 
-  // Build one line per selected project across the charted tasks!
-  const crossTaskChartSeries = useMemo(() => {
-    return projectPoints.map((pt) => ({
-      id: pt.projectId,
-      label: pt.shortLabel,
-      color: pt.color,
-      values: chartedTaskRows.map((row) => {
-        const task = row.byProject[pt.projectId];
-        return task ? extractTaskMetricValue(task, metricKey) : null;
-      }),
-    }));
-  }, [chartedTaskRows, metricKey, projectPoints]);
+  const scheduleTasks = useMemo(() => {
+    if (!scheduleProject) return [];
+    const pm = metricsById.get(scheduleProject.id);
+    if (!pm) return [];
+    return pm.tasks.filter((t) => {
+      if (categoryFilter !== "all" && t.category !== categoryFilter) return false;
+      if (tierFilter !== "all" && t.difficulty.tier !== tierFilter) return false;
+      return true;
+    });
+  }, [categoryFilter, metricsById, scheduleProject, tierFilter]);
 
   useEffect(() => {
     if (crossTaskRows.length === 0) {
@@ -294,16 +307,29 @@ export function AnalyticsView({
     setFocusedMatchKey(crossTaskRows[0]!.matchKey);
   }, [crossTaskRows, focusedMatchKey]);
 
+  const focusedRowIndex = useMemo(() => {
+    if (!focusedMatchKey) return crossTaskRows.length > 0 ? 0 : -1;
+    const idx = crossTaskRows.findIndex((r) => r.matchKey === focusedMatchKey);
+    return idx >= 0 ? idx : crossTaskRows.length > 0 ? 0 : -1;
+  }, [crossTaskRows, focusedMatchKey]);
+
   const focusedTaskRow = useMemo(
-    () => crossTaskRows.find((r) => r.matchKey === focusedMatchKey) ?? null,
-    [crossTaskRows, focusedMatchKey],
+    () => (focusedRowIndex >= 0 ? crossTaskRows[focusedRowIndex] ?? null : null),
+    [crossTaskRows, focusedRowIndex],
   );
 
-  const focusedChartIndex = useMemo(() => {
-    if (!focusedTaskRow) return null;
-    const idx = chartedTaskRows.findIndex((r) => r.matchKey === focusedTaskRow.matchKey);
-    return idx >= 0 ? idx : null;
-  }, [chartedTaskRows, focusedTaskRow]);
+  const focusedTaskBarItems = useMemo(
+    () => buildSingleTaskBarItems(focusedTaskRow, projectPoints, metricKey),
+    [focusedTaskRow, metricKey, projectPoints],
+  );
+
+  const stepFocusedTask = useCallback(
+    (delta: number) => {
+      const nextKey = stepFocusedTaskMatchKey(crossTaskRows, focusedTaskRow?.matchKey ?? null, delta);
+      if (nextKey) setFocusedMatchKey(nextKey);
+    },
+    [crossTaskRows, focusedTaskRow?.matchKey],
+  );
 
   const focusedTaskTokenSeries = useMemo(() => {
     if (!focusedTaskRow) return [];
@@ -747,15 +773,64 @@ export function AnalyticsView({
               </div>
             </section>
 
-            {/* Section 2: Cross-Project Per-Task Trend Chart */}
-            <section className="suisei-card space-y-3 rounded-xl border border-[var(--color-border)] p-3.5">
+            {/* Task Scheduling Sequence Timeline */}
+            {scheduleProject && (
+              <section className="suisei-card space-y-2.5 rounded-xl border border-[var(--color-border)] p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <SectionTitle>
+                      任务调度时序图 · {scheduleProject.title}（纵轴：任务 · 横轴：时间）
+                    </SectionTitle>
+                    <p className="mt-0.5 text-[11px] text-[var(--color-muted)]">
+                      直观呈现单次运行中各任务的启动先后、并发与软预算轮转切分切片；点击任务条可进入对应任务工作台。
+                    </p>
+                  </div>
+                  {orderedSelectedProjects.length > 1 && (
+                    <select
+                      value={scheduleProject.id}
+                      onChange={(e) => setScheduleProjectId(e.target.value)}
+                      className="rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-2 py-1 text-[11px] text-[var(--color-text)]"
+                      aria-label="选择时序图所属项目"
+                    >
+                      {orderedSelectedProjects.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.title}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+
+                <TaskScheduleTimelineChart
+                  tasks={scheduleTasks}
+                  onSelectTask={(t) => onOpenTask(t.projectId, t.taskId)}
+                />
+              </section>
+            )}
+
+            {/* Section 2: Cross-Project Per-Task Bar Chart (one task at a time with Prev/Next navigation) */}
+            <section
+              className="suisei-card space-y-3 rounded-xl border border-[var(--color-border)] p-3.5 focus:outline-none"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                const tag = (e.target as HTMLElement | null)?.tagName;
+                if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+                if (e.key === "ArrowLeft") {
+                  e.preventDefault();
+                  stepFocusedTask(-1);
+                } else if (e.key === "ArrowRight") {
+                  e.preventDefault();
+                  stepFocusedTask(1);
+                }
+              }}
+            >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <SectionTitle>
                     跨项目各任务趋势对比 · {activeMetric.label} ({crossTaskRows.length} 题)
                   </SectionTitle>
                   <p className="mt-0.5 text-[11px] text-[var(--color-muted)]">
-                    每条折线代表一个项目，横轴为对齐后的同一题目；点击图表节点可在下方查看该题的演化详情。
+                    按单题横向对比各选中项目的柱状指标；支持左右切换题目（或键盘 ← / →），点击柱条进入任务工作台。
                   </p>
                 </div>
 
@@ -773,21 +848,12 @@ export function AnalyticsView({
                     onChange={(e) => setTaskSortBy(e.target.value as CrossTaskSortKey)}
                     className="rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-2 py-1 text-[11px] text-[var(--color-text)]"
                   >
-                    <option value="variance">按跨项目波动差值 (大→小)</option>
+                    <option value="variance">按跨项目极差 (大→小)</option>
+                    <option value="meanDiff">按差值均值 (大→小)</option>
                     <option value="peak">按峰值 (高→低)</option>
                     <option value="latest">按最新项目值 (高→低)</option>
                     <option value="difficulty">按难度分 (高→低)</option>
                     <option value="title">按任务名</option>
-                  </select>
-
-                  <select
-                    value={taskChartLimit}
-                    onChange={(e) => setTaskChartLimit(Number(e.target.value) as 15 | 30 | 0)}
-                    className="rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-2 py-1 text-[11px] text-[var(--color-text)]"
-                  >
-                    <option value={15}>显示 Top 15</option>
-                    <option value={30}>显示 Top 30</option>
-                    <option value={0}>显示全部</option>
                   </select>
 
                   {orderedSelectedProjects.length >= 2 && (
@@ -804,20 +870,77 @@ export function AnalyticsView({
                 </div>
               </div>
 
-              <MultiSeriesLineChart
-                labels={chartedTaskRows.map((r) => r.title)}
-                subLabels={chartedTaskRows.map(
-                  (r) =>
-                    `${r.category} · 难度 ${r.difficultyScore.toFixed(1)} (${r.difficultyTier}) · 出现 ${r.presentCount} 项`,
-                )}
-                series={crossTaskChartSeries}
+              {focusedTaskRow && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--color-border)]/75 bg-[var(--color-bg)]/55 px-2.5 py-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={focusedRowIndex <= 0}
+                      onClick={() => stepFocusedTask(-1)}
+                      aria-label="上一题"
+                    >
+                      ← 上一题
+                    </Button>
+
+                    <select
+                      value={focusedTaskRow.matchKey}
+                      onChange={(e) => setFocusedMatchKey(e.target.value)}
+                      aria-label="选择对比题目"
+                      className="rounded border border-[var(--color-border)] bg-[var(--color-panel)] px-2 py-1 font-mono text-xs text-[var(--color-text)] focus:border-[var(--color-accent)] focus:outline-none"
+                    >
+                      {crossTaskRows.map((r, i) => (
+                        <option key={r.matchKey} value={r.matchKey}>
+                          {i + 1}/{crossTaskRows.length} · {r.title}
+                        </option>
+                      ))}
+                    </select>
+
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={focusedRowIndex < 0 || focusedRowIndex >= crossTaskRows.length - 1}
+                      onClick={() => stepFocusedTask(1)}
+                      aria-label="下一题"
+                    >
+                      下一题 →
+                    </Button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                    <span className="rounded border border-[var(--color-border)] bg-[var(--color-panel)] px-1.5 py-0.5 text-[var(--color-muted)]">
+                      第 {focusedRowIndex + 1} / {crossTaskRows.length} 题
+                    </span>
+                    <span className="rounded border border-[var(--color-border)] bg-[var(--color-panel)] px-1.5 py-0.5 text-[var(--color-muted)]">
+                      {focusedTaskRow.category} · 难度 {focusedTaskRow.difficultyScore.toFixed(1)} (
+                      {focusedTaskRow.difficultyTier})
+                    </span>
+                    {focusedTaskRow.presentCount >= 2 && (
+                      <>
+                        <span className="rounded border border-[var(--color-border)] bg-[var(--color-panel)] px-1.5 py-0.5 text-[var(--color-text)]">
+                          极差 {activeMetric.format(focusedTaskRow.spread)}
+                        </span>
+                        <span className="rounded border border-[var(--color-border)] bg-[var(--color-panel)] px-1.5 py-0.5 text-[var(--color-text)]">
+                          差值均值 {activeMetric.format(focusedTaskRow.meanDiff)}
+                        </span>
+                      </>
+                    )}
+                    {focusedTaskRow.solvedRegressed && (
+                      <span className="rounded border border-rose-500/40 bg-rose-500/10 px-1.5 py-0.5 text-rose-300">
+                        状态退化
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <SingleTaskProjectBarChart
+                items={focusedTaskBarItems}
                 formatValue={activeMetric.format}
                 formatAxis={activeMetric.formatAxis}
-                height={265}
-                selectedIndex={focusedChartIndex}
-                onSelectIndex={(idx) => {
-                  const row = chartedTaskRows[idx];
-                  if (row) setFocusedMatchKey(row.matchKey);
+                height={255}
+                onSelectBar={(item) => {
+                  if (item.taskId) onOpenTask(item.projectId, item.taskId);
                 }}
                 emptyMessage="当前筛选条件下没有可对比的跨项目任务指标（可尝试取消勾选“仅共有题目”或放宽分类筛选）。"
               />
@@ -1006,7 +1129,8 @@ export function AnalyticsView({
                           </span>
                         </th>
                       ))}
-                      <th className="py-1.5">跨项波动</th>
+                      <th className="py-1.5 pr-3">极差</th>
+                      <th className="py-1.5">差值均值</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--color-border)]/50 font-mono text-[11px] tabular-nums">
@@ -1074,8 +1198,11 @@ export function AnalyticsView({
                               </td>
                             );
                           })}
-                          <td className="py-1.5 text-[var(--color-muted)]">
+                          <td className="py-1.5 pr-3 text-[var(--color-muted)]">
                             {row.presentCount >= 2 ? activeMetric.format(row.spread) : "—"}
+                          </td>
+                          <td className="py-1.5 text-[var(--color-muted)]">
+                            {row.presentCount >= 2 ? activeMetric.format(row.meanDiff) : "—"}
                           </td>
                         </tr>
                       );

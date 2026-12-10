@@ -65,7 +65,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends binutils ca-cer
     && strip --strip-unneeded /tmp/docker 2>/dev/null || true \
     && rm -f /tmp/docker.tgz
 
-# Build-time Python virtualenv stage so -dev headers, pip, and build caches stay out of runtime.
+# Build-time Python virtualenv stage so -dev headers and build caches stay out of runtime (pip kept for runtime extras).
 FROM debian:bookworm-slim AS venv-builder
 ARG PIP_INDEX_URL=https://pypi.org/simple
 ENV DEBIAN_FRONTEND=noninteractive
@@ -78,6 +78,8 @@ RUN --mount=type=cache,id=apt-cache-venv,target=/var/cache/apt,sharing=locked \
     && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
       binutils \
       ca-certificates \
+      cmake \
+      g++ \
       gcc \
       libffi-dev \
       libgmp-dev \
@@ -92,6 +94,8 @@ RUN --mount=type=cache,id=pip-cache,target=/root/.cache/pip \
     python3 -m venv /opt/ctf-venv \
     && PIP_INDEX_URL="${PIP_INDEX_URL}" /opt/ctf-venv/bin/python -m pip install --upgrade pip setuptools wheel \
     && PIP_INDEX_URL="${PIP_INDEX_URL}" /opt/ctf-venv/bin/python -m pip install \
+      aiohttp \
+      androguard \
       beautifulsoup4 \
       bitstring \
       bloodyad \
@@ -102,13 +106,19 @@ RUN --mount=type=cache,id=pip-cache,target=/root/.cache/pip \
       cprint \
       cryptography \
       ddddocr \
+      dill \
       dnspython \
+      ecdsa \
+      eth-abi \
+      eth-account \
       flask-unsign \
       frida-tools \
+      gguf \
       gmpy2 \
       httpx \
       impacket \
       javaobj-py3 \
+      keystone-engine \
       ldap3 \
       lief \
       lxml \
@@ -129,12 +139,15 @@ RUN --mount=type=cache,id=pip-cache,target=/root/.cache/pip \
       requests-toolbelt \
       ROPgadget \
       ropper \
+      safetensors \
       scapy \
+      scipy \
       sympy \
       ten \
       termcolor \
+      web3 \
+      websocket-client \
       z3-solver \
-    && rm -rf /opt/ctf-venv/lib/python*/site-packages/pip* /opt/ctf-venv/bin/pip* \
     && find /opt/ctf-venv -type d -name '__pycache__' -exec rm -rf {} + \
     && find /opt/ctf-venv -type d -name 'tests' -exec rm -rf {} + \
     && rm -f /opt/ctf-venv/lib/python*/site-packages/unicorn/lib/libunicorn.a \
@@ -257,10 +270,12 @@ RUN --mount=type=cache,id=apt-cache-base,target=/var/cache/apt,sharing=locked \
       openjdk-17-jdk-headless \
       openssh-client \
       openssl \
+      openvpn \
       optipng \
       outguess \
       p7zip-full \
       patchelf \
+      php-cli \
       pngcheck \
       pngcrush \
       postgresql-client \
@@ -479,6 +494,41 @@ RUN gh_prefix="" \
     && head -c 4 /tmp/ysoserial-selfcheck.bin | xxd -p | grep -qi '^aced0005' \
     && rm -f /tmp/ysoserial-selfcheck.bin
 
+# Android / DEX reverse-engineering toolchain (pure Java / shell, cross-arch)
+ARG JADX_VERSION=1.5.7
+ARG JADX_ZIP_SHA256=1755e4242ade71a077438723689f404079592ec7764a3a0572f98fef94ebcbf3
+ARG APKTOOL_VERSION=3.0.3
+ARG APKTOOL_JAR_SHA256=dbf930b076c6b9be08d57c449cacefc3bdd6b71ebd59b3066fc0e1f5b14f9423
+ARG DEX2JAR_VERSION=2.4
+ARG DEX_TOOLS_ZIP_SHA256=ee7c45eb3c1d2474a6145d8d447e651a736a22d9664b6d3d3be5a5a817dda23a
+RUN gh_prefix="" \
+    && if [ -n "${GITHUB_MIRROR}" ]; then gh_prefix="${GITHUB_MIRROR%/}/"; fi \
+    && fetch_gh() { url="$1"; out="$2"; if [ -n "${gh_prefix}" ] && wget -4 -q --tries=3 --timeout=30 --waitretry=2 "${gh_prefix}${url}" -O "${out}"; then return 0; fi; wget -4 -q --tries=5 --timeout=30 --waitretry=2 "${url}" -O "${out}"; } \
+    && mkdir -p /opt/jadx /opt/apktool /opt/dex-tools \
+    && fetch_gh "https://github.com/skylot/jadx/releases/download/v${JADX_VERSION}/jadx-${JADX_VERSION}.zip" /tmp/jadx.zip \
+    && echo "${JADX_ZIP_SHA256}  /tmp/jadx.zip" | sha256sum -c - \
+    && unzip -oq /tmp/jadx.zip -d /opt/jadx \
+    && chmod 0755 /opt/jadx/bin/jadx \
+    && ln -sf /opt/jadx/bin/jadx /usr/local/bin/jadx \
+    && rm -f /tmp/jadx.zip /opt/jadx/bin/*.bat /opt/jadx/bin/jadx-gui* \
+    && fetch_gh "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar" /opt/apktool/apktool.jar \
+    && echo "${APKTOOL_JAR_SHA256}  /opt/apktool/apktool.jar" | sha256sum -c - \
+    && chmod 0644 /opt/apktool/apktool.jar \
+    && printf '#!/bin/sh\nexec java -jar /opt/apktool/apktool.jar "$@"\n' > /usr/local/bin/apktool \
+    && chmod 0755 /usr/local/bin/apktool \
+    && fetch_gh "https://github.com/pxb1988/dex2jar/releases/download/v${DEX2JAR_VERSION}/dex-tools-v${DEX2JAR_VERSION}.zip" /tmp/dex-tools.zip \
+    && echo "${DEX_TOOLS_ZIP_SHA256}  /tmp/dex-tools.zip" | sha256sum -c - \
+    && unzip -oq /tmp/dex-tools.zip -d /tmp \
+    && mv "/tmp/dex-tools-v${DEX2JAR_VERSION}"/* /opt/dex-tools/ \
+    && rm -rf "/tmp/dex-tools-v${DEX2JAR_VERSION}" /tmp/dex-tools.zip /opt/dex-tools/*.bat \
+    && chmod 0755 /opt/dex-tools/*.sh \
+    && for s in /opt/dex-tools/d2j-*.sh; do ln -sf "$s" "/usr/local/bin/$(basename "$s" .sh)"; done \
+    && jadx --version >/dev/null \
+    && apktool --version >/dev/null \
+    && test -x /usr/local/bin/d2j-dex2jar \
+    && test -x /usr/local/bin/d2j-baksmali \
+    && php -v >/dev/null
+
 # Java security tooling beyond ysoserial: JNDI/LDAP/RMI exploit servers, RMI scanner, serialization dumper.
 # `openjdk-17-jdk-headless` (installed above) provides javac/jar/jmod so agents can compile
 # custom ObjectFactory / Reference / test classes at runtime.
@@ -680,8 +730,9 @@ RUN mkdir -p /usr/share/wordlists \
 
 # Prebuilt Python penetration/CTF venv from venv-builder
 COPY --from=venv-builder /opt/ctf-venv /opt/ctf-venv
-RUN /opt/ctf-venv/bin/python -c "import bs4, bitstring, capstone, construct, cryptography, ddddocr, cv2, PIL, flask_unsign, gmpy2, httpx, impacket, javaobj, lief, lxml, numpy, paramiko, pefile, pwn, Crypto, Cryptodome, jwt, pymysql, pytesseract, ratelimit, redis, requests, ropper, scapy, sympy, ten, termcolor, z3, ldap3, yaml, dns, colorama; ddddocr.DdddOcr(show_ad=False)" \
+RUN /opt/ctf-venv/bin/python -c "import aiohttp, androguard, bs4, bitstring, capstone, construct, cryptography, ddddocr, dill, cv2, PIL, ecdsa, eth_abi, eth_account, flask_unsign, gguf, gmpy2, httpx, impacket, javaobj, keystone, lief, lxml, numpy, paramiko, pefile, pwn, Crypto, Cryptodome, jwt, pymysql, pytesseract, ratelimit, redis, requests, ropper, safetensors, scapy, scipy, sympy, ten, termcolor, web3, websocket, z3, ldap3, yaml, dns, colorama; ddddocr.DdddOcr(show_ad=False)" \
     && /opt/ctf-venv/bin/python -c "import bloodyAD, coercer" \
+    && /opt/ctf-venv/bin/pip --version >/dev/null \
     && /opt/ctf-venv/bin/z3 --version >/dev/null \
     && /opt/ctf-venv/bin/ROPgadget --version >/dev/null \
     && enum4linux-ng --help >/dev/null \

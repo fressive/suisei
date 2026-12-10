@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import {
   api,
   type AgentRunSummary,
@@ -19,47 +19,79 @@ import {
   type TaskStatus,
   type TokenUsageSummary,
 } from "./api.ts";
+import { ErrorBoundary } from "./components/ErrorBoundary.tsx";
 import { GraphView } from "./components/GraphView.tsx";
 import { InspectorPanel, type LogEntry } from "./components/InspectorPanel.tsx";
 import { TaskPlatformBar } from "./components/TaskPlatformBar.tsx";
 
-const AgentsPanel = lazy(() =>
+const CHUNK_RELOAD_STORAGE_KEY = "suisei_chunk_reload_at";
+
+function lazyWithReload<T extends ComponentType<any>>(
+  loader: () => Promise<{ default: T }>,
+) {
+  return lazy(async () => {
+    try {
+      return await loader();
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const isChunkError =
+        /Failed to fetch dynamically imported module|Importing a module script failed|Loading chunk|ChunkLoadError|text\/html/i.test(
+          msg,
+        );
+      if (isChunkError && typeof window !== "undefined") {
+        try {
+          const lastAt = Number(window.sessionStorage.getItem(CHUNK_RELOAD_STORAGE_KEY) || "0");
+          if (!Number.isFinite(lastAt) || Date.now() - lastAt > 15_000) {
+            window.sessionStorage.setItem(CHUNK_RELOAD_STORAGE_KEY, String(Date.now()));
+            window.location.reload();
+            return new Promise<{ default: T }>(() => {});
+          }
+        } catch {
+          // Ignore storage errors and fall through to ErrorBoundary.
+        }
+      }
+      throw error;
+    }
+  });
+}
+
+const AgentsPanel = lazyWithReload(() =>
   import("./components/AgentsPanel.tsx").then((m) => ({ default: m.AgentsPanel })),
 );
-const AnalyticsView = lazy(() =>
+const AnalyticsView = lazyWithReload(() =>
   import("./components/AnalyticsView.tsx").then((m) => ({ default: m.AnalyticsView })),
 );
-const BackgroundTasksPanel = lazy(() =>
+const BackgroundTasksPanel = lazyWithReload(() =>
   import("./components/BackgroundTasksPanel.tsx").then((m) => ({
     default: m.BackgroundTasksPanel,
   })),
 );
-const ReportTab = lazy(() =>
+const ReportTab = lazyWithReload(() =>
   import("./components/ReportTab.tsx").then((m) => ({ default: m.ReportTab })),
 );
-const ProjectModal = lazy(() =>
+const ProjectModal = lazyWithReload(() =>
   import("./components/ProjectModal.tsx").then((m) => ({ default: m.ProjectModal })),
 );
-const ProjectExportModal = lazy(() =>
+const ProjectExportModal = lazyWithReload(() =>
   import("./components/ProjectTransferModals.tsx").then((m) => ({
     default: m.ProjectExportModal,
   })),
 );
-const ProjectImportModal = lazy(() =>
+const ProjectImportModal = lazyWithReload(() =>
   import("./components/ProjectTransferModals.tsx").then((m) => ({
     default: m.ProjectImportModal,
   })),
 );
-const ProjectView = lazy(() =>
+const ProjectView = lazyWithReload(() =>
   import("./components/ProjectView.tsx").then((m) => ({ default: m.ProjectView })),
 );
-const SettingsModal = lazy(() =>
+const SettingsModal = lazyWithReload(() =>
   import("./components/SettingsModal.tsx").then((m) => ({ default: m.SettingsModal })),
 );
-const TaskModal = lazy(() =>
+const TaskModal = lazyWithReload(() =>
   import("./components/TaskModal.tsx").then((m) => ({ default: m.TaskModal })),
 );
-const TaskTimelinePanel = lazy(() =>
+const TaskTimelinePanel = lazyWithReload(() =>
   import("./components/TaskTimelinePanel.tsx").then((m) => ({ default: m.TaskTimelinePanel })),
 );
 import {
@@ -201,6 +233,8 @@ export function App(): React.ReactElement {
   const selectedTaskIdRef = useRef<string | null>(selectedTaskId);
   selectedTaskIdRef.current = selectedTaskId;
   const [selectedNode, setSelectedNode] = useState<SelectedNode>(null);
+  const [selectedFactIds, setSelectedFactIds] = useState<string[]>([]);
+  const [multiFactInspectOpen, setMultiFactInspectOpen] = useState(false);
   const [pathFilter, setPathFilter] = useState("");
   const [sseStatus, setSseStatus] = useState<SseStatus>("connecting");
   const [globalSseStatus, setGlobalSseStatus] = useState<SseStatus>("connecting");
@@ -563,6 +597,8 @@ export function App(): React.ReactElement {
 
     let cancelled = false;
     setSelectedNode(null);
+    setSelectedFactIds([]);
+    setMultiFactInspectOpen(false);
     setSelectedAgentId(null);
     setFocusedToolCall(null);
     setTaskAgents([]);
@@ -998,6 +1034,8 @@ export function App(): React.ReactElement {
       setSelectedProjectId(result.project.id);
       setSelectedTaskId(null);
       setSelectedNode(null);
+      setSelectedFactIds([]);
+      setMultiFactInspectOpen(false);
       setGraph(null);
       setMainView("project");
       setProjectViewRevision((rev) => rev + 1);
@@ -1018,6 +1056,84 @@ export function App(): React.ReactElement {
     }
     await loadOverview();
   }, [loadOverview, refreshTaskDetail, selectedTaskId]);
+
+  useEffect(() => {
+    if (!graph) return;
+    const validFactIds = new Set(graph.facts.map((f) => f.id));
+    setSelectedFactIds((prev) => {
+      const next = prev.filter((id) => validFactIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [graph]);
+
+  const handleSelectNode = useCallback((node: SelectedNode) => {
+    setSelectedNode(node);
+    setMultiFactInspectOpen(false);
+    setSelectedFactIds(node?.kind === "fact" ? [node.id] : []);
+  }, []);
+
+  const handleClearSelection = useCallback(() => {
+    setSelectedNode(null);
+    setSelectedFactIds([]);
+    setMultiFactInspectOpen(false);
+  }, []);
+
+  const handleToggleFactSelection = useCallback(
+    (factId: string, opts?: { openInspector?: boolean }) => {
+      const openInspector = opts?.openInspector !== false;
+      const base =
+        selectedFactIds.length > 0
+          ? selectedFactIds
+          : selectedNode?.kind === "fact"
+            ? [selectedNode.id]
+            : [];
+      const next = base.includes(factId)
+        ? base.filter((id) => id !== factId)
+        : [...base, factId];
+
+      setSelectedFactIds(next);
+      if (!openInspector) {
+        setSelectedNode(null);
+        setMultiFactInspectOpen(false);
+        return;
+      }
+      if (next.length === 0) {
+        setSelectedNode(null);
+        setMultiFactInspectOpen(false);
+      } else if (next.length === 1) {
+        setSelectedNode({ kind: "fact", id: next[0]! });
+        setMultiFactInspectOpen(false);
+      } else {
+        setSelectedNode(null);
+        setMultiFactInspectOpen(true);
+      }
+    },
+    [selectedFactIds, selectedNode],
+  );
+
+  const handleSelectFactIds = useCallback(
+    (factIds: string[], opts?: { openInspector?: boolean }) => {
+      const openInspector = Boolean(opts?.openInspector);
+      const unique = [...new Set(factIds)];
+      setSelectedFactIds(unique);
+      if (!openInspector) {
+        setSelectedNode(null);
+        setMultiFactInspectOpen(false);
+        return;
+      }
+      if (unique.length === 0) {
+        setSelectedNode(null);
+        setMultiFactInspectOpen(false);
+      } else if (unique.length === 1) {
+        setSelectedNode({ kind: "fact", id: unique[0]! });
+        setMultiFactInspectOpen(false);
+      } else {
+        setSelectedNode(null);
+        setMultiFactInspectOpen(true);
+      }
+    },
+    [],
+  );
 
   const handleJumpToFactToolCall = useCallback((source: FactSourceLink) => {
     jumpCounterRef.current += 1;
@@ -2173,7 +2289,7 @@ export function App(): React.ReactElement {
                     }}
                     onRefresh={() => void refreshTaskAgents(activeTask.id)}
                     onLocateGraphNode={(node) => {
-                      setSelectedNode(node);
+                      handleSelectNode(node);
                       setTaskCenterTab("graph");
                       setMobilePane("main");
                     }}
@@ -2209,7 +2325,7 @@ export function App(): React.ReactElement {
                       setMobilePane("main");
                     }}
                     onLocateGraphNode={(node) => {
-                      setSelectedNode(node);
+                      handleSelectNode(node);
                       setTaskCenterTab("graph");
                       setMobilePane("main");
                     }}
@@ -2219,31 +2335,33 @@ export function App(): React.ReactElement {
               ) : taskCenterTab === "report" ? (
                 <div className="suisei-card min-h-0 flex-1 overflow-y-auto rounded-xl border border-[var(--color-border)] p-4">
                   <div className="mx-auto max-w-4xl">
-                    <Suspense
-                      fallback={
-                        <div className="p-4 text-xs text-[var(--color-muted)]">
-                          正在加载报告面板…
-                        </div>
-                      }
-                    >
-                      <ReportTab
-                        task={activeTask}
-                        projectSettings={activeProject?.settings ?? null}
-                        liveReport={taskReport}
-                        onTaskUpdated={(updatedTask) => {
-                          setTasks((prev) =>
-                            prev.map((t) => (t.id === updatedTask.id ? updatedTask : t)),
-                          );
-                          void refreshTaskDetail(activeTask.id);
-                        }}
-                        onJumpToAgentRun={(agentId) => {
-                          setSelectedAgentId(agentId);
-                          setTaskCenterTab("agents");
-                          setMobilePane("main");
-                        }}
-                        onError={setError}
-                      />
-                    </Suspense>
+                    <ErrorBoundary key={activeTask.id} label="报告面板">
+                      <Suspense
+                        fallback={
+                          <div className="p-4 text-xs text-[var(--color-muted)]">
+                            正在加载报告面板…
+                          </div>
+                        }
+                      >
+                        <ReportTab
+                          task={activeTask}
+                          projectSettings={activeProject?.settings ?? null}
+                          liveReport={taskReport}
+                          onTaskUpdated={(updatedTask) => {
+                            setTasks((prev) =>
+                              prev.map((t) => (t.id === updatedTask.id ? updatedTask : t)),
+                            );
+                            void refreshTaskDetail(activeTask.id);
+                          }}
+                          onJumpToAgentRun={(agentId) => {
+                            setSelectedAgentId(agentId);
+                            setTaskCenterTab("agents");
+                            setMobilePane("main");
+                          }}
+                          onError={setError}
+                        />
+                      </Suspense>
+                    </ErrorBoundary>
                   </div>
                 </div>
               ) : taskCenterTab === "timeline" ? (
@@ -2262,7 +2380,7 @@ export function App(): React.ReactElement {
                       factSources={factSources}
                       selectedNode={selectedNode}
                       onSelectNode={(node) => {
-                        setSelectedNode(node);
+                        handleSelectNode(node);
                         setMobilePane("inspector");
                       }}
                       onJumpToAgentRun={(agentId) => {
@@ -2283,8 +2401,18 @@ export function App(): React.ReactElement {
                   taskId={activeTask.id}
                   graph={graph}
                   selectedNode={selectedNode}
-                  onSelectNode={setSelectedNode}
-                  onOpenInspector={() => setMobilePane("inspector")}
+                  selectedFactIds={selectedFactIds}
+                  onSelectNode={handleSelectNode}
+                  onToggleFactSelection={(factId) =>
+                    handleToggleFactSelection(factId, { openInspector: true })
+                  }
+                  onClearSelection={handleClearSelection}
+                  onOpenInspector={() => {
+                    if (selectedFactIds.length > 1 && !selectedNode) {
+                      setMultiFactInspectOpen(true);
+                    }
+                    setMobilePane("inspector");
+                  }}
                   uiPrefs={uiPrefs}
                   onUpdateUiPrefs={handleUpdateUiPrefs}
                   pathFilter={pathFilter}
@@ -2407,7 +2535,17 @@ export function App(): React.ReactElement {
                 setMobilePane("main");
               }}
               selectedNode={selectedNode}
-              onSelectNode={setSelectedNode}
+              selectedFactIds={selectedFactIds}
+              multiFactInspectOpen={multiFactInspectOpen}
+              onSelectNode={handleSelectNode}
+              onToggleFactSelection={handleToggleFactSelection}
+              onSelectFactIds={handleSelectFactIds}
+              onOpenMultiFactInspect={() => {
+                setSelectedNode(null);
+                setMultiFactInspectOpen(true);
+              }}
+              onCloseMultiFactInspect={() => setMultiFactInspectOpen(false)}
+              onClearSelection={handleClearSelection}
               pathFilter={pathFilter}
               onChangePathFilter={setPathFilter}
               settingsMeta={settingsMeta}
@@ -2479,7 +2617,7 @@ export function App(): React.ReactElement {
           >
             <span className="relative inline-flex items-center">
               <IconWrench size={14} />
-              {selectedNode && (
+              {(selectedNode || selectedFactIds.length > 0) && (
                 <span className="absolute -top-0.5 -right-1.5 h-1.5 w-1.5 rounded-full bg-[var(--color-accent)]" />
               )}
             </span>

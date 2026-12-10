@@ -39,6 +39,7 @@ export interface SummarizeFactsInput {
 }
 
 export interface FactSummarizer {
+  isEnabled?(): boolean;
   summarize(input: SummarizeFactsInput): Promise<FactSummaryResult | undefined>;
 }
 
@@ -49,6 +50,10 @@ export interface LlmFactSummarizerOptions {
   getModelRuntime?: () => Promise<ModelRuntime>;
   repos?: Repositories;
   onAgentUpdate?: (run: AgentRunRecord) => void;
+  /** Toggle summary compression dynamically (`true` by default). */
+  enabled?: boolean;
+  /** Live toggle callback checked before summarizing. */
+  isEnabled?: () => boolean;
   /** Minimum number of Facts before calling the LLM summarizer (default: 12). */
   minFactsToSummarize?: number;
   /**
@@ -147,10 +152,18 @@ export class LlmFactSummarizer implements FactSummarizer {
 
   updateOptions(
     patch: Partial<
-      Pick<LlmFactSummarizerOptions, "model" | "minFactsToSummarize" | "minDeltaFactsToSummarize">
+      Pick<
+        LlmFactSummarizerOptions,
+        "model" | "enabled" | "isEnabled" | "minFactsToSummarize" | "minDeltaFactsToSummarize"
+      >
     >,
   ): void {
     this.options = { ...this.options, ...patch };
+  }
+
+  isEnabled(): boolean {
+    if (this.options.isEnabled) return this.options.isEnabled();
+    return this.options.enabled ?? true;
   }
 
   private cwdFor(taskId: string): string {
@@ -160,7 +173,7 @@ export class LlmFactSummarizer implements FactSummarizer {
   }
 
   async summarize(input: SummarizeFactsInput): Promise<FactSummaryResult | undefined> {
-    if (input.signal?.aborted) return undefined;
+    if (input.signal?.aborted || !this.isEnabled()) return undefined;
     const minFacts = Math.max(
       1,
       this.options.minFactsToSummarize ?? DEFAULT_MIN_FACTS_TO_SUMMARIZE,

@@ -62,6 +62,7 @@ export function buildFactDedupPrompt(candidate: FactDedupCandidate, maxExistingF
     "   - 不同的 IP、主机名、域名、URL、路径或端口号；",
     "   - 不同的账号、密码、Token、Cookie、密钥或访问码；",
     "   - 不同的 Flag 值（如 flag1 与 flag2）、不同的漏洞类型或不同的接口参数；",
+    "   - 极性反转或前置条件变更：例如此前结论为失败/不可达/被拦截（`negative/*` 或旧方法受阻），而新 Fact 证明改用另一条件/上下文/参数后实测可行（或相反地发现已验证路径失效），绝不可合并；",
     "   - 此前 Fact 完全未记录的新源码文件关键逻辑、新版本/组件指纹、新权限提升结果或新可利用条件。",
     "",
     "只输出 JSON：",

@@ -703,6 +703,10 @@ export function ProjectView({
     () => projectQueue.filter((item) => item.status === "queued"),
     [projectQueue],
   );
+  const projectRestingCount = useMemo(
+    () => projectQueuedItems.filter((item) => Boolean(item.resting ?? item.meta?.resting)).length,
+    [projectQueuedItems],
+  );
 
   const pendingUnqueuedIds = useMemo(
     () =>
@@ -904,6 +908,22 @@ export function ProjectView({
       setSchedulerState(res.state);
       syncOverviewQueueFields(res.state);
       onLog("info", `已清空本项目 ${res.removedCount} 个排队任务`);
+      await loadOverview({ includeContainers: false, silent: true });
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSchedulerBusy(false);
+    }
+  };
+
+  const handleWakeRestingTasks = async (): Promise<void> => {
+    setSchedulerBusy(true);
+    onError(null);
+    try {
+      const res = await api.wakeRestingQueue(project.id);
+      setSchedulerState(res.state);
+      syncOverviewQueueFields(res.state);
+      onLog("info", `已唤醒 ${res.wokenCount} 个 Resting 小黑屋任务（按解题进度优先重排）`);
       await loadOverview({ includeContainers: false, silent: true });
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
@@ -1857,6 +1877,16 @@ export function ProjectView({
                             全部 pending 入队 ({pendingUnqueuedIds.length})
                           </Button>
                         )}
+                        {projectRestingCount > 0 && (
+                          <Button
+                            size="xs"
+                            variant="secondary"
+                            disabled={schedulerBusy}
+                            onClick={() => void handleWakeRestingTasks()}
+                          >
+                            唤醒小黑屋 ({projectRestingCount})
+                          </Button>
+                        )}
                         {projectQueuedItems.length > 0 && (
                           <Button
                             size="xs"
@@ -1907,10 +1937,20 @@ export function ProjectView({
                                   className={`shrink-0 rounded px-1 py-0.5 font-mono text-[9px] ${
                                     isDispatched
                                       ? "bg-[var(--color-accent)]/15 text-[var(--color-accent)]"
-                                      : "bg-[var(--color-panel-2)] text-[var(--color-muted)]"
+                                      : entry.resting ?? entry.meta?.resting
+                                        ? "bg-[var(--color-warn)]/15 text-[var(--color-warn)]"
+                                        : entry.meta?.restingWakePriority
+                                          ? "bg-[var(--color-ok)]/15 text-[var(--color-ok)]"
+                                          : "bg-[var(--color-panel-2)] text-[var(--color-muted)]"
                                   }`}
                                 >
-                                  {isDispatched ? "执行中" : "排队"}
+                                  {isDispatched
+                                    ? "执行中"
+                                    : entry.resting ?? entry.meta?.resting
+                                      ? "Resting 小黑屋"
+                                      : entry.meta?.restingWakePriority
+                                        ? "唤醒按进度重排"
+                                        : "排队"}
                                 </span>
                                 {entry.requiresRemote && (
                                   <span className="shrink-0 rounded border border-[var(--color-accent)]/40 px-1 py-0.5 font-mono text-[9px] text-[var(--color-accent)]">

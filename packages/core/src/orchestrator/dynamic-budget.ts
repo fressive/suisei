@@ -383,6 +383,8 @@ export function resolveRequeuedMaxSubagents(
 export interface DynamicTaskTimeBudgetInput {
   baseMinutes: number;
   expectedFlags: number;
+  /** Zero-based scheduling round completed so far (0 -> 1.0x, 1 -> 1.5x, 2 -> 2.0x, ...). */
+  scheduleRound?: number;
   hasPriorRun?: boolean;
   priorCausal?: Pick<
     CausalDifficultyMetrics,
@@ -403,8 +405,12 @@ export interface DynamicTaskTimeBudgetResult {
 }
 
 /**
- * Dynamically scale per-run time budget for multi-flag and steadily progressing
- * long tasks without inflating budgets for low-yield or sub-minute test timeouts.
+ * Dynamically scale per-run time budget.
+ * When `scheduleRound` is supplied:
+ * - Round 0 (`scheduleRound === 0`) always uses `1.0x` base budget for fast full-queue sweeps;
+ * - Round >= 1 scales conservatively (max `1.5x`) ONLY for partial-flag / high-progress reruns,
+ *   keeps moderate zero-win reruns at `1.0x`, and tightens visibly stalled/high-waste reruns (`0.85x`)
+ *   so unproductive reruns yield container slots promptly.
  */
 export function resolveDynamicTaskTimeBudgetMinutes(
   input: DynamicTaskTimeBudgetInput,
@@ -412,6 +418,62 @@ export function resolveDynamicTaskTimeBudgetMinutes(
   const base = input.baseMinutes;
   if (!Number.isFinite(base) || base <= 0) {
     return { minutes: 0, scaled: false };
+  }
+  if (input.scheduleRound !== undefined) {
+    if (base < 1) {
+      return { minutes: base, scaled: false };
+    }
+    const round = Math.max(0, Math.floor(input.scheduleRound));
+    if (round === 0) {
+      return { minutes: base, scaled: false };
+    }
+
+    const flags = Math.max(1, Math.floor(input.expectedFlags || 1));
+    const wasteRatio = input.priorWasteRatio ?? 0;
+    const pc = input.priorCausal;
+
+    if (input.hasPriorRun && pc) {
+      const hasPartialFlags = pc.acceptedFlagCount > 0 && pc.acceptedFlagCount < flags;
+      const hasHighProgress =
+        pc.tier === "high" || (pc.currentMaxCausalDepth >= 3 && wasteRatio < 0.55);
+      const isStalledPrior =
+        !hasPartialFlags &&
+        !hasHighProgress &&
+        (wasteRatio >= 0.55 ||
+          (pc.currentMaxCausalDepth <= 1 && (input.priorAgentFactCount ?? 0) === 0));
+
+      if (hasPartialFlags || hasHighProgress) {
+        const roundMultiplier = Math.min(1.5, 1 + 0.25 * round);
+        const minutes = Math.round(base * roundMultiplier * 100) / 100;
+        const kindLabel = hasPartialFlags ? "部分得分续跑" : "高进展深挖";
+        return {
+          minutes,
+          scaled: true,
+          reason: `轮次时间预算（${kindLabel}）第 ${round + 1} 轮 ${base}m → ${minutes}m（${roundMultiplier.toFixed(2)}×）`,
+        };
+      }
+      if (isStalledPrior) {
+        const multiplier = 0.85;
+        const minutes = Math.round(base * multiplier * 100) / 100;
+        return {
+          minutes,
+          scaled: true,
+          reason: `轮次时间预算（前期停滞/高空跑）第 ${round + 1} 轮收敛 ${base}m → ${minutes}m（0.85×）`,
+        };
+      }
+      return { minutes: base, scaled: false };
+    }
+
+    const roundMultiplier = Math.min(1.5, 1 + 0.25 * round);
+    if (roundMultiplier <= 1.0001) {
+      return { minutes: base, scaled: false };
+    }
+    const minutes = Math.round(base * roundMultiplier * 100) / 100;
+    return {
+      minutes,
+      scaled: true,
+      reason: `轮次递增时间预算 第 ${round + 1} 轮 ${base}m → ${minutes}m（${roundMultiplier.toFixed(2)}×）`,
+    };
   }
   const flags = Math.max(1, Math.floor(input.expectedFlags || 1));
   if (base < 1 && flags === 1) {

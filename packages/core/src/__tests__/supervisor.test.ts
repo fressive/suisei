@@ -3,6 +3,8 @@ import {
   decide,
   descriptionSimilarity,
   detectOverlaps,
+  extractTargetInstanceKeys,
+  isDeepExploitStagePath,
   originFactIds,
   shouldSkipDuplicateAtDispatch,
   structuralOverlap,
@@ -279,5 +281,62 @@ describe("supervisor decision", () => {
     expect(
       shouldSkipDuplicateAtDispatch(webDupB, webDupA, 0.5, { ignoredSourceIds: ignored }).skip,
     ).toBe(true);
+
+    // Distinct mechanism sub-paths sharing a pivot fact or assetId must not be auto-dropped.
+    const fPivot = { id: "f_pivot", content: "Jolokia endpoint exposed", path: "surface/jolokia", assetId: "asset_web" };
+    const ignoredPivot = originFactIds([...facts, fPivot]);
+    const mechanismA = possibility("pos_m1", {
+      path: "exploit/service/mechanism-alpha",
+      description: "尝试通过 Logback JMX MBean 加载远程 XML 实现 JNDI 回调利用",
+      sources: ["f_pivot"],
+      assetId: "asset_web",
+    });
+    const mechanismB = possibility("pos_m2", {
+      path: "exploit/service/mechanism-beta",
+      description: "使用 Tomcat MBeanFactory 注册隔离只读 Context 并映射静态目录",
+      sources: ["f_pivot"],
+      assetId: "asset_web",
+    });
+    expect(
+      shouldSkipDuplicateAtDispatch(mechanismB, mechanismA, 0.5, {
+        ignoredSourceIds: ignoredPivot,
+      }).skip,
+    ).toBe(false);
+
+    // Normalized target instance keys match across assetId + ip:port representations
+    // while distinguishing distinct service ports on the same IP.
+    const factsMap = new Map([
+      [
+        "f_auth_pg",
+        {
+          id: "f_auth_pg",
+          content: "admin session on 10.0.177.241:5050",
+          path: "exploit/auth/session",
+          assetId: "asset_pg5050",
+        },
+      ],
+    ]);
+    const pgLineA = possibility("pos_pg_a", {
+      path: "exploit/pgadmin/10.0.177.241:5050/server-create-to-rce",
+      description: "尝试创建 postgres server 触发 RCE",
+      sources: ["f_auth_pg"],
+    });
+    const pgLineB = possibility("pos_pg_b", {
+      path: "exploit/rce/10.0.177.241/pgadmin",
+      description: "深挖 pgAdmin 自身文件读取与命令执行面",
+      sources: ["f_auth_pg"],
+    });
+    const nexusLine = possibility("pos_nx", {
+      path: "exploit/lfi/10.0.177.240:8081",
+      description: "测试 10.0.177.240:8081 路径穿越",
+      sources: [],
+    });
+    expect(isDeepExploitStagePath(pgLineA.path)).toBe(true);
+    expect(isDeepExploitStagePath("surface/web")).toBe(false);
+    const keysA = extractTargetInstanceKeys(pgLineA, factsMap);
+    const keysB = extractTargetInstanceKeys(pgLineB, factsMap);
+    const keysNx = extractTargetInstanceKeys(nexusLine, factsMap);
+    expect([...keysA].some((k) => keysB.has(k))).toBe(true);
+    expect([...keysA].some((k) => keysNx.has(k))).toBe(false);
   });
 });

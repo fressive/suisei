@@ -7,6 +7,11 @@ import { CheckerService } from "../checker/checker-service.ts";
 import { CheckerRegistry } from "../checker/types.ts";
 import { now } from "../ids.ts";
 import {
+  extractRecordedPlatformHint,
+  hasFetchedPlatformHint,
+  withTaskHintLock,
+} from "../plugins/auto-hint.ts";
+import {
   closeTaskContainerIfActive,
   isPlatformRunFinishedError,
   markContainerAssetsStopped,
@@ -26,6 +31,7 @@ import type { WorkspaceManager } from "../orchestrator/workspace.ts";
 import {
   TaskScheduler,
   type EnqueueTasksResult,
+  type RemoteContainerReconcileOptions,
   type RemoveTasksResult,
 } from "../orchestrator/scheduler.ts";
 import { ProgressLog } from "../agent/progress-log.ts";
@@ -173,11 +179,12 @@ export interface ApiRuntimeHooks {
   removeSchedulerTasks?: (taskIds: string[]) => RemoveTasksResult;
   reorderSchedulerQueue?: (orderedTaskIds: string[], projectId?: string) => SchedulerState;
   clearSchedulerQueue?: (projectId?: string) => RemoveTasksResult;
+  wakeRestingSchedulerTasks?: (projectId?: string) => number;
   notifySchedulerConfigChanged?: () => void;
   closeTaskContainer?: (taskId: string, options?: { force?: boolean }) => Promise<boolean>;
   notifyContainerReleased?: (taskId?: string, released?: boolean) => void;
   /** Close platform challenge instances still held open for terminal Tasks. */
-  reconcileRemoteContainers?: () => Promise<number>;
+  reconcileRemoteContainers?: (options?: RemoteContainerReconcileOptions) => Promise<number>;
   onAssetChanged?: (asset: Asset) => void;
   getBroadcastStats?: (taskId: string) => BroadcastStatsSnapshot | undefined;
   stopProjectTasks?: (projectId: string) => {
@@ -193,6 +200,7 @@ export interface ApiRuntimeHooks {
     options?: { templateOverride?: string; reason?: "auto_on_finished" | "manual"; wait?: boolean },
   ) => Promise<TaskReport>;
   getDockerSandboxAvailable?: () => Promise<boolean>;
+  isHostSandboxAllowed?: () => boolean;
 }
 
 export interface ApiOptions {
@@ -1517,26 +1525,40 @@ export class ApiServer {
         throw new HttpError(501, `${provider.label} 不支持获取提示`);
       }
       try {
-        const hint = await plugin.getHint(task.externalId);
-        if (hint) {
-          await this.options.graph.addAnchoredFactAsync({
-            taskId: task.id,
-            content: `平台提示 (${task.externalId}): ${hint}`,
-            path: `hint/${task.externalId}`,
-            origin: "external",
-            discoveredBy: "operator",
-            edgeDescription: "获取平台题目提示",
-            edgeCreator: "operator",
+        return await withTaskHintLock(taskId, async () => {
+          const latestTask = this.options.graph.getTask(taskId) ?? task;
+          const facts = this.options.graph.listFacts(taskId);
+          if (hasFetchedPlatformHint(facts, latestTask.meta)) {
+            const cachedHint = extractRecordedPlatformHint(facts);
+            return { hint: cachedHint, cached: true };
+          }
+          const rawHint = await plugin.getHint!(latestTask.externalId!);
+          const hint = rawHint?.trim() || null;
+          const timestamp = now();
+          this.options.graph.updateTaskMeta(taskId, {
+            platformHintAttemptedAt: timestamp,
+            ...(hint ? { platformHintFetchedAt: timestamp } : {}),
           });
-          this.emit({
-            type: "log",
-            level: "info",
-            taskId,
-            projectId: task.projectId,
-            message: `已获取题目提示并写入图谱: ${hint}`,
-          });
-        }
-        return { hint };
+          if (hint) {
+            await this.options.graph.addAnchoredFactAsync({
+              taskId: latestTask.id,
+              content: `平台提示 (${latestTask.externalId}): ${hint}`,
+              path: `hint/${latestTask.externalId}`,
+              origin: "external",
+              discoveredBy: "operator",
+              edgeDescription: "获取平台题目提示",
+              edgeCreator: "operator",
+            });
+            this.emit({
+              type: "log",
+              level: "info",
+              taskId,
+              projectId: latestTask.projectId,
+              message: `已获取题目提示并写入图谱: ${hint}`,
+            });
+          }
+          return { hint };
+        });
       } catch (error) {
         if (error instanceof HttpError) throw error;
         throw new HttpError(400, error instanceof Error ? error.message : String(error));
@@ -2157,16 +2179,21 @@ export class ApiServer {
           const dockerAvailable = this.options.runtime?.getDockerSandboxAvailable
             ? await this.options.runtime.getDockerSandboxAvailable()
             : false;
+          const hostSandboxAllowed = Boolean(this.options.runtime?.isHostSandboxAllowed?.());
           const sandboxBackend = runtime.sandboxBackend ?? "local";
+          let isolationLayer: string = probeIsolationLayer();
+          if (sandboxBackend === "docker" && dockerAvailable) {
+            isolationLayer = "docker";
+          } else if (sandboxBackend === "host" && hostSandboxAllowed) {
+            isolationLayer = "host";
+          }
           return {
             sandboxBackend,
-            isolationLayer:
-              sandboxBackend === "docker" && dockerAvailable
-                ? "docker"
-                : probeIsolationLayer(),
+            isolationLayer,
             bwrapAvailable: supportsBwrap(),
             landlockAvailable: supportsLandlock(),
             dockerAvailable,
+            hostSandboxAllowed,
           };
         })(),
       };
@@ -2803,6 +2830,9 @@ export class ApiServer {
       if (body.schedulePolicy !== undefined) {
         patch.schedulePolicy = body.schedulePolicy;
       }
+      if (body.restingAfterRounds !== undefined) {
+        patch.restingAfterRounds = body.restingAfterRounds;
+      }
       if (body.platformMaxContainers !== undefined) {
         patch.platformMaxContainers = body.platformMaxContainers;
       }
@@ -2906,6 +2936,18 @@ export class ApiServer {
         ? this.options.runtime.reorderSchedulerQueue(orderedTaskIds, projectId)
         : this.fallbackScheduler!.reorder(orderedTaskIds, projectId);
       return { state };
+    });
+
+    this.route("POST", "/api/scheduler/queue/wake-resting", (ctx) => {
+      const body = ctx.body as { projectId?: unknown } | undefined;
+      const projectId =
+        typeof body?.projectId === "string" && body.projectId.trim()
+          ? body.projectId.trim()
+          : undefined;
+      const wokenCount = this.options.runtime?.wakeRestingSchedulerTasks
+        ? this.options.runtime.wakeRestingSchedulerTasks(projectId)
+        : 0;
+      return { wokenCount, state: this.getSchedulerState(projectId) };
     });
 
     this.route("POST", "/api/scheduler/queue/clear", (ctx) => {
@@ -3275,7 +3317,16 @@ export class ApiServer {
       let targetPath = resolved;
       let requestPath = pathname;
       if (!existsSync(targetPath)) {
-        // SPA fallback.
+        const isStaticAssetRequest =
+          pathname.startsWith("/assets/") ||
+          /\.(?:js|mjs|cjs|css|map|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot|json)$/i.test(
+            pathname,
+          );
+        if (isStaticAssetRequest) {
+          this.sendJson(res, 404, { error: "not found" }, req);
+          return true;
+        }
+        // SPA fallback for client routes only.
         const indexPath = resolveWithin(root, "index.html");
         if (!indexPath || !existsSync(indexPath)) {
           this.sendJson(res, 404, { error: "not found" }, req);
@@ -3421,9 +3472,15 @@ export class ApiServer {
   }
 
   private applyRuntimeSettingsPatch(patch: Partial<RuntimeSettings>): RuntimeSettings {
+    const allowHostSandbox = Boolean(this.options.runtime?.isHostSandboxAllowed?.());
+    if (patch.sandboxBackend === "host" && !allowHostSandbox) {
+      throw new Error(
+        "sandboxBackend='host' 需要显式激活（请设置 SUISEI_ALLOW_HOST_SANDBOX=true 或传递 --allow-host-sandbox）",
+      );
+    }
     const runtime = this.options.runtime
       ? this.options.runtime.updateSettings(patch)
-      : saveRuntimeSettings(this.options.repos.settings, patch);
+      : saveRuntimeSettings(this.options.repos.settings, patch, {}, { allowHostSandbox });
     if (this.options.runtime?.notifySchedulerConfigChanged) {
       this.options.runtime.notifySchedulerConfigChanged();
     } else {
@@ -3652,6 +3709,20 @@ function resolveWithin(root: string, relative: string): string | null {
 /** Validate and normalize incoming ProjectSettings (e.g. `platform.maxContainers`). */
 function normalizeProjectSettings(settings: ProjectSettings): ProjectSettings {
   const next: ProjectSettings = { ...settings };
+  for (const modelField of [
+    "agentModel",
+    "agentModelLow",
+    "agentModelMedium",
+    "agentModelHigh",
+    "plannerModel",
+    "judgeModel",
+    "supervisorModel",
+    "visionModel",
+  ] as const) {
+    if (modelField in next && typeof next[modelField] === "string") {
+      next[modelField] = next[modelField].trim();
+    }
+  }
   if ("autoReportEnabled" in next) {
     next.autoReportEnabled = Boolean(next.autoReportEnabled);
   }

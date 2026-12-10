@@ -68,7 +68,7 @@ vi.mock("../agent/pi-runtime.ts", () => {
         tools?: string[];
         model?: string;
         thinkingLevel?: string;
-        sandbox?: { docker?: unknown };
+        sandbox?: { docker?: unknown; isolationLayer?: string; allowHostSandbox?: boolean };
       }) => {
         const customTools = options.customTools ?? [];
         const sessionMessages: unknown[] = [];
@@ -3304,6 +3304,435 @@ describe("causal graph connectivity & multi-target integration", () => {
       expect(dockerCalls[0]).toContain("info");
       expect(dockerCalls.some((args) => args[0] === "run")).toBe(false);
       expect(warnLogs.some((msg) => msg.includes("自动回退至本地沙盒隔离"))).toBe(true);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces explicit allowHostSandbox before passing isolationLayer='host' in Orchestrator", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-host-optin-"));
+    try {
+      const db = new Database(":memory:");
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const checker = new CheckerService(graph, repos, new CheckerRegistry());
+      const workspaces = new WorkspaceManager(tempDir);
+
+      let allowHost = false;
+      const warnLogs: string[] = [];
+      const infoLogs: string[] = [];
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        concurrency: { maxConcurrentSubagents: 1, maxConcurrentPerTask: 1 },
+        getSandboxBackend: () => "host",
+        allowHostSandbox: false,
+        onTaskLog: (_taskId, level, message) => {
+          if (level === "warn") warnLogs.push(message);
+          if (level === "info") infoLogs.push(message);
+        },
+        log: () => undefined,
+      });
+
+      const project = graph.createProject("HostGate");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "Host Gate Test",
+        origin: "http://10.0.0.1:8080",
+        goals: [{ description: "Find flag", checkerKind: "llm" }],
+      });
+      const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+      const p1 = graph.declarePossibility({
+        taskId: task.id,
+        description: "Probe 1",
+        from: [origin.id],
+        path: "recon/p1",
+      });
+
+      runPromptHook = async () => JSON.stringify({ facts: [], possibilities: [] });
+      await orchestrator.dispatch({ taskId: task.id, possibility: p1, agentKey: "a1" });
+
+      const { createSubagentSession } = await import("../agent/pi-runtime.ts");
+      const blockedCall = vi.mocked(createSubagentSession).mock.calls.at(-1)?.[0] as
+        | { sandbox?: { isolationLayer?: string; allowHostSandbox?: boolean } }
+        | undefined;
+      expect(blockedCall?.sandbox?.isolationLayer).not.toBe("host");
+      expect(blockedCall?.sandbox?.allowHostSandbox).toBeUndefined();
+      expect(warnLogs.some((m) => m.includes("未显式激活 allowHostSandbox"))).toBe(true);
+
+      allowHost = true;
+      const hostOrch = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        concurrency: { maxConcurrentSubagents: 1, maxConcurrentPerTask: 1 },
+        getSandboxBackend: () => "host",
+        allowHostSandbox: allowHost,
+        onTaskLog: (_taskId, level, message) => {
+          if (level === "info") infoLogs.push(message);
+        },
+        log: () => undefined,
+      });
+      const p2 = graph.declarePossibility({
+        taskId: task.id,
+        description: "Probe 2",
+        from: [origin.id],
+        path: "recon/p2",
+      });
+      let bgPipeOk = false;
+      runPromptHook = async (tools) => {
+        const bgTool = tools.find((t) => t.name === "background_process")!;
+        const out = await bgTool.execute(
+          "call_host_pipe",
+          { action: "start", command: "echo host-ok | cat", label: "host-pipe" },
+          new AbortController().signal,
+        );
+        bgPipeOk = !out.isError;
+        return JSON.stringify({ facts: [], possibilities: [] });
+      };
+      await hostOrch.dispatch({ taskId: task.id, possibility: p2, agentKey: "a2" });
+
+      const allowedCall = vi.mocked(createSubagentSession).mock.calls.at(-1)?.[0] as
+        | { sandbox?: { isolationLayer?: string; allowHostSandbox?: boolean } }
+        | undefined;
+      expect(allowedCall?.sandbox?.isolationLayer).toBe("host");
+      expect(allowedCall?.sandbox?.allowHostSandbox).toBe(true);
+      expect(bgPipeOk).toBe(true);
+      expect(infoLogs.some((m) => m.includes("Host 放开直跑模式"))).toBe(true);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("grants per-Subagent mercy timeout once when active work is in progress, while timing out idle agents immediately", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-orch-mercy-"));
+    try {
+      const db = new Database(":memory:");
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const checker = new CheckerService(graph, repos, new CheckerRegistry());
+      const workspaces = new WorkspaceManager(tempDir);
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        timeoutMs: 1_100,
+        mercyTimeoutMs: 700,
+        log: () => undefined,
+      });
+
+      const project = graph.createProject("Mercy");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "Mercy Task",
+        origin: "http://target.local",
+        goals: [{ description: "Find flag", checkerKind: "manual" }],
+      });
+      const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+      const pActive = graph.declarePossibility({
+        taskId: task.id,
+        description: "Active exploit wrapping up past base timeout",
+        from: [origin.id],
+        path: "exploit/active",
+      });
+      const pIdle = graph.declarePossibility({
+        taskId: task.id,
+        description: "Idle stuck probe with zero activity",
+        from: [origin.id],
+        path: "recon/idle",
+      });
+
+      // 1) Active agent writes a Fact early, runs past 1100ms base timeout, and completes cleanly inside 700ms mercy.
+      let steeredSnapshot: string[] = [];
+      runPromptHook = async (tools, _prompt, ctx) => {
+        const recordFact = tools.find((t) => t.name === "record_fact")!;
+        await recordFact.execute(
+          "call_mercy_fact",
+          { content: "Confirmed endpoint vulnerable", path: "vuln/confirmed" },
+          new AbortController().signal,
+        );
+        await new Promise((resolve) => setTimeout(resolve, 1_350));
+        steeredSnapshot = [...(ctx.steeredMessages ?? [])];
+        return JSON.stringify({ facts: [], possibilities: [] });
+      };
+      const activeRes = await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: pActive,
+        agentKey: "agent-mercy-active",
+      });
+      expect(activeRes.error).toBeUndefined();
+      expect(activeRes.timedOut).toBe(false);
+      expect(activeRes.stopReason).toBeUndefined();
+      expect(activeRes.committed.length).toBe(1);
+      expect(steeredSnapshot.some((m) => m.includes("Mercy Timeout"))).toBe(true);
+      expect(repos.agentRuns.get("agent-mercy-active")?.status).toBe("completed");
+
+      // 2) Idle agent with zero facts/tool activity does NOT receive mercy and times out at ~1100ms.
+      runPromptHook = async (_tools, _prompt, ctx) => {
+        await ctx.aborted;
+        return "";
+      };
+      const idleRes = await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: pIdle,
+        agentKey: "agent-mercy-idle",
+      });
+      expect(idleRes.timedOut).toBe(true);
+      expect(idleRes.stopReason).toBe("timeout");
+      expect(repos.agentRuns.get("agent-mercy-idle")?.status).toBe("timeout");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("renews progress lease repeatedly on forward velocity, denies renewal on repeated command spin, and spawns continuation on interrupted positive progress", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-orch-lease-"));
+    try {
+      const db = new Database(":memory:");
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const checker = new CheckerService(graph, repos, new CheckerRegistry());
+      const workspaces = new WorkspaceManager(tempDir);
+      const logs: string[] = [];
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        timeoutMs: 1_050,
+        leaseWindowMs: 450,
+        mercyTimeoutMs: 0,
+        forceStopFactGraceMs: 25,
+        log: (_level, msg) => logs.push(msg),
+      });
+
+      const project = graph.createProject("Lease");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "Progress Lease Task",
+        origin: "http://target.local",
+        goals: [{ description: "Find flag", checkerKind: "manual" }],
+      });
+      const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+
+      // 1) Multi-round lease renewal: commits Fact #1 in base window, then commits Fact #2 during renewal #1, finishing cleanly in renewal #2.
+      const pLong = graph.declarePossibility({
+        taskId: task.id,
+        description: "Multi-stage long exploitation path",
+        from: [origin.id],
+        path: "exploit/long-chain",
+      });
+      runPromptHook = async (tools) => {
+        const recordFact = tools.find((t) => t.name === "record_fact")!;
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        await recordFact.execute(
+          "call_lease_f1",
+          { content: "Stage 1 pivot found", path: "surface/pivot" },
+          new AbortController().signal,
+        );
+        await new Promise((resolve) => setTimeout(resolve, 850)); // t~1250ms (inside renewal #1 [1050..1500])
+        await recordFact.execute(
+          "call_lease_f2",
+          { content: "Stage 2 primitive verified", path: "exploit/prim" },
+          new AbortController().signal,
+        );
+        await new Promise((resolve) => setTimeout(resolve, 450)); // t~1700ms (inside renewal #2 [1500..1950])
+        return JSON.stringify({ facts: [], possibilities: [] });
+      };
+      const longRes = await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: pLong,
+        agentKey: "agent-lease-long",
+      });
+      expect(longRes.timedOut).toBe(false);
+      expect(longRes.committed).toHaveLength(2);
+      expect(logs.some((m) => m.includes("进展租约续期 #1"))).toBe(true);
+      expect(logs.some((m) => m.includes("进展租约续期 #2"))).toBe(true);
+      expect(repos.agentRuns.get("agent-lease-long")?.status).toBe("completed");
+
+      // 2) Repeat-error spin does NOT renew lease even if tool calls keep arriving.
+      const pSpin = graph.declarePossibility({
+        taskId: task.id,
+        description: "Spinning command path",
+        from: [origin.id],
+        path: "exploit/spin",
+      });
+      runPromptHook = async (_tools, _prompt, ctx) => {
+        for (let i = 0; i < 3; i += 1) {
+          ctx.emitEvent?.({
+            type: "tool_execution_end",
+            toolCallId: `spin_${i}`,
+            toolName: "bash",
+            isError: true,
+            args: { command: "curl http://target/bad" },
+            result: { isError: true, content: [{ type: "text", text: "Connection refused" }] },
+          });
+        }
+        await ctx.aborted;
+        return "";
+      };
+      const spinRes = await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: pSpin,
+        agentKey: "agent-lease-spin",
+      });
+      expect(spinRes.timedOut).toBe(true);
+      expect(spinRes.stopReason).toBe("timeout");
+
+      // 3) Interrupted positive progress (task_paused) preserves pInterrupt -> fact AND spawns open continuation Possibility.
+      const pInterrupt = graph.declarePossibility({
+        taskId: task.id,
+        description: "Deep reverse path interrupted by pause",
+        from: [origin.id],
+        path: "reverse/deep-vm",
+      });
+      let readyResolve!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        readyResolve = resolve;
+      });
+      runPromptHook = async (tools, _prompt, ctx) => {
+        const recordFact = tools.find((t) => t.name === "record_fact")!;
+        await recordFact.execute(
+          "call_pause_f1",
+          { content: "Extracted VM opcode table at 0x4020", path: "reverse/opcodes" },
+          new AbortController().signal,
+        );
+        readyResolve();
+        await ctx.aborted;
+        return "";
+      };
+      const pausePromise = orchestrator.dispatch({
+        taskId: task.id,
+        possibility: pInterrupt,
+        agentKey: "agent-pause-cont",
+      });
+      await ready;
+      orchestrator.stopTaskAgents(task.id, "task_paused");
+      const pauseRes = await pausePromise;
+      expect(pauseRes.stopReason).toBe("task_paused");
+      expect(pauseRes.committed).toHaveLength(1);
+      expect(graph.getPossibility(pInterrupt.id)?.toFactId).toBe(pauseRes.committed[0]!.id);
+      expect(pauseRes.newPossibilities).toHaveLength(1);
+      const cont = graph.listPossibilities(task.id).find((p) => p.id === pauseRes.newPossibilities[0]!.id)!;
+      expect(cont.description).toContain("[断点续接#1]");
+      expect(cont.toFactId).toBeNull();
+      expect(cont.owner).toBeNull();
+      expect(cont.sources).toContain(origin.id);
+      expect(cont.sources).toContain(pauseRes.committed[0]!.id);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("denies 2nd lease renewal for distinct bash ops without positive Facts and caps renewals at maxLeaseRenewals", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-orch-lease-cap-"));
+    try {
+      const db = new Database(":memory:");
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const checker = new CheckerService(graph, repos, new CheckerRegistry());
+      const workspaces = new WorkspaceManager(tempDir);
+      const logs: string[] = [];
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        timeoutMs: 800,
+        leaseWindowMs: 350,
+        mercyTimeoutMs: 0,
+        forceStopFactGraceMs: 25,
+        log: (_level, msg) => logs.push(msg),
+      });
+
+      const project = graph.createProject("LeaseCap");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "Progress Lease Cap Task",
+        origin: "http://target.local",
+        goals: [{ description: "Find flag", checkerKind: "manual" }],
+      });
+      const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+
+      const pBashOnly = graph.declarePossibility({
+        taskId: task.id,
+        description: "Distinct bash ops without positive facts",
+        from: [origin.id],
+        path: "surface/bash-only",
+      });
+      runPromptHook = async (_tools, _prompt, ctx) => {
+        ctx.emitEvent?.({
+          type: "tool_execution_end",
+          toolCallId: "bo_1",
+          toolName: "bash",
+          isError: false,
+          args: { command: "curl http://target/probe1" },
+          result: { isError: false, content: [{ type: "text", text: "404" }] },
+        });
+        await new Promise((resolve) => setTimeout(resolve, 900)); // inside renewal #1 [800..1150]
+        ctx.emitEvent?.({
+          type: "tool_execution_end",
+          toolCallId: "bo_2",
+          toolName: "bash",
+          isError: false,
+          args: { command: "curl http://target/probe2" },
+          result: { isError: false, content: [{ type: "text", text: "404" }] },
+        });
+        await ctx.aborted;
+        return "";
+      };
+      const bashOnlyRes = await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: pBashOnly,
+        agentKey: "agent-lease-bash-only",
+      });
+      expect(bashOnlyRes.timedOut).toBe(true);
+      expect(logs.some((m) => m.includes("agent-lease-bash-only: 进展租约续期 #1"))).toBe(true);
+      expect(logs.some((m) => m.includes("agent-lease-bash-only: 进展租约续期 #2"))).toBe(false);
+
+      const pCapped = graph.declarePossibility({
+        taskId: task.id,
+        description: "Continuous positive facts hit maxLeaseRenewals=2 cap",
+        from: [origin.id],
+        path: "exploit/capped-lease",
+      });
+      logs.length = 0;
+      runPromptHook = async (tools, _prompt, ctx) => {
+        const recordFact = tools.find((t) => t.name === "record_fact")!;
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        await recordFact.execute(
+          "cap_f1",
+          { content: "Positive discovery step 1", path: "surface/cap1" },
+          new AbortController().signal,
+        );
+        await new Promise((resolve) => setTimeout(resolve, 650)); // inside renewal #1 [800..1150]
+        await recordFact.execute(
+          "cap_f2",
+          { content: "Positive discovery step 2", path: "surface/cap2" },
+          new AbortController().signal,
+        );
+        await new Promise((resolve) => setTimeout(resolve, 350)); // inside renewal #2 [1150..1500]
+        await recordFact.execute(
+          "cap_f3",
+          { content: "Positive discovery step 3", path: "surface/cap3" },
+          new AbortController().signal,
+        );
+        await ctx.aborted;
+        return "";
+      };
+      const cappedRes = await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: pCapped,
+        agentKey: "agent-lease-capped",
+      });
+      expect(cappedRes.timedOut).toBe(true);
+      expect(logs.some((m) => m.includes("agent-lease-capped: 进展租约续期 #1"))).toBe(true);
+      expect(logs.some((m) => m.includes("agent-lease-capped: 进展租约续期 #2"))).toBe(true);
+      expect(logs.some((m) => m.includes("agent-lease-capped: 进展租约续期 #3"))).toBe(false);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

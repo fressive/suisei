@@ -383,7 +383,62 @@ function firstSegment(path: string): string {
  */
 export function extractAssetHint(description: string): string | null {
   const match = /\b(host[-_ ]?[\w-]+|domain[-_ ]?[\w-]+)\b/i.exec(description);
-  return match?.[1]?.toLowerCase().replace(/[\s_]/g, "-") ?? null;
+  if (match?.[1]) {
+    return match[1].toLowerCase().replace(/[\s_]/g, "-");
+  }
+  const ipPortMatch = /\b(\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?)\b/.exec(description);
+  return ipPortMatch?.[1] ?? null;
+}
+
+const DEEP_EXPLOIT_STAGE_RE =
+  /^(?:exploit|vuln|rce|sqli|lfi|ssrf|privesc|lateral|harvest)(?:\/|$)/i;
+
+/** Whether a Possibility path represents a deep exploitation/harvest stage (not broad surface/recon). */
+export function isDeepExploitStagePath(path?: string | null): boolean {
+  const trimmed = path?.trim() ?? "";
+  return trimmed.length > 0 && DEEP_EXPLOIT_STAGE_RE.test(trimmed);
+}
+
+/**
+ * Extract normalized target instance keys (`asset:<id>`, `endpoint:<ip:port>`,
+ * or `host:<ip>` / `hint:<name>`) for concurrency staggering across deep exploit lines.
+ */
+export function extractTargetInstanceKeys(
+  possibility: Pick<PossibilityWithSources, "path" | "description" | "sources"> & {
+    assetId?: string | null;
+  },
+  factsById?: ReadonlyMap<string, Pick<Fact, "id" | "assetId" | "content" | "path">>,
+  ignoredSourceIds?: ReadonlySet<string>,
+): Set<string> {
+  const specific = new Set<string>();
+  const fallbackHosts = new Set<string>();
+  const combined = `${possibility.path ?? ""} ${possibility.description}`;
+
+  if (possibility.assetId) {
+    specific.add(`asset:${possibility.assetId}`);
+  }
+  for (const m of combined.matchAll(/\b(\d{1,3}(?:\.\d{1,3}){3}:\d{1,5})\b/g)) {
+    if (m[1]) specific.add(`endpoint:${m[1]}`);
+  }
+  if (factsById) {
+    for (const sid of possibility.sources) {
+      if (ignoredSourceIds?.has(sid)) continue;
+      const fact = factsById.get(sid);
+      if (!fact) continue;
+      if (fact.assetId) specific.add(`asset:${fact.assetId}`);
+      for (const m of fact.content.matchAll(/\b(\d{1,3}(?:\.\d{1,3}){3}:\d{1,5})\b/g)) {
+        if (m[1]) specific.add(`endpoint:${m[1]}`);
+      }
+    }
+  }
+  if (specific.size > 0) return specific;
+
+  for (const m of combined.matchAll(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/g)) {
+    if (m[1]) fallbackHosts.add(`host:${m[1]}`);
+  }
+  const hint = extractAssetHint(possibility.description);
+  if (hint) fallbackHosts.add(`hint:${hint}`);
+  return fallbackHosts;
 }
 
 const ASCII_TERM_STOPWORDS = new Set([
@@ -504,24 +559,35 @@ export function shouldSkipDuplicateAtDispatch(
     return { skip: false, score, signals };
   }
 
-  const hasSameAsset = signals.some((s) => s.startsWith("same-asset:"));
-  if (hasSameAsset) {
-    return { skip: true, score, signals };
-  }
-
   const sharedSignal = signals.find((s) => s.startsWith("shared-sources:"));
   const sharedCount = sharedSignal ? Number(sharedSignal.split(":")[1]) || 0 : 0;
   const candPath = candidate.path ?? "";
   const existPath = existing.path ?? "";
+  const hasDistinctPaths = Boolean(candPath && existPath && candPath !== existPath);
   const sameFullPath = Boolean(candPath && existPath && candPath === existPath);
   const onlyPrefixMatch = Boolean(
-    candPath &&
-    existPath &&
-    candPath !== existPath &&
+    hasDistinctPaths &&
     signals.some((s) => s.startsWith("same-path-prefix:")),
   );
   const sim = descriptionSimilarity(candidate.description, existing.description);
   const clearlyDisjoint = sim.minSize >= 6 && sim.jaccard < 0.08;
+  // Two possibilities on distinct sub-paths (e.g. `exploit/a/m1` vs `exploit/a/m2`)
+  // often share a single pivot breakthrough Fact or host Asset; do not skip them unless
+  // their textual mechanisms also substantially overlap.
+  const distinctMechanismOnPivot =
+    hasDistinctPaths && sharedCount <= 2 && sim.minSize >= 4 && sim.jaccard < 0.45;
+
+  const hasSameAsset = signals.some((s) => s.startsWith("same-asset:"));
+  if (hasSameAsset) {
+    if (distinctMechanismOnPivot) {
+      return { skip: false, score, signals };
+    }
+    return { skip: true, score, signals };
+  }
+
+  if (onlyPrefixMatch && distinctMechanismOnPivot) {
+    return { skip: false, score, signals };
+  }
 
   if ((onlyPrefixMatch || sameFullPath) && sharedCount <= 1 && clearlyDisjoint) {
     return { skip: false, score, signals };

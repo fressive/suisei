@@ -468,5 +468,29 @@ describe("Breakthrough Fact cost discount and difficulty-scaled one-time Subagen
       "exploit/from-bt-1",
       "exploit/from-bt-2",
     ]);
+
+    // Resuming the same Task later must NOT re-grant bonus or inject breakthroughFocus
+    // for historical breakthroughs already recorded in TaskMeta.
+    const resumedInputs: PlanInput[] = [];
+    const resumedRunner = new TaskRunner({
+      graph,
+      repos,
+      checker,
+      orchestrator,
+      planner: {
+        plan: async (input): Promise<Plan> => {
+          resumedInputs.push(input);
+          return { declare: [], dispatch: [], reasoning: "resume noop" };
+        },
+      },
+      maxSubagents: 1,
+      maxDispatchPerRound: 1,
+      dynamicSubagentBudget: false,
+      watchdogIntervalMs: 0,
+      log: () => undefined,
+    });
+    const resumedSummary = await resumedRunner.run(task.id);
+    expect(resumedSummary.maxSubagents).toBe(1);
+    expect(resumedInputs[0]?.breakthroughFocus).toBeUndefined();
   });
 });

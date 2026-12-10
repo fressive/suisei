@@ -102,6 +102,8 @@ export interface PlanInput {
     frozenScopes: string[];
     omittedFactCount: number;
   };
+  /** Optional A* status tags (`SAT`, `PRECONDITIONS_UNMET`) for currently open Possibilities. */
+  openPossibilityAnnotations?: Record<string, string>;
   /** Optional signal used to abort an in-flight planning call on pause/stop. */
   signal?: AbortSignal;
 }
@@ -344,11 +346,11 @@ export function buildPlanPrompt(
       ? "1. `declare`：声明新方向（`from` 引用已存在 fact id）并填写 `cost_profile` 清单；历史未饱和/不重复方向将留在开放池统一按代价排序。"
       : "1. `declare`：声明代表当前意图的新方向（`from` 引用已存在 fact id）。未在 `declare`/`dispatch` 保留的未认领旧方向将被替换出队列。",
     dispatchGoalRule,
-    "3. **批量收敛与前置门禁（先验核验 + 去框架偏置）**：声明需要前置条件的方向（如签名/令牌密钥校验需先握有真实样本 Cookie/Token、鉴权后接口需先有有效会话、参数测试需前置入口非恒定 500/拦截）前，必须核对 `## 已知事实` 是否已有实体前置证据，缺失必备样本或入口阻断时 `preconditions_met` 必须设为 `false`（或暂不声明），严禁强行标注 `true`；同类变体合并批测，通用 Web 框架/运行时指纹仅作栈参考（不单独作为目标产品或反复派生框架套路分支的依据），框架相关少数典型隐患仅在观察到明确征兆时合并做 1 次轻量 `bfs` 核验并快速收束。",
+    "3. **批量收敛与前置门禁（先验核验 + 去框架偏置）**：仅当缺少真实外部实体条件（如缺有效会话/凭据、前置入口恒定不可达/阻断）时才可将 `preconditions_met` 设为 `false`；若目标数据/端点已可访问且仅需调用既有工具、解析、解码或执行单步交互，**`preconditions_met` 必须为 `true`**。遇到前置校验门槛时，优先把「单步验证并打通该门槛」拆成独立的 `single_target` `pivot` 节点（不要把 3~4 步串联捆成单一 `hard + multi_step + many` 重链）；针对同一门槛的零成本绕过/格式核查合并到 **1 次** `bfs` 并快速收敛，严禁在无新证据时连续换名派生同类浅层旁路探测。同类变体合并批测，通用 Web 框架/运行时指纹仅作栈参考，不在无征兆时反复派生框架套路分支。",
     "4. **代价清单 (`cost_profile`)**：为每条 `declare` 填写客观属性清单以便加权算分：`expected_cost`(easy/middle/hard)、`scope`(single_target/multi_step/broad_scan)、`need_bruteforce`(bool)、`need_heavy_analysis`(bool)、`estimated_turns`(few/moderate/many)、`preconditions_met`(bool)、`requires_state_mutation`(bool)、`requires_external_dependency`(bool)、`reproducibility`(high/medium/low)、`direct_signal_strength`(strong/medium/weak)、`goal_proximity`(direct_goal/pivot/discovery)、`search_mode`(bfs/dfs)。",
     isBinary
       ? "5. **BFS/DFS 模式与路径组织**：二进制/逆向任务默认 `search_mode: \"dfs\"` 深挖单一分析/利用线；仅需快速盘点多入口或服务功能面时用 `bfs` 并按 `surface/<模块或接口>` 组织路径，通过 `from` 精确引用直接前置 fact id。"
-      : `5. **起步多 BFS 并行 + BFS/DFS 混合并发与按面分层路径**：当并发配额允许且存在多个尚未测绘的独立入口、服务或功能域时，依据当前目标实际上下文拆出 ${maxDispatch >= 2 ? `2~${Math.min(maxDispatch, 4)}` : "多"} 条职责互斥的 \`surface/<入口或模块>\` 方向并设 \`search_mode: "bfs"\` 并行测绘；同一单个接口内部的多维度假设仍合并由 1 个 BFS Agent 横向过筛（勿拆碎单一端点）。一旦发现明确征兆、凭据或高价值 Sink，即按 \`surface/<功能或接口>/<假设或Sink>\`、\`vuln/*\` 或 \`exploit/*\` 派生 \`search_mode: "dfs"\` 与其余新面 BFS **并行调度**，\`from\` 精确指向直接前置 fact id。`,
+      : `5. **起步多 BFS 并行 + BFS/DFS 混合并发与按面分层路径**：当并发配额允许且存在多个尚未测绘的独立入口、服务或功能域时，依据当前目标实际上下文拆出 ${maxDispatch >= 2 ? `2~${Math.min(maxDispatch, 4)}` : "多"} 条职责互斥的 \`surface/<入口或模块>\` 方向并设 \`search_mode: "bfs"\` 并行测绘；存在多个独立服务/主机端口时优先把并发槽位分摊到不同目标实例，同一服务实例的同一利用阶段（如同一服务上的多个 \`vuln/*\` / \`exploit/*\` 假设）同轮只派发 1 条主攻线，其余同类假设错峰留待后续轮次。同一单个接口内部的多维度假设仍合并由 1 个 BFS Agent 横向过筛（勿拆碎单一端点）。一旦发现明确征兆、凭据或高价值 Sink，即按 \`surface/<功能或接口>/<假设或Sink>\`、\`vuln/*\` 或 \`exploit/*\` 派生 \`search_mode: "dfs"\` 与其余新面 BFS **并行调度**，\`from\` 精确指向直接前置 fact id。`,
   ];
   const exampleJson = `{ "declare": [{ "description": "...", "from": ["fact_id"], "path": "${isBinary ? "binary/analysis" : "cred/ssh"}", "cost_profile": { "expected_cost": "easy", "scope": "single_target", "need_bruteforce": false, "need_heavy_analysis": false, "estimated_turns": "few", "preconditions_met": true, "requires_state_mutation": false, "requires_external_dependency": false, "reproducibility": "high", "direct_signal_strength": "strong", "goal_proximity": "pivot", "search_mode": "dfs" } }], "dispatch": ["${isProgrammaticCost ? "" : "@new:0"}"], "reasoning": "..." }`;
 
@@ -452,7 +454,7 @@ export function buildPlanPrompt(
       [
         `## 重大突破奖励配额（必须基于突破 Fact 派生 ${input.breakthroughFocus.minCount}~${input.breakthroughFocus.targetCount} 个后续方向）`,
         `- 系统已授予一次性 **+${input.breakthroughFocus.targetCount}** 个额外 Subagent 额度专门深化该突破方向。`,
-        "- 请立即在本轮 `declare` 派生至少上述数量的后继 `Possibility`：**每条派生方向的 `from` 数组必须包含下列突破 Fact id 之一**（可同时结合其他辅助 Fact 如入口路由、资产或凭证，但不能脱离突破 Fact 单独派生），并在 `dispatch` 中置于最前优先派发：",
+        "- 请优先在本轮 `declare` 派生至少上述数量的后继 `Possibility`：**每条派生方向的 `from` 数组必须包含下列突破 Fact id 之一**（可同时结合其他辅助 Fact 如入口路由、资产或凭证，但不能脱离突破 Fact 单独派生），并在 `dispatch` 中置于最前优先派发；若开放池已有足够未执行衍生方向或关键运行前置已被明确阻断（如后端持续不可达），无需硬凑不满足前置的新方向：",
         ...input.breakthroughFocus.facts.map(
           (fact) => `  - \`${fact.id.slice(0, 8)}\` (${fact.path}): ${fact.content}`,
         ),
@@ -495,10 +497,10 @@ export function buildPlanPrompt(
     [
       `## 当前探索方向 (Possibility: ${open.length})`,
       ...(open.length > 0
-        ? open.map(
-            (p) =>
-              `- \`${p.id.slice(0, 8)}\` (${p.path || "general"}) ${p.description} (owner=${p.owner ?? "无"})`,
-          )
+        ? open.map((p) => {
+            const note = input.openPossibilityAnnotations?.[p.id];
+            return `- \`${p.id.slice(0, 8)}\` (${p.path || "general"}) ${p.description} (owner=${p.owner ?? "无"})${note ? ` ${note}` : ""}`;
+          })
         : ["（暂无）"]),
     ].join("\n"),
   );

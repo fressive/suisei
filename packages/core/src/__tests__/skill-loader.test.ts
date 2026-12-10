@@ -43,7 +43,7 @@ const ALL_BUILTIN_SKILL_NAMES = readdirSync(join(REPO_ROOT, "skills"), { withFil
 
 describe("unified Pi native skill loading (available_skills)", () => {
   it("mounts all built-in skills cleanly into additionalSkillPaths for non-binary tasks and keeps extraReadOnlyPaths complete", () => {
-    expect(ALL_BUILTIN_SKILL_NAMES).toHaveLength(9);
+    expect(ALL_BUILTIN_SKILL_NAMES.length).toBeGreaterThanOrEqual(9);
     expect(ALL_BUILTIN_SKILL_NAMES).toContain("asset-discovery");
     expect(ALL_BUILTIN_SKILL_NAMES).toContain("ghost-bits-cast-attack");
     expect(ALL_BUILTIN_SKILL_NAMES).toContain("java-deserialization");
@@ -284,9 +284,12 @@ describe("unified Pi native skill loading (available_skills)", () => {
       expect(signal.recommendedSkills.map((s) => s.name), description).toContain("java-deserialization");
     }
 
+    // The branch itself carries no signal for any built-in skill; the JWT in
+    // scopedFacts must not pull one in. (A branch that *does* mention a
+    // covered surface — e.g. SQLi → web-exploitation — legitimately matches.)
     const noMatch = selectOnDemandSkills({
       category: "web",
-      possibility: { description: "Check /api/items sorting parameter for SQLi", path: "vuln/sqli" },
+      possibility: { description: "Check /api/items sorting parameter behaviour", path: "surface/api-items" },
       facts: [],
       scopedFacts: [makeFact("surface/auth", "HS256 JWT observed earlier")],
       assets: [],

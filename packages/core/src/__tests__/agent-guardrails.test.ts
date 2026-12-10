@@ -207,6 +207,7 @@ describe("agent guardrails & lifecycle isolation", () => {
       expect(newAsset?.meta["container_status"]).toBe("available");
       expect(newAsset?.state).toBe("alive");
     } finally {
+      sessionHook = undefined;
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
@@ -418,6 +419,7 @@ describe("agent guardrails & lifecycle isolation", () => {
       expect(r2.rejected[0]?.reason).toContain("10.0.165.0");
       expect(submittedToChecker).toEqual([]);
     } finally {
+      sessionHook = undefined;
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
@@ -514,6 +516,7 @@ describe("agent guardrails & lifecycle isolation", () => {
       expect(seenAfterFact).not.toBe(seenAfterTranscript);
       expect(verified).toEqual(["flag{new}"]);
     } finally {
+      sessionHook = undefined;
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
@@ -577,6 +580,7 @@ describe("agent guardrails & lifecycle isolation", () => {
       expect(capturedSystemPrompt).not.toContain("MOCK_TOOLS_LIST");
       expect(capturedSystemPrompt).not.toContain("tesseract --psm 7");
     } finally {
+      sessionHook = undefined;
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
@@ -631,6 +635,7 @@ describe("agent guardrails & lifecycle isolation", () => {
       expect(capturedSystemPrompt).toContain("MOCK_TOOLS_LIST");
       expect(capturedSystemPrompt).toContain("tesseract --psm 7");
     } finally {
+      sessionHook = undefined;
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
@@ -706,6 +711,7 @@ describe("agent guardrails & lifecycle isolation", () => {
       expect(capturedPrompt).toContain("flag{part1}");
       expect(capturedPrompt).toContain("/xmlrpc 返回 404");
     } finally {
+      sessionHook = undefined;
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
@@ -781,6 +787,7 @@ describe("agent guardrails & lifecycle isolation", () => {
       expect(capturedPrompt).not.toContain("过滤宿主网桥网关噪音");
       expect(capturedPrompt).not.toContain("反代版本防错配");
     } finally {
+      sessionHook = undefined;
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
@@ -855,6 +862,124 @@ describe("agent guardrails & lifecycle isolation", () => {
       expect(hintDuringRun).toContain('bash("python3 /tmp/spray.py --users all"');
       expect(hintAfterEnd).toBeUndefined();
     } finally {
+      sessionHook = undefined;
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("demotes alive state on markContainerAssetsStopped and enforces recreate budget/ineffective guard", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-recreate-guard-"));
+    try {
+      const db = new Database(":memory:");
+      const repos = createSqliteRepositories(db);
+      const graph = new GraphService(repos);
+      const checker = new CheckerService(graph, repos, new CheckerRegistry());
+      const workspaces = new WorkspaceManager(tempDir);
+      const plugins = createPluginRegistry();
+      let startCalls = 0;
+      plugins.providers.set("tsec-benchmark", {
+        kind: "tsec-benchmark",
+        label: "Test",
+        supportsContainer: true,
+        createPlugin: () => ({
+          kind: "tsec-benchmark",
+          fetchTasks: async () => [],
+          startContainer: async () => {
+            startCalls += 1;
+            return { status: "available", addresses: [`10.0.0.${startCalls}:80`] };
+          },
+          closeContainer: async () => ({ closed: true }),
+          submitFlag: async () => ({ accepted: false, message: "" }),
+        }),
+      });
+
+      const orchestrator = new Orchestrator({
+        graph,
+        repos,
+        checker,
+        workspaces,
+        plugins,
+        log: () => undefined,
+      });
+
+      const project = graph.createProject("Recreate Guard", {
+        settings: { platform: { kind: "tsec-benchmark", baseUrl: "http://p", token: "t" } },
+      });
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "chal-r",
+        origin: "ctf",
+        externalId: "chal-r",
+      });
+      const asset = graph.createAsset({
+        projectId: project.id,
+        taskId: task.id,
+        kind: "host",
+        name: "10.0.0.1:80",
+        state: "alive",
+        meta: { unique_code: "chal-r", container_status: "available" },
+      });
+
+      const stoppedCount = markContainerAssetsStopped(graph, task);
+      expect(stoppedCount).toBe(1);
+      expect(graph.getAsset(asset.id)?.state).toBe("unknown");
+      expect(graph.getAsset(asset.id)?.meta["container_status"]).toBe("stopped");
+
+      const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+      const pos = graph.declarePossibility({
+        taskId: task.id,
+        description: "test recreate guards",
+        from: [origin.id],
+        path: "infra/test",
+      });
+
+      // Simulate 2 prior recreates followed only by negative/infra outage facts (no progress)
+      const negFact = graph.addFact({
+        taskId: task.id,
+        path: "negative/infra/recreate-route-exhausted",
+        content: "still 502 after recreate",
+        origin: "agent",
+      })!;
+      graph.updateTaskMeta(task.id, {
+        containerRecreateCount: 2,
+        lastRecreateFactSeq: negFact.seq - 1,
+      });
+
+      let ineffectiveResult: { isError?: boolean; content: Array<{ text?: string }> } | undefined;
+      let capResult: { isError?: boolean; content: Array<{ text?: string }> } | undefined;
+      sessionHook = async (tools) => {
+        const cTool = tools.find((t) => t.name === "container")!;
+        ineffectiveResult = (await cTool.execute(
+          "rec1",
+          { action: "recreate" },
+          undefined,
+          undefined,
+          undefined as never,
+        )) as typeof ineffectiveResult;
+        graph.updateTaskMeta(task.id, { containerRecreateCount: 3 });
+        capResult = (await cTool.execute(
+          "rec2",
+          { action: "recreate" },
+          undefined,
+          undefined,
+          undefined as never,
+        )) as typeof capResult;
+        return "{}";
+      };
+
+      await orchestrator.dispatch({
+        taskId: task.id,
+        possibility: { ...pos, sources: [origin.id] },
+        agentKey: "agent-recreate-guard",
+      });
+
+      expect(startCalls).toBe(0);
+      expect(ineffectiveResult?.isError).toBe(true);
+      expect(ineffectiveResult?.content[0]?.text).toContain("连续 2 次 recreate 后仍未恢复");
+      expect(capResult?.isError).toBe(true);
+      expect(capResult?.content[0]?.text).toContain("已达上限 (3/3)");
+    } finally {
+      sessionHook = undefined;
       rmSync(tempDir, { recursive: true, force: true });
     }
   });

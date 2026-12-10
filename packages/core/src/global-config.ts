@@ -115,6 +115,7 @@ export function parseConfigSectionId(raw: string): ConfigSectionId {
 /** Non-concurrency, non-model global runtime settings exported under `runtime`. */
 export interface GlobalExtraRuntimeSettings {
   factDedupEnabled: boolean;
+  factSummaryEnabled?: boolean;
   webAccessEnabled: boolean;
   vollectionEnabled: boolean;
   vollectionBaseUrl: string;
@@ -164,6 +165,9 @@ export interface GlobalConfigImportResult {
 
 const RUNTIME_SETTING_ALLOWLIST = new Set<string>([
   "agentModel",
+  "agentModelLow",
+  "agentModelMedium",
+  "agentModelHigh",
   "plannerModel",
   "judgeModel",
   "supervisorModel",
@@ -171,6 +175,7 @@ const RUNTIME_SETTING_ALLOWLIST = new Set<string>([
   "provider",
   "thinkingLevel",
   "factDedupEnabled",
+  "factSummaryEnabled",
   "webAccessEnabled",
   "vollectionEnabled",
   "vollectionBaseUrl",
@@ -519,6 +524,7 @@ export async function exportGlobalConfigSnapshot(input: {
     concurrency,
     runtime: {
       factDedupEnabled: input.runtime.factDedupEnabled,
+      factSummaryEnabled: input.runtime.factSummaryEnabled ?? true,
       webAccessEnabled: input.runtime.webAccessEnabled ?? true,
       vollectionEnabled: input.runtime.vollectionEnabled ?? true,
       vollectionBaseUrl: input.runtime.vollectionBaseUrl ?? "",

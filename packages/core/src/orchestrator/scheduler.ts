@@ -6,7 +6,7 @@ import { tripTargetCircuitBreaker } from "../plugins/target-circuit-breaker.ts";
 import type { PlatformProvider } from "../plugins/types.ts";
 import type { Repositories, StoredQueueEntry } from "../repositories/interfaces.ts";
 import { parseDifficultyLabelRank } from "./dynamic-budget.ts";
-import { estimateTaskScheduleCost } from "./task-schedule-cost.ts";
+import { estimateTaskScheduleCost, type TaskScheduleTier } from "./task-schedule-cost.ts";
 import type {
   Asset,
   RuntimeSettings,
@@ -17,6 +17,21 @@ import type {
   TaskQueueEntry,
   TaskStatus,
 } from "../types.ts";
+
+/**
+ * Controls which platform instances a reconciliation pass may release.
+ */
+export interface RemoteContainerReconcileOptions {
+  /**
+   * Task IDs whose platform container is an idle reservation that may be
+   * released even though the Task is not terminal.
+   *
+   * The scheduler only fills this in while the platform is saturated and other
+   * remote Tasks are waiting for a slot; the runtime additionally verifies
+   * that each named Task is neither running nor preparing.
+   */
+  reclaimQueuedTaskIds?: readonly string[];
+}
 
 export interface TaskSchedulerOptions {
   graph: GraphService;
@@ -43,9 +58,12 @@ export interface TaskSchedulerOptions {
   /**
    * Called when remote capacity is saturated, to close challenge instances that
    * the platform still holds open for Tasks that are already terminal locally.
+   *
+   * `options.reclaimQueuedTaskIds` additionally names the queued Tasks whose
+   * idle platform reservations may be released to unblock the waiters.
    * Returns the number of instances actually closed (0 = nothing to reclaim).
    */
-  reconcileRemoteContainers?: () => Promise<number>;
+  reconcileRemoteContainers?: (options?: RemoteContainerReconcileOptions) => Promise<number>;
   /** Brief global cooldown before launching another remote task after a transient prepare error (default 10s). */
   remotePrepareCooldownMs?: number;
   /** Cooldown (ms) before re-dispatching a task deferred due to LLM retry exhaustion (default 30s). */
@@ -135,14 +153,70 @@ function difficultyValue(meta: TaskMeta | undefined, unknownRank: number): numbe
  * Defaults to strict FIFO (`position` ascending) while honoring solve-count
  * and difficulty comparators when selected.
  */
+function advanceTaskScheduleRound(
+  graph: TaskSchedulerOptions["graph"],
+  requeueCounts: Map<string, number>,
+  task: Pick<Task, "id" | "meta">,
+): number {
+  const latestMeta =
+    typeof graph.getTask === "function" ? graph.getTask(task.id)?.meta : task.meta;
+  const currentRound = Math.max(
+    latestMeta?.scheduleRound ?? task.meta?.scheduleRound ?? 0,
+    requeueCounts.get(task.id) ?? 0,
+  );
+  const nextRound = currentRound + 1;
+  requeueCounts.set(task.id, nextRound);
+  if (typeof graph.updateTaskMeta === "function") {
+    graph.updateTaskMeta(task.id, { scheduleRound: nextRound });
+  }
+  return nextRound;
+}
+
 export function sortQueuedEntries<
-  T extends { position: number; meta?: TaskMeta; requeueCount?: number; scheduleCost?: number },
+  T extends {
+    position: number;
+    meta?: TaskMeta;
+    requeueCount?: number;
+    scheduleCost?: number;
+    scheduleTier?: TaskScheduleTier;
+    progressScore?: number;
+  },
 >(items: readonly T[], policy: SchedulePolicy): T[] {
   const copy = [...items];
   copy.sort((a, b) => {
-    if (policy !== "fifo" && policy !== "adaptive_cost") {
-      const ra = a.requeueCount ?? 0;
-      const rb = b.requeueCount ?? 0;
+    const restingA = Boolean(a.meta?.resting);
+    const restingB = Boolean(b.meta?.resting);
+    if (restingA !== restingB) {
+      return restingA ? 1 : -1;
+    }
+
+    const wakePriorityA = Boolean(a.meta?.restingWakePriority);
+    const wakePriorityB = Boolean(b.meta?.restingWakePriority);
+    if (wakePriorityA !== wakePriorityB) {
+      return wakePriorityA ? 1 : -1;
+    }
+    if (wakePriorityA && wakePriorityB) {
+      const rawRa = Math.max(a.requeueCount ?? 0, a.meta?.scheduleRound ?? 0);
+      const rawRb = Math.max(b.requeueCount ?? 0, b.meta?.scheduleRound ?? 0);
+      const sinceWakeA = rawRa - Math.max(0, Math.floor(a.meta?.restingAnchorRound ?? 0));
+      const sinceWakeB = rawRb - Math.max(0, Math.floor(b.meta?.restingAnchorRound ?? 0));
+      if (sinceWakeA !== sinceWakeB) return sinceWakeA - sinceWakeB;
+      const pa = typeof a.progressScore === "number" ? a.progressScore : 0;
+      const pb = typeof b.progressScore === "number" ? b.progressScore : 0;
+      if (Math.abs(pb - pa) > 1e-6) return pb - pa;
+    }
+
+    if (policy !== "fifo") {
+      const rawRa = Math.max(a.requeueCount ?? 0, a.meta?.scheduleRound ?? 0);
+      const rawRb = Math.max(b.requeueCount ?? 0, b.meta?.scheduleRound ?? 0);
+      const effectiveRound = (rawR: number, tier?: TaskScheduleTier): number => {
+        if (policy !== "adaptive_cost" || rawR < 1) return rawR;
+        if (tier === "harvest") return Math.max(1, rawR - 1);
+        if (tier === "stalled") return rawR + 1;
+        return rawR;
+      };
+      const ra = effectiveRound(rawRa, a.scheduleTier);
+      const rb = effectiveRound(rawRb, b.scheduleTier);
       if (ra !== rb) return ra - rb;
     }
     if (policy === "adaptive_cost") {
@@ -183,11 +257,11 @@ export function sortQueuedEntries<
   return copy;
 }
 
-function isRunnableTaskStatus(status: TaskStatus): boolean {
+export function isRunnableTaskStatus(status: TaskStatus): boolean {
   return status === "pending" || status === "active";
 }
 
-function isTerminalTaskStatus(status: TaskStatus): boolean {
+export function isTerminalTaskStatus(status: TaskStatus): boolean {
   return status === "stopped" || status === "completed" || status === "finished";
 }
 
@@ -401,6 +475,39 @@ export class TaskScheduler {
   }
 
   /**
+   * Collect the queued remote Tasks whose platform instance is an idle
+   * reservation rather than an in-use container.
+   *
+   * A container held by a Task that is neither running nor preparing is not
+   * doing any work — it only occupies one of the platform's few slots. When the
+   * platform reports its capacity as exhausted and other remote Tasks are
+   * waiting, those reservations are exactly what starves the queue.
+   *
+   * Returns an empty list unless the platform is saturated, so a normal
+   * reconciliation never takes a container away from a Task that is about to
+   * use it.
+   */
+  private collectIdleRemoteContainerHolders(): string[] {
+    // Capacity pressure is the precondition for releasing a reservation.
+    if (!this.remoteCapacityPaused) return [];
+
+    const waiting: string[] = [];
+    for (const entry of this.options.repos.schedulerQueue.list()) {
+      if (entry.status !== "queued") continue;
+      const task = this.options.graph.getTask(entry.taskId);
+      if (!task || !isRunnableTaskStatus(task.status)) continue;
+      if (this.options.isTaskRunning(entry.taskId) || this.preparing.has(entry.taskId)) continue;
+      if (!classifyRemoteTask(task, this.options.graph, this.options.getPlatformProvider)) continue;
+      waiting.push(entry.taskId);
+    }
+
+    // Releasing the only waiting Task's instance would just force that Task to
+    // start over; it only helps when another remote Task is waiting for the slot.
+    if (waiting.length < 2) return [];
+    return waiting;
+  }
+
+  /**
    * Ask the runtime to close platform instances still held open for Tasks that
    * are already terminal locally. Without this the remote queue deadlocks: the
    * platform reports `max active challenge instances reached` while every
@@ -410,13 +517,14 @@ export class TaskScheduler {
     const reconcile = this.options.reconcileRemoteContainers;
     if (!reconcile || this.disposed || this.reconciling) return;
     this.reconciling = true;
-    void reconcile()
+    const reclaimQueuedTaskIds = this.collectIdleRemoteContainerHolders();
+    void reconcile({ reclaimQueuedTaskIds })
       .then((closed) => {
         if (closed > 0) {
           this.remoteCapacityPauses = 0;
           this.options.onLog?.(
             "info",
-            `已回收 ${closed} 个平台残留容器实例（本地任务均已终结），恢复远程派发`,
+            `已回收 ${closed} 个平台残留容器实例（本地任务均已终结或处于排队待发），恢复远程派发`,
           );
         }
       })
@@ -609,6 +717,7 @@ export class TaskScheduler {
         requiresRemote,
         taskTitle: task?.title ?? entry.taskId,
         taskStatus: task?.status ?? ("stopped" as TaskStatus),
+        ...(task?.meta?.resting ? { resting: true } : {}),
         ...(task?.meta ? { meta: task.meta } : {}),
       };
     });
@@ -683,6 +792,13 @@ export class TaskScheduler {
           this.resetLlmDeferralCount(taskId);
           this.clearLlmDeferral(taskId);
           this.requeueCounts.delete(taskId);
+          const existingTask = this.options.graph.getTask(taskId);
+          if (existingTask?.meta?.resting && typeof this.options.graph.updateTaskMeta === "function") {
+            this.options.graph.updateTaskMeta(taskId, {
+              resting: false,
+              restingWakePriority: false,
+            });
+          }
         }
       }
     }
@@ -846,6 +962,40 @@ export class TaskScheduler {
     }
   }
 
+  /**
+   * Release all currently resting tasks (optionally scoped to one project) back into
+   * progress-prioritized scheduling and trigger `pump()`.
+   */
+  wakeRestingTasks(projectId?: string): number {
+    const entries = projectId
+      ? this.options.repos.schedulerQueue.listByProject(projectId)
+      : this.options.repos.schedulerQueue.list();
+    let woken = 0;
+    for (const entry of entries) {
+      const task = this.options.graph.getTask(entry.taskId);
+      if (!task?.meta?.resting) continue;
+      const curRound = Math.max(
+        Math.floor(task.meta.scheduleRound ?? 0),
+        this.requeueCounts.get(task.id) ?? 0,
+      );
+      const nextWake = (task.meta.restingWakeCount ?? 0) + 1;
+      if (typeof this.options.graph.updateTaskMeta === "function") {
+        this.options.graph.updateTaskMeta(task.id, {
+          resting: false,
+          restingWakePriority: true,
+          restingAnchorRound: curRound,
+          restingWakeCount: nextWake,
+        });
+      }
+      woken += 1;
+    }
+    if (woken > 0) {
+      this.pump();
+      this.emitState();
+    }
+    return woken;
+  }
+
   private rotateTaskToQueueBack(
     taskId: string,
     message: (title: string) => string,
@@ -871,7 +1021,22 @@ export class TaskScheduler {
       projectId: task.projectId,
       addedAt: timestamp,
     });
-    this.requeueCounts.set(task.id, (this.requeueCounts.get(task.id) ?? 0) + 1);
+    const nextRound = advanceTaskScheduleRound(this.options.graph, this.requeueCounts, task);
+    const latestMeta =
+      typeof this.options.graph.getTask === "function"
+        ? this.options.graph.getTask(task.id)?.meta
+        : task.meta;
+    const restingLimit = Math.max(0, Math.floor(settings.restingAfterRounds ?? 0));
+    const anchorRound = Math.max(0, Math.floor(latestMeta?.restingAnchorRound ?? 0));
+    const roundsSinceWake = nextRound - anchorRound;
+    const enteredResting = restingLimit > 0 && roundsSinceWake >= restingLimit;
+    if (enteredResting && typeof this.options.graph.updateTaskMeta === "function") {
+      this.options.graph.updateTaskMeta(task.id, {
+        resting: true,
+        restingEnteredAt: timestamp,
+        restingWakePriority: false,
+      });
+    }
     this.resetLlmDeferralCount(task.id);
     this.clearLlmDeferral(task.id);
     this.resetTaskSoftBudgetWindows(task.id, timestamp);
@@ -879,6 +1044,13 @@ export class TaskScheduler {
       taskId: task.id,
       projectId: task.projectId,
     });
+    if (enteredResting) {
+      this.options.onLog?.(
+        "info",
+        `任务 "${task.title}" 在第 ${nextRound} 次调度后仍未解决（已达阈值 ${restingLimit} 轮），进入小黑屋 (resting) 暂停调度`,
+        { taskId: task.id, projectId: task.projectId },
+      );
+    }
     this.emitState();
     this.pump();
     return true;
@@ -920,7 +1092,7 @@ export class TaskScheduler {
           projectId: task.projectId,
           addedAt: timestamp,
         });
-        this.requeueCounts.set(task.id, (this.requeueCounts.get(task.id) ?? 0) + 1);
+        advanceTaskScheduleRound(this.options.graph, this.requeueCounts, task);
         this.resetTaskSoftBudgetWindows(task.id, timestamp);
         if (options.hadProgress) {
           this.resetLlmDeferralCount(task.id);
@@ -994,6 +1166,18 @@ export class TaskScheduler {
     // A stale instance from a previous process lifetime can still be holding a
     // platform slot; reclaim it before the first dispatch attempt deadlocks.
     this.reclaimOrphanedRemoteContainers();
+    const settings = this.options.getSettings();
+    if ((settings.restingAfterRounds ?? 0) <= 0) {
+      for (const entry of this.options.repos.schedulerQueue.list()) {
+        const task = this.options.graph.getTask(entry.taskId);
+        if ((task?.meta?.resting || task?.meta?.restingWakePriority) && typeof this.options.graph.updateTaskMeta === "function") {
+          this.options.graph.updateTaskMeta(entry.taskId, {
+            resting: false,
+            restingWakePriority: false,
+          });
+        }
+      }
+    }
     this.pump();
     this.options.onQueuePressureChanged?.();
     this.emitState();
@@ -1055,6 +1239,7 @@ export class TaskScheduler {
     const allEntries = this.options.repos.schedulerQueue.list();
     const staleIds: string[] = [];
     const useAdaptiveCost = settings.schedulePolicy === "adaptive_cost";
+    const restingEnabled = (settings.restingAfterRounds ?? 0) > 0;
     const nowMs = Date.now();
     const candidates: Array<{
       entry: StoredQueueEntry;
@@ -1063,6 +1248,8 @@ export class TaskScheduler {
       task: Task;
       meta?: TaskMeta;
       scheduleCost?: number;
+      scheduleTier?: TaskScheduleTier;
+      progressScore?: number;
     }> = [];
 
     for (const entry of allEntries) {
@@ -1084,9 +1271,12 @@ export class TaskScheduler {
         }
         this.clearLlmDeferral(task.id);
       }
-      const requeueCount = this.requeueCounts.get(task.id) ?? 0;
+      const persistedRound = Math.max(0, Math.floor(task.meta?.scheduleRound ?? 0));
+      const requeueCount = Math.max(persistedRound, this.requeueCounts.get(task.id) ?? 0);
       let scheduleCost: number | undefined;
-      if (useAdaptiveCost) {
+      let scheduleTier: TaskScheduleTier | undefined;
+      let progressScore: number | undefined;
+      if (useAdaptiveCost || restingEnabled || task.meta?.resting || task.meta?.restingWakePriority) {
         const queuedAtMs = Date.parse(entry.addedAt);
         const estimate = estimateTaskScheduleCost({
           task,
@@ -1100,6 +1290,8 @@ export class TaskScheduler {
           nowMs,
         });
         scheduleCost = estimate.score;
+        scheduleTier = estimate.tier;
+        progressScore = estimate.progressScore;
       }
       candidates.push({
         entry,
@@ -1108,6 +1300,8 @@ export class TaskScheduler {
         task,
         ...(task.meta ? { meta: task.meta } : {}),
         ...(scheduleCost !== undefined ? { scheduleCost } : {}),
+        ...(scheduleTier !== undefined ? { scheduleTier } : {}),
+        ...(progressScore !== undefined ? { progressScore } : {}),
       });
     }
 
@@ -1122,7 +1316,60 @@ export class TaskScheduler {
       return 0;
     }
 
-    const ordered = sortQueuedEntries(candidates, settings.schedulePolicy);
+    const nonRestingCandidates = candidates.filter((c) => !c.meta?.resting);
+    const restingCandidates = candidates.filter((c) => Boolean(c.meta?.resting));
+    let dispatchPool = nonRestingCandidates;
+    let wakingFromRestingWave = false;
+
+    if (nonRestingCandidates.length === 0 && restingCandidates.length > 0) {
+      // No schedulable non-resting tasks remain in the queue.
+      if (activeIds.size === 0) {
+        // Every remaining non-terminal task is resting: wake the entire resting wave ordered by progress.
+        for (const c of restingCandidates) {
+          const curRound = Math.max(c.requeueCount, c.meta?.scheduleRound ?? 0);
+          const nextWake = (c.meta?.restingWakeCount ?? 0) + 1;
+          const wakeMeta: Partial<TaskMeta> = {
+            resting: false,
+            restingWakePriority: true,
+            restingAnchorRound: curRound,
+            restingWakeCount: nextWake,
+          };
+          if (typeof this.options.graph.updateTaskMeta === "function") {
+            this.options.graph.updateTaskMeta(c.task.id, wakeMeta);
+          }
+          c.meta = { ...(c.meta ?? {}), ...wakeMeta };
+          c.task = { ...c.task, meta: { ...(c.task.meta ?? {}), ...wakeMeta } };
+        }
+        this.options.onLog?.(
+          "info",
+          `队列中已无非 resting 可调度任务（剩余 ${restingCandidates.length} 项全为 resting），按解题进度重新唤醒调度`,
+        );
+        dispatchPool = restingCandidates;
+        wakingFromRestingWave = true;
+      } else {
+        // Tail non-resting task(s) are still running while queue has only resting tasks:
+        // allow highest-progress resting candidates to fill available capacity cleanly.
+        dispatchPool = [...restingCandidates].sort((a, b) => {
+          const pa = a.progressScore ?? 0;
+          const pb = b.progressScore ?? 0;
+          if (Math.abs(pb - pa) > 1e-6) return pb - pa;
+          return a.position - b.position;
+        });
+        wakingFromRestingWave = true;
+      }
+    }
+
+    const ordered = wakingFromRestingWave
+      ? [...dispatchPool].sort((a, b) => {
+          const pa = a.progressScore ?? 0;
+          const pb = b.progressScore ?? 0;
+          if (Math.abs(pb - pa) > 1e-6) return pb - pa;
+          const ca = a.scheduleCost ?? Number.MAX_SAFE_INTEGER;
+          const cb = b.scheduleCost ?? Number.MAX_SAFE_INTEGER;
+          if (Math.abs(ca - cb) > 1e-6) return ca - cb;
+          return a.position - b.position;
+        })
+      : sortQueuedEntries(dispatchPool, settings.schedulePolicy);
     const toLaunch: Array<{ task: Task; requiresRemote: boolean }> = [];
     const timestamp = now();
 
@@ -1151,6 +1398,28 @@ export class TaskScheduler {
         }
       } else if (runningLocal >= localLimit) {
         continue;
+      }
+
+      if (candidate.meta?.resting) {
+        // Wake individual slot-filler resting candidate only once capacity checks pass.
+        const curRound = Math.max(candidate.requeueCount, candidate.meta?.scheduleRound ?? 0);
+        const nextWake = (candidate.meta?.restingWakeCount ?? 0) + 1;
+        const wakeMeta: Partial<TaskMeta> = {
+          resting: false,
+          restingWakePriority: true,
+          restingAnchorRound: curRound,
+          restingWakeCount: nextWake,
+        };
+        if (typeof this.options.graph.updateTaskMeta === "function") {
+          this.options.graph.updateTaskMeta(task.id, wakeMeta);
+        }
+        candidate.meta = { ...(candidate.meta ?? {}), ...wakeMeta };
+        candidate.task = { ...task, meta: { ...(task.meta ?? {}), ...wakeMeta } };
+        this.options.onLog?.(
+          "info",
+          `队列中无其他可调度任务，按解题进度优先唤醒 resting 任务 "${task.title}" (progress=${Math.round(candidate.progressScore ?? 0)})`,
+          { taskId: task.id, projectId: task.projectId },
+        );
       }
 
       runningTotal += 1;

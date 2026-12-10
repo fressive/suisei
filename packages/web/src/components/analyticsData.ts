@@ -1,4 +1,4 @@
-import type { DifficultyTier, Project, ProjectMetrics, TaskMetrics } from "../api.ts";
+import type { DifficultyTier, Project, ProjectMetrics, TaskMetrics, TaskScheduleWindow } from "../api.ts";
 
 export type AnalyticsMetricKey =
   | "totalTokens"
@@ -12,7 +12,13 @@ export type AnalyticsMetricKey =
   | "tokensPerDifficultyUnit";
 
 export type ProjectAggregateScope = "total" | "avgPerTask";
-export type CrossTaskSortKey = "variance" | "peak" | "latest" | "difficulty" | "title";
+export type CrossTaskSortKey =
+  | "variance"
+  | "meanDiff"
+  | "peak"
+  | "latest"
+  | "difficulty"
+  | "title";
 
 export interface AnalyticsMetricSpec {
   key: AnalyticsMetricKey;
@@ -397,6 +403,8 @@ export interface CrossProjectTaskRow {
   maxValue: number | null;
   latestValue: number | null;
   spread: number;
+  /** Mean absolute pairwise difference across projects containing a valid metric value. */
+  meanDiff: number;
   /** True if solved in an earlier selected project and unsolved in the latest selected project containing this task. */
   solvedRegressed: boolean;
 }
@@ -494,6 +502,15 @@ export function buildCrossProjectTaskMatrix(
     const minValue = values.length > 0 ? Math.min(...values) : null;
     const maxValue = values.length > 0 ? Math.max(...values) : null;
     const spread = minValue !== null && maxValue !== null ? maxValue - minValue : 0;
+    let pairDiffSum = 0;
+    let pairDiffCount = 0;
+    for (let i = 0; i < values.length; i++) {
+      for (let j = i + 1; j < values.length; j++) {
+        pairDiffSum += Math.abs(values[i]! - values[j]!);
+        pairDiffCount += 1;
+      }
+    }
+    const meanDiff = pairDiffCount > 0 ? pairDiffSum / pairDiffCount : 0;
 
     rows.push({
       matchKey: entry.matchKey,
@@ -509,6 +526,7 @@ export function buildCrossProjectTaskMatrix(
       maxValue,
       latestValue,
       spread,
+      meanDiff,
       solvedRegressed,
     });
   }
@@ -518,6 +536,13 @@ export function buildCrossProjectTaskMatrix(
     switch (sortBy) {
       case "variance":
         return b.spread - a.spread || (b.maxValue ?? -1) - (a.maxValue ?? -1) || a.title.localeCompare(b.title);
+      case "meanDiff":
+        return (
+          b.meanDiff - a.meanDiff ||
+          b.spread - a.spread ||
+          (b.maxValue ?? -1) - (a.maxValue ?? -1) ||
+          a.title.localeCompare(b.title)
+        );
       case "peak":
         return (b.maxValue ?? -1) - (a.maxValue ?? -1) || b.spread - a.spread || a.title.localeCompare(b.title);
       case "latest":
@@ -594,4 +619,263 @@ export function computeYAxisTicks(
     ticks.push((max * i) / tickCount);
   }
   return { max, ticks };
+}
+
+export type ScheduleTimelineSortKey = "first_run" | "duration" | "slices" | "title";
+
+export interface ScheduleTimelineSegment {
+  index: number;
+  startMs: number;
+  endMs: number;
+  durationMs: number;
+  running: boolean;
+  runCount: number;
+  subagentCount: number;
+  tokens: number;
+  outcome: TaskScheduleWindow["outcome"];
+}
+
+export interface ScheduleTimelineRow {
+  /** 1-based rank by earliest execution start (`null` if never scheduled). */
+  orderIndex: number | null;
+  task: TaskMetrics;
+  firstRunMs: number | null;
+  lastRunMs: number | null;
+  firstFlagMs: number | null;
+  segments: ScheduleTimelineSegment[];
+}
+
+export interface ScheduleTimelineTick {
+  ms: number;
+  ratio: number;
+  label: string;
+}
+
+export interface ScheduleTimelineModel {
+  minStartMs: number;
+  maxEndMs: number;
+  spanMs: number;
+  ticks: ScheduleTimelineTick[];
+  rows: ScheduleTimelineRow[];
+  scheduledCount: number;
+  unscheduledCount: number;
+}
+
+/** Format a wall-clock timestamp for the scheduling Gantt X axis based on total span. */
+export function formatScheduleAxisTime(ms: number, spanMs: number): string {
+  const d = new Date(ms);
+  if (!Number.isFinite(d.getTime())) return "-";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (spanMs <= 6 * 3_600_000) {
+    return `${hhmm}:${pad(d.getSeconds())}`;
+  }
+  if (spanMs <= 24 * 3_600_000) {
+    return hhmm;
+  }
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hhmm}`;
+}
+
+/**
+ * Build a task-by-time scheduling sequence model (Y = task, X = wall-clock time)
+ * from `TaskMetrics.scheduleWindows`.
+ */
+export function buildTaskScheduleTimeline(
+  tasks: readonly TaskMetrics[],
+  options: {
+    sortBy?: ScheduleTimelineSortKey;
+    includeUnscheduled?: boolean;
+    tickCount?: number;
+  } = {},
+): ScheduleTimelineModel {
+  const parseIso = (iso: string | null | undefined): number | null => {
+    if (!iso) return null;
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms) ? ms : null;
+  };
+
+  let minStartMs = Number.POSITIVE_INFINITY;
+  let maxEndMs = Number.NEGATIVE_INFINITY;
+
+  const baseRows = tasks.map((task) => {
+    const rawWindows = task.scheduleWindows ?? [];
+    const segments: ScheduleTimelineSegment[] = [];
+    for (let i = 0; i < rawWindows.length; i++) {
+      const w = rawWindows[i]!;
+      const startMs = parseIso(w.startedAt);
+      const endMs = parseIso(w.endedAt);
+      if (startMs === null || endMs === null) continue;
+      const safeEnd = Math.max(startMs, endMs);
+      if (startMs < minStartMs) minStartMs = startMs;
+      if (safeEnd > maxEndMs) maxEndMs = safeEnd;
+      segments.push({
+        index: segments.length + 1,
+        startMs,
+        endMs: safeEnd,
+        durationMs: Math.max(0, safeEnd - startMs),
+        running: w.running,
+        runCount: w.runCount,
+        subagentCount: w.subagentCount,
+        tokens: w.tokens,
+        outcome: w.outcome,
+      });
+    }
+
+    const firstRunMs =
+      parseIso(task.firstRunAt) ?? (segments.length > 0 ? segments[0]!.startMs : null);
+    const lastRunMs =
+      parseIso(task.lastRunAt) ??
+      (segments.length > 0 ? segments[segments.length - 1]!.endMs : null);
+    const firstFlagMs =
+      parseIso(task.firstFlagAt) ??
+      (firstRunMs !== null && task.ttffMs !== null ? firstRunMs + task.ttffMs : null);
+
+    return {
+      task,
+      firstRunMs,
+      lastRunMs,
+      firstFlagMs,
+      segments,
+    };
+  });
+
+  // Assign deterministic 1-based scheduling order rank from earliest `firstRunMs`.
+  const scheduledSorted = baseRows
+    .filter((r) => r.segments.length > 0 && r.firstRunMs !== null)
+    .sort(
+      (a, b) =>
+        (a.firstRunMs ?? 0) - (b.firstRunMs ?? 0) ||
+        a.task.title.localeCompare(b.task.title),
+    );
+  const orderByTaskId = new Map<string, number>();
+  scheduledSorted.forEach((r, idx) => {
+    orderByTaskId.set(r.task.taskId, idx + 1);
+  });
+
+  const scheduledCount = scheduledSorted.length;
+  const unscheduledCount = baseRows.length - scheduledCount;
+
+  const includeUnscheduled = options.includeUnscheduled ?? false;
+  const visibleRows: ScheduleTimelineRow[] = baseRows
+    .filter((r) => includeUnscheduled || r.segments.length > 0)
+    .map((r) => ({
+      orderIndex: orderByTaskId.get(r.task.taskId) ?? null,
+      task: r.task,
+      firstRunMs: r.firstRunMs,
+      lastRunMs: r.lastRunMs,
+      firstFlagMs: r.firstFlagMs,
+      segments: r.segments,
+    }));
+
+  const sortBy = options.sortBy ?? "first_run";
+  visibleRows.sort((a, b) => {
+    // Always keep scheduled tasks before unscheduled placeholders.
+    const aSched = a.segments.length > 0 ? 0 : 1;
+    const bSched = b.segments.length > 0 ? 0 : 1;
+    if (aSched !== bSched) return aSched - bSched;
+
+    switch (sortBy) {
+      case "first_run":
+        return (
+          (a.firstRunMs ?? Number.MAX_SAFE_INTEGER) -
+            (b.firstRunMs ?? Number.MAX_SAFE_INTEGER) ||
+          a.task.title.localeCompare(b.task.title)
+        );
+      case "duration":
+        return b.task.wallClockMs - a.task.wallClockMs || a.task.title.localeCompare(b.task.title);
+      case "slices":
+        return (
+          b.segments.length - a.segments.length ||
+          (a.firstRunMs ?? 0) - (b.firstRunMs ?? 0) ||
+          a.task.title.localeCompare(b.task.title)
+        );
+      case "title":
+        return a.task.title.localeCompare(b.task.title);
+    }
+  });
+
+  if (!Number.isFinite(minStartMs) || !Number.isFinite(maxEndMs)) {
+    return {
+      minStartMs: 0,
+      maxEndMs: 0,
+      spanMs: 0,
+      ticks: [],
+      rows: visibleRows,
+      scheduledCount,
+      unscheduledCount,
+    };
+  }
+
+  const rawSpan = maxEndMs - minStartMs;
+  const safeSpan = Math.max(1_000, rawSpan);
+  const safeMaxEnd = rawSpan >= 1_000 ? maxEndMs : minStartMs + 1_000;
+  const tickCount = Math.max(2, options.tickCount ?? 5);
+  const ticks: ScheduleTimelineTick[] = [];
+  for (let i = 0; i <= tickCount; i++) {
+    const ratio = i / tickCount;
+    const ms = Math.round(minStartMs + safeSpan * ratio);
+    ticks.push({
+      ms,
+      ratio,
+      label: formatScheduleAxisTime(ms, safeSpan),
+    });
+  }
+
+  return {
+    minStartMs,
+    maxEndMs: safeMaxEnd,
+    spanMs: safeSpan,
+    ticks,
+    rows: visibleRows,
+    scheduledCount,
+    unscheduledCount,
+  };
+}
+
+export interface SingleTaskBarItem {
+  projectId: string;
+  taskId: string | null;
+  shortLabel: string;
+  projectTitle: string;
+  color: string;
+  value: number | null;
+  solved: boolean;
+  usedHint: boolean;
+  status: string | null;
+}
+
+/** Build per-project bar chart items for a single cross-project aligned task. */
+export function buildSingleTaskBarItems(
+  row: CrossProjectTaskRow | null,
+  projectPoints: readonly ProjectAnalyticsPoint[],
+  metricKey: AnalyticsMetricKey,
+): SingleTaskBarItem[] {
+  if (!row) return [];
+  return projectPoints.map((pt) => {
+    const task = row.byProject[pt.projectId];
+    return {
+      projectId: pt.projectId,
+      taskId: task?.taskId ?? null,
+      shortLabel: pt.shortLabel,
+      projectTitle: pt.projectTitle,
+      color: pt.color,
+      value: task ? extractTaskMetricValue(task, metricKey) : null,
+      solved: Boolean(task?.solved),
+      usedHint: Boolean(task?.usedHint),
+      status: task?.status ?? null,
+    };
+  });
+}
+
+/** Step forward/backward across filtered cross-project task rows, clamped to valid bounds. */
+export function stepFocusedTaskMatchKey(
+  rows: readonly Pick<CrossProjectTaskRow, "matchKey">[],
+  currentMatchKey: string | null,
+  delta: number,
+): string | null {
+  if (rows.length === 0) return null;
+  const curIdx = currentMatchKey ? rows.findIndex((r) => r.matchKey === currentMatchKey) : -1;
+  const baseIdx = curIdx >= 0 ? curIdx : 0;
+  const nextIdx = Math.max(0, Math.min(rows.length - 1, baseIdx + delta));
+  return rows[nextIdx]?.matchKey ?? null;
 }

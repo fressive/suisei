@@ -66,12 +66,30 @@ export class WorkspaceManager {
     return workspace;
   }
 
+  /** Directory holding per-Subagent persisted Pi session transcripts for resume across soft-budget rotation. */
+  sessions(taskId: string): string {
+    return join(this.taskRoot(taskId), "sessions");
+  }
+
+  /** Deterministic Pi session JSONL path for a Subagent run within a Task. */
+  agentSessionFile(taskId: string, agentKey: string): string {
+    return join(this.sessions(taskId), `${sanitizeSegment(agentKey)}.jsonl`);
+  }
+
+  /** Create the sessions subdirectory if it does not exist yet. */
+  ensureSessionDir(taskId: string): string {
+    const dir = this.sessions(taskId);
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
   /**
    * Create an isolated workspace + local `artifacts/` directory for one Subagent
    * so concurrent agents cannot overwrite each other's temporary scripts or PoCs.
    */
   ensureAgentWorkspace(taskId: string, agentKey: string): string {
     this.ensure(taskId);
+    this.ensureSessionDir(taskId);
     const agentDir = this.agentWorkspace(taskId, agentKey);
     mkdirSync(agentDir, { recursive: true });
     mkdirSync(join(agentDir, "artifacts"), { recursive: true });

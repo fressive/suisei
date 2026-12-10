@@ -503,6 +503,88 @@ describe("auto-hint thresholds and triggers", () => {
       runtimeSettings: app.getRuntimeSettings(),
     });
     expect(afterManual).toMatchObject({ fetched: false, skipped: "already_fetched" });
+
+    // Even if POST /platform/hint is called again after hint was already fetched,
+    // it returns the cached hint without re-calling plugin.getHint.
+    const countBeforeRepeatManual = hintCalls;
+    const repeatManualRes = await fetch(`${base}/api/tasks/${taskRes.id}/platform/hint`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(repeatManualRes.status).toBe(200);
+    const repeatBody = (await repeatManualRes.json()) as { hint: string; cached?: boolean };
+    expect(repeatBody.hint).toBe("Check cookie signature");
+    expect(repeatBody.cached).toBe(true);
+    expect(hintCalls).toBe(countBeforeRepeatManual);
+  });
+
+  it("persists empty-hint attempt across restarts/rounds so maybeAutoFetchTaskHint never re-requests after once", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "suisei-autohint-once-"));
+    const db = new Database(":memory:");
+    const repos = createSqliteRepositories(db);
+    const graph = new GraphService(repos);
+    const plugins = createPluginRegistry();
+    cleanups.push(async () => {
+      db.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    });
+
+    let hintCalls = 0;
+    const provider: PlatformProvider = {
+      kind: "tsec-benchmark",
+      label: "TSec Benchmark",
+      supportsHint: true,
+      createPlugin: () => ({
+        name: "tsec",
+        listChallenges: async () => [],
+        getHint: async () => {
+          hintCalls += 1;
+          return null;
+        },
+      }),
+    };
+    plugins.providers.set("tsec-benchmark", provider);
+
+    const proj = graph.createProject("Once Hint", {
+      settings: { platform: { kind: "tsec-benchmark", baseUrl: "https://tsec.local", token: "tok" } },
+    });
+    const task = graph.createTask({
+      projectId: proj.id,
+      title: "tch3-empty-once",
+      origin: "http://target",
+      externalId: "tch3-empty-once",
+      goals: [{ description: "get flag", checkerKind: "manual" }],
+    });
+    saveRuntimeSettings(repos.settings, { autoHintAfterRounds: 1 });
+
+    // Round 2 triggers first empty attempt (with fresh emptyCache).
+    const first = await maybeAutoFetchTaskHint({
+      graph,
+      repos,
+      plugins,
+      taskId: task.id,
+      currentRound: 2,
+      runtimeSettings: loadRuntimeSettings(repos.settings),
+      emptyHintTasks: new Set<string>(),
+    });
+    expect(first).toMatchObject({ fetched: false, skipped: "empty_hint" });
+    expect(hintCalls).toBe(1);
+    expect(graph.getTask(task.id)?.meta?.platformHintAttemptedAt).toBeTruthy();
+
+    // Round 3 with a brand-new empty Set (simulating Suisei restart or runTask cache reset)
+    // must still skip without calling plugin.getHint again.
+    const afterRestart = await maybeAutoFetchTaskHint({
+      graph,
+      repos,
+      plugins,
+      taskId: task.id,
+      currentRound: 3,
+      runtimeSettings: loadRuntimeSettings(repos.settings),
+      emptyHintTasks: new Set<string>(),
+    });
+    expect(afterRestart).toMatchObject({ fetched: false, skipped: "already_fetched" });
+    expect(hintCalls).toBe(1);
   });
 
   it("triggers mid-round auto-hint via watchdog when active elapsed minutes exceed threshold", async () => {

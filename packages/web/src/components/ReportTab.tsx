@@ -367,8 +367,8 @@ export function ReportTab({
   const report = liveReport && liveReport.taskId === task.id ? liveReport : (data?.report ?? null);
   const isFinished = task.status === "finished" || task.status === "completed";
   const isGenerating = report?.status === "generating" || triggering;
-  const hasMarkdown = report?.status === "ready" && Boolean(report.markdown.trim());
-  const statusMeta = REPORT_STATUS_STYLE[report?.status ?? "idle"];
+  const hasMarkdown = report?.status === "ready" && Boolean(report.markdown?.trim());
+  const statusMeta = REPORT_STATUS_STYLE[report?.status ?? "idle"] ?? REPORT_STATUS_STYLE.idle;
 
   const overrideMode: "auto" | "true" | "false" =
     task.meta?.generateReport === true
@@ -566,7 +566,10 @@ export function ReportTab({
         <div className="overflow-hidden rounded-lg border border-[var(--color-border)] bg-[var(--color-panel-2)]/30">
           <div className="flex items-center justify-between border-b border-[var(--color-border)] bg-[var(--color-panel)] px-2.5 py-1.5">
             <span className="font-mono text-[10px] text-[var(--color-muted)]">
-              更新于 {new Date(report!.updatedAt).toLocaleString()}
+              更新于{" "}
+              {report?.updatedAt && Number.isFinite(Date.parse(report.updatedAt))
+                ? new Date(report.updatedAt).toLocaleString()
+                : "-"}
             </span>
             <div className="flex items-center gap-1 rounded border border-[var(--color-border)] bg-[var(--color-bg)] p-0.5">
               <button

@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   realpathSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import {
@@ -62,11 +63,18 @@ export const MAX_BASH_TIMEOUT_SEC = 600;
  *
  * - `bwrap` — mount namespace isolation via bubblewrap (strongest).
  * - `landlock` — Landlock LSM allowlist (survives restricted containers).
+ * - `host` — explicit opt-in unconfined host execution (no kernel fs isolation; keeps env scrubbing + Layer-1 guards).
  * - `restricted-fallback` — no kernel isolation available; only a vetted
  *   subset of commands may run, and only against the agent's own workspace.
  * - `none` — nothing usable; shell commands are refused outright.
  */
-export type IsolationLayer = "docker" | "bwrap" | "landlock" | "restricted-fallback" | "none";
+export type IsolationLayer =
+  | "docker"
+  | "bwrap"
+  | "landlock"
+  | "host"
+  | "restricted-fallback"
+  | "none";
 
 export interface DockerSandboxBinding {
   /** Lazily ensure the per-task Docker container is running and return its name. */
@@ -123,11 +131,16 @@ export interface SubagentSandboxOptions {
   /**
    * Force a specific isolation layer instead of probing. `none` refuses shell
    * commands outright; `restricted-fallback` runs them under a vetted command
-   * whitelist without kernel isolation.
+   * whitelist without kernel isolation; `host` runs without kernel fs isolation
+   * and requires explicit `allowHostSandbox: true`.
    */
   isolationLayer?: IsolationLayer;
+  /** Explicit activation gate required before `isolationLayer: "host"` can execute unconfined commands. */
+  allowHostSandbox?: boolean;
   /** Optional per-Task Docker container sandbox binding (used when `isolationLayer === "docker"` or `sandboxBackend === "docker"`). */
   docker?: DockerSandboxBinding;
+  /** Optional target-reachable callback IP injected into sandbox shell env (`SUISEI_CALLBACK_HOST`). */
+  callbackHost?: string;
   /** Exploration mode (`bfs` tightens repeated-command loop detection to 2 streaks). */
   searchMode?: PossibilitySearchMode;
 }
@@ -142,27 +155,33 @@ export function supportsBwrap(): boolean {
     return false;
   }
   try {
-    execFileSync(
-      "bwrap",
-      [
-        "--unshare-user",
-        "--bind",
-        "/",
-        "/",
-        // Mount a fresh procfs rather than binding the host one. Binding the
-        // host procfs would expose /proc/1/environ — the platform's own
-        // environment, including model credentials — to every Subagent.
-        "--proc",
-        "/proc",
-        "--dev",
-        "/dev",
-        "--unshare-pid",
-        "--die-with-parent",
-        "--",
-        "true",
-      ],
-      { stdio: "ignore", timeout: 2_000 },
-    );
+    const probeArgs = [
+      "--unshare-user",
+      "--bind",
+      "/",
+      "/",
+      // Mount a fresh procfs rather than binding the host one. Binding the
+      // host procfs would expose /proc/1/environ — the platform's own
+      // environment, including model credentials — to every Subagent.
+      "--proc",
+      "/proc",
+      "--dev",
+      "/dev",
+      "--unshare-pid",
+      "--die-with-parent",
+    ];
+    // Include canonical container socket masks in the bwrap capability probe so
+    // runtime mounts match probe assumptions and never crash every command later.
+    const probedSockets = new Set<string>();
+    for (const rawSock of ["/var/run/docker.sock", "/run/docker.sock"]) {
+      const realSock = resolveCanonicalPath(rawSock);
+      if (!probedSockets.has(realSock) && existsSync(realSock)) {
+        probedSockets.add(realSock);
+        probeArgs.push("--ro-bind", "/dev/null", realSock);
+      }
+    }
+    probeArgs.push("--", "true");
+    execFileSync("bwrap", probeArgs, { stdio: "ignore", timeout: 2_000 });
     cachedBwrapSupport = true;
   } catch {
     cachedBwrapSupport = false;
@@ -251,28 +270,32 @@ function buildResolvedPolicy(cwd: string, sandbox: SubagentSandboxOptions) {
   const realTmp = resolveCanonicalPath(tmpdir());
   const home = resolveCanonicalPath(homedir());
 
-  const hostSensitiveDirs = [
-    join(home, ".suisei"),
-    join(home, ".config", "suisei"),
-    // The Pi agent directory holds provider credentials (auth.json) and session
-    // state. It is mounted into the runtime container, so it must be masked
-    // explicitly — otherwise `--bind / /` exposes it to every Subagent.
-    join(home, ".pi"),
-    join(home, ".ctf-agent"),
-    join(home, "Code", "ctf-agent"),
-    ...(realRepoRoot
-      ? [
-          join(realRepoRoot, "packages"),
-          join(realRepoRoot, "docs"),
-          join(realRepoRoot, "package.json"),
-          join(realRepoRoot, "pnpm-lock.yaml"),
-        ]
-      : []),
-    ...(sandbox.extraBlockedPaths ?? []).map((p) => resolveCanonicalPath(p)),
-    "/var/run/docker.sock",
-    "/run/docker.sock",
-    "/run/podman",
-  ].filter(
+  const hostSensitiveDirs = Array.from(
+    new Set(
+      [
+        join(home, ".suisei"),
+        join(home, ".config", "suisei"),
+        // The Pi agent directory holds provider credentials (auth.json) and session
+        // state. It is mounted into the runtime container, so it must be masked
+        // explicitly — otherwise `--bind / /` exposes it to every Subagent.
+        join(home, ".pi"),
+        join(home, ".ctf-agent"),
+        join(home, "Code", "ctf-agent"),
+        ...(realRepoRoot
+          ? [
+              join(realRepoRoot, "packages"),
+              join(realRepoRoot, "docs"),
+              join(realRepoRoot, "package.json"),
+              join(realRepoRoot, "pnpm-lock.yaml"),
+            ]
+          : []),
+        ...(sandbox.extraBlockedPaths ?? []),
+        "/var/run/docker.sock",
+        "/run/docker.sock",
+        "/run/podman",
+      ].map((p) => resolveCanonicalPath(p)),
+    ),
+  ).filter(
     (blocked) =>
       // Never block an ancestor that legitimately contains this Subagent's workspace.
       !isPathInside(realCwd, blocked) && !(realTaskRoot && isPathInside(realTaskRoot, blocked)),
@@ -369,12 +392,18 @@ export function assertSandboxPathAllowed(
 const SENSITIVE_ENV_KEY_PATTERN =
   /^(?:SUISEI_|BENCHMARK_|OPENAI_|ANTHROPIC_|MINIMAX_|DEEPSEEK_|GEMINI_|AZURE_OPENAI_|GOOGLE_API|GROQ_|MISTRAL_|XAI_|TOGETHER_|OPENROUTER_|COHERE_|AWS_ACCESS|AWS_SECRET)|(?:_API_KEY|_SECRET_KEY|_ACCESS_TOKEN|_AUTH_TOKEN|_BEARER_TOKEN)$/i;
 
+const PRESERVED_SUISEI_ENV_KEYS = new Set([
+  "SUISEI_CALLBACK_HOST",
+  "SUISEI_CALLBACK_PORT",
+  "SUISEI_CALLBACK_PORT_ALT",
+]);
+
 /** Remove framework, platform, and model-provider credentials from Subagent shell env. */
 export function scrubSandboxEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const scrubbed: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
     if (value === undefined) continue;
-    if (SENSITIVE_ENV_KEY_PATTERN.test(key)) continue;
+    if (SENSITIVE_ENV_KEY_PATTERN.test(key) && !PRESERVED_SUISEI_ENV_KEYS.has(key)) continue;
     scrubbed[key] = value;
   }
   scrubbed.DEBIAN_FRONTEND ??= "noninteractive";
@@ -424,6 +453,149 @@ function referencesProtectedCredentialFile(
     if (isQuotedLiteral) {
       continue;
     }
+    return true;
+  }
+
+  return false;
+}
+
+const LOCAL_FS_DIR_OR_EXEC_API_RE =
+  /\b(?:os\.(?:listdir|walk|scandir|stat|lstat)|glob\.i?glob|fs\.(?:readdir|readFile|stat|lstat)|Path\(|readdirSync|readFileSync)\b|(?:^|[;&|(\s])(?:ls|find|cd|pushd|tree|du|sqlite3|tar)(?=$|[\s;&|])/m;
+
+const HEREDOC_LOCAL_EXEC_RE =
+  /(?:^|[;&|(\s])(?:python[23]?|node|bash|sh|dash|zsh|php|perl|ruby|source|\.)\s+[^\n]*\/tmp\/|chmod\s+\+x\s/m;
+
+function findHeredocBodySpans(command: string): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = [];
+  const headerRe = /<<[-~]?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1[^\n]*\n/g;
+  for (const m of command.matchAll(headerRe)) {
+    const bodyStart = (m.index ?? 0) + m[0].length;
+    const tag = m[2]!;
+    const escapedTag = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const closeRe = new RegExp(`(?:^|\\n)[ \\t]*${escapedTag}(?=\\r?\\n|$)`, "g");
+    closeRe.lastIndex = bodyStart;
+    const closeMatch = closeRe.exec(command);
+    const bodyEnd = closeMatch ? closeMatch.index : command.length;
+    spans.push({ start: bodyStart, end: bodyEnd });
+  }
+  return spans;
+}
+
+function isQuotedRegexAlternationForSearch(
+  command: string,
+  matchStart: number,
+  matchEnd: number,
+): boolean {
+  for (const quoteChar of ['"', "'"]) {
+    const openIdx = command.lastIndexOf(quoteChar, matchStart - 1);
+    const closeIdx = command.indexOf(quoteChar, matchEnd);
+    if (openIdx === -1 || closeIdx === -1) continue;
+    const inside = command.slice(openIdx + 1, closeIdx);
+    if (inside.includes("\n") || !inside.includes("|")) continue;
+    const beforeQuote = command.slice(Math.max(0, openIdx - 32), openIdx);
+    if (/(?:grep|egrep|rg)\b[^;\n]*$/.test(beforeQuote)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isInsideSafeHttpForLoopList(
+  command: string,
+  matchStart: number,
+  matchEnd: number,
+  dataRoot: string,
+): boolean {
+  const lineStart = command.lastIndexOf("\n", matchStart - 1) + 1;
+  const lineEndRaw = command.indexOf("\n", matchEnd);
+  const lineEnd = lineEndRaw === -1 ? command.length : lineEndRaw;
+  const line = command.slice(lineStart, lineEnd);
+  const offsetInLine = matchStart - lineStart;
+
+  const forHeaderRe = /\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([^;\n]+)/g;
+  for (const m of line.matchAll(forHeaderRe)) {
+    const listStart = (m.index ?? 0) + m[0].indexOf(m[2]!);
+    const listEnd = listStart + m[2]!.length;
+    if (offsetInLine < listStart || offsetInLine > listEnd) continue;
+    const varName = m[1]!;
+    const items = m[2]!.trim().split(/\s+/);
+    const pathItems = items.filter((item) => item.startsWith("/"));
+    if (pathItems.length < 2) continue;
+    const hasHttpClient = /(?:https?:\/\/|\b(?:curl|wget)\b)/i.test(command);
+    if (!hasHttpClient) continue;
+    const escapedVar = varName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const fsVarRef = new RegExp(
+      `\\b(?:ls|find|cd|pushd|tree|du|stat|cat|head|tail|grep|rg|awk|sed|cp|mv|rm|tar|sqlite3)\\b[^;\\n]*\\$(?:\\{${escapedVar}\\}|${escapedVar}\\b)`,
+    );
+    if (fsVarRef.test(command)) continue;
+    const escapedRoot = dataRoot.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (
+      new RegExp(
+        `\\b(?:ls|find|cd|pushd|tree|du|stat|cat|head|tail|grep|rg|tar|sqlite3)\\b[^;\\n]*${escapedRoot}(?:\\/|[\\s"';|&]|$)`,
+      ).test(command)
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Determine whether references to the root path itself (e.g. `/data` or `/data/`)
+ * actually attempt local host filesystem inspection/listing rather than harmlessly
+ * naming a remote web path (`/data/`), a `grep -E` pattern, or an HTTP-uploaded payload.
+ */
+function isUnsafeDataRootAccess(command: string, dataRoot: string): boolean {
+  const escapedRoot = dataRoot.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const rootRefPattern = new RegExp(
+    `(?:^|[\\s"'=(\\[,])(${escapedRoot}\\/?)(?=$|[\\s"';|&)\\],])`,
+    "g",
+  );
+  const matches = Array.from(command.matchAll(rootRefPattern));
+  if (matches.length === 0) return false;
+
+  const heredocSpans = findHeredocBodySpans(command);
+  const uploadsPayloadViaHttp =
+    heredocSpans.length > 0 &&
+    /(?:https?:\/\/|\b(?:curl|wget)\b)/i.test(command) &&
+    !HEREDOC_LOCAL_EXEC_RE.test(command);
+
+  const hasHttpProbing =
+    /(?:https?:\/\/|\b(?:curl|wget|requests|httpx|urllib|aiohttp|fetch)\b)/i.test(command);
+  const hasLocalFsApi = LOCAL_FS_DIR_OR_EXEC_API_RE.test(command);
+
+  for (const m of matches) {
+    const token = m[1]!;
+    const fullIndex = m.index ?? 0;
+    const matchStart = fullIndex + m[0].indexOf(token);
+    const matchEnd = matchStart + token.length;
+
+    if (
+      uploadsPayloadViaHttp &&
+      heredocSpans.some((span) => matchStart >= span.start && matchEnd <= span.end)
+    ) {
+      continue;
+    }
+
+    if (isQuotedRegexAlternationForSearch(command, matchStart, matchEnd)) {
+      continue;
+    }
+
+    if (isInsideSafeHttpForLoopList(command, matchStart, matchEnd, dataRoot)) {
+      continue;
+    }
+
+    const charBefore = matchStart > 0 ? command[matchStart - 1] : "";
+    const charAfter = command[matchEnd] ?? "";
+    const isQuotedLiteral =
+      (charBefore === "'" || charBefore === '"') &&
+      charAfter === charBefore &&
+      !LOCAL_FILE_READ_CALL_RE.test(command.slice(Math.max(0, matchStart - 48), matchStart));
+    if (isQuotedLiteral && hasHttpProbing && !hasLocalFsApi) {
+      continue;
+    }
+
     return true;
   }
 
@@ -494,9 +666,7 @@ export function detectUnsafeBashCommand(
         return `安全策略：禁止跨任务读取其他任务目录 (${referenced})。`;
       }
     }
-    const baseDataEscaped = policy.realDataRoot.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const rootListPattern = new RegExp(`(?:^|[\\s"'])${baseDataEscaped}\\/?(?:[\\s"';|&]|$)`);
-    if (rootListPattern.test(command)) {
+    if (isUnsafeDataRootAccess(command, policy.realDataRoot)) {
       return "安全策略：禁止列举或访问平台数据根目录，请在当前任务工作区内操作。";
     }
     // Listing the Task directory itself reaches every sibling Task, even though
@@ -527,6 +697,12 @@ export function detectUnsafeBashCommand(
     const resolvedPrefix = resolveCanonicalPath(prefix, cwd);
     if (!isPathInside(resolvedPrefix, policy.realDataRoot)) continue;
     if (policy.realTaskRoot && isPathInside(resolvedPrefix, policy.realTaskRoot)) continue;
+    if (
+      resolvedPrefix === policy.realDataRoot &&
+      !isUnsafeDataRootAccess(command, policy.realDataRoot)
+    ) {
+      continue;
+    }
     return `安全策略：禁止跨任务/越界访问平台数据目录: ${token}`;
   }
 
@@ -549,7 +725,7 @@ function shellQuote(arg: string): string {
   return `'${arg.replace(/'/g, `'\\''`)}'`;
 }
 
-function buildBwrapArgs(cwd: string, sandbox: SubagentSandboxOptions): string[] {
+export function buildBwrapArgs(cwd: string, sandbox: SubagentSandboxOptions): string[] {
   const policy = buildResolvedPolicy(cwd, sandbox);
   const args: string[] = [
     "--unshare-user",
@@ -608,10 +784,20 @@ function buildBwrapArgs(cwd: string, sandbox: SubagentSandboxOptions): string[] 
     }
   }
 
-  for (const blocked of policy.hostSensitiveDirs) {
+  const mountedSensitive = new Set<string>();
+  for (const rawBlocked of policy.hostSensitiveDirs) {
+    const blocked = resolveCanonicalPath(rawBlocked);
+    if (mountedSensitive.has(blocked)) continue;
+    mountedSensitive.add(blocked);
     if (!existsSync(blocked)) continue;
     if (policy.realDataRoot && isPathInside(blocked, policy.realDataRoot)) continue;
-    if (blocked.endsWith(".sock") || blocked.endsWith(".json") || blocked.endsWith(".yaml")) {
+    let isDir = false;
+    try {
+      isDir = statSync(blocked).isDirectory();
+    } catch {
+      isDir = !(blocked.endsWith(".sock") || blocked.endsWith(".json") || blocked.endsWith(".yaml"));
+    }
+    if (!isDir) {
       args.push("--ro-bind", "/dev/null", blocked);
     } else {
       args.push("--tmpfs", blocked);
@@ -792,6 +978,26 @@ export function isRestrictedFallbackCommandAllowed(
   return null;
 }
 
+/**
+ * Seconds still available before the Subagent's run deadline.
+ *
+ * Returns `0` once the deadline has passed — the caller must refuse to run
+ * anything rather than start a command that cannot finish.
+ */
+function remainingDeadlineSeconds(sandbox: SubagentSandboxOptions): number {
+  if (sandbox.deadlineMs === undefined) return Infinity;
+  return Math.ceil((sandbox.deadlineMs - Date.now()) / 1000);
+}
+
+/**
+ * Effective timeout for a bash command, in seconds.
+ *
+ * Returns `0` when the run deadline has already passed. The old behaviour
+ * floored the remaining budget at 1 second, so an expired round kept running
+ * every command with a 1s budget and reported `Command timed out after 1
+ * seconds` — which reads like "the command needs more time" and invites the
+ * agent to retry with a longer timeout that can never help.
+ */
 function clampTimeoutSeconds(
   requestedTimeout: number | undefined,
   sandbox: SubagentSandboxOptions,
@@ -804,10 +1010,8 @@ function clampTimeoutSeconds(
     requestedTimeout > 0
       ? requestedTimeout
       : defaultSec;
-  const remainingSec =
-    sandbox.deadlineMs !== undefined
-      ? Math.max(1, Math.ceil((sandbox.deadlineMs - Date.now()) / 1000))
-      : Infinity;
+  const remainingSec = remainingDeadlineSeconds(sandbox);
+  if (remainingSec <= 0) return 0;
   return Math.max(1, Math.min(desired, maxSec, remainingSec));
 }
 
@@ -894,6 +1098,15 @@ export function wrapSandboxedShellCommand(
         ...(options?.timeoutSec !== undefined ? { timeoutSec: options.timeoutSec } : {}),
       }),
     };
+  }
+  if (layer === "host") {
+    if (!sandbox.allowHostSandbox) {
+      throw new Error(
+        "安全策略：未显式激活 Host 放开模式 (allowHostSandbox)，禁止在无内核隔离下执行 Shell 命令。",
+      );
+    }
+    const fsizeCappedCommand = `ulimit -f 262144 2>/dev/null || true\n${command}`;
+    return { layer, wrappedCommand: fsizeCappedCommand };
   }
   if (layer === "restricted-fallback") {
     const fallbackReason = isRestrictedFallbackCommandAllowed(command, cwd, sandbox);
@@ -1192,6 +1405,12 @@ export function createSandboxedBuiltinTools(
         containerName = await sandbox.docker.ensureContainer();
       }
       const rawTimeout = (opts as { timeout?: number }).timeout;
+      const effectiveTimeoutSec = clampTimeoutSeconds(rawTimeout, sandbox);
+      if (effectiveTimeoutSec === 0) {
+        throw new Error(
+          "本轮执行时间已到，已拒绝执行新命令。请立即停止探索，输出最终 JSON 总结（含已落地的 Fact）。",
+        );
+      }
       const { wrappedCommand } = wrapSandboxedShellCommand(
         command,
         effectiveCwd,
@@ -1199,9 +1418,7 @@ export function createSandboxedBuiltinTools(
         activeLayer,
         {
           ...(containerName ? { containerName } : {}),
-          ...(activeLayer === "docker"
-            ? { timeoutSec: clampTimeoutSeconds(rawTimeout, sandbox) }
-            : {}),
+          ...(activeLayer === "docker" ? { timeoutSec: effectiveTimeoutSec } : {}),
         },
       );
       return localBashOps.exec(wrappedCommand, effectiveCwd, cappedOpts);
@@ -1210,10 +1427,16 @@ export function createSandboxedBuiltinTools(
 
   const baseBash = createBashToolDefinition(cwd, {
     operations: guardedBashOps,
-    spawnHook: (ctx) => ({
-      ...ctx,
-      env: scrubSandboxEnv(ctx.env),
-    }),
+    spawnHook: (ctx) => {
+      const env = scrubSandboxEnv(ctx.env);
+      if (sandbox.callbackHost) {
+        env.SUISEI_CALLBACK_HOST = sandbox.callbackHost;
+      }
+      return {
+        ...ctx,
+        env,
+      };
+    },
   });
 
   const defaultSec = Math.max(1, sandbox.defaultBashTimeoutSec ?? DEFAULT_BASH_TIMEOUT_SEC);
@@ -1238,6 +1461,11 @@ export function createSandboxedBuiltinTools(
             "请检查 bubblewrap / landlock-exec 是否可用。",
         );
       }
+      if (activeLayer === "host" && !sandbox.allowHostSandbox) {
+        return failTool(
+          "安全策略：未显式激活 Host 放开模式 (allowHostSandbox)，禁止在无内核隔离下执行 Shell 命令。",
+        );
+      }
       if (activeLayer === "restricted-fallback") {
         const fallbackReason = isRestrictedFallbackCommandAllowed(
           params.command,
@@ -1247,6 +1475,11 @@ export function createSandboxedBuiltinTools(
         if (fallbackReason) return failTool(fallbackReason);
       }
       const timeout = clampTimeoutSeconds(params.timeout, sandbox);
+      if (timeout === 0) {
+        return failTool(
+          "本轮执行时间已到，已拒绝执行新命令。请立即停止探索，输出最终 JSON 总结（含已落地的 Fact）。",
+        );
+      }
       const notifyActivity = sandbox.onBashActivity;
       const heartbeatIntervalMs =
         sandbox.bashHeartbeatIntervalMs === undefined

@@ -263,15 +263,31 @@ export async function bootstrapTsecBench({
     log("ORCHE_CONFIG is empty; skipping concurrency Base64 import");
   }
 
-  // If the imported config requested Docker sandbox (`sandboxBackend="docker"`)
-  // in an environment without Docker daemon access (common inside benchmark
-  // containers), downgrade to local sandbox isolation before launching tasks.
+  // When `SUISEI_ALLOW_HOST_SANDBOX=true` is explicitly set in the hosted
+  // benchmark container, activate `sandboxBackend="host"` unless a working
+  // Docker daemon was explicitly requested and is reachable. Otherwise, if the
+  // imported config requested `sandboxBackend="docker"` without Docker daemon
+  // access, downgrade to `sandboxBackend="local"`.
+  const allowHostSandbox = isTruthyEnv(env["SUISEI_ALLOW_HOST_SANDBOX"]);
   try {
     const currentSettings = await requestJson(`${baseUrl}/api/settings`);
+    const currentBackend = currentSettings?.runtime?.sandboxBackend ?? "local";
+    const dockerAvailable = Boolean(currentSettings?.sandbox?.dockerAvailable);
+    const hostSandboxAllowed = Boolean(currentSettings?.sandbox?.hostSandboxAllowed);
+
     if (
-      currentSettings?.runtime?.sandboxBackend === "docker" &&
-      currentSettings?.sandbox?.dockerAvailable === false
+      allowHostSandbox &&
+      hostSandboxAllowed &&
+      (currentBackend === "local" || (currentBackend === "docker" && !dockerAvailable))
     ) {
+      await requestJson(`${baseUrl}/api/settings`, {
+        method: "PATCH",
+        body: { sandboxBackend: "host" },
+      });
+      log(
+        `SUISEI_ALLOW_HOST_SANDBOX=true enabled (previous=${currentBackend}, dockerAvailable=${dockerAvailable}); switched to sandboxBackend=host`,
+      );
+    } else if (currentBackend === "docker" && !dockerAvailable) {
       await requestJson(`${baseUrl}/api/settings`, {
         method: "PATCH",
         body: { sandboxBackend: "local" },
@@ -282,7 +298,7 @@ export async function bootstrapTsecBench({
     }
   } catch (err) {
     log(
-      `Warning: failed to verify Docker sandbox availability (${err instanceof Error ? err.message : String(err)})`,
+      `Warning: failed to verify Docker/Host sandbox availability (${err instanceof Error ? err.message : String(err)})`,
     );
   }
 

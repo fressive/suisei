@@ -39,9 +39,15 @@ export interface CheckOutcome {
   reason: string;
   /** The judgment Fact. Written for both pass and fail. */
   fact: Fact;
+  /** True when an existing identical/already-accepted validation Fact was reused without writing a duplicate. */
+  reusedExisting?: boolean;
   /** The sealing Possibility, when the Goal was sealed by one. */
   sealingPossibilityId?: string;
 }
+
+const FLAG_TOKEN_RE = /flag\{[^}]+\}/gi;
+const ACCEPTED_VALIDATION_RE = /(?:平台接受|平台已接收|部分成果已提交|已满足)/;
+const REJECTED_VALIDATION_RE = /(?:平台拒绝|未满足|flag\s*错误)/;
 
 export class CheckerService {
   private readonly graph: GraphService;
@@ -80,6 +86,15 @@ export class CheckerService {
       return {
         passed: false,
         reason: `task ${goal.taskId} does not exist`,
+      };
+    }
+
+    const alreadyAccepted = this.findAlreadyAcceptedMatch(goal, request.result);
+    if (alreadyAccepted) {
+      return {
+        passed: false,
+        accepted: true,
+        reason: alreadyAccepted.reason,
       };
     }
 
@@ -148,9 +163,10 @@ export class CheckerService {
       reason: input.reason,
       ...(input.factContent ? { factContent: input.factContent } : {}),
     };
-    const fact = this.recordJudgmentFact(goal, result, input.checkedBy);
+    const { fact, reused } = this.recordJudgmentFact(goal, result, input.checkedBy);
 
     return this.finish(goal, result, fact, {
+      ...(reused ? { reusedFact: true } : {}),
       ...(input.possibilityId ? { possibilityId: input.possibilityId } : {}),
       ...(input.evidenceFactIds ? { evidenceFactIds: input.evidenceFactIds } : {}),
     });
@@ -215,6 +231,18 @@ export class CheckerService {
       result: input.result ?? "",
       ...(input.detail ? { detail: input.detail } : {}),
     };
+    const alreadyAccepted = this.findAlreadyAcceptedMatch(goal, request.result);
+    if (alreadyAccepted) {
+      return {
+        passed: false,
+        accepted: true,
+        goal,
+        fact: alreadyAccepted.fact,
+        reusedExisting: true,
+        reason: alreadyAccepted.reason,
+      };
+    }
+
     const context = this.buildContext(task, goal, request);
     const checker = this.resolveChecker(goal);
     let result: CheckResult;
@@ -234,19 +262,64 @@ export class CheckerService {
       result = await checker.verify(context);
     }
 
-    const fact = this.recordJudgmentFact(goal, result, input.checkedBy);
+    const { fact, reused } = this.recordJudgmentFact(goal, result, input.checkedBy);
 
     return this.finish(goal, result, fact, {
+      ...(reused ? { reusedFact: true } : {}),
       ...(input.possibilityId ? { possibilityId: input.possibilityId } : {}),
       ...(input.evidenceFactIds ? { evidenceFactIds: input.evidenceFactIds } : {}),
     });
   }
 
-  private recordJudgmentFact(goal: Goal, result: CheckResult, checkedBy?: string): Fact {
+  private findAlreadyAcceptedMatch(
+    goal: Goal,
+    resultText: string,
+  ): { fact: Fact; reason: string } | undefined {
+    if (goal.satisfied) return undefined;
+    const fact = this.findAcceptedFlagFact(goal.taskId, goal.id, resultText);
+    if (!fact) return undefined;
+    const matchedTok = resultText.match(FLAG_TOKEN_RE)?.[0]?.trim() ?? "";
+    const reason = matchedTok
+      ? `该 flag (${matchedTok}) 已由同任务先前提交验收，无需重复提交或重复记录。`
+      : "该 flag 已由同任务先前提交验收，无需重复提交或重复记录。";
+    return { fact, reason };
+  }
+
+  private findAcceptedFlagFact(taskId: string, goalId: string, candidateText: string): Fact | undefined {
+    const candidateTokens = (candidateText.match(FLAG_TOKEN_RE) ?? []).map((t) => t.trim());
+    if (candidateTokens.length === 0) return undefined;
+    const candidateSet = new Set(candidateTokens);
+    const targetPath = validationPath(goalId);
+    for (const fact of this.repos.facts.listByTask(taskId)) {
+      if (fact.path !== targetPath) continue;
+      if (REJECTED_VALIDATION_RE.test(fact.content) || !ACCEPTED_VALIDATION_RE.test(fact.content)) {
+        continue;
+      }
+      const existingTokens = fact.content.match(FLAG_TOKEN_RE) ?? [];
+      if (existingTokens.some((tok) => candidateSet.has(tok.trim()))) {
+        return fact;
+      }
+    }
+    return undefined;
+  }
+
+  private recordJudgmentFact(
+    goal: Goal,
+    result: CheckResult,
+    checkedBy?: string,
+  ): { fact: Fact; reused: boolean } {
     const partialDetail =
       result.accepted && result.factContent && !result.reason.includes(result.factContent)
         ? `${result.factContent}；${result.reason}`
         : result.reason;
+
+    if (result.accepted && !result.passed) {
+      const existingAccepted = this.findAcceptedFlagFact(goal.taskId, goal.id, partialDetail);
+      if (existingAccepted) {
+        return { fact: existingAccepted, reused: true };
+      }
+    }
+
     const judgmentContent = result.passed
       ? `checker 判定 goal ${goal.id} 已满足，理由：${result.reason}`
       : result.accepted
@@ -260,7 +333,7 @@ export class CheckerService {
       origin: "system",
       discoveredBy: checkedBy ?? "checker",
     });
-    if (fact) return fact;
+    if (fact) return { fact, reused: false };
 
     // The identical judgment was already recorded — reuse it rather than failing.
     const existing = this.repos.facts
@@ -269,7 +342,7 @@ export class CheckerService {
     if (!existing) {
       throw new Error(`judgment fact for goal ${goal.id} could not be recorded`);
     }
-    return existing;
+    return { fact: existing, reused: true };
   }
 
   private linkJudgmentEvidence(
@@ -342,20 +415,23 @@ export class CheckerService {
     result: CheckResult,
     fact: Fact,
     options: {
+      reusedFact?: boolean;
       possibilityId?: string;
       evidenceFactIds?: string[];
     } = {},
   ): CheckOutcome {
-    const { possibilityId, evidenceFactIds } = options;
+    const { reusedFact, possibilityId, evidenceFactIds } = options;
 
-    this.linkJudgmentEvidence(
-      goal,
-      fact,
-      result.passed,
-      result.accepted,
-      evidenceFactIds,
-      possibilityId,
-    );
+    if (!reusedFact) {
+      this.linkJudgmentEvidence(
+        goal,
+        fact,
+        result.passed,
+        result.accepted,
+        evidenceFactIds,
+        possibilityId,
+      );
+    }
 
     if (!result.passed) {
       // Failed or partial judgment: do NOT seal. The linked Fact records progress or rules out the attempt.
@@ -365,6 +441,7 @@ export class CheckerService {
         goal,
         reason: result.reason,
         fact,
+        ...(reusedFact ? { reusedExisting: true } : {}),
       };
     }
 

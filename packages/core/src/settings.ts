@@ -30,6 +30,9 @@ export const MAX_SUBAGENT_TIMEOUT_MS = 30 * 60 * 1000;
 
 export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   agentModel: "",
+  agentModelLow: "",
+  agentModelMedium: "",
+  agentModelHigh: "",
   plannerModel: "",
   judgeModel: "",
   supervisorModel: "",
@@ -42,7 +45,7 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   timeoutMs: DEFAULT_SUBAGENT_TIMEOUT_MS,
   maxSubagents: 15,
   maxDispatchPerRound: 3,
-  softTimeBudgetMinutes: 0,
+  softTimeBudgetMinutes: 15,
   hardTimeBudgetMinutes: 0,
   softCostBudgetUsd: 0,
   hardCostBudgetUsd: 0,
@@ -53,6 +56,7 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   autoScheduleEnabled: true,
   requeueOnMaxSubagents: false,
   factDedupEnabled: true,
+  factSummaryEnabled: true,
   webAccessEnabled: true,
   dynamicSubagentBudget: true,
   vollectionEnabled: true,
@@ -128,6 +132,11 @@ export function validateSchedulerSettings(settings: {
   }
 }
 
+export interface RuntimeSettingsAccessOptions {
+  /** Explicit activation flag required before `"host"` sandboxBackend can be loaded or persisted. */
+  allowHostSandbox?: boolean;
+}
+
 /**
  * Load effective runtime settings by layering persisted SQLite settings
  * over process-level initial defaults (`SuiseiOptions` / env vars).
@@ -135,6 +144,7 @@ export function validateSchedulerSettings(settings: {
 export function loadRuntimeSettings(
   repo: SettingsRepository,
   initial: Partial<RuntimeSettings> = {},
+  options: RuntimeSettingsAccessOptions = {},
 ): RuntimeSettings {
   const stored = repo.getAll();
   const base: RuntimeSettings = {
@@ -151,6 +161,9 @@ export function loadRuntimeSettings(
   const stringField = (
     field:
       | "agentModel"
+      | "agentModelLow"
+      | "agentModelMedium"
+      | "agentModelHigh"
       | "plannerModel"
       | "judgeModel"
       | "supervisorModel"
@@ -158,7 +171,7 @@ export function loadRuntimeSettings(
       | "provider",
   ): string => {
     const k = keyFor(field);
-    return k in stored ? (stored[k] ?? "") : base[field];
+    return k in stored ? (stored[k] ?? "") : (base[field] ?? "");
   };
 
   const thinkingRaw =
@@ -207,6 +220,9 @@ export function loadRuntimeSettings(
 
   return {
     agentModel: stringField("agentModel"),
+    agentModelLow: stringField("agentModelLow"),
+    agentModelMedium: stringField("agentModelMedium"),
+    agentModelHigh: stringField("agentModelHigh"),
     plannerModel: stringField("plannerModel"),
     judgeModel: stringField("judgeModel"),
     supervisorModel: stringField("supervisorModel"),
@@ -253,6 +269,10 @@ export function loadRuntimeSettings(
       base.requeueOnMaxSubagents ?? false,
     ),
     factDedupEnabled: readBoolean(stored[keyFor("factDedupEnabled")], base.factDedupEnabled),
+    factSummaryEnabled: readBoolean(
+      stored[keyFor("factSummaryEnabled")],
+      base.factSummaryEnabled ?? true,
+    ),
     webAccessEnabled: readBoolean(
       stored[keyFor("webAccessEnabled")],
       base.webAccessEnabled ?? true,
@@ -274,6 +294,11 @@ export function loadRuntimeSettings(
     nekozukiBaseUrl: nekozukiUrlRaw.trim().replace(/\/+$/, ""),
     nekozukiMode,
     schedulePolicy,
+    restingAfterRounds: readPositiveInt(
+      stored[keyFor("restingAfterRounds")],
+      base.restingAfterRounds ?? 0,
+      0,
+    ),
     platformMaxContainers: readPositiveInt(
       stored[keyFor("platformMaxContainers")],
       base.platformMaxContainers,
@@ -332,12 +357,17 @@ export function loadRuntimeSettings(
       stored[keyFor("autoHintAfterTokensM")],
       base.autoHintAfterTokensM,
     ),
-    sandboxBackend:
-      stored[keyFor("sandboxBackend")] === "docker"
-        ? "docker"
-        : stored[keyFor("sandboxBackend")] === "local"
-          ? "local"
-          : (base.sandboxBackend ?? "local"),
+    sandboxBackend: (() => {
+      const storedBackend = stored[keyFor("sandboxBackend")];
+      const candidateBackend =
+        storedBackend === "docker" || storedBackend === "local" || storedBackend === "host"
+          ? storedBackend
+          : (base.sandboxBackend ?? "local");
+      if (candidateBackend === "host" && !options.allowHostSandbox) {
+        return "local";
+      }
+      return candidateBackend;
+    })(),
     sandboxDockerImage:
       stored[keyFor("sandboxDockerImage")]?.trim() ||
       base.sandboxDockerImage ||
@@ -369,14 +399,18 @@ export function saveRuntimeSettings(
   repo: SettingsRepository,
   patch: Partial<RuntimeSettings>,
   initial: Partial<RuntimeSettings> = {},
+  options: RuntimeSettingsAccessOptions = {},
 ): RuntimeSettings {
-  const current = loadRuntimeSettings(repo, initial);
+  const current = loadRuntimeSettings(repo, initial, options);
   const candidate: RuntimeSettings = { ...current };
   const writes: Array<[string, string]> = [];
 
   const checkString = (
     field:
       | "agentModel"
+      | "agentModelLow"
+      | "agentModelMedium"
+      | "agentModelHigh"
       | "plannerModel"
       | "judgeModel"
       | "supervisorModel"
@@ -404,7 +438,8 @@ export function saveRuntimeSettings(
       | "maxConcurrentTasks"
       | "maxConcurrentRemoteTasks"
       | "maxConcurrentLocalTasks"
-      | "autoHintAfterRounds",
+      | "autoHintAfterRounds"
+      | "restingAfterRounds",
     value: unknown,
     min = 1,
     max?: number,
@@ -442,6 +477,9 @@ export function saveRuntimeSettings(
   };
 
   checkString("agentModel", patch.agentModel);
+  checkString("agentModelLow", patch.agentModelLow);
+  checkString("agentModelMedium", patch.agentModelMedium);
+  checkString("agentModelHigh", patch.agentModelHigh);
   checkString("plannerModel", patch.plannerModel);
   checkString("judgeModel", patch.judgeModel);
   checkString("supervisorModel", patch.supervisorModel);
@@ -466,6 +504,7 @@ export function saveRuntimeSettings(
       | "autoScheduleEnabled"
       | "requeueOnMaxSubagents"
       | "factDedupEnabled"
+      | "factSummaryEnabled"
       | "webAccessEnabled"
       | "dynamicSubagentBudget"
       | "vollectionEnabled"
@@ -483,6 +522,7 @@ export function saveRuntimeSettings(
   checkBoolean("autoScheduleEnabled", patch.autoScheduleEnabled);
   checkBoolean("requeueOnMaxSubagents", patch.requeueOnMaxSubagents ?? patch.requeueOnMaxRounds);
   checkBoolean("factDedupEnabled", patch.factDedupEnabled);
+  checkBoolean("factSummaryEnabled", patch.factSummaryEnabled);
   checkBoolean("webAccessEnabled", patch.webAccessEnabled);
   checkBoolean("dynamicSubagentBudget", patch.dynamicSubagentBudget);
   checkBoolean("vollectionEnabled", patch.vollectionEnabled);
@@ -585,10 +625,20 @@ export function saveRuntimeSettings(
   checkNonNegativeNumber("autoHintAfterMinutes", patch.autoHintAfterMinutes);
   checkInt("autoHintAfterRounds", patch.autoHintAfterRounds, 0);
   checkNonNegativeNumber("autoHintAfterTokensM", patch.autoHintAfterTokensM);
+  checkInt("restingAfterRounds", patch.restingAfterRounds, 0);
 
   if (patch.sandboxBackend !== undefined) {
-    if (patch.sandboxBackend !== "local" && patch.sandboxBackend !== "docker") {
-      throw new Error("sandboxBackend must be 'local' or 'docker'");
+    if (
+      patch.sandboxBackend !== "local" &&
+      patch.sandboxBackend !== "docker" &&
+      patch.sandboxBackend !== "host"
+    ) {
+      throw new Error("sandboxBackend must be 'local', 'docker', or 'host'");
+    }
+    if (patch.sandboxBackend === "host" && !options.allowHostSandbox) {
+      throw new Error(
+        "sandboxBackend='host' 需要显式激活（请设置 SUISEI_ALLOW_HOST_SANDBOX=true 或传递 --allow-host-sandbox）",
+      );
     }
     candidate.sandboxBackend = patch.sandboxBackend;
     writes.push([keyFor("sandboxBackend"), patch.sandboxBackend]);
@@ -653,7 +703,7 @@ export function saveRuntimeSettings(
     repo.set(k, v, at);
   }
 
-  return loadRuntimeSettings(repo, initial);
+  return loadRuntimeSettings(repo, initial, options);
 }
 
 export const BUDGET_SETTING_KEYS = [
@@ -665,6 +715,7 @@ export const BUDGET_SETTING_KEYS = [
   "softTokenBudgetM",
   "hardTokenBudgetM",
   "factDedupEnabled",
+  "factSummaryEnabled",
   "dynamicSubagentBudget",
   "autoHintAfterMinutes",
   "autoHintAfterRounds",
@@ -681,6 +732,7 @@ export const SCHEDULER_SETTING_KEYS = [
   "autoScheduleEnabled",
   "requeueOnMaxSubagents",
   "schedulePolicy",
+  "restingAfterRounds",
   "platformMaxContainers",
   "maxConcurrentTasks",
   "maxConcurrentRemoteTasks",
@@ -724,6 +776,7 @@ export const CONCURRENCY_SETTING_KEYS = [
   "autoScheduleEnabled",
   "requeueOnMaxSubagents",
   "schedulePolicy",
+  "restingAfterRounds",
   "platformMaxContainers",
   "maxConcurrentTasks",
   "maxConcurrentRemoteTasks",
@@ -793,6 +846,7 @@ export function exportConcurrencyConfig(
       autoScheduleEnabled: runtime.autoScheduleEnabled,
       requeueOnMaxSubagents: runtime.requeueOnMaxSubagents ?? false,
       schedulePolicy: runtime.schedulePolicy,
+      restingAfterRounds: runtime.restingAfterRounds ?? 0,
       platformMaxContainers: runtime.platformMaxContainers,
       maxConcurrentTasks: runtime.maxConcurrentTasks,
       maxConcurrentRemoteTasks: runtime.maxConcurrentRemoteTasks,

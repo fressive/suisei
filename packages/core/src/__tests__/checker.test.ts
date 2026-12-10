@@ -368,6 +368,82 @@ describe("checker service", () => {
       );
     expect(passEdges.some((p) => p.sources?.includes(evidence.id))).toBe(true);
   });
+
+  it("reuses existing accepted validation Fact without creating duplicates or re-calling verify on duplicate flag", async () => {
+    const db = new Database(":memory:");
+    const repos = createSqliteRepositories(db);
+    const graph = new GraphService(repos);
+    const registry = new CheckerRegistry();
+    let verifyCalls = 0;
+    registry.register({
+      name: "tsec-submit",
+      async verify(ctx) {
+        verifyCalls += 1;
+        return {
+          passed: false,
+          accepted: true,
+          reason: `第 ${verifyCalls} 次：获得 450 分`,
+          factContent: `平台接受提交的 flag: ${ctx.result}`,
+        };
+      },
+    });
+    const checker = new CheckerService(graph, repos, registry);
+    const project = graph.createProject("P");
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "T",
+      origin: "o",
+      goals: [{ description: "get 3 flags", checkerKind: "programmatic", checkerName: "tsec-submit" }],
+    });
+    const goal = graph.listGoals(task.id)[0]!;
+    const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+
+    const first = await checker.commitVerdict({
+      taskId: task.id,
+      goalId: goal.id,
+      passed: false,
+      accepted: true,
+      reason: "第 2 个 flag 正确，获得 450 分，累计 900 分，还剩 1 个 flag",
+      factContent: "平台接受提交的 第 2 个 flag: flag{same-dup-1}（来源: container /tmp/flag.txt）",
+      evidenceFactIds: [origin.id],
+      checkedBy: "agent_1",
+    });
+    expect(first.reusedExisting).toBeUndefined();
+
+    // Even if a sibling agent receives a different idempotency message for the same flag,
+    // commitVerdict reuses the first validation Fact and does not create a second edge.
+    const secondCommit = await checker.commitVerdict({
+      taskId: task.id,
+      goalId: goal.id,
+      passed: false,
+      accepted: true,
+      reason: "该 flag 已提交过，幂等保护触发，当前已解 2/3",
+      factContent: "平台接受提交的 flag: flag{same-dup-1}（来源: sibling path）",
+      evidenceFactIds: [origin.id],
+      checkedBy: "agent_2",
+    });
+    expect(secondCommit.reusedExisting).toBe(true);
+    expect(secondCommit.fact.id).toBe(first.fact.id);
+    expect(
+      graph.listFacts(task.id).filter((f) => f.path === `validation/${goal.id}`),
+    ).toHaveLength(1);
+    expect(
+      graph
+        .getGraph(task.id)
+        .possibilities.filter((p) => p.toFactId === first.fact.id && p.creator === "checker"),
+    ).toHaveLength(1);
+
+    // checker.judge() short-circuits before calling verify() when the flag is already accepted.
+    const judgedDup = await checker.judge({
+      goalId: goal.id,
+      result: "flag{same-dup-1}",
+    });
+    expect(judgedDup.accepted).toBe(true);
+    expect(judgedDup.passed).toBe(false);
+    expect(judgedDup.reason).toContain("无需重复提交");
+    expect(verifyCalls).toBe(0);
+    db.close();
+  });
 });
 
 describe("judge output parsing", () => {

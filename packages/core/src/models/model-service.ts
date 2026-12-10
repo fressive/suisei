@@ -231,6 +231,9 @@ export interface ModelConfigExport {
   providerGroup: string;
   roles: {
     agent: ExportedRoleModelEntry;
+    agentLow?: ExportedRoleModelEntry;
+    agentMedium?: ExportedRoleModelEntry;
+    agentHigh?: ExportedRoleModelEntry;
     planner: ExportedRoleModelEntry;
     supervisor: ExportedRoleModelEntry;
     judge: ExportedRoleModelEntry;
@@ -1390,6 +1393,9 @@ export class ModelService {
     runtimeSettings: Pick<
       RuntimeSettings,
       | "agentModel"
+      | "agentModelLow"
+      | "agentModelMedium"
+      | "agentModelHigh"
       | "plannerModel"
       | "supervisorModel"
       | "judgeModel"
@@ -1494,6 +1500,18 @@ export class ModelService {
       runtimeSettings.agentModel,
       resolveThinking("subagent"),
     );
+    const agentLowRef = (runtimeSettings.agentModelLow ?? "").trim();
+    const agentMediumRef = (runtimeSettings.agentModelMedium ?? "").trim();
+    const agentHighRef = (runtimeSettings.agentModelHigh ?? "").trim();
+    const agentLowRole = agentLowRef
+      ? await resolveRole(agentLowRef, agentLowRef, resolveThinking("subagent"))
+      : undefined;
+    const agentMediumRole = agentMediumRef
+      ? await resolveRole(agentMediumRef, agentMediumRef, resolveThinking("subagent"))
+      : undefined;
+    const agentHighRole = agentHighRef
+      ? await resolveRole(agentHighRef, agentHighRef, resolveThinking("subagent"))
+      : undefined;
     const plannerEffective =
       runtimeSettings.plannerModel.trim() || runtimeSettings.agentModel.trim();
     const plannerRole = await resolveRole(
@@ -1518,7 +1536,16 @@ export class ModelService {
       (agentRole.vision ? agentRole.effectiveModelRef : "");
     const visionRole = await resolveRole(runtimeSettings.visionModel, visionEffective, "off");
 
-    const roleEntries = [agentRole, plannerRole, supervisorRole, judgeRole, visionRole];
+    const roleEntries = [
+      agentRole,
+      ...(agentLowRole ? [agentLowRole] : []),
+      ...(agentMediumRole ? [agentMediumRole] : []),
+      ...(agentHighRole ? [agentHighRole] : []),
+      plannerRole,
+      supervisorRole,
+      judgeRole,
+      visionRole,
+    ];
     const roleRefsByProvider = new Map<string, Set<string>>();
     for (const r of roleEntries) {
       if (r.provider && r.effectiveModelRef) {
@@ -1593,6 +1620,9 @@ export class ModelService {
       providerGroup: runtimeSettings.provider,
       roles: {
         agent: agentRole,
+        ...(agentLowRole ? { agentLow: agentLowRole } : {}),
+        ...(agentMediumRole ? { agentMedium: agentMediumRole } : {}),
+        ...(agentHighRole ? { agentHigh: agentHighRole } : {}),
         planner: plannerRole,
         supervisor: supervisorRole,
         judge: judgeRole,
@@ -1660,6 +1690,9 @@ export class ModelService {
       const rolesObj = rawRoles as Record<string, unknown>;
       const roleMapping = [
         ["agent", "agentModel"],
+        ["agentLow", "agentModelLow"],
+        ["agentMedium", "agentModelMedium"],
+        ["agentHigh", "agentModelHigh"],
         ["planner", "plannerModel"],
         ["supervisor", "supervisorModel"],
         ["judge", "judgeModel"],

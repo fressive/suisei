@@ -1,12 +1,14 @@
 import type { Repositories } from "../repositories/interfaces.ts";
 import { GraphService } from "../graph/graph-service.ts";
 import { CheckerService } from "../checker/checker-service.ts";
+import { isPositiveExplorationFact, type TaskStopReason } from "./orchestrator.ts";
 import { newId, now } from "../ids.ts";
 import type {
   AgentRunRecord,
   Fact,
   PossibilitySelectionMode,
   PossibilityWithSources,
+  RuntimeSettings,
   TaskRunPhase,
 } from "../types.ts";
 import type {
@@ -15,6 +17,7 @@ import type {
 } from "../plugins/target-circuit-breaker.ts";
 import {
   buildTaskSoftBudgetResetMeta,
+  hasAttemptedPlatformHint,
   hasFetchedPlatformHint,
   measureTaskActiveElapsedMs,
   measureTaskCostUsage,
@@ -66,6 +69,10 @@ import {
 } from "./edge-replay.ts";
 import type { FactSummarizer, FactSummaryResult } from "./fact-summarizer.ts";
 import { Orchestrator } from "./orchestrator.ts";
+import {
+  assessActualTaskDifficulty,
+  resolveModelForDifficulty,
+} from "./model-routing.ts";
 import { LlmPlanner, resolvePlanDispatchIds, type Planner } from "./planner.ts";
 import { rankOpenPossibilitiesByCost } from "./possibility-selector.ts";
 import { compileRetryHandoffDigest } from "./retry-handoff.ts";
@@ -119,7 +126,16 @@ export interface TaskRunnerOptions {
   /** Resolve hard cumulative million-token (`M`) cap for a Task (`0` = unlimited). */
   resolveHardTokenBudgetM?: (taskId: string) => number;
   /** Whether a Task exceeding its soft budget should rotate (true when queued+running > maxConcurrentTasks). */
+  /** Can trigger soft budget rotation. */
   canTriggerSoftBudget?: (taskId: string) => boolean;
+  /**
+   * Optional mercy window (ms) granted to already in-flight Subagents when a task-level
+   * soft time/cost budget expires: new dispatches halt while active Subagents get a bounded
+   * grace period to finish & submit results before rotating (`default: 90_000`; `0` disables).
+   */
+  softBudgetMercyMs?: number;
+  /** Maximum task-level soft-budget mercy renewals while positive progress arrives (`default: 2`; `<= 0` = unlimited). */
+  softBudgetMercyMaxRenewals?: number;
   /** @deprecated Legacy alias for `resolveSoftTimeBudgetMinutes`. */
   resolveTimeBudgetMinutes?: (taskId: string) => number;
   /** @deprecated Legacy alias for `resolveHardCostBudgetUsd`. */
@@ -161,6 +177,11 @@ export interface TaskRunnerOptions {
    * using live complexity & efficiency metrics. Defaults to `false` (fixed budget).
    */
   dynamicSubagentBudget?: boolean;
+  /** Optional runtime settings reader used for tiered agent model routing by actual difficulty. */
+  getRuntimeSettings?: () => Pick<
+    RuntimeSettings,
+    "agentModel" | "agentModelLow" | "agentModelMedium" | "agentModelHigh"
+  >;
   log?: (level: "info" | "warn" | "error", message: string) => void;
   onRound?: (round: number) => void;
   onPhase?: (phase: TaskRunPhase, round: number, detail?: string) => void;
@@ -216,6 +237,19 @@ export interface TaskRunCallbacks {
   }) => void;
 }
 
+export type TaskRunExitReason =
+  | "completed"
+  | "soft_time_budget"
+  | "soft_cost_budget"
+  | "hard_time_budget"
+  | "hard_cost_budget"
+  | "max_subagents"
+  | "no_candidates"
+  | "target_circuit_breaker"
+  | "llm_deferred"
+  | "stopped"
+  | "aborted";
+
 export interface RunSummary {
   taskId: string;
   /** Number of planning cycles executed. */
@@ -225,6 +259,8 @@ export interface RunSummary {
   /** Effective total Subagent limit for this run. */
   maxSubagents: number;
   completed: boolean;
+  /** Explicit terminal classification explaining why this execution slice finished. */
+  exitReason?: TaskRunExitReason;
   factsAdded: number;
   possibilitiesDeclared: number;
   goalsSatisfied: string[];
@@ -297,6 +333,7 @@ export class TaskRunner {
         | "resolveTokenBudgetM"
         | "resolvePossibilitySelectionMode"
         | "resolveAutoHintAfterMinutes"
+        | "getRuntimeSettings"
       >
     >,
   ): void {
@@ -492,14 +529,39 @@ export class TaskRunner {
     let rounds = 0;
     let dispatchedSubagents = 0;
     let factsAdded = 0;
+    let positiveFactsAdded = 0;
+    let currentRunNewGoalsCount = 0;
+    let currentRunBreakthroughsCount = 0;
+    let lastHighValueProgressAtMs = 0;
+    let lastPositiveFactAtMs = 0;
+    const initiallySatisfiedGoalIds = new Set(
+      graph
+        .listGoals(taskId)
+        .filter((g) => g.satisfied)
+        .map((g) => g.id),
+    );
     let possibilitiesDeclared = 0;
     const goalsSatisfied: string[] = [];
     let breakthroughBonusGranted = false;
     let breakthroughBonusCount = 0;
-    const grantedBreakthroughFactIds = new Set<string>();
+    const grantedBreakthroughFactIds = new Set<string>(
+      initialTask?.meta?.breakthroughBonusFactIds ?? [],
+    );
     let activeBreakthroughFocusFacts: Fact[] = [];
-    const adjudicatedBreakthroughIds = new Set<string>();
-    const exhaustedBreakthroughIds = new Set<string>();
+    const adjudicatedBreakthroughIds = new Set<string>(
+      initialTask?.meta?.adjudicatedBreakthroughFactIds ?? [],
+    );
+    const exhaustedBreakthroughIds = new Set<string>(
+      initialTask?.meta?.exhaustedBreakthroughFactIds ?? [],
+    );
+    const persistBreakthroughMeta = (): void => {
+      if (!graph.getTask(taskId)) return;
+      graph.updateTaskMeta(taskId, {
+        breakthroughBonusFactIds: Array.from(grantedBreakthroughFactIds),
+        adjudicatedBreakthroughFactIds: Array.from(adjudicatedBreakthroughIds),
+        exhaustedBreakthroughFactIds: Array.from(exhaustedBreakthroughIds),
+      });
+    };
     const frozenScopes = new Map<string, string>();
     let plannerHasSeenCurrentBreakthrough = false;
     let consecutiveStalledBtRounds = 0;
@@ -537,6 +599,8 @@ export class TaskRunner {
       };
     };
     let stoppedOnNoCandidates = false;
+    let noCandidatesRecoveryAttempted = false;
+    let circuitBreakerTripped = false;
     let stopNewDispatches = false;
     let consecutivePlannerErrors = 0;
     let windowSettledRuns = 0;
@@ -550,6 +614,7 @@ export class TaskRunner {
     const settledRoundsForHealth = new Set<number>();
     let lastFactSummary: FactSummaryResult | undefined;
     let lastPlannerAgentId: string | undefined;
+    let lastLoggedRoutedModelKey: string | undefined;
     let startupTaskLaunched = false;
 
     interface InFlightDispatch {
@@ -680,6 +745,15 @@ export class TaskRunner {
     let hardBudgetKind: "time" | "cost" | undefined;
     let hardBudgetReason: string | undefined;
 
+    const DEFAULT_SOFT_BUDGET_MERCY_MS = 90_000;
+    const DEFAULT_SOFT_BUDGET_MERCY_MAX_RENEWALS = 2;
+    let softBudgetMercyActive = false;
+    let softBudgetMercyTriggered = false;
+    let softBudgetMercyDeadlineMs = 0;
+    let softBudgetMercyKind: "time" | "cost" | undefined;
+    let softBudgetMercyReason: string | undefined;
+    let softBudgetMercyTimer: NodeJS.Timeout | undefined;
+
     let timeBudgetTimer: NodeJS.Timeout | undefined;
     let cachedBaseSoftBudgetRaw: number | undefined;
     let cachedScaledSoftBudgetMs = 0;
@@ -707,6 +781,12 @@ export class TaskRunner {
         timeBudgetTimer = undefined;
       }
     };
+    const clearSoftBudgetMercyTimer = (): void => {
+      if (softBudgetMercyTimer) {
+        clearTimeout(softBudgetMercyTimer);
+        softBudgetMercyTimer = undefined;
+      }
+    };
     const resolveSoftTimeBudgetMs = (): number => {
       if (!enforceSoftTimeBudget) return 0;
       const explicitSoft = runOptions?.softTimeBudgetMinutes ?? runOptions?.timeBudgetMinutes;
@@ -725,9 +805,14 @@ export class TaskRunner {
         if (explicitSoft !== undefined) {
           cachedScaledSoftBudgetMs = Math.round(raw * 60_000);
         } else {
+          const scheduleRound = Math.max(
+            0,
+            Math.floor(graph.getTask(taskId)?.meta?.scheduleRound ?? 0),
+          );
           const budgetPlan = resolveDynamicTaskTimeBudgetMinutes({
             baseMinutes: raw,
             expectedFlags: expectedFlags ?? 1,
+            scheduleRound,
             hasPriorRun: startupHasPriorRun,
             ...(startupPriorCausal ? { priorCausal: startupPriorCausal } : {}),
             priorWasteRatio: startupPriorWasteRatio,
@@ -751,37 +836,159 @@ export class TaskRunner {
       return Math.round(raw * 60_000);
     };
     const computeRemainingBudgetMs = (): number | undefined => {
-      const softBudgetMs = resolveSoftTimeBudgetMs();
+      // Only hard cumulative budgets impose a strict per-Subagent ceiling; soft rotation
+      // clocks must never truncate healthy Subagents mid-dispatch (they govern dispatch
+      // admission & velocity-checked Mercy drain instead).
       const hardBudgetMs = resolveHardTimeBudgetMs();
-      let minRemaining: number | undefined;
-      const bg = listBgCostRecords();
-
-      if (hardBudgetMs > 0) {
-        const cumulativeElapsedMs = measureTaskActiveElapsedMs(this.options.repos, taskId, {
-          currentRunStartedAtMs: runStartedAtMs,
-          backgroundTasks: bg,
-        });
-        minRemaining = Math.max(1_000, hardBudgetMs - cumulativeElapsedMs);
-      }
-
-      if (softBudgetMs > 0 && canTriggerSoft()) {
-        const currentTaskForBudget = graph.getTask(taskId);
-        const resetAtMsRaw = currentTaskForBudget?.meta?.timeBudgetResetAt
-          ? Date.parse(currentTaskForBudget.meta.timeBudgetResetAt)
-          : Number.NaN;
-        const budgetSinceMs = Number.isFinite(resetAtMsRaw) ? resetAtMsRaw : undefined;
-        const softElapsedMs = measureTaskActiveElapsedMs(this.options.repos, taskId, {
-          currentRunStartedAtMs: runStartedAtMs,
-          backgroundTasks: bg,
-          ...(budgetSinceMs !== undefined ? { sinceMs: budgetSinceMs } : {}),
-        });
-        const softRem = Math.max(1_000, softBudgetMs - softElapsedMs);
-        minRemaining = minRemaining !== undefined ? Math.min(minRemaining, softRem) : softRem;
-      }
-
-      return minRemaining;
+      if (hardBudgetMs <= 0) return undefined;
+      const cumulativeElapsedMs = measureTaskActiveElapsedMs(this.options.repos, taskId, {
+        currentRunStartedAtMs: runStartedAtMs,
+        backgroundTasks: listBgCostRecords(),
+      });
+      return Math.max(1_000, hardBudgetMs - cumulativeElapsedMs);
     };
-    const syncTimeBudget = (): boolean => {
+      const hardRemainingTimeMs = (): number | undefined => {
+        const hardMs = resolveHardTimeBudgetMs();
+        if (hardMs <= 0) return undefined;
+        const elapsed = measureTaskActiveElapsedMs(this.options.repos, taskId, {
+          currentRunStartedAtMs: runStartedAtMs,
+          backgroundTasks: listBgCostRecords(),
+        });
+        return hardMs - elapsed;
+      };
+      const finalizeSoftBudgetStop = (kind: "time" | "cost", reasonText: string): void => {
+        softBudgetExhausted = true;
+        softBudgetKind = kind;
+        softBudgetReason = reasonText;
+        softBudgetMercyActive = false;
+        clearSoftBudgetMercyTimer();
+        stopTimeBudgetTimer();
+        stopHintWatchdog();
+        const stopReason: TaskStopReason =
+          kind === "cost" ? "task_soft_cost_budget_exhausted" : "task_time_budget_exhausted";
+        this.log(
+          "warn",
+          kind === "cost"
+            ? `task ${taskId} 已达到任务软 Cost/Token 预算 (${reasonText})，结束本轮占用并转为 active 移至队尾`
+            : `task ${taskId} 已达到任务时间预算（软预算: ${reasonText}），结束本轮占用并转为 active 移至队尾`,
+        );
+        orchestrator.stopTaskAgents(taskId, stopReason);
+        runController.abort(stopReason);
+      };
+      const triggerSoftBudgetWithMercy = (
+        kind: "time" | "cost",
+        reasonText: string,
+        hardRemainingMs?: number,
+      ): boolean => {
+        if (softBudgetExhausted || hardBudgetExhausted || signal.aborted) return true;
+        if (softBudgetMercyActive) {
+          if (Date.now() >= softBudgetMercyDeadlineMs) {
+            finalizeSoftBudgetStop(softBudgetMercyKind ?? kind, softBudgetMercyReason ?? reasonText);
+            return true;
+          }
+          return false;
+        }
+        if (!softBudgetMercyTriggered && inFlight.size > 0) {
+          const configuredMercy = this.options.softBudgetMercyMs;
+          let requestedMercyMs = 0;
+          if (configuredMercy !== undefined) {
+            requestedMercyMs = Math.max(0, Math.floor(configuredMercy));
+          } else if (kind === "time") {
+            if (cachedScaledSoftBudgetMs >= 5_000) {
+              requestedMercyMs = Math.min(
+                DEFAULT_SOFT_BUDGET_MERCY_MS,
+                Math.max(20_000, Math.round(cachedScaledSoftBudgetMs * 0.25)),
+              );
+            } else if (orchestrator.hasActiveSubagentActivity?.(taskId)) {
+              requestedMercyMs = 30_000;
+            }
+          } else {
+            requestedMercyMs = Math.min(DEFAULT_SOFT_BUDGET_MERCY_MS, 60_000);
+          }
+          const hardRem = hardRemainingMs ?? hardRemainingTimeMs();
+          if (hardRem !== undefined && Number.isFinite(hardRem)) {
+            requestedMercyMs = Math.min(requestedMercyMs, Math.max(0, Math.floor(hardRem - 500)));
+          }
+          if (requestedMercyMs > 0) {
+            softBudgetMercyTriggered = true;
+            softBudgetMercyActive = true;
+            softBudgetMercyKind = kind;
+            softBudgetMercyReason = reasonText;
+            softBudgetMercyDeadlineMs = Date.now() + requestedMercyMs;
+            stopNewDispatches = true;
+            stopHintWatchdog();
+            const mercySec = Math.max(1, Math.round(requestedMercyMs / 1000));
+            const mercyReason: TaskStopReason =
+              kind === "cost" ? "task_soft_cost_budget_exhausted" : "task_time_budget_exhausted";
+            this.log(
+              "info",
+              `task ${taskId} 已达到软${kind === "cost" ? "费用/Token " : "时间"}预算 (${reasonText})，停止新派发并为在途 ${inFlight.size} 个 Subagent 开启 ${mercySec}s Mercy Timeout 宽限`,
+            );
+            orchestrator.notifyTaskAgentsMercy?.(taskId, mercyReason, requestedMercyMs);
+            clearSoftBudgetMercyTimer();
+            const countPositiveFacts = (): number =>
+              graph.listFacts(taskId).filter((f) => isPositiveExplorationFact(f)).length;
+            let mercyFactsSnapshot = countPositiveFacts();
+            let mercyGoalsSnapshot = goalsSatisfied.length;
+            let mercyRenewals = 0;
+            const configuredMaxMercyRenewals = this.options.softBudgetMercyMaxRenewals;
+            const maxMercyRenewals =
+              configuredMaxMercyRenewals === undefined
+                ? DEFAULT_SOFT_BUDGET_MERCY_MAX_RENEWALS
+                : configuredMaxMercyRenewals > 0 && Number.isFinite(configuredMaxMercyRenewals)
+                  ? Math.floor(configuredMaxMercyRenewals)
+                  : 0;
+            const armSoftMercyTimer = (waitMs: number): void => {
+              softBudgetMercyTimer = setTimeout(() => {
+                softBudgetMercyTimer = undefined;
+                if (softBudgetExhausted || hardBudgetExhausted || signal.aborted) return;
+                if (inFlight.size === 0 || isTaskTerminalOrSatisfied()) return;
+                const curFactsCount = countPositiveFacts();
+                const deltaFacts = Math.max(0, curFactsCount - mercyFactsSnapshot);
+                const deltaGoals = Math.max(0, goalsSatisfied.length - mercyGoalsSnapshot);
+                const hardRemNow = hardRemainingTimeMs();
+                const hardAllowsRenewal =
+                  hardRemNow === undefined || (Number.isFinite(hardRemNow) && hardRemNow > 1_000);
+                const renewalCapAllows = maxMercyRenewals === 0 || mercyRenewals < maxMercyRenewals;
+                if ((deltaFacts > 0 || deltaGoals > 0) && hardAllowsRenewal && renewalCapAllows) {
+                  let renewMs = requestedMercyMs;
+                  if (hardRemNow !== undefined && Number.isFinite(hardRemNow)) {
+                    renewMs = Math.min(renewMs, Math.max(0, Math.floor(hardRemNow - 500)));
+                  }
+                  if (renewMs > 0) {
+                    mercyRenewals += 1;
+                    mercyFactsSnapshot = curFactsCount;
+                    mercyGoalsSnapshot = goalsSatisfied.length;
+                    softBudgetMercyDeadlineMs = Date.now() + renewMs;
+                    const renewSec = Math.max(1, Math.round(renewMs / 1000));
+                    this.log(
+                      "info",
+                      `task ${taskId} 软预算 Mercy 租约检测到新进展 (+${deltaFacts} Facts, +${deltaGoals} Goals)，自动续期 #${mercyRenewals} (+${renewSec}s)`,
+                    );
+                    armSoftMercyTimer(renewMs);
+                    return;
+                  }
+                }
+                const waitSec = Math.max(1, Math.round(waitMs / 1000));
+                this.log(
+                  "warn",
+                  `task ${taskId} 软预算 Mercy Timeout (${waitSec}s) 到期且无新增进展，强制回收仍在途的 ${inFlight.size} 个 Subagent`,
+                );
+                finalizeSoftBudgetStop(kind, reasonText);
+              }, waitMs);
+              softBudgetMercyTimer.unref?.();
+            };
+            armSoftMercyTimer(requestedMercyMs);
+            const waiter = notifySettled;
+            notifySettled = null;
+            waiter?.();
+            return false;
+          }
+        }
+        finalizeSoftBudgetStop(kind, reasonText);
+        return true;
+      };
+      const syncTimeBudget = (): boolean => {
       if (softBudgetExhausted || hardBudgetExhausted) return true;
       if (!enforceTimeBudget || signal.aborted) {
         stopTimeBudgetTimer();
@@ -811,6 +1018,8 @@ export class TaskRunner {
           hardBudgetExhausted = true;
           hardBudgetKind = "time";
           hardBudgetReason = `时间 ${(cumulativeElapsedMs / 60_000).toFixed(2)}m / ${(hardBudgetMs / 60_000).toFixed(2)}m`;
+          softBudgetMercyActive = false;
+          clearSoftBudgetMercyTimer();
           stopTimeBudgetTimer();
           stopHintWatchdog();
           this.log(
@@ -825,7 +1034,7 @@ export class TaskRunner {
       }
 
       let nextSoftRemainingMs: number | undefined;
-      if (softBudgetMs > 0) {
+      if (softBudgetMs > 0 && !softBudgetMercyActive) {
         const currentTaskForBudget = graph.getTask(taskId);
         const resetAtMsRaw = currentTaskForBudget?.meta?.timeBudgetResetAt
           ? Date.parse(currentTaskForBudget.meta.timeBudgetResetAt)
@@ -844,9 +1053,22 @@ export class TaskRunner {
           }
           if (canTriggerSoft()) {
             const current = currentTaskForBudget!;
-            // Grant a single momentum grace extension when a real (>=1m) run is actively
-            // harvesting multi-flag targets or deep in-flight DFS exploitation.
+            // Grant a single bounded (+0.5x, capped at 10m) momentum grace extension
+            // ONLY when THIS run achieved recent high-value progress (new Goal sealed,
+            // breakthrough Fact, or recent non-stalled deep chain expansion), never on
+            // stale prior-round partial flags with zero progress in the current slice.
             if (cachedScaledSoftBudgetMs >= 60_000 && !graceExtensionApplied && !manualControl) {
+              for (const g of graph.listGoals(taskId)) {
+                if (
+                  g.satisfied &&
+                  !initiallySatisfiedGoalIds.has(g.id) &&
+                  !goalsSatisfied.includes(g.id)
+                ) {
+                  currentRunNewGoalsCount += 1;
+                  lastHighValueProgressAtMs = Date.now();
+                  goalsSatisfied.push(g.id);
+                }
+              }
               const allFactsNow = graph.listFacts(taskId);
               const allPossNow = graph.listPossibilities(taskId);
               const causalNow = computeCausalDifficulty({
@@ -857,48 +1079,46 @@ export class TaskRunner {
               });
               const liveMetricsNow = buildTaskMetrics(this.options.repos, taskId);
               const wasteRatioNow = liveMetricsNow?.costBreakdown.wasteRatio ?? 0;
-              const possByIdNow = new Map(allPossNow.map((p) => [p.id, p]));
-              const categoryNow = orchestrator.resolveTaskCategory(taskId);
-              const hasInFlightDfs = Array.from(inFlight.values()).some((item) => {
-                const p = possByIdNow.get(item.possibilityId);
-                return p ? resolvePossibilitySearchMode(p, categoryNow) === "dfs" : false;
-              });
+              const recentProgressWindowMs = Math.min(
+                10 * 60_000,
+                Math.max(60_000, Math.round(cachedScaledSoftBudgetMs * 0.65)),
+              );
+              const nowCheckMs = Date.now();
+              const hasRecentHighValue =
+                lastHighValueProgressAtMs > 0 &&
+                nowCheckMs - lastHighValueProgressAtMs <= recentProgressWindowMs;
+              const hasRecentPositive =
+                lastPositiveFactAtMs > 0 &&
+                nowCheckMs - lastPositiveFactAtMs <= recentProgressWindowMs;
               const partialFlagProgress =
+                (currentRunNewGoalsCount > 0 || (hasRecentHighValue && currentRunBreakthroughsCount > 0)) &&
                 causalNow.acceptedFlagCount > 0 &&
                 causalNow.acceptedFlagCount < causalNow.expectedFlagCount;
               const deepProgress =
+                (hasRecentHighValue || hasRecentPositive) &&
                 causalNow.currentMaxCausalDepth >= 3 &&
-                factsAdded > 0 &&
+                positiveFactsAdded > 0 &&
                 wasteRatioNow < 0.55;
-              const activeDfsProgress =
-                hasInFlightDfs && causalNow.currentMaxCausalDepth >= 2 && wasteRatioNow < 0.6;
-              if (partialFlagProgress || deepProgress || activeDfsProgress) {
+              if (partialFlagProgress || deepProgress) {
                 graceExtensionApplied = true;
+                // High-progress one-time bounded extension (+0.5x of slice budget, max 10m, non-stacking).
                 graceExtraMs = Math.min(
-                  8 * 60_000,
-                  Math.max(60_000, Math.round(cachedScaledSoftBudgetMs * 0.35)),
+                  10 * 60_000,
+                  Math.max(60_000, Math.round(cachedScaledSoftBudgetMs * 0.5)),
                 );
                 const graceMin = (graceExtraMs / 60_000).toFixed(1);
                 this.log(
                   "info",
-                  `task ${taskId}: 检测到高价值进展/在途 DFS，触发一次性软时间宽限 +${graceMin} 分钟`,
+                  `task ${taskId}: 检测到本轮近期高价值进展/在途 DFS，触发一次性软时间顺延 +${graceMin} 分钟（0.5×，封顶 10 分钟，不叠加）`,
                 );
-                softRemainingMs = graceExtraMs;
+                softRemainingMs += graceExtraMs;
               }
             }
             if (softRemainingMs <= 0) {
-              softBudgetExhausted = true;
-              softBudgetKind = "time";
-              softBudgetReason = `时间 ${(softElapsedMs / 60_000).toFixed(2)}m / ${(softBudgetMs / 60_000).toFixed(2)}m`;
-              stopTimeBudgetTimer();
-              stopHintWatchdog();
-              this.log(
-                "warn",
-                `task ${taskId} 已达到任务时间预算（软预算: ${(softElapsedMs / 60_000).toFixed(2)}/${(softBudgetMs / 60_000).toFixed(2)} 分钟），结束本轮占用并转为 active 移至队尾`,
-              );
-              orchestrator.stopTaskAgents(taskId, "task_time_budget_exhausted");
-              runController.abort("task_time_budget_exhausted");
-              return true;
+              const reasonText = `${(softElapsedMs / 60_000).toFixed(2)}m / ${(softBudgetMs / 60_000).toFixed(2)}m`;
+              if (triggerSoftBudgetWithMercy("time", `时间 ${reasonText}`, nextHardRemainingMs)) {
+                return true;
+              }
             }
           } else if (!loggedSoftTimeSuppressed) {
             loggedSoftTimeSuppressed = true;
@@ -1003,6 +1223,8 @@ export class TaskRunner {
           reasons.push(`Token ${usage.totalTokensM.toFixed(3)}M / ${hardLimits.tokenM.toFixed(3)}M`);
         }
         hardBudgetReason = reasons.join(", ");
+        softBudgetMercyActive = false;
+        clearSoftBudgetMercyTimer();
         stopTimeBudgetTimer();
         stopHintWatchdog();
         this.log(
@@ -1030,18 +1252,10 @@ export class TaskRunner {
         }
         const reasonStr = reasons.join(", ");
         if (canTriggerSoft()) {
-          softBudgetExhausted = true;
-          softBudgetKind = "cost";
-          softBudgetReason = reasonStr;
-          stopTimeBudgetTimer();
-          stopHintWatchdog();
-          this.log(
-            "warn",
-            `task ${taskId} 已达到任务软 Cost/Token 预算 (${reasonStr})，结束本轮占用并转为 active 移至队尾`,
-          );
-          orchestrator.stopTaskAgents(taskId, "task_soft_cost_budget_exhausted");
-          runController.abort("task_soft_cost_budget_exhausted");
-          return true;
+          if (triggerSoftBudgetWithMercy("cost", reasonStr)) {
+            return true;
+          }
+          return false;
         }
         if (!loggedSoftCostSuppressed) {
           loggedSoftCostSuppressed = true;
@@ -1059,7 +1273,7 @@ export class TaskRunner {
       stopAutoHintDeadlineTimer();
       if (!this.options.maybeAutoFetchHint || !this.options.resolveAutoHintAfterMinutes) return;
       if (this.isHalted(taskId, signal, manualControl)) return;
-      if (hasFetchedPlatformHint(graph.listFacts(taskId))) return;
+      if (hasAttemptedPlatformHint(graph.listFacts(taskId), graph.getTask(taskId)?.meta)) return;
       const afterMinutes = this.options.resolveAutoHintAfterMinutes(taskId);
       if (typeof afterMinutes !== "number" || !Number.isFinite(afterMinutes) || afterMinutes <= 0) {
         return;
@@ -1079,6 +1293,7 @@ export class TaskRunner {
     const onSessionAbort = (): void => {
       stopHintWatchdog();
       stopTimeBudgetTimer();
+      clearSoftBudgetMercyTimer();
     };
     signal.addEventListener("abort", onSessionAbort, { once: true });
     if (
@@ -1132,8 +1347,14 @@ export class TaskRunner {
 
     const collectSatisfiedGoals = (): void => {
       for (const goal of graph.listGoals(taskId)) {
-        if (goal.satisfied && !goalsSatisfied.includes(goal.id)) {
-          goalsSatisfied.push(goal.id);
+        if (goal.satisfied) {
+          if (!initiallySatisfiedGoalIds.has(goal.id) && !goalsSatisfied.includes(goal.id)) {
+            currentRunNewGoalsCount += 1;
+            lastHighValueProgressAtMs = Date.now();
+          }
+          if (!goalsSatisfied.includes(goal.id)) {
+            goalsSatisfied.push(goal.id);
+          }
         }
       }
     };
@@ -1175,7 +1396,18 @@ export class TaskRunner {
       const winningFactSet = new Set(liveDifficulty?.winningFactIds ?? []);
       const winningPossibilitySet = new Set(liveDifficulty?.winningPossibilityIds ?? []);
 
+      const positiveCommitted = res.committed.filter((f) => isPositiveExplorationFact(f));
       factsAdded += res.committed.length;
+      positiveFactsAdded += positiveCommitted.length;
+      if (positiveCommitted.length > 0) {
+        lastPositiveFactAtMs = Date.now();
+      }
+      if (
+        res.claimedGoalIds.length > 0 ||
+        res.committed.some((f) => isBreakthroughFact(f) || isAcceptedValidationFact(f))
+      ) {
+        lastHighValueProgressAtMs = Date.now();
+      }
       possibilitiesDeclared += res.newPossibilities.length;
       btSettledSinceProgress += 1;
       if (frozenScopes.size > 0 && res.newPossibilities.length > 0) {
@@ -1292,7 +1524,12 @@ export class TaskRunner {
         return false;
       }
       const activeFacts = graph.listActiveFacts(taskId);
-      const breakthroughs = activeFacts.filter((fact) => isBreakthroughFact(fact));
+      const breakthroughs = activeFacts.filter(
+        (fact) =>
+          isBreakthroughFact(fact) &&
+          !grantedBreakthroughFactIds.has(fact.id) &&
+          !exhaustedBreakthroughIds.has(fact.id),
+      );
       if (breakthroughs.length === 0) {
         return false;
       }
@@ -1313,9 +1550,12 @@ export class TaskRunner {
       breakthroughBonusGranted = true;
       breakthroughBonusCount = bonus.bonusSubagents;
       maxSubagents += bonus.bonusSubagents;
+      currentRunBreakthroughsCount += breakthroughs.length;
+      lastHighValueProgressAtMs = Date.now();
       for (const bf of breakthroughs) {
         grantedBreakthroughFactIds.add(bf.id);
       }
+      persistBreakthroughMeta();
       activeBreakthroughFocusFacts = breakthroughs.slice(-3);
       this.log(
         "info",
@@ -1404,6 +1644,9 @@ export class TaskRunner {
           if (byFactId === btId) frozenScopes.delete(scopeKey);
         }
       }
+      if (evalRes.exhaustBreakthroughIds.length > 0) {
+        persistBreakthroughMeta();
+      }
       if (evalRes.exhaustBreakthroughIds.length === 0) {
         frozenScopes.clear();
       } else {
@@ -1470,6 +1713,7 @@ export class TaskRunner {
         adjudicatedBreakthroughIds.add(bf.id);
         grantedBreakthroughFactIds.add(bf.id);
       }
+      persistBreakthroughMeta();
       if (activeBreakthroughFocusFacts.length === 0) {
         activeBreakthroughFocusFacts = unadjudicatedBreakthroughs.slice(-3);
       }
@@ -1553,7 +1797,7 @@ export class TaskRunner {
 
     const settleAllInFlight = async (): Promise<void> => {
       while (inFlight.size > 0 || settledQueue.length > 0) {
-        drainSettled(false);
+        drainSettled(softBudgetMercyActive);
         if (inFlight.size === 0) break;
         await Promise.race(Array.from(inFlight.values(), (item) => item.donePromise));
       }
@@ -1742,6 +1986,7 @@ export class TaskRunner {
           healthWindowStartFactSeq = allFacts.reduce((max, f) => Math.max(max, f.seq), 0);
           settledRoundsForHealth.clear();
           if (!health.healthy && health.tripped) {
+            circuitBreakerTripped = true;
             this.log(
               "error",
               `task ${taskId} 在第 ${rounds} 轮前触发靶机熔断，终止任务: ${health.reason ?? "target unavailable"}`,
@@ -1822,6 +2067,9 @@ export class TaskRunner {
               });
               if (finalized.restoredFact) {
                 factsAdded += 1;
+                if (isPositiveExplorationFact(finalized.restoredFact)) {
+                  positiveFactsAdded += 1;
+                }
               }
               this.log(
                 runRecover.status === "completed" ? "info" : "warn",
@@ -2051,6 +2299,38 @@ export class TaskRunner {
           return null;
         }
 
+        // Wake Planner if a newly-landed negative/* boundary shares non-origin premises
+        // with a ready open candidate created before it, so FastPool never dispatches
+        // stale hypotheses that were invalidated by sibling runs.
+        const newNegativeFacts = taskFactsNow.filter(
+          (fact) =>
+            fact.seq > lastPlannerFactSeq &&
+            !retractedSet.has(fact.id) &&
+            fact.path.trim().toLowerCase().startsWith("negative/"),
+        );
+        if (newNegativeFacts.length > 0) {
+          const originIgnored = originFactIds(taskFactsNow);
+          const negSourceSharedIds = new Set<string>();
+          for (const p of taskPossibilitiesNow) {
+            const pTargetMatch = newNegativeFacts.some(
+              (nf) => p.toFactId === nf.id || p.targets?.includes(nf.id),
+            );
+            if (!pTargetMatch) continue;
+            for (const sid of p.sources) {
+              if (!originIgnored.has(sid)) negSourceSharedIds.add(sid);
+            }
+          }
+          const maxNewNegSeq = newNegativeFacts.reduce((m, f) => Math.max(m, f.seq), 0);
+          const hasStaleCandidate = taskPossibilitiesNow.some((p) => {
+            if (!highValueReadySet.has(p.id)) return false;
+            if (p.seq >= maxNewNegSeq) return false;
+            return p.sources.some((sid) => negSourceSharedIds.has(sid));
+          });
+          if (hasStaleCandidate) {
+            return null;
+          }
+        }
+
         const selectForDispatch = (
           supervisor as {
             selectForDispatch?: (
@@ -2103,7 +2383,18 @@ export class TaskRunner {
         lastPlannerAgentId = plannerAgentId;
         sessionPlannerIds.add(plannerAgentId);
         try {
-          if (this.options.factSummarizer) {
+          const summarizerEnabled = Boolean(
+            this.options.factSummarizer &&
+              (typeof this.options.factSummarizer.isEnabled === "function"
+                ? this.options.factSummarizer.isEnabled()
+                : true),
+          );
+          if (!summarizerEnabled) {
+            // Clear any cached digest when summary compression is disabled mid-task
+            // so Planner immediately receives raw Facts instead of stale summary text.
+            lastFactSummary = undefined;
+          }
+          if (summarizerEnabled && this.options.factSummarizer) {
             emitPhase("planning", rounds, `压缩第 ${rounds} 次规划事实摘要`);
             try {
               const summarized = await this.options.factSummarizer.summarize({
@@ -2135,7 +2426,7 @@ export class TaskRunner {
           // Re-check auto-hint right before planning (or wait for an in-flight
           // watchdog check) and refresh `state` so the Planner receives any hint
           // fetched during summarization or target health checks.
-          if (this.options.factSummarizer || activeAutoHintPromise) {
+          if (summarizerEnabled || activeAutoHintPromise) {
             await triggerAutoHintCheck(rounds, "check");
             state = orchestrator.readTaskState(taskId);
           }
@@ -2189,6 +2480,42 @@ export class TaskRunner {
                 omittedFactCount: prunedPlanFacts.omittedCount,
               }
             : undefined;
+          const planRuns =
+            this.options.repos.agentRuns.listSummariesByTask?.(taskId) ??
+            this.options.repos.agentRuns.listByTask(taskId);
+          const planBudgetRemainingMs = computeRemainingBudgetMs();
+          const planRanked = rankOpenPossibilitiesByCost({
+            possibilities: state.possibilities,
+            facts: state.facts,
+            goals: state.goals,
+            retractedFactIds: planRetracted,
+            agentRuns: planRuns,
+            backgroundTasks: listBgCostRecords(),
+            ...(taskCategory ? { category: taskCategory } : {}),
+            ...(expectedFlags !== undefined ? { expectedFlagCount: expectedFlags } : {}),
+            ...(planBudgetRemainingMs !== undefined
+              ? { remainingTimeBudgetMs: planBudgetRemainingMs }
+              : {}),
+          });
+          const openPossibilityAnnotations: Record<string, string> = {};
+          for (const item of planRanked.ranked) {
+            if (item.saturated) {
+              openPossibilityAnnotations[item.possibilityId] =
+                `[A*:SAT k=${item.failureCount}，需新突破或换机制路径才能解冻]`;
+            } else if (item.preconditionsUnmet) {
+              openPossibilityAnnotations[item.possibilityId] =
+                "[A*:PRECONDITIONS_UNMET，前置条件尚未满足]";
+            } else {
+              const planPos = state.possibilities.find((p) => p.id === item.possibilityId);
+              const ckpt = planPos
+                ? orchestrator.findResumableCheckpointForPossibility?.(taskId, planPos)
+                : undefined;
+              if (ckpt) {
+                openPossibilityAnnotations[item.possibilityId] =
+                  `[RESUMABLE_SESSION: 可从软上限/中断会话 ${ckpt.prevAgentKey.slice(0, 8)} 原地续跑，优先直接派发]`;
+              }
+            }
+          }
           plan = await activePlanner.plan({
             taskId,
             taskTitle: task.title,
@@ -2207,6 +2534,9 @@ export class TaskRunner {
             ...(retryHandoffDigest ? { retryHandoffDigest } : {}),
             ...(breakthroughFocusForRound ? { breakthroughFocus: breakthroughFocusForRound } : {}),
             ...(dormantContextForPlan ? { dormantContext: dormantContextForPlan } : {}),
+            ...(Object.keys(openPossibilityAnnotations).length > 0
+              ? { openPossibilityAnnotations }
+              : {}),
             round: rounds,
             maxDispatch: planMaxDispatch,
             possibilitySelectionMode: selectionMode,
@@ -2621,7 +2951,10 @@ export class TaskRunner {
                       !r.saturated &&
                       !r.preconditionsUnmet &&
                       (freshDeclaredSet.has(r.possibilityId) ||
-                        (!r.normalizedProfile.needBruteforce && r.totalScore <= 12)),
+                        (!r.normalizedProfile.needBruteforce &&
+                          (r.totalScore <= 12 ||
+                            r.normalizedProfile.goalProximity === "direct_goal" ||
+                            r.normalizedProfile.directSignalStrength !== "weak"))),
                   )
                   .map((r) => r.possibilityId)
               : [];
@@ -2741,7 +3074,12 @@ export class TaskRunner {
       });
       lastSupervisorDecision = inspection.decision;
 
-      if (syncTimeBudget() || syncCostBudget() || this.isHalted(taskId, signal, manualControl)) {
+      if (
+        syncTimeBudget() ||
+        syncCostBudget() ||
+        stopNewDispatches ||
+        this.isHalted(taskId, signal, manualControl)
+      ) {
         if (signal.aborted && !softBudgetExhausted && !hardBudgetExhausted) {
           this.log("info", `task ${taskId} 已暂停`);
         }
@@ -2751,7 +3089,7 @@ export class TaskRunner {
       // Catch thresholds crossed during Planning or Supervision before Subagent
       // dispatch (or before breaking cleanly when no candidates remain).
       await triggerAutoHintCheck(rounds, "check");
-      if (syncTimeBudget() || syncCostBudget()) {
+      if (syncTimeBudget() || syncCostBudget() || stopNewDispatches) {
         break;
       }
 
@@ -2794,6 +3132,40 @@ export class TaskRunner {
           needsWaitForSettledBeforePlan = false;
           continue;
         }
+        if (
+          !manualControl &&
+          !noCandidatesRecoveryAttempted &&
+          !softBudgetExhausted &&
+          !hardBudgetExhausted &&
+          !signal.aborted
+        ) {
+          noCandidatesRecoveryAttempted = true;
+          const allPosNow = this.options.repos.possibilities.listByTaskWithSources(taskId);
+          const dormantNow = allPosNow.filter(
+            (p) => !p.toFactId && !p.toGoalId && !p.supersededAt && Boolean(p.dormantAt),
+          );
+          if (dormantNow.length > 0) {
+            graph.unfreezePossibilities(taskId, { ids: dormantNow.map((p) => p.id) });
+          }
+          if (dormantNow.length > 0 || (startupHasPriorRun && dispatchedSubagents === 0)) {
+            forcePlannerNextCycle = true;
+            needsWaitForSettledBeforePlan = false;
+            lastSupervisorDecision = {
+              terminate: lastSupervisorDecision?.terminate ?? [],
+              keep: lastSupervisorDecision?.keep ?? [],
+              stalled: lastSupervisorDecision?.stalled ?? [],
+              replan: true,
+              unaddressedGoals: lastSupervisorDecision?.unaddressedGoals ?? [],
+              reasoning:
+                "当前无可直接派发方向，已解冻休眠分支并强制重规划：请结合最新 Fact 与 Hint 切换攻击面或入口。",
+            };
+            this.log(
+              "warn",
+              `task ${taskId}: 暂无可派发方向（休眠分支 ${dormantNow.length} 条），触发一次强制重规划以防止早退`,
+            );
+            continue;
+          }
+        }
         stoppedOnNoCandidates = true;
         this.log("warn", `task ${taskId}: 没有可派发的探索方向`);
         break;
@@ -2801,6 +3173,51 @@ export class TaskRunner {
 
       // --- 4. Dispatch into sliding-window slots (no batch barrier) -----------
       const dispatchBatch = candidates.slice(0, availableSlots);
+      const taskForRouting = graph.getTask(taskId) ?? initialTask;
+      const runtimeForRouting = this.options.getRuntimeSettings?.();
+      let routedAgentModel = project?.settings.agentModel;
+      if (taskForRouting && (runtimeForRouting || project?.settings)) {
+        const routingRuns =
+          this.options.repos.agentRuns.listSummariesByTask?.(taskId) ??
+          this.options.repos.agentRuns.listByTask(taskId);
+        const routingCausal = computeCausalDifficulty({
+          task: taskForRouting,
+          goals: graph.listGoals(taskId),
+          facts: graph.listFacts(taskId),
+          possibilities: graph.listPossibilities(taskId),
+        });
+        const diffAssessment = assessActualTaskDifficulty({
+          task: taskForRouting,
+          causal: routingCausal,
+          priorRuns: routingRuns,
+          currentRound: rounds,
+          previousRoundEffectiveRuns: windowEffectiveRuns,
+          isBreakthroughRound: activeBreakthroughFocusFacts.length > 0,
+        });
+        const resolvedModel = resolveModelForDifficulty({
+          tier: diffAssessment.tier,
+          ...(project?.settings ? { project: project.settings } : {}),
+          ...(runtimeForRouting ? { runtime: runtimeForRouting } : {}),
+        });
+        routedAgentModel = resolvedModel.model;
+        if (
+          resolvedModel.model &&
+          (resolvedModel.source === "runtime_tier" ||
+            resolvedModel.source === "project_tier" ||
+            resolvedModel.source === "fallback_tier")
+        ) {
+          const routedKey = `${diffAssessment.tier}:${resolvedModel.model}`;
+          if (lastLoggedRoutedModelKey !== routedKey) {
+            lastLoggedRoutedModelKey = routedKey;
+            const reasonText =
+              diffAssessment.reasons.length > 0 ? ` (${diffAssessment.reasons.join(", ")})` : "";
+            this.log(
+              "info",
+              `task ${taskId}: 实际难度路由 [${diffAssessment.tier}${diffAssessment.escalated ? "↑" : ""}]${reasonText} → 分发解题模型 ${resolvedModel.model}`,
+            );
+          }
+        }
+      }
       emitPhase(
         "dispatching",
         rounds,
@@ -2835,9 +3252,17 @@ export class TaskRunner {
             ...(dispatchRemainingBudgetMs !== undefined
               ? { maxBudgetMs: dispatchRemainingBudgetMs }
               : {}),
-            ...(project?.settings.agentModel
-              ? { agentModel: project.settings.agentModel }
-              : {}),
+            resolveHardRemainingMs: () => hardRemainingTimeMs(),
+            resolveExtraBudgetMs: () => {
+              if (hardBudgetExhausted || signal.aborted) return 0;
+              if (!softBudgetMercyActive) {
+                syncTimeBudget();
+                syncCostBudget();
+              }
+              if (!softBudgetMercyActive || hardBudgetExhausted || signal.aborted) return 0;
+              return Math.max(0, softBudgetMercyDeadlineMs - Date.now());
+            },
+            ...(routedAgentModel ? { agentModel: routedAgentModel } : {}),
           })
           .then(
             (res) => {
@@ -2915,6 +3340,7 @@ export class TaskRunner {
       signal.removeEventListener("abort", onSessionAbort);
       stopHintWatchdog();
       stopTimeBudgetTimer();
+      clearSoftBudgetMercyTimer();
       if (activeAutoHintPromise) {
         await activeAutoHintPromise;
       }
@@ -2923,7 +3349,16 @@ export class TaskRunner {
     const finalTask = this.options.graph.getTask(taskId);
     const completed = finalTask?.status === "completed" || finalTask?.status === "finished";
     const endedByHardBudget = hardBudgetExhausted && !completed;
-    const endedBySoftBudget = softBudgetExhausted && !completed && !endedByHardBudget;
+    const endedBySoftBudget =
+      (softBudgetExhausted || softBudgetMercyActive) && !completed && !endedByHardBudget;
+    const resolvedSoftKind = softBudgetKind ?? softBudgetMercyKind;
+    const resolvedSoftReason = softBudgetReason ?? softBudgetMercyReason;
+    if (endedBySoftBudget && !softBudgetExhausted && softBudgetMercyActive) {
+      this.log(
+        "warn",
+        `task ${taskId} 软预算 Mercy Timeout 内在途 Subagent 已自然收尾，结束本轮占用并转为 active 移至队尾`,
+      );
+    }
     (
       orchestrator as { stopTaskBackgroundProcesses?: (id: string) => number }
     ).stopTaskBackgroundProcesses?.(taskId);
@@ -2941,23 +3376,54 @@ export class TaskRunner {
       !signal.aborted &&
       !deferredReason &&
       !stoppedOnNoCandidates &&
+      !circuitBreakerTripped &&
       !this.isHalted(taskId, signal, manualControl) &&
       dispatchedSubagents >= maxSubagents;
+    const exitReason: TaskRunExitReason = completed
+      ? "completed"
+      : endedByHardBudget
+        ? hardBudgetKind === "cost"
+          ? "hard_cost_budget"
+          : "hard_time_budget"
+        : endedBySoftBudget
+          ? resolvedSoftKind === "cost"
+            ? "soft_cost_budget"
+            : "soft_time_budget"
+          : circuitBreakerTripped
+            ? "target_circuit_breaker"
+            : !signal.aborted && deferredReason
+              ? "llm_deferred"
+              : maxSubagentsExhausted
+                ? "max_subagents"
+                : stoppedOnNoCandidates
+                  ? "no_candidates"
+                  : signal.aborted
+                    ? "aborted"
+                    : finalTask?.status === "stopped"
+                      ? "stopped"
+                      : "aborted";
+    if (!completed) {
+      this.log(
+        "info",
+        `task ${taskId} 本轮结束 (exitReason=${exitReason}, rounds=${rounds}, subagents=${dispatchedSubagents}/${maxSubagents}, newGoals=${currentRunNewGoalsCount}, factsAdded=${factsAdded})`,
+      );
+    }
     return {
       taskId,
       rounds,
       subagentsDispatched: dispatchedSubagents,
       maxSubagents,
       completed,
+      exitReason,
       factsAdded,
       possibilitiesDeclared,
       goalsSatisfied,
       ...(endedBySoftBudget
         ? {
             softBudgetExhausted: true,
-            ...(softBudgetKind ? { softBudgetKind } : {}),
-            ...(softBudgetReason ? { softBudgetReason } : {}),
-            ...(softBudgetKind === "time" ? { timeBudgetExhausted: true } : {}),
+            ...(resolvedSoftKind ? { softBudgetKind: resolvedSoftKind } : {}),
+            ...(resolvedSoftReason ? { softBudgetReason: resolvedSoftReason } : {}),
+            ...(resolvedSoftKind === "time" ? { timeBudgetExhausted: true } : {}),
           }
         : {}),
       ...(endedByHardBudget

@@ -1,21 +1,43 @@
-# Java JMX / Jolokia / Spring Boot Actuator / JNDI 探测与安全利用参考
+# JMX / MBean / JNDI / Actuator Exploitation Notes
 
-## 1. Spring Boot Actuator / Jolokia 复用与低噪声规范
-- `/actuator/jolokia/list`（通常 200KB~500KB）：**全局只拉取并保存 1 次到共享 `artifacts/` 目录**（如 `./artifacts/jolokia_list.json`），记录 `record_fact` 告知并发分支路径，严禁多个 Subagent 各自重复下载分析。
-- 先检索 `MBeanFactory`、Existing `WebModule` / `Host` / `WebResourceRoot`、`DiagnosticCommand` 等 MBean 的实际签名与可读属性，再执行操作。
+## 安全与状态隔离前置
+- 通过 JMX / Jolokia 调用任何写入、注册或重载 MBean 的操作（如创建 Context、注册 Realm/Valve、写入配置并 `reload`）前，务必先确认目标操作不会破坏正在承载当前控制面或主业务入口的默认 Context/Dispatcher，避免触发 `Connection refused` 或全局 500；
+- 优先选择只读 MBean 查询（列举环境属性、数据源配置、已注册 Bean 与运行参数），或将测试用 Context/MBean 挂载到隔离的临时上下文路径与独立目录，验证完毕后再决定是否进一步利用。
 
-## 2. Tomcat MBean 隔离与安全优先级（严禁破坏共享主入口）
-- **优先走非破坏性、新建隔离 Context/Host 路径**：
-  - 使用 `Tomcat:type=MBeanFactory` 的 `createStandardContext`（先测隔离小目录或已确认子目录，注意某些 Tomcat 嵌入式版本对裸 `docBase="/"` 会出现静态资源根目录规范化 404，此时应测试具体目录如 `/app`、目标业务目录或 `/proc` + `WebResourceRoot.allowLinking=true`）。
-  - 注册 `org.apache.catalina.core.StandardWrapper` 并绑定 `org.apache.catalina.servlets.DefaultServlet`（`addInitParameter("listings", "true")`）+ `addServletMappingDecoded`。
-- **禁止并发期间破坏共享根 Context `/`**：
-  - 在未验证完所有独立子 Context / 非破坏性方案前，**不要**修改或 `stop`/`start` 应用自身的根 Context `//localhost/`，否则会导致整个 Web 应用（包括 `/actuator/jolokia` 入口本身）全部返回 `404 Content-Length: 0`。
-  - 若确实意外造成目标进程全路径不可恢复 404，不要继续重复 `container(action="start")`，应使用 `container(action="recreate", detail="...")` 关闭并重建干净实例。
+## 环境与出网自检
+- 若使用 `JNDI` / `LDAP` / `RMI` 远端引用或基于环境变量/系统属性的链路，先检查目标与沙盒回调端点之间的网络连通性（注意容器 NAT 与防回环限制，避免对沙盒回连本地地址做无意义阻塞尝试）。
+- 多条同类 MBean / JNDI 链之间优先验证前置依赖已确认存在（目标类/属性已在 `list` / `env` / 源码或堆栈中实证出现）的一条，再进入下一条，避免在同一阻塞原语上盲目重复超时。
 
-## 3. JNDI / LDAP(S) 通道定位与脚本化验证
-- 不要在 Bash 中从零手搓 ASN.1 BER LDAP 字节编码——直接运行本 Skill 目录下的 `scripts/jndi_ref_probe.py`：
-  - **Reference / ObjectFactory 探测**：
-    `python3 /opt/suisei-skills/java-deserialization/scripts/jndi_ref_probe.py --port 1389 --tls --mode reference --class-name <targetClass> --factory <factoryClass> --ref-addr '#0#attr#val'`
-  - **javaSerializedData 投递**：
-    先用 `java-chains` 或 `/usr/local/bin/ysoserial` 生成二进制 `.bin`（**不要**直接执行裸 `java -jar /opt/ysoserial/ysoserial-all.jar`，必须走已配好 JDK 17 `--add-opens` 的包装命令），再传给 `--mode serialized --serialized-file ./artifacts/payload.bin`。
-  - **Class / BeanFactory Oracle**：观察客户端 Search 后的错误回显差异（`ClassNotFoundException` vs `NamingException` vs 工厂属性异常），结合服务端依赖栈判断目标 JDK 版本与 classpath 上存在的 Factory / Gadget。
+## 常见原语方向（按目标栈实际暴露能力选择）
+- **只读与属性操控**：读取环境密钥、连接串、日志/配置路径或触发显式可控的配置重载；
+- **动态注册或属性注入**：利用可写 MBean 属性（如类加载器相关路径、模板/脚本解析器配置、数据源 URL）转向代码执行或可控响应；
+- **反序列化与工厂引用**：结合 `ysoserial` / `java-chains` / `jndi_ref_probe.py` 与本地 Java 源码条件选择对应 Gadget，不要盲打未在依赖中出现的第三方库链。
+
+## Spring Boot Actuator 路径
+
+不是字节流反序列化，但同样是把「对象实例化」交给应用替你完成，且常是唯一可行路径。
+
+### 判据
+
+- `/actuator` 未做鉴权或只校验了外层路由；`/actuator/env`、`/actuator/beans`、`/actuator/health` 任一可读。
+- Spring Boot 2.x 的 `/actuator/env` 默认脱敏 `*password*`/`*secret*`，但键名仍可读，用于定位数据源、日志路径、SPI 配置项。
+
+### 常见落点
+
+| 端点 | 用途 |
+|---|---|
+| `/actuator/env` | 读键名与值（脱敏项看键名），确认有哪些可写属性 |
+| `/actuator/refresh` | 触发 `@ConfigurationProperties` 重绑定；`POST` 到 env 写入后调用 |
+| `/actuator/beans` | 列 Bean 与类名，反推可用 gadget 库（配合 SKILL §2） |
+| `/actuator/heapdump` | 下载堆转储，离线翻凭据与类路径 |
+| `/actuator/threaddump`、`/actuator/mappings` | 路由与运行态，找隐藏接口 |
+
+### 写入后转向执行
+
+1. **日志路径** — 改 `logging.file.name` 指向 web 可访问目录，再触发日志写入（参考 php/misc 的日志投毒思路，但这里是 Java 侧）。
+2. **数据源** — 改 `spring.datasource.url` 指向自己的 JDBC 服务，用 JDBC 反序列化或伪造 MySQL 驱动回包。
+3. **SPI / 云配置** — `spring.cloud.*` 属性常能落地到远端拉取与加载。
+
+### 隔离要求
+
+写任何属性或 `reload` 前，先确认不会破坏当前承载控制面或主业务入口的默认 Context/Dispatcher——避免 `Connection refused` 或全局 500。优先只读枚举，写入尽量落在独立键上。

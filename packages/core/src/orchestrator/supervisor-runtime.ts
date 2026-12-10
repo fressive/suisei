@@ -6,7 +6,9 @@ import type { Repositories } from "../repositories/interfaces.ts";
 import { LlmSupervisor } from "../supervisor/llm-supervisor.ts";
 import {
   decide,
+  extractTargetInstanceKeys,
   findHistoricalDuplicate,
+  isDeepExploitStagePath,
   originFactIds,
   shouldSkipDuplicateAtDispatch,
   type SupervisorDecision,
@@ -918,6 +920,13 @@ export class SupervisorRuntime {
     const selected: PossibilityWithSources[] = [];
     const droppedDuplicates: DroppedCandidate[] = [];
     const used = new Set<string>();
+    const busyDeepTargetKeys = new Set<string>();
+    for (const activeLine of activeLines) {
+      if (!isDeepExploitStagePath(activeLine.path)) continue;
+      for (const key of extractTargetInstanceKeys(activeLine, factsById, ignoredSourceIds)) {
+        busyDeepTargetKeys.add(key);
+      }
+    }
     let matchedPreferredCount = 0;
 
     const trySelect = (candidate: PossibilityWithSources): void => {
@@ -965,6 +974,26 @@ export class SupervisorRuntime {
         });
         return;
       }
+
+      // Stagger deep exploitation on the same target instance so two Subagents do not
+      // simultaneously race to exploit the same service; leave open for subsequent rounds.
+      if (isDeepExploitStagePath(candidate.path)) {
+        const targetKeys = extractTargetInstanceKeys(candidate, factsById, ignoredSourceIds);
+        let targetBusy = false;
+        for (const key of targetKeys) {
+          if (busyDeepTargetKeys.has(key)) {
+            targetBusy = true;
+            break;
+          }
+        }
+        if (targetBusy) {
+          return;
+        }
+        for (const key of targetKeys) {
+          busyDeepTargetKeys.add(key);
+        }
+      }
+
       selected.push(candidate);
     };
 

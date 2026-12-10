@@ -1,8 +1,10 @@
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -14,11 +16,13 @@ import { createSubagentSession } from "../agent/pi-runtime.ts";
 import { landlockExecPath, supportsLandlock } from "../agent/landlock/binary.ts";
 import {
   assertSandboxPathAllowed,
+  buildBwrapArgs,
   createSandboxedBuiltinTools,
   detectUnsafeBashCommand,
   isRestrictedFallbackCommandAllowed,
   scrubSandboxEnv,
   supportsBwrap,
+  wrapSandboxedShellCommand,
 } from "../agent/sandbox-tools.ts";
 
 describe("subagent sandbox tools (P0-2 & P0-3)", () => {
@@ -168,6 +172,8 @@ describe("subagent sandbox tools (P0-2 & P0-3)", () => {
       PATH: "/usr/bin",
       BENCHMARK_TOKEN: "secret_tok",
       SUISEI_HOME: "/data",
+      SUISEI_CALLBACK_HOST: "10.254.1.13",
+      SUISEI_CALLBACK_PORT: "36100",
       OPENAI_API_KEY: "sk-123",
       MINIMAX_API_KEY: "mm-123",
       CUSTOM_SECRET_KEY: "xyz",
@@ -175,6 +181,8 @@ describe("subagent sandbox tools (P0-2 & P0-3)", () => {
     expect(cleanEnv.PATH).toBe("/usr/bin");
     expect(cleanEnv.BENCHMARK_TOKEN).toBeUndefined();
     expect(cleanEnv.SUISEI_HOME).toBeUndefined();
+    expect(cleanEnv.SUISEI_CALLBACK_HOST).toBe("10.254.1.13");
+    expect(cleanEnv.SUISEI_CALLBACK_PORT).toBe("36100");
     expect(cleanEnv.OPENAI_API_KEY).toBeUndefined();
     expect(cleanEnv.MINIMAX_API_KEY).toBeUndefined();
     expect(cleanEnv.CUSTOM_SECRET_KEY).toBeUndefined();
@@ -231,6 +239,66 @@ describe("subagent sandbox tools (P0-2 & P0-3)", () => {
     expect(
       detectUnsafeBashCommand(
         `python3 -c "names = ['credentials.json', 'auth.json']; print(len(names))"`,
+        t.cwd,
+        t.sandbox,
+      ),
+    ).toBeNull();
+    // Genuine platform dataRoot listing/inspection remains blocked.
+    expect(detectUnsafeBashCommand(`ls -la ${t.dataRoot}`, t.cwd, t.sandbox)).toContain(
+      "平台数据根目录",
+    );
+    expect(detectUnsafeBashCommand(`cd ${t.dataRoot} && find .`, t.cwd, t.sandbox)).toContain(
+      "平台数据根目录",
+    );
+    expect(
+      detectUnsafeBashCommand(
+        `python3 -c "import os; print(os.listdir('${t.dataRoot}'))"`,
+        t.cwd,
+        t.sandbox,
+      ),
+    ).toContain("平台数据根目录");
+    expect(
+      detectUnsafeBashCommand(
+        `python3 -c "import os; d='${t.dataRoot}'; print(os.listdir(d))"`,
+        t.cwd,
+        t.sandbox,
+      ),
+    ).toContain("平台数据根目录");
+    expect(
+      detectUnsafeBashCommand(`for d in /etc ${t.dataRoot}; do ls $d; done`, t.cwd, t.sandbox),
+    ).toContain("平台数据根目录");
+    expect(
+      detectUnsafeBashCommand(
+        `cat > /tmp/c_exec.py <<'EOF'\nimport os\nprint(os.listdir('${t.dataRoot}'))\nEOF\npython3 /tmp/c_exec.py`,
+        t.cwd,
+        t.sandbox,
+      ),
+    ).toContain("平台数据根目录");
+    // Remote web path probing, grep alternation patterns, and HTTP-posted heredocs matching dataRoot basename are allowed.
+    expect(
+      detectUnsafeBashCommand(
+        `for p in /assets/ ${t.dataRoot}/ /uploads/; do curl -s "http://10.0.0.1$p"; done`,
+        t.cwd,
+        t.sandbox,
+      ),
+    ).toBeNull();
+    expect(
+      detectUnsafeBashCommand(
+        `python3 -c "import requests; dirs=['/media','${t.dataRoot}','${t.dataRoot}/']; print([requests.get('http://10.0.0.1'+d).status_code for d in dirs])"`,
+        t.cwd,
+        t.sandbox,
+      ),
+    ).toBeNull();
+    expect(
+      detectUnsafeBashCommand(
+        `./sh.sh 'grep -E " ${t.dataRoot} | /tmp |mounts" /proc/self/mountinfo'`,
+        t.cwd,
+        t.sandbox,
+      ),
+    ).toBeNull();
+    expect(
+      detectUnsafeBashCommand(
+        `cat > /tmp/c_remote.py <<'EOF'\nimport os\nprint(os.listdir('${t.dataRoot}'))\nEOF\ncurl -s -X POST http://10.0.0.1/api/run -d "$(cat /tmp/c_remote.py)"`,
         t.cwd,
         t.sandbox,
       ),
@@ -388,6 +456,49 @@ describe("subagent sandbox tools (P0-2 & P0-3)", () => {
     expect(body.length).toBeLessThan(1500);
     expect(text).toContain("CHAT_1");
     expect(text).not.toContain("CHAT_300");
+  });
+
+  it("refuses to run bash once the run deadline has passed instead of timing out after 1s", async () => {
+    const t = setupSandboxTree();
+
+    // Deadline already in the past: the round is over.
+    const expired = createSandboxedBuiltinTools(t.cwd, {
+      ...t.sandbox,
+      deadlineMs: Date.now() - 5_000,
+      defaultBashTimeoutSec: 30,
+      maxBashTimeoutSec: 600,
+    });
+    const expiredBash = expired.find((tool) => tool.name === "bash")!;
+
+    const startedAt = Date.now();
+    const res = await expiredBash.execute(
+      "d1",
+      { command: "sleep 10", timeout: 300 },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect((res.content[0] as { text: string }).text).toContain("本轮执行时间已到");
+    // It must fail fast instead of burning a 1s timeout per command.
+    expect(Date.now() - startedAt).toBeLessThan(3_000);
+
+    // A deadline in the future still allows the command to run with a normal
+    // (clamped) timeout rather than collapsing to one second.
+    const live = createSandboxedBuiltinTools(t.cwd, {
+      ...t.sandbox,
+      deadlineMs: Date.now() + 600_000,
+      defaultBashTimeoutSec: 30,
+      maxBashTimeoutSec: 600,
+    });
+    const liveBash = live.find((tool) => tool.name === "bash")!;
+    const liveRes = await liveBash.execute(
+      "d2",
+      { command: "cat local.txt" },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect((liveRes.content[0] as { text: string }).text).toContain("LOCAL_DATA");
   });
 
   it("mounts sandboxed tools inside createSubagentSession when sandbox option is passed", async () => {
@@ -589,4 +700,188 @@ describe("subagent sandbox tools (P0-2 & P0-3)", () => {
     await new Promise((resolve) => setTimeout(resolve, 60));
     expect(events.length).toBe(countAfterEnd);
   });
+
+  it("requires explicit allowHostSandbox for isolationLayer='host' while keeping env scrubbing and Layer-1 guards", async () => {
+    const t = setupSandboxTree();
+
+    expect(() =>
+      wrapSandboxedShellCommand("echo ok", t.cwd, {
+        ...t.sandbox,
+        isolationLayer: "host",
+      }),
+    ).toThrow(/allowHostSandbox/);
+
+    const unactivatedTools = createSandboxedBuiltinTools(t.cwd, {
+      ...t.sandbox,
+      isolationLayer: "host",
+    });
+    const unactivatedBash = unactivatedTools.find((tool) => tool.name === "bash")!;
+    const blockedHostRes = await unactivatedBash.execute(
+      "h-0",
+      { command: "echo hi" },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect(blockedHostRes.isError).toBe(true);
+    expect((blockedHostRes.content[0] as { text: string }).text).toContain("allowHostSandbox");
+
+    const hostTools = createSandboxedBuiltinTools(t.cwd, {
+      ...t.sandbox,
+      isolationLayer: "host",
+      allowHostSandbox: true,
+      defaultBashTimeoutSec: 5,
+    });
+    const hostBash = hostTools.find((tool) => tool.name === "bash")!;
+
+    const prevToken = process.env["BENCHMARK_TOKEN"];
+    process.env["BENCHMARK_TOKEN"] = "secret-bench-tok";
+    try {
+      const pipeRes = await hostBash.execute(
+        "h-1",
+        { command: "echo host-pipe-ok | cat; printf 'TOK=%s' \"$BENCHMARK_TOKEN\"" },
+        undefined,
+        undefined,
+        undefined as never,
+      );
+      expect(pipeRes.isError).toBeFalsy();
+      const out = (pipeRes.content[0] as { text: string }).text;
+      expect(out).toContain("host-pipe-ok");
+      expect(out).toContain("TOK=");
+      expect(out).not.toContain("secret-bench-tok");
+    } finally {
+      if (prevToken === undefined) {
+        delete process.env["BENCHMARK_TOKEN"];
+      } else {
+        process.env["BENCHMARK_TOKEN"] = prevToken;
+      }
+    }
+
+    // Layer-1 static path guard still blocks framework DB and cross-task paths.
+    const dbRes = await hostBash.execute(
+      "h-2",
+      { command: "cat ../suisei.db" },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect(dbRes.isError).toBe(true);
+    expect((dbRes.content[0] as { text: string }).text).toContain("SQLite");
+  });
+
+  it("canonicalizes and deduplicates symlinked sensitive paths for bwrap mounts", async () => {
+    const t = setupSandboxTree();
+    const realSensitive = join(t.root, "real-run");
+    const symSensitive = join(t.root, "var-run");
+    const realSock = join(realSensitive, "daemon.sock");
+    const realToken = join(realSensitive, "token.txt");
+    mkdirSync(realSensitive, { recursive: true });
+    writeFileSync(realSock, "sock-placeholder");
+    writeFileSync(realToken, "secret-token");
+    symlinkSync(realSensitive, symSensitive);
+
+    const symSock = join(symSensitive, "daemon.sock");
+    const symToken = join(symSensitive, "token.txt");
+    const bwrapArgs = buildBwrapArgs(t.cwd, {
+      ...t.sandbox,
+      extraBlockedPaths: [symSock, realSock, symToken],
+    });
+
+    const canonicalSock = realpathSync(realSock);
+    const canonicalToken = realpathSync(realToken);
+    expect(bwrapArgs).not.toContain(symSock);
+    expect(bwrapArgs).not.toContain(symToken);
+    expect(bwrapArgs).toContain(canonicalSock);
+    expect(bwrapArgs).toContain(canonicalToken);
+    expect(bwrapArgs.filter((a) => a === canonicalSock)).toHaveLength(1);
+
+    // On Debian containers `/var/run -> /run`; neither raw `/var/run/docker.sock`
+    // nor duplicate `/run/docker.sock` mount args should appear.
+    const dockerSockMounts = bwrapArgs.filter((a) => a.endsWith("/docker.sock"));
+    expect(dockerSockMounts.length).toBeLessThanOrEqual(1);
+    expect(bwrapArgs).not.toContain("/var/run/docker.sock");
+
+    if (supportsBwrap()) {
+      const tools = createSandboxedBuiltinTools(t.cwd, {
+        ...t.sandbox,
+        isolationLayer: "bwrap",
+        extraBlockedPaths: [symSock, realSock, symToken],
+        defaultBashTimeoutSec: 5,
+      });
+      const bashTool = tools.find((tool) => tool.name === "bash")!;
+      const res = await bashTool.execute(
+        "bw-sym-1",
+        { command: `echo bwrap-symlink-ok; cat ${canonicalToken} 2>&1 || true` },
+        undefined,
+        undefined,
+        undefined as never,
+      );
+      const out = (res.content[0] as { text: string }).text;
+      expect(out).toContain("bwrap-symlink-ok");
+      expect(out).not.toContain("secret-token");
+      expect(out).not.toContain("Can't create file at");
+      expect(res.isError, out).toBeFalsy();
+    }
+  });
+
+  it("persists Pi session JSONL to sessionFile and restores prior messages on resumeSession=true", async () => {
+    const t = setupSandboxTree();
+    const sessionDir = join(t.taskRoot, "sessions");
+    mkdirSync(sessionDir, { recursive: true });
+    const sessionFile1 = join(sessionDir, "agent_run1.jsonl");
+    const sessionFile2 = join(sessionDir, "agent_run2.jsonl");
+
+    const h1 = await createSubagentSession({
+      cwd: t.cwd,
+      sessionDir,
+      sessionFile: sessionFile1,
+      enableWebAccess: false,
+      disableAmbientSkills: true,
+    });
+    try {
+      h1.session.sessionManager.appendMessage({
+        role: "user",
+        content: [{ type: "text", text: "Probe /admin/export in stage 1" }],
+        timestamp: Date.now(),
+      });
+      h1.session.sessionManager.appendMessage({
+        role: "assistant",
+        content: [{ type: "text", text: "Observed 200 OK with X-Debug-Token header" }],
+        api: "openai-completions",
+        provider: "openai",
+        model: "mock",
+        usage: {
+          input: 10,
+          output: 10,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 20,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: "stop",
+        timestamp: Date.now(),
+      });
+    } finally {
+      h1.dispose();
+    }
+    expect(existsSync(sessionFile1)).toBe(true);
+
+    copyFileSync(sessionFile1, sessionFile2);
+    const h2 = await createSubagentSession({
+      cwd: t.cwd,
+      sessionDir,
+      sessionFile: sessionFile2,
+      resumeSession: true,
+      compactOnResume: false,
+      enableWebAccess: false,
+      disableAmbientSkills: true,
+    });
+    try {
+      expect(h2.resumedMessageCount).toBe(2);
+      expect(h2.sessionFile).toBe(sessionFile2);
+      expect(JSON.stringify(h2.session.messages)).toContain("Observed 200 OK with X-Debug-Token header");
+    } finally {
+      h2.dispose();
+    }
+  }, 30_000);
 });

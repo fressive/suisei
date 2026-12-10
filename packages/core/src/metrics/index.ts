@@ -14,6 +14,7 @@ export {
   type TaskCostBreakdown,
   type TaskMetrics,
   type TaskOutlierReason,
+  type TaskScheduleWindow,
 } from "./task-metrics.ts";
 export {
   buildProjectMetrics,

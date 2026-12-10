@@ -1,4 +1,5 @@
 import type { GraphService } from "../graph/graph-service.ts";
+import { now } from "../ids.ts";
 import {
   computeBackgroundTaskCost,
   type BackgroundTaskCostRecord,
@@ -225,12 +226,59 @@ export function resolveAutoHintThresholds(
 }
 
 /**
- * Determine whether a Task already has a platform hint recorded in its Fact graph.
+ * Determine whether a Task already has a platform hint recorded in its Fact graph or TaskMeta.
  */
-export function hasFetchedPlatformHint(facts: readonly Fact[]): boolean {
+export function hasFetchedPlatformHint(
+  facts: readonly Fact[],
+  meta?: Pick<TaskMeta, "platformHintFetchedAt">,
+): boolean {
+  if (meta?.platformHintFetchedAt) return true;
   return facts.some(
     (fact) => fact.path.startsWith("hint/") || fact.content.startsWith("平台提示 ("),
   );
+}
+
+/**
+ * Determine whether a Task has already fetched or attempted to fetch a platform hint
+ * (persisted across rounds and restarts so empty/one-shot hints are never re-requested).
+ */
+export function hasAttemptedPlatformHint(
+  facts: readonly Fact[],
+  meta?: Pick<TaskMeta, "platformHintFetchedAt" | "platformHintAttemptedAt">,
+): boolean {
+  return hasFetchedPlatformHint(facts, meta) || Boolean(meta?.platformHintAttemptedAt);
+}
+
+const taskHintLocks = new Map<string, Promise<unknown>>();
+
+/**
+ * Serialize per-Task platform hint requests across auto-hint, container tool, and API routes
+ * so concurrent Subagents or watchdogs cannot issue duplicate `getHint` requests.
+ */
+export async function withTaskHintLock<T>(taskId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = taskHintLocks.get(taskId) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  const tracked = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  taskHintLocks.set(taskId, tracked);
+  try {
+    return await next;
+  } finally {
+    if (taskHintLocks.get(taskId) === tracked) {
+      taskHintLocks.delete(taskId);
+    }
+  }
+}
+
+export function extractRecordedPlatformHint(facts: readonly Fact[]): string | null {
+  const hintFact = facts.find(
+    (fact) => fact.path.startsWith("hint/") || fact.content.startsWith("平台提示 ("),
+  );
+  if (!hintFact) return null;
+  const prefixMatch = /^平台提示 \([^)]+\):\s*([\s\S]*)$/.exec(hintFact.content);
+  return (prefixMatch?.[1] ?? hintFact.content).trim() || null;
 }
 
 function mergeElapsedMs(intervals: Array<[number, number]>): number {
@@ -623,7 +671,7 @@ export async function maybeAutoFetchTaskHint(
   }
 
   const facts = graph.listFacts(taskId);
-  if (hasFetchedPlatformHint(facts)) {
+  if (hasAttemptedPlatformHint(facts, task.meta)) {
     return { fetched: false, skipped: "already_fetched" };
   }
 
@@ -642,61 +690,89 @@ export async function maybeAutoFetchTaskHint(
 
   options.inFlightTasks?.add(taskId);
   try {
-    options.log?.(
-      "info",
-      `任务 ${task.title} 触发自动获取提示（${evaluation.detail}），正在向 ${resolved.provider.label} 请求提示`,
-    );
-    const rawHint = await resolved.plugin.getHint(task.externalId);
-    const hint = rawHint?.trim() ?? "";
-    if (!hint) {
-      options.emptyHintTasks?.add(taskId);
-      options.log?.("info", `任务 ${task.title} 触发自动获取提示，但平台返回无可用提示`);
+    return await withTaskHintLock(taskId, async (): Promise<AutoFetchTaskHintResult> => {
+      const lockedTask = graph.getTask(taskId);
+      if (
+        !lockedTask ||
+        lockedTask.status === "stopped" ||
+        lockedTask.status === "completed" ||
+        lockedTask.status === "finished"
+      ) {
+        return { fetched: false, skipped: "task_unavailable" };
+      }
+      if (hasAttemptedPlatformHint(graph.listFacts(taskId), lockedTask.meta)) {
+        return { fetched: false, skipped: "already_fetched" };
+      }
+      options.log?.(
+        "info",
+        `任务 ${lockedTask.title} 触发自动获取提示（${evaluation.detail}），正在向 ${resolved.provider.label} 请求提示`,
+      );
+      const rawHint = await resolved.plugin!.getHint!(lockedTask.externalId!);
+      const hint = rawHint?.trim() ?? "";
+      const timestamp = now();
+      if (!hint) {
+        options.emptyHintTasks?.add(taskId);
+        graph.updateTaskMeta(taskId, { platformHintAttemptedAt: timestamp });
+        options.log?.("info", `任务 ${lockedTask.title} 触发自动获取提示，但平台返回无可用提示`);
+        return {
+          fetched: false,
+          hint: null,
+          ...(evaluation.reason ? { reason: evaluation.reason } : {}),
+          ...(evaluation.detail ? { detail: evaluation.detail } : {}),
+          skipped: "empty_hint",
+        };
+      }
+
+      if (signal?.aborted) {
+        graph.updateTaskMeta(taskId, {
+          platformHintAttemptedAt: timestamp,
+          platformHintFetchedAt: timestamp,
+        });
+        return { fetched: false, skipped: "aborted" };
+      }
+      const latestTask = graph.getTask(taskId);
+      if (
+        !latestTask ||
+        latestTask.status === "stopped" ||
+        latestTask.status === "completed" ||
+        latestTask.status === "finished"
+      ) {
+        graph.updateTaskMeta(taskId, {
+          platformHintAttemptedAt: timestamp,
+          platformHintFetchedAt: timestamp,
+        });
+        return { fetched: false, skipped: "task_unavailable" };
+      }
+      if (hasFetchedPlatformHint(graph.listFacts(taskId), latestTask.meta)) {
+        return { fetched: false, skipped: "already_fetched" };
+      }
+
+      graph.updateTaskMeta(taskId, {
+        platformHintAttemptedAt: timestamp,
+        platformHintFetchedAt: timestamp,
+      });
+      await graph.addAnchoredFactAsync({
+        taskId: lockedTask.id,
+        content: `平台提示 (${lockedTask.externalId}): ${hint}`,
+        path: `hint/${lockedTask.externalId}`,
+        origin: "external",
+        discoveredBy: "auto-hint",
+        edgeDescription: `自动获取平台题目提示（${evaluation.detail}）`,
+        edgeCreator: "system",
+      });
+
+      options.log?.(
+        "info",
+        `已自动获取平台提示并写入图谱（${evaluation.detail}）: ${hint}`,
+      );
+
       return {
-        fetched: false,
-        hint: null,
+        fetched: true,
+        hint,
         ...(evaluation.reason ? { reason: evaluation.reason } : {}),
         ...(evaluation.detail ? { detail: evaluation.detail } : {}),
-        skipped: "empty_hint",
       };
-    }
-
-    if (signal?.aborted) {
-      return { fetched: false, skipped: "aborted" };
-    }
-    const latestTask = graph.getTask(taskId);
-    if (
-      !latestTask ||
-      latestTask.status === "stopped" ||
-      latestTask.status === "completed" ||
-      latestTask.status === "finished"
-    ) {
-      return { fetched: false, skipped: "task_unavailable" };
-    }
-    if (hasFetchedPlatformHint(graph.listFacts(taskId))) {
-      return { fetched: false, skipped: "already_fetched" };
-    }
-
-    await graph.addAnchoredFactAsync({
-      taskId: task.id,
-      content: `平台提示 (${task.externalId}): ${hint}`,
-      path: `hint/${task.externalId}`,
-      origin: "external",
-      discoveredBy: "auto-hint",
-      edgeDescription: `自动获取平台题目提示（${evaluation.detail}）`,
-      edgeCreator: "system",
     });
-
-    options.log?.(
-      "info",
-      `已自动获取平台提示并写入图谱（${evaluation.detail}）: ${hint}`,
-    );
-
-    return {
-      fetched: true,
-      hint,
-      ...(evaluation.reason ? { reason: evaluation.reason } : {}),
-      ...(evaluation.detail ? { detail: evaluation.detail } : {}),
-    };
   } catch (error) {
     options.log?.(
       "warn",

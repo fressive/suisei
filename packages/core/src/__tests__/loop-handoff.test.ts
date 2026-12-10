@@ -228,6 +228,19 @@ describe("anti-loop detector, sandbox label, and retry handoff compiler", () => 
         content: "登录接口使用参数化查询，SQLi 不可利用",
         seq: 3,
       }),
+      baseFact({
+        id: "dddddddd44444444",
+        path: "recon/chal-01",
+        origin: "external",
+        content: "靶场容器已重启进入第 14 个实例",
+        seq: 4,
+      }),
+      baseFact({
+        id: "eeeeeeee55555555",
+        path: "infra/backend-down",
+        content: "GET / 返回 502",
+        seq: 5,
+      }),
     ];
 
     const possibilities: Possibility[] = [
@@ -258,6 +271,8 @@ describe("anti-loop detector, sandbox label, and retry handoff compiler", () => 
     expect(digest).toBeDefined();
     expect(digest).toContain("累计 Subagent 2 次（已完成 1，超时/失败/中止 1，最高到达第 2 轮）");
     expect(digest).toContain("`bbbbbbbb` (auth/jwt-secret)");
+    expect(digest).not.toContain("`dddddddd`");
+    expect(digest).not.toContain("`eeeeeeee`");
     expect(digest).toContain("`cccccccc` (negative/sqli-login)");
     expect(digest).toContain("`pppppppp` (auth/jwt-forge)");
 

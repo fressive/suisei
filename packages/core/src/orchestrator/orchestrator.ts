@@ -1,4 +1,5 @@
-import { join } from "node:path";
+import { closeSync, copyFileSync, existsSync, openSync, readSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { resolveCliModel, type ModelRuntime, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { PluginRegistry, VulnerabilityIntelPlugin } from "../plugins/types.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
@@ -44,7 +45,11 @@ import {
   createInspectImageTool,
   type CompleteVisionPromptFn,
 } from "../agent/inspect-image-tool.ts";
-import type { DockerSandboxManager, SandboxBackend } from "../agent/docker-sandbox.ts";
+import {
+  resolveDirectTunnelCallbackHost,
+  type DockerSandboxManager,
+  type SandboxBackend,
+} from "../agent/docker-sandbox.ts";
 import type { SubagentSandboxOptions } from "../agent/sandbox-tools.ts";
 import { isSameProgressEntry, ProgressLog, type ProgressEntry } from "../agent/progress-log.ts";
 import { createSubmitResultTool } from "../checker/submit-result-tool.ts";
@@ -52,6 +57,7 @@ import { createContainerTool, createSubmitFlagTool } from "../plugins/container-
 import { recordContainerAddresses } from "../plugins/sync.ts";
 import { tripTargetCircuitBreaker } from "../plugins/target-circuit-breaker.ts";
 import type { HintPolicy } from "../plugins/hint-policy.ts";
+import { extractTargetInstanceKeys } from "../supervisor/supervisor.ts";
 import { AssetAutoEnricher, type AssetEnrichProbeRunner } from "./asset-enricher.ts";
 import { commitCandidates } from "./commit-candidates.ts";
 import { applyChainRules } from "./chain-rules.ts";
@@ -178,8 +184,21 @@ export interface OrchestratorOptions {
   thinkingLevel?: ThinkingLevel;
   /** Provider name used for the provider-level concurrency limit. */
   provider?: string;
-  /** Per-Subagent timeout. */
+  /** Per-Subagent timeout / initial progress lease period. */
   timeoutMs?: number;
+  /**
+   * Optional per-Subagent progress lease renewal duration (ms). When enabled (default:
+   * up to `300_000`ms when base timeout >= 30s; `0` disables multi-round lease renewal),
+   * an active Subagent making forward progress (new Facts, distinct tool ops, or goal
+   * judgments without loop/error spin) automatically renews its lease indefinitely.
+   */
+  leaseWindowMs?: number;
+  /**
+   * Optional per-Subagent mercy timeout (ms) granted once when lease/deadline expires
+   * without new forward velocity, to flush uncommitted findings (default: 60_000
+   * when timeout >= 30s; set `0` to disable).
+   */
+  mercyTimeoutMs?: number;
   /** Interval (ms) for bash execution heartbeat ticks updating `lastSeenAt` (default 30s). */
   bashHeartbeatIntervalMs?: number;
   /** @deprecated No longer used; post-interruption summarization is disabled. */
@@ -273,17 +292,21 @@ export interface OrchestratorOptions {
   maxTotalToolCalls?: number;
   /**
    * Hard ceiling on cumulative total tokens consumed by a single Subagent
-   * across its entire run (default: 1_500_000; `<= 0` disables).
+   * across its entire run (default: `0` / disabled; `<= 0` disables).
    */
   maxTotalTokens?: number;
+  /** Maximum total Subagent progress-lease renewals per dispatch (default: `2`; `<= 0` = unlimited). */
+  maxLeaseRenewals?: number;
   /** Called for logging. */
   log?: (level: "info" | "warn" | "error", message: string) => void;
   /** Optional task-scoped logger so automated background intel updates appear in task UI logs. */
   onTaskLog?: (taskId: string, level: "info" | "warn" | "error", message: string) => void;
   /** Optional per-task Docker container sandbox manager (used when `getSandboxBackend() === "docker"`). */
   dockerSandbox?: DockerSandboxManager;
-  /** Resolve the active sandbox execution backend (`"local"` | `"docker"`). */
+  /** Resolve the active sandbox execution backend (`"local"` | `"docker"` | `"host"`). */
   getSandboxBackend?: () => SandboxBackend;
+  /** Explicit activation flag required before `"host"` unconfined execution can be used. */
+  allowHostSandbox?: boolean;
 }
 
 export interface DispatchOptions {
@@ -301,8 +324,18 @@ export interface DispatchOptions {
   plannerAgentId?: string;
   /** Optional dynamic per-Task concurrency cap override (`<= maxConcurrentPerTask`). */
   taskLimitOverride?: number;
-  /** Remaining epoch/task time budget in ms; clamps Subagent deadline when smaller than mode timeout. */
+  /** Remaining hard task time budget in ms; clamps Subagent deadline when smaller than mode timeout. */
   maxBudgetMs?: number;
+  /** Optional explicit progress lease renewal window override (ms) for this dispatch (`0` disables). */
+  leaseWindowMs?: number;
+  /** Optional explicit mercy timeout override (ms) for this dispatch (`0` disables). */
+  mercyTimeoutMs?: number;
+  /** Optional dynamic callback returning remaining task-level hard time budget (ms). */
+  resolveHardRemainingMs?: () => number | undefined;
+  /** Optional dynamic callback returning remaining task-level soft-budget mercy window (ms). */
+  resolveExtraBudgetMs?: () => number;
+  /** Optional explicit cap on progress-lease renewals for this dispatch (`<= 0` = unlimited). */
+  maxLeaseRenewals?: number;
 }
 
 export interface DispatchResult {
@@ -362,6 +395,22 @@ interface ActiveManualAgent {
 }
 
 const DEFAULT_FORCE_STOP_FACT_GRACE_MS = 15_000;
+const DEFAULT_SUBAGENT_MERCY_TIMEOUT_MS = 60_000;
+const DEFAULT_SUBAGENT_LEASE_RENEWAL_MS = 5 * 60_000;
+const DEFAULT_MAX_SUBAGENT_LEASE_RENEWALS = 2;
+
+/**
+ * Returns `true` when a Fact records positive/substantive discovery progress rather than
+ * negative/blocked/infra dead-end boundaries or internal metadata (`__...`).
+ */
+export function isPositiveExplorationFact(fact: Pick<Fact, "path">): boolean {
+  return (
+    !fact.path.startsWith("negative/") &&
+    !fact.path.startsWith("blocked/") &&
+    !fact.path.startsWith("infra/") &&
+    !fact.path.startsWith("__")
+  );
+}
 
 function shouldNotifyBeforeForceStop(reason: TaskStopReason): boolean {
   return (
@@ -440,6 +489,7 @@ export class Orchestrator {
   private readonly assetEnricher: AssetAutoEnricher;
   private readonly lastContainerRecreateAtByTask = new Map<string, number>();
   private readonly dockerFallbackWarnedTasks = new Set<string>();
+  private readonly hostSandboxNoticeTasks = new Set<string>();
 
   private options: OrchestratorOptions;
 
@@ -538,7 +588,33 @@ export class Orchestrator {
     targetHostHint?: string;
   }): Promise<SubagentSandboxOptions> {
     const { workspaces, dockerSandbox, getSandboxBackend } = this.options;
-    let activeDockerSandbox = getSandboxBackend?.() === "docker" ? dockerSandbox : undefined;
+    const requestedBackend = getSandboxBackend?.() ?? "local";
+    let useHostUnconfined = false;
+    if (requestedBackend === "host") {
+      if (this.options.allowHostSandbox === true) {
+        useHostUnconfined = true;
+        if (!this.hostSandboxNoticeTasks.has(input.taskId)) {
+          this.hostSandboxNoticeTasks.add(input.taskId);
+          const msg =
+            "已显式激活 Host 放开直跑模式（跳过 bwrap/landlock/命令白名单，保留环境变量脱敏与路径前检）。";
+          if (this.options.onTaskLog) {
+            this.options.onTaskLog(input.taskId, "info", msg);
+          } else {
+            this.log("info", msg);
+          }
+        }
+      } else if (!this.dockerFallbackWarnedTasks.has(input.taskId)) {
+        this.dockerFallbackWarnedTasks.add(input.taskId);
+        const msg =
+          'sandboxBackend="host" 但未显式激活 allowHostSandbox（SUISEI_ALLOW_HOST_SANDBOX=true），已拒绝放开并回退本地沙盒隔离。';
+        if (this.options.onTaskLog) {
+          this.options.onTaskLog(input.taskId, "warn", msg);
+        } else {
+          this.log("warn", msg);
+        }
+      }
+    }
+    let activeDockerSandbox = requestedBackend === "docker" ? dockerSandbox : undefined;
     if (activeDockerSandbox) {
       const probe = await activeDockerSandbox.probeAvailableCached();
       if (!probe.available) {
@@ -554,6 +630,9 @@ export class Orchestrator {
         }
       }
     }
+    const directCallbackHost = !activeDockerSandbox
+      ? await resolveDirectTunnelCallbackHost(input.targetHostHint)
+      : undefined;
     return {
       dataRoot: workspaces.getDataRoot(),
       taskRoot: input.taskRoot,
@@ -571,6 +650,10 @@ export class Orchestrator {
       ...(input.searchMode ? { searchMode: input.searchMode } : {}),
       shouldStopExploring: input.shouldStopExploring,
       ...(input.stopExploringReason ? { stopExploringReason: input.stopExploringReason } : {}),
+      ...(useHostUnconfined
+        ? { isolationLayer: "host" as const, allowHostSandbox: true }
+        : {}),
+      ...(directCallbackHost ? { callbackHost: directCallbackHost } : {}),
       ...(activeDockerSandbox
         ? {
             docker: {
@@ -832,18 +915,175 @@ export class Orchestrator {
                   ? "任务已达到软费用/Token 预算"
                   : reason === "task_cost_budget_exhausted"
                     ? "任务已达到硬费用/Token 预算上限"
-                : reason === "llm_quota_exhausted"
-                ? "同任务 Agent 触发 LLM 配额/用量上限"
-                : reason === "llm_auth_error"
-                  ? "同任务 Agent 触发 LLM 鉴权失败"
-                  : reason === "llm_retry_exhausted"
-                    ? "同任务 Agent LLM API 重试均失败"
-                    : reason === "llm_error"
-                      ? "同任务 Agent 连续触发 LLM API 错误"
-                      : "任务已停止";
+                    : reason === "llm_quota_exhausted"
+                      ? "同任务 Agent 触发 LLM 配额/用量上限"
+                      : reason === "llm_auth_error"
+                        ? "同任务 Agent 触发 LLM 鉴权失败"
+                        : reason === "llm_retry_exhausted"
+                          ? "同任务 Agent LLM API 重试均失败"
+                          : reason === "llm_error"
+                            ? "同任务 Agent 连续触发 LLM API 错误"
+                            : "任务已停止";
       this.log("info", `${why}，正在终止 task ${taskId} 的 ${stopped} 个运行/等待中 Agent`);
     }
     return stopped;
+  }
+
+  private readSessionHeaderCwd(
+    sessionFile: string,
+    expectedTaskWorkspaceRoot: string,
+  ): string | undefined {
+    let fd: number | undefined;
+    try {
+      fd = openSync(sessionFile, "r");
+      const buf = Buffer.alloc(4096);
+      const bytesRead = readSync(fd, buf, 0, buf.length, 0);
+      if (bytesRead <= 0) return undefined;
+      const chunk = buf.subarray(0, bytesRead).toString("utf8");
+      const nl = chunk.indexOf("\n");
+      const firstLine = (nl >= 0 ? chunk.slice(0, nl) : chunk).trim();
+      if (!firstLine) return undefined;
+      const parsed = JSON.parse(firstLine) as { type?: unknown; cwd?: unknown };
+      if (parsed?.type !== "session" || typeof parsed.cwd !== "string" || !parsed.cwd) {
+        return undefined;
+      }
+      const resolvedCwd = resolve(parsed.cwd);
+      const resolvedRoot = resolve(expectedTaskWorkspaceRoot);
+      if (
+        resolvedCwd !== resolvedRoot &&
+        resolvedCwd.startsWith(`${resolvedRoot}/`) &&
+        existsSync(resolvedCwd)
+      ) {
+        return resolvedCwd;
+      }
+    } catch {
+      // Ignore malformed session headers and allocate a fresh workspace if needed.
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore close error.
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private resolveResumableSession(
+    taskId: string,
+    possibility: Pick<PossibilityWithSources, "id" | "description" | "creator">,
+  ): { prevRun: AgentRunRecord; sessionFile: string; workspace: string } | undefined {
+    const { repos, workspaces } = this.options;
+    if (typeof workspaces.agentSessionFile !== "function") return undefined;
+    const isSoftOrPauseStopError = (err?: string | null): boolean =>
+      Boolean(
+        err &&
+          (err.includes("软时间预算") ||
+            err.includes("软 Cost/Token 预算") ||
+            err.includes("暂停") ||
+            err === "timeout"),
+      );
+    const runs = repos.agentRuns
+      .listByTask(taskId)
+      .filter((r) => r.kind === "subagent" && r.status !== "running")
+      .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt));
+
+    let candidateRun: AgentRunRecord | undefined;
+    if (possibility.description.startsWith("[断点续接") && possibility.creator) {
+      const creatorRun = repos.agentRuns.get(possibility.creator);
+      if (creatorRun && creatorRun.kind === "subagent" && creatorRun.taskId === taskId) {
+        candidateRun = creatorRun;
+      }
+    }
+    if (!candidateRun) {
+      candidateRun = runs.find((r) => r.possibilityId === possibility.id);
+    }
+    if (!candidateRun) return undefined;
+    if (candidateRun.status !== "failed" && candidateRun.status !== "timeout") {
+      return undefined;
+    }
+    if (!isSoftOrPauseStopError(candidateRun.error)) {
+      return undefined;
+    }
+    const prevSessionFile = workspaces.agentSessionFile(taskId, candidateRun.id);
+    if (!existsSync(prevSessionFile)) return undefined;
+    try {
+      if (statSync(prevSessionFile).size <= 0) return undefined;
+    } catch {
+      return undefined;
+    }
+    const taskWsRoot = workspaces.workspace(taskId);
+    const headerCwd = this.readSessionHeaderCwd(prevSessionFile, taskWsRoot);
+    const fallbackWs = workspaces.agentWorkspace(taskId, candidateRun.id);
+    const workspace = headerCwd ?? (existsSync(fallbackWs) ? fallbackWs : "");
+    return {
+      prevRun: candidateRun,
+      sessionFile: prevSessionFile,
+      workspace,
+    };
+  }
+
+  /**
+   * Inspect whether an open Possibility has a persisted interrupted Pi session
+   * (from soft-budget rotation, pause, or timeout) ready for Option 4 Session Resume.
+   */
+  findResumableCheckpointForPossibility(
+    taskId: string,
+    possibility: Pick<PossibilityWithSources, "id" | "description" | "creator">,
+  ): { prevAgentKey: string; reason: string; hasSessionFile: boolean } | undefined {
+    const resolved = this.resolveResumableSession(taskId, possibility);
+    if (!resolved) return undefined;
+    return {
+      prevAgentKey: resolved.prevRun.id,
+      reason: resolved.prevRun.error ?? resolved.prevRun.status,
+      hasSessionFile: true,
+    };
+  }
+
+  /** Returns true when any active Subagent on `taskId` has an in-flight bash call or recent tool activity. */
+  hasActiveSubagentActivity(taskId: string, windowMs = 60_000): boolean {
+    const active = this.activeByTask.get(taskId);
+    if (!active || active.size === 0) return false;
+    const nowMs = Date.now();
+    for (const entry of active.values()) {
+      if (entry.stopReason || entry.controller.signal.aborted) continue;
+      if (entry.activeBash) return true;
+      if (entry.lastToolAtMs !== undefined && nowMs - entry.lastToolAtMs <= windowMs) {
+        return true;
+      }
+      if (entry.pendingForceStopReason) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Steer active Subagents that a task-level soft budget expired and they have a
+   * cooperative Mercy Timeout window to finish critical verification & commit Facts.
+   * Unlike `stopTaskAgents`, this does NOT set `pendingForceStopReason`, so active
+   * `bash`, `record_fact`, and `submit_result` calls remain permitted during mercy.
+   */
+  notifyTaskAgentsMercy(
+    taskId: string,
+    reason: "task_time_budget_exhausted" | "task_soft_cost_budget_exhausted",
+    mercyMs: number,
+  ): number {
+    const active = this.activeByTask.get(taskId);
+    if (!active || active.size === 0) return 0;
+    const mercySec = Math.max(1, Math.round(mercyMs / 1000));
+    const why =
+      reason === "task_soft_cost_budget_exhausted" ? "软费用/Token 预算" : "软时间预算";
+    const prompt = `【软预算 Mercy Timeout 宽限 ${mercySec}s】当前任务已触发${why}并停止新开分支；调度器为正在执行的 Agent 保留约 ${mercySec} 秒宽限完成当前关键验证。请立即收敛并在宽限内调用 \`record_fact\` / \`submit_result\` 落盘收尾，宽限到期将强制回收并重入调度队列。`;
+    let notified = 0;
+    for (const entry of active.values()) {
+      if (entry.stopReason || entry.pendingForceStopReason || entry.controller.signal.aborted) {
+        continue;
+      }
+      if (typeof entry.steer !== "function") continue;
+      notified += 1;
+      void Promise.resolve(entry.steer(prompt)).catch(() => undefined);
+    }
+    return notified;
   }
 
   /**
@@ -1457,8 +1697,15 @@ export class Orchestrator {
 
   private budgetHint(timeoutMs = this.effectiveAgentTimeoutMs()): string {
     const minutes = Math.max(1, Math.round(timeoutMs / 60_000));
+    const leaseEnabled =
+      this.options.leaseWindowMs !== undefined
+        ? this.options.leaseWindowMs > 0
+        : this.options.mercyTimeoutMs === undefined && timeoutMs >= 30_000;
+    const leadLine = leaseEnabled
+      ? `本轮限 ${minutes}m（基础进展租约：持续产出新 Fact 或推进有效操作会自动续期，空转停滞才会回收）；请在 ${Math.max(1, Math.round(minutes / 3))}m 内落地首条 Fact。`
+      : `本轮限 ${minutes}m（到点会中断并抢救已落地 Fact）；请在 ${Math.max(1, Math.round(minutes / 3))}m 内落地首条 Fact。`;
     return [
-      `本轮限 ${minutes}m（到点会中断并抢救已落地 Fact）；请在 ${Math.max(1, Math.round(minutes / 3))}m 内落地首条 Fact。`,
+      leadLine,
       "拿到 flag 立刻调用 `submit_result`，连续两次尝试无新证据即换方向。",
     ].join("\n");
   }
@@ -1529,6 +1776,31 @@ export class Orchestrator {
             const waitSec = Math.max(1, Math.ceil((60_000 - (Date.now() - lastAt)) / 1000));
             return `容器刚刚已重建过，请等待 ${waitSec}s 冷却后再尝试 recreate，避免并发重复重启。`;
           }
+          const latestTask = this.options.graph.getTask(id);
+          const recreateCount = latestTask?.meta?.containerRecreateCount ?? 0;
+          const maxRecreates = 3;
+          if (recreateCount >= maxRecreates) {
+            return `本任务容器 recreate 重建次数已达上限 (${recreateCount}/${maxRecreates})，禁止继续重建；请基于当前入口或既有事实推进/收敛。`;
+          }
+          const lastSeq = latestTask?.meta?.lastRecreateFactSeq;
+          if (recreateCount >= 2 && typeof lastSeq === "number") {
+            const factsSince = this.options.graph
+              .listActiveFacts(id)
+              .filter((f) => f.seq > lastSeq && f.origin !== "external");
+            const hasPositiveProgress = factsSince.some((f) => {
+              const p = f.path.trim().toLowerCase();
+              return (
+                !p.startsWith("negative/") &&
+                !p.startsWith("blocked/") &&
+                !p.startsWith("infra/") &&
+                !p.startsWith("state/") &&
+                !p.startsWith("meta/")
+              );
+            });
+            if (!hasPositiveProgress) {
+              return `连续 ${recreateCount} 次 recreate 后仍未恢复有效服务或取得新进展，继续重建已无法解决故障，禁止再次 recreate；请转向离线分析或上报阻塞结论。`;
+            }
+          }
           return undefined;
         },
         shouldShortCircuitClose: (id) => {
@@ -1542,7 +1814,18 @@ export class Orchestrator {
         },
         onRecreated: (id) => {
           this.lastContainerRecreateAtByTask.set(id, Date.now());
-          this.log("info", `task ${id} 已通过 recreate 关闭并重建靶场容器`);
+          const latestTask = this.options.graph.getTask(id);
+          const nextCount = (latestTask?.meta?.containerRecreateCount ?? 0) + 1;
+          const maxSeq = this.options.graph
+            .listFacts(id)
+            .reduce((acc, f) => (f.seq > acc ? f.seq : acc), 0);
+          if (latestTask) {
+            this.options.graph.updateTaskMeta(id, {
+              containerRecreateCount: nextCount,
+              lastRecreateFactSeq: maxSeq,
+            });
+          }
+          this.log("info", `task ${id} 已通过 recreate 关闭并重建靶场容器 (${nextCount}/3)`);
         },
         recordAddresses: (id, addresses) => {
           const targetTask = this.options.graph.getTask(id);
@@ -1721,6 +2004,7 @@ export class Orchestrator {
     let lastText: string | undefined;
     const ownProgressEntries: ProgressEntry[] = [];
     const fallbackConfirmedFactIds = new Set<string>();
+    const fallbackConfirmedPositiveFactIds = new Set<string>();
     const sourceFactIds = new Set(repos.possibilities.listSources(possibility.id));
     let toolExecutionCount = 0;
     let toolCallsSinceLastFact = 0;
@@ -1733,6 +2017,18 @@ export class Orchestrator {
     let lastBashScriptTarget = "";
     let recordedBashInSandbox = false;
     let networkOutageHits = 0;
+    const seenOpSignatures = new Set<string>();
+    let distinctOpsCount = 0;
+    const recordDistinctOp = (sig: string): void => {
+      const normalized = sig.trim().slice(0, 180);
+      if (!normalized) return;
+      if (!seenOpSignatures.has(normalized)) {
+        if (seenOpSignatures.size < 1024) {
+          seenOpSignatures.add(normalized);
+        }
+        distinctOpsCount += 1;
+      }
+    };
     const extractBashScriptTarget = (command: string): string => {
       const match =
         /(?:^|[;&|]\s*)(?:python3?|bash|sh|node|ruby|perl)\s+(?:-[^\s]+\s+)*([^\s;&|]+\.(?:py|sh|js|rb|pl))\b/i.exec(
@@ -1768,7 +2064,7 @@ export class Orchestrator {
       repeatedBashStreak = 0;
       if (fact.path.startsWith("negative/")) {
         consecutiveNegativeFacts += 1;
-      } else if (!fact.path.startsWith("blocked/") && !fact.path.startsWith("infra/") && !fact.path.startsWith("__")) {
+      } else if (isPositiveExplorationFact(fact)) {
         toolCallsSinceLastPositiveFact = 0;
         consecutiveNegativeFacts = 0;
         repeatedScriptStreak = 0;
@@ -1891,7 +2187,27 @@ export class Orchestrator {
         emitAgentUpdate();
       }
 
-      workspace = workspaces.ensureAgentWorkspace(possibility.taskId, agentKey);
+      const resumeCheckpoint = this.resolveResumableSession(possibility.taskId, possibility);
+      const sessionDir =
+        typeof workspaces.ensureSessionDir === "function"
+          ? workspaces.ensureSessionDir(possibility.taskId)
+          : undefined;
+      const sessionFile =
+        typeof workspaces.agentSessionFile === "function"
+          ? workspaces.agentSessionFile(possibility.taskId, agentKey)
+          : undefined;
+      let isResumingSession = false;
+      if (resumeCheckpoint && sessionFile) {
+        workspace = resumeCheckpoint.workspace || workspaces.ensureAgentWorkspace(possibility.taskId, agentKey);
+        try {
+          copyFileSync(resumeCheckpoint.sessionFile, sessionFile);
+          isResumingSession = true;
+        } catch {
+          isResumingSession = false;
+        }
+      } else {
+        workspace = workspaces.ensureAgentWorkspace(possibility.taskId, agentKey);
+      }
       // The progress log lives at the Task root, beside `workspace/`
       // and `artifacts/` (spec §3.4).
       const progressDir = workspaces.taskRoot(possibility.taskId);
@@ -2006,7 +2322,9 @@ export class Orchestrator {
         ...(intelHints.length > 0 ? { intelHints } : {}),
         webAccessEnabled,
       });
+      const fullModeTimeoutMs = this.effectiveAgentTimeoutMs(searchMode);
       const agentTimeoutMs = this.effectiveAgentTimeoutMs(searchMode, options.maxBudgetMs);
+      const budgetTailClamped = agentTimeoutMs < fullModeTimeoutMs;
       const deadlineMs = Date.now() + agentTimeoutMs;
       const pendingBashCommandsByCallId = new Map<string, string>();
       const pendingReadPathsByCallId = new Map<string, string>();
@@ -2046,7 +2364,8 @@ export class Orchestrator {
           Boolean(entry.stopReason) ||
           Boolean(entry.pendingForceStopReason) ||
           this.areAllTaskGoalsCovered(possibility.taskId) ||
-          this.isTaskHalted(possibility.taskId),
+          this.isTaskHalted(possibility.taskId) ||
+          Date.now() >= deadlineMs,
         stopExploringReason: () => {
           if (this.areAllTaskGoalsCovered(possibility.taskId)) {
             return "全部 Goal 已达成，请立即停止执行新命令并直接输出最终 JSON 总结。";
@@ -2060,6 +2379,11 @@ export class Orchestrator {
           }
           if (reason === "task_paused") {
             return "当前任务已暂停，请立即停止执行新命令并直接输出已确认事实的 JSON 总结。";
+          }
+          // The round deadline outranks the generic "stopped" wording, but not an
+          // explicit stop reason above.
+          if (Date.now() >= deadlineMs) {
+            return "本轮执行时间已到，请立即停止执行新命令并直接输出已确认事实的 JSON 总结。";
           }
           return "当前运行已停止或触发收敛中止，请立即停止执行新命令并直接输出已确认事实的 JSON 总结。";
         },
@@ -2098,6 +2422,9 @@ export class Orchestrator {
         disableAmbientSkills: true,
         ...(additionalSkillPaths.length > 0 ? { additionalSkillPaths } : {}),
         sandbox: sandboxOptions,
+        ...(sessionDir ? { sessionDir } : {}),
+        ...(sessionFile ? { sessionFile } : {}),
+        ...(isResumingSession ? { resumeSession: true, compactOnResume: true } : {}),
         ...(model ? { model } : {}),
         ...(modelRuntime ? { modelRuntime } : {}),
         ...(thinkingLevel ? { thinkingLevel } : {}),
@@ -2158,6 +2485,9 @@ export class Orchestrator {
                 }
               } else if (!fact.path.startsWith("__") && !sourceFactIds.has(fact.id)) {
                 fallbackConfirmedFactIds.add(fact.id);
+                if (isPositiveExplorationFact(fact)) {
+                  fallbackConfirmedPositiveFactIds.add(fact.id);
+                }
               }
               return undefined;
             },
@@ -2212,6 +2542,9 @@ export class Orchestrator {
                 });
               } else if (!fact.path.startsWith("__") && !sourceFactIds.has(fact.id)) {
                 fallbackConfirmedFactIds.add(fact.id);
+                if (isPositiveExplorationFact(fact)) {
+                  fallbackConfirmedPositiveFactIds.add(fact.id);
+                }
               }
             },
             onBroadcastFlush: () => {
@@ -2237,6 +2570,11 @@ export class Orchestrator {
               }
               if (!verdict.passed) {
                 if (verdict.accepted) {
+                  const evidenceFactIds = this.selectEvidenceFactIds(
+                    result.committed,
+                    possibility,
+                    verdict.result,
+                  );
                   entryVerdict.commitPromise = checker
                     .commitVerdict({
                       taskId: possibility.taskId,
@@ -2246,6 +2584,7 @@ export class Orchestrator {
                       reason: verdict.reason,
                       ...(verdict.factContent ? { factContent: verdict.factContent } : {}),
                       possibilityId: possibility.id,
+                      evidenceFactIds,
                       checkedBy: agentKey,
                     })
                     .then((outcome) => {
@@ -2254,7 +2593,7 @@ export class Orchestrator {
                         "info",
                         `goal ${verdict.goalId} 阶段成果已实时记录（Goal 尚未全部满足）: ${outcome.reason}`,
                       );
-                      if (outcome.fact) {
+                      if (outcome.fact && !outcome.reusedExisting) {
                         this.markFactBroadcastOrigin(outcome.fact.id, agentKey);
                         this.queueFactBroadcast(outcome.fact);
                       }
@@ -2316,6 +2655,46 @@ export class Orchestrator {
       const callbackEndpoint = sandboxOptions.docker
         ? this.options.dockerSandbox?.getTaskCallbackEndpoint(possibility.taskId)
         : undefined;
+      const callbackHost = !callbackEndpoint ? sandboxOptions.callbackHost : undefined;
+      const assetsById = new Map(assets.map((a) => [a.id, a]));
+      const factsById = new Map(taskFactsForScope.map((f) => [f.id, f]));
+      const siblingPossibilities = graph
+        .listPossibilities(possibility.taskId)
+        .filter(
+          (p) =>
+            p.id !== possibility.id &&
+            !p.toFactId &&
+            !p.toGoalId &&
+            !p.supersededAt &&
+            !p.dormantAt,
+        )
+        .map((p) => {
+          const sources = repos.possibilities.listSources(p.id);
+          const keys = extractTargetInstanceKeys({ ...p, sources }, factsById);
+          let targetLabel: string | undefined;
+          for (const key of keys) {
+            if (key.startsWith("endpoint:")) {
+              targetLabel = key.slice("endpoint:".length);
+              break;
+            }
+            if (key.startsWith("asset:")) {
+              const assetObj = assetsById.get(key.slice("asset:".length));
+              if (assetObj) {
+                targetLabel = assetObj.name;
+                break;
+              }
+            }
+            if (!targetLabel && key.startsWith("host:")) {
+              targetLabel = key.slice("host:".length);
+            }
+          }
+          return {
+            id: p.id,
+            path: p.path,
+            ...(targetLabel ? { targetLabel } : {}),
+            status: (p.owner ? "running" : "queued") as "running" | "queued",
+          };
+        });
       const prompt = buildDiscoveryPrompt({
         possibility,
         taskId: possibility.taskId,
@@ -2340,8 +2719,10 @@ export class Orchestrator {
         ...(inspectImageTools.length > 0 ? { hasInspectImageTool: true } : {}),
         ...(validationFacts.length > 0 ? { validationFacts } : {}),
         ...(intelHints.length > 0 ? { intelHints } : {}),
+        ...(siblingPossibilities.length > 0 ? { siblingPossibilities } : {}),
         ...(activeBackgroundProcesses.length > 0 ? { activeBackgroundProcesses } : {}),
         ...(callbackEndpoint ? { callbackEndpoint } : {}),
+        ...(callbackHost ? { callbackHost } : {}),
         ...(skillSelection.recommendedSkills.length > 0
           ? { recommendedSkills: skillSelection.recommendedSkills }
           : {}),
@@ -2399,63 +2780,54 @@ export class Orchestrator {
       // failing the run: the transcript survives, only the in-flight reply was
       // lost, and the remaining exploration is usually far more valuable than
       // a clean restart.
+      const runLeaseStartedAtMs = Date.now();
       runStarted = true;
-      const turnDeadline = Date.now() + agentTimeoutMs;
+      let turnDeadline = runLeaseStartedAtMs + agentTimeoutMs;
+      let mercyTimeoutUsed = false;
+      let leaseRenewalCount = 0;
+      const leaseWatermark = {
+        factsCount: result.committed.length + fallbackConfirmedFactIds.size,
+        positiveFactsCount:
+          result.committed.filter((f) => isPositiveExplorationFact(f)).length +
+          fallbackConfirmedPositiveFactIds.size,
+        possibilitiesCount: result.newPossibilities.length,
+        judgmentsCount: pendingJudgments.length,
+        distinctOpsCount,
+        activeBashStartedAtMs: entry.activeBash?.startedAtMs as number | undefined,
+      };
       const transientRetries = Math.max(0, this.options.transientRetries ?? 3);
       const maxLengthResumes = 2;
       let transientAttempt = 0;
       let lengthResumeAttempt = 0;
       let turnPrompt = prompt;
+      if (isResumingSession && resumeCheckpoint && (handle.resumedMessageCount ?? 0) > 0) {
+        const deltaFactsLines =
+          context.delta.length > 0
+            ? context.delta
+                .map((f) => `- \`${f.id.slice(0, 8)}\` (${f.path}): ${f.content}`)
+                .join("\n")
+            : "（挂起期间图谱无新增外部事实）";
+        turnPrompt = [
+          "【软上限/中断恢复原会话 (Session Resume)】",
+          `此前执行因「${resumeCheckpoint.prevRun.error ?? "软预算轮转"}」暂挂让出调度队列，现已原地恢复你的完整 Pi 对话历史（保留 ${handle.resumedMessageCount} 条历史记录）及原工作目录 \`${workspace}\`（所有临时脚本、PoC 与中间件均保留）。`,
+          "## 挂起期间新增图谱上下文 (Delta)",
+          deltaFactsLines,
+          "## 本轮进展租约节奏",
+          this.budgetHint(agentTimeoutMs),
+          "请直接从上次中断点继续下一步验证或利用，无需从零重头扫描；确认 flag 后立即调用 `submit_result`。",
+        ].join("\n\n");
+        this.log(
+          "info",
+          `agent ${agentKey}: 从会话 ${resumeCheckpoint.prevRun.id} 恢复 Pi Session 继续执行（历史消息 ${handle.resumedMessageCount} 条，复用工作目录 ${workspace}）`,
+        );
+      }
       let steeredForFact = false;
       let steeredForLoop = false;
       let steeredForRepeatedFailure = false;
       let steeredForConvergence = false;
       let steeredForCapConvergence = false;
-      let steeredForSkillRead = false;
-      const touchedRecommendedSkills = new Set<string>();
-      let bashCallsWithoutSkillRead = 0;
-      const markTouchedSkillFromText = (text: string): void => {
-        if (!text || skillSelection.recommendedSkills.length === 0) return;
-        const normalized = text.replace(/\\/g, "/");
-        for (const skill of skillSelection.recommendedSkills) {
-          if (
-            normalized.includes(skill.skillMdPath) ||
-            normalized.includes(`/${skill.name}/`) ||
-            normalized.includes(`${skill.name}/SKILL.md`) ||
-            normalized.includes(`${skill.name}/scripts/`)
-          ) {
-            touchedRecommendedSkills.add(skill.name);
-          }
-        }
-      };
-      const maybeSteerSkillReminder = (): void => {
-        if (
-          steeredForSkillRead ||
-          skillSelection.recommendedSkills.length === 0 ||
-          skillSelection.recommendedSkills.some((s) => touchedRecommendedSkills.has(s.name)) ||
-          entry.stopReason ||
-          entry.controller.signal.aborted ||
-          this.areAllTaskGoalsCovered(possibility.taskId) ||
-          this.isTaskHalted(possibility.taskId)
-        ) {
-          return;
-        }
-        const steerFn = (handle?.session as { steer?: (text: string) => Promise<void> } | undefined)
-          ?.steer;
-        if (typeof steerFn !== "function") return;
-        steeredForSkillRead = true;
-        const targets = skillSelection.recommendedSkills
-          .map((s) => `\`${s.skillMdPath}\` (${s.name})`)
-          .join("、");
-        void Promise.resolve(
-          steerFn.call(
-            handle!.session,
-            `[Skill 引导] 当前分支强匹配技能 ${targets}，但你尚未读取对应 \`SKILL.md\` 或调用其脚本即已连续运行多步 \`bash\` 试错。请先调用 \`read\` 读取 \`${skillSelection.recommendedSkills[0]!.skillMdPath}\` 获取标准化工作流、脚本 CLI 参数与小波次/限流策略，再继续探测。`,
-          ),
-        ).catch(() => undefined);
-      };
       const maxToolCallsWithoutFact = this.options.maxToolCallsWithoutFact ?? 0;
-      const maxTotalTokens = this.options.maxTotalTokens ?? 1_500_000;
+      const maxTotalTokens = this.options.maxTotalTokens ?? 0;
       const maybeSteerRepeatedFailure = (): void => {
         if (
           steeredForRepeatedFailure ||
@@ -2644,7 +3016,6 @@ export class Orchestrator {
                         : undefined;
                   if (readPath) {
                     pendingReadPathsByCallId.set(startEv.toolCallId, readPath);
-                    markTouchedSkillFromText(readPath);
                   }
                 }
               } else if (eventType === "tool_execution_end") {
@@ -2672,7 +3043,17 @@ export class Orchestrator {
                       : typeof ev.args?.file_path === "string"
                         ? ev.args.file_path
                         : "");
-                  if (readPath) markTouchedSkillFromText(readPath);
+                  if (readPath && !isErr) recordDistinctOp(`read:${readPath}`);
+                } else if (ev.toolName === "write" || ev.toolName === "edit") {
+                  const targetPath =
+                    typeof ev.args?.path === "string"
+                      ? ev.args.path
+                      : typeof ev.args?.file_path === "string"
+                        ? ev.args.file_path
+                        : "";
+                  if (!isErr) {
+                    distinctOpsCount += 1;
+                  }
                 } else if (ev.toolName === "bash") {
                   const callId = typeof ev.toolCallId === "string" ? ev.toolCallId : undefined;
                   const startedCmd = callId ? pendingBashCommandsByCallId.get(callId) : undefined;
@@ -2688,17 +3069,8 @@ export class Orchestrator {
                         .join("\n")
                     : "";
                   if (cmd) {
-                    markTouchedSkillFromText(cmd);
-                    if (
-                      skillSelection.recommendedSkills.length > 0 &&
-                      !skillSelection.recommendedSkills.some((s) =>
-                        touchedRecommendedSkills.has(s.name),
-                      )
-                    ) {
-                      bashCallsWithoutSkillRead += 1;
-                      if (bashCallsWithoutSkillRead >= 2) {
-                        maybeSteerSkillReminder();
-                      }
+                    if (!isErr) {
+                      recordDistinctOp(`bash:${cmd.replace(/\s+/g, " ")}`);
                     }
                     operationRecorder.recordExecution({
                       tool: "bash",
@@ -2717,6 +3089,15 @@ export class Orchestrator {
                       result.hadNetworkOutage = true;
                     }
                   }
+                } else if (
+                  !isErr &&
+                  (ev.toolName === "record_fact" ||
+                    ev.toolName === "submit_result" ||
+                    ev.toolName === "submit_flag" ||
+                    ev.toolName === "background_process" ||
+                    ev.toolName === "container")
+                ) {
+                  distinctOpsCount += 1;
                 }
                 if (isErr) {
                   consecutiveToolErrors += 1;
@@ -2771,6 +3152,23 @@ export class Orchestrator {
       if (agentTimeoutMs >= 1_000) {
         scheduleHalfTimeFactReminder();
       }
+      const configuredLease = options.leaseWindowMs ?? this.options.leaseWindowMs;
+      const configuredMercy = options.mercyTimeoutMs ?? this.options.mercyTimeoutMs;
+      // Velocity-based unlimited progress lease activates whenever explicit `leaseWindowMs`
+      // is set OR for real runs (`agentTimeoutMs >= 30_000`) unless explicitly disabled (`leaseWindowMs: 0`)
+      // or explicitly running in legacy single-shot mercy-only mode (`mercyTimeoutMs` without `leaseWindowMs`).
+      const rawMaxLeaseRenewals = options.maxLeaseRenewals ?? this.options.maxLeaseRenewals;
+      const maxLeaseRenewals =
+        rawMaxLeaseRenewals === undefined
+          ? DEFAULT_MAX_SUBAGENT_LEASE_RENEWALS
+          : rawMaxLeaseRenewals > 0 && Number.isFinite(rawMaxLeaseRenewals)
+            ? Math.floor(rawMaxLeaseRenewals)
+            : 0;
+      const leaseEnabled =
+        configuredLease !== undefined
+          ? configuredLease > 0
+          : configuredMercy === undefined && agentTimeoutMs >= 30_000;
+
       let preTimeoutTimer: ReturnType<typeof setTimeout> | undefined;
       const rawGraceMs = Math.max(
         0,
@@ -2778,6 +3176,7 @@ export class Orchestrator {
       );
       const preTimeoutWarnMs = Math.min(20_000, rawGraceMs);
       if (
+        !leaseEnabled &&
         preTimeoutWarnMs > 0 &&
         agentTimeoutMs >= Math.max(40_000, preTimeoutWarnMs * 2)
       ) {
@@ -2815,6 +3214,144 @@ export class Orchestrator {
               handle,
               entry,
               result,
+              () => {
+                if (
+                  entry.stopReason ||
+                  entry.pendingForceStopReason ||
+                  entry.controller.signal.aborted ||
+                  this.isTaskHalted(possibility.taskId) ||
+                  this.areAllTaskGoalsCovered(possibility.taskId)
+                ) {
+                  return 0;
+                }
+                const hardRemainingRaw = options.resolveHardRemainingMs?.();
+                const hardRemainingMs =
+                  hardRemainingRaw !== undefined && Number.isFinite(hardRemainingRaw)
+                    ? Math.max(0, Math.floor(hardRemainingRaw - 250))
+                    : undefined;
+                if (hardRemainingMs !== undefined && hardRemainingMs <= 0) {
+                  return 0;
+                }
+
+                const curFacts = result.committed.length + fallbackConfirmedFactIds.size;
+                const curPositiveFacts =
+                  result.committed.filter((f) => isPositiveExplorationFact(f)).length +
+                  fallbackConfirmedPositiveFactIds.size;
+                const curPoss = result.newPossibilities.length;
+                const curJudgments = pendingJudgments.length;
+                const deltaFacts = curFacts - leaseWatermark.factsCount;
+                const deltaPositiveFacts = curPositiveFacts - leaseWatermark.positiveFactsCount;
+                const deltaPoss = curPoss - leaseWatermark.possibilitiesCount;
+                const deltaJudgments = curJudgments - leaseWatermark.judgmentsCount;
+                const deltaDistinctOps = distinctOpsCount - leaseWatermark.distinctOpsCount;
+                const activeBashAlive =
+                  entry.activeBash !== undefined &&
+                  entry.activeBash.startedAtMs !== leaseWatermark.activeBashStartedAtMs;
+                const inLoopSpin =
+                  consecutiveToolErrors >= 3 ||
+                  repeatedBashStreak >= 3 ||
+                  repeatedScriptStreak >= 4;
+                const hasVerifiedVelocity =
+                  deltaPositiveFacts > 0 || deltaPoss > 0 || deltaJudgments > 0;
+                // Renewal #1 allows active distinct ops or first facts; renewal #2+ requires
+                // verified positive progress (positive Facts / Possibilities / Goal verdicts).
+                const hasForwardVelocity =
+                  leaseRenewalCount === 0
+                    ? hasVerifiedVelocity ||
+                      ((deltaDistinctOps > 0 || deltaFacts > 0) && !inLoopSpin) ||
+                      activeBashAlive
+                    : hasVerifiedVelocity;
+                const leaseCapReached =
+                  maxLeaseRenewals > 0 && leaseRenewalCount >= maxLeaseRenewals;
+
+                if (leaseEnabled && !leaseCapReached && hasForwardVelocity && !budgetTailClamped) {
+                  const baseLeaseMs =
+                    configuredLease !== undefined
+                      ? configuredLease
+                      : Math.min(DEFAULT_SUBAGENT_LEASE_RENEWAL_MS, agentTimeoutMs);
+                  let grantMs = Math.max(0, Math.floor(baseLeaseMs));
+                  if (hardRemainingMs !== undefined) {
+                    grantMs = Math.min(grantMs, hardRemainingMs);
+                  }
+                  if (grantMs > 0) {
+                    leaseRenewalCount += 1;
+                    leaseWatermark.factsCount = curFacts;
+                    leaseWatermark.positiveFactsCount = curPositiveFacts;
+                    leaseWatermark.possibilitiesCount = curPoss;
+                    leaseWatermark.judgmentsCount = curJudgments;
+                    leaseWatermark.distinctOpsCount = distinctOpsCount;
+                    leaseWatermark.activeBashStartedAtMs = entry.activeBash?.startedAtMs;
+                    turnDeadline = Date.now() + grantMs;
+                    const leaseSec = Math.max(1, Math.round(grantMs / 1000));
+                    this.log(
+                      "info",
+                      `agent ${agentKey}: 进展租约续期 #${leaseRenewalCount} (+${leaseSec}s; +${deltaFacts} Facts, +${deltaDistinctOps} 新操作)`,
+                    );
+                    if (toolCallsSinceLastFact >= 12 && typeof entry.steer === "function") {
+                      void Promise.resolve(
+                        entry.steer(
+                          `[进展租约续期 #${leaseRenewalCount}] 检测到你正在持续推进有效操作，已自动续期 +${leaseSec}s；若有已验证确认的阶段性发现，请及时调用 \`record_fact\` 落盘以免中断丢失。`,
+                        ),
+                      ).catch(() => undefined);
+                    }
+                    return grantMs;
+                  }
+                }
+
+                // Fallback 1-shot Mercy Timeout wrap-up when velocity stalled or budgetTailClamped
+                // (never stack extra Mercy Timeout after lease renewals already extended the deadline).
+                if (mercyTimeoutUsed || leaseRenewalCount > 0) {
+                  return 0;
+                }
+                const hasActiveWork =
+                  entry.activeBash !== undefined ||
+                  (entry.lastToolAtMs !== undefined && Date.now() - entry.lastToolAtMs <= 45_000) ||
+                  result.committed.length > 0 ||
+                  fallbackConfirmedFactIds.size > 0 ||
+                  pendingJudgments.length > 0;
+                if (!hasActiveWork) {
+                  return 0;
+                }
+                let grantMs = 0;
+                if (budgetTailClamped) {
+                  const taskExtraMs = Math.max(
+                    0,
+                    Math.floor(options.resolveExtraBudgetMs?.() ?? 0),
+                  );
+                  if (taskExtraMs <= 0) return 0;
+                  const baseCap =
+                    configuredMercy !== undefined
+                      ? Math.max(0, configuredMercy)
+                      : DEFAULT_SUBAGENT_MERCY_TIMEOUT_MS;
+                  grantMs = baseCap > 0 ? Math.min(taskExtraMs, baseCap) : taskExtraMs;
+                } else if (configuredMercy !== undefined) {
+                  grantMs = Math.max(0, configuredMercy);
+                } else if (agentTimeoutMs >= 30_000) {
+                  grantMs = Math.min(
+                    DEFAULT_SUBAGENT_MERCY_TIMEOUT_MS,
+                    Math.max(15_000, Math.round(agentTimeoutMs * 0.25)),
+                  );
+                }
+                if (hardRemainingMs !== undefined) {
+                  grantMs = Math.min(grantMs, hardRemainingMs);
+                }
+                if (grantMs <= 0) return 0;
+                mercyTimeoutUsed = true;
+                turnDeadline = Date.now() + grantMs;
+                const mercySec = Math.max(1, Math.round(grantMs / 1000));
+                this.log(
+                  "info",
+                  `agent ${agentKey}: 达到基础超时上限 (${Math.round(agentTimeoutMs / 1000)}s)，检测到活跃进展，触发 Mercy Timeout 宽限 +${mercySec}s 完成验证与落盘`,
+                );
+                if (typeof entry.steer === "function") {
+                  void Promise.resolve(
+                    entry.steer(
+                      `【Mercy Timeout 宽限 +${mercySec}s】基础超时已到但检测到你在推进关键操作，额外授予 ${mercySec} 秒完成收尾。请尽快结束当前命令、调用 \`record_fact\` / \`submit_result\` 落盘并输出最终 JSON，宽限到期将立即终止。`,
+                    ),
+                  ).catch(() => undefined);
+                }
+                return grantMs;
+              },
             );
             const stopReason = lastAssistantStopReason(handle.session);
             const canResumeLength =
@@ -2894,8 +3431,12 @@ export class Orchestrator {
       const hasPassedVerdict = pendingJudgments.some((v) => v.passed);
 
       if (result.timedOut && !hasPassedVerdict) {
+        const timeoutStopReason =
+          entry.stopReason ??
+          entry.pendingForceStopReason ??
+          (budgetTailClamped ? "task_time_budget_exhausted" : "timeout");
         return await this.finalizeInterruptedRun({
-          reason: "timeout",
+          reason: timeoutStopReason,
           entry,
           possibility,
           agentKey,
@@ -3246,7 +3787,9 @@ export class Orchestrator {
         extraReadOnlyPaths: skillSelection.extraReadOnlyPaths,
         deadlineMs,
         shouldStopExploring: () =>
-          Boolean(entry.stopReason) || entry.controller.signal.aborted,
+          Boolean(entry.stopReason) ||
+          entry.controller.signal.aborted ||
+          Date.now() >= deadlineMs,
       });
 
       const modelRuntime = this.options.getModelRuntime
@@ -3550,6 +4093,7 @@ export class Orchestrator {
       this.effectiveAgentTimeoutMs(),
       Math.max(10_000, options.timeoutMs ?? this.options.recoverTimeoutMs ?? DEFAULT_RECOVER_TIMEOUT_MS),
     );
+    const recoverDeadlineMs = Date.now() + recoverTimeoutMs;
 
     try {
       repos.agentRuns.create({
@@ -3606,12 +4150,13 @@ export class Orchestrator {
         taskRoot: progressDir,
         sharedArtifactsDir,
         extraReadOnlyPaths: plan.sourceWorkspaces,
-        deadlineMs: Date.now() + recoverTimeoutMs,
+        deadlineMs: recoverDeadlineMs,
         shouldStopExploring: () =>
           Boolean(entry.stopReason) ||
           Boolean(entry.pendingForceStopReason) ||
           entry.controller.signal.aborted ||
-          this.isTaskHalted(taskId),
+          this.isTaskHalted(taskId) ||
+          Date.now() >= recoverDeadlineMs,
       });
       const modelRuntime = this.options.getModelRuntime
         ? await this.options.getModelRuntime()
@@ -4447,8 +4992,7 @@ export class Orchestrator {
     });
     const shouldConcludeInsteadOfRelease =
       (options.reason === "turn_budget_exhausted" && hadActionableHistory) ||
-      (priorInterruptedRuns >= 1 &&
-        (options.reason === "supervisor_stalled" || options.reason === "timeout"));
+      (priorInterruptedRuns >= 1 && options.reason === "supervisor_stalled");
 
     this.concludeOrReleasePossibility(
       options.possibility.id,
@@ -4463,6 +5007,71 @@ export class Orchestrator {
           }
         : {},
     );
+
+    // If an interrupted run (timeout, pause, budget, LLM fault) concluded the Possibility
+    // only to anchor intermediate positive Facts in the causal graph (without passing a Goal
+    // or declaring downstream handoff possibilities), automatically declare a ready continuation
+    // Possibility wired from the discovered Facts so the exploration path stays alive in `open`.
+    const isResumableInterruption =
+      options.reason === "timeout" ||
+      options.reason === "task_paused" ||
+      options.reason === "task_stopped" ||
+      options.reason === "task_time_budget_exhausted" ||
+      options.reason === "task_soft_cost_budget_exhausted" ||
+      options.reason === "llm_retry_exhausted" ||
+      options.reason === "llm_quota_exhausted" ||
+      options.reason === "llm_auth_error" ||
+      options.reason === "llm_error";
+    const positiveCommitted = options.result.committed.filter((f) => {
+      const p = f.path.trim().toLowerCase();
+      return !p.startsWith("negative/") && !p.startsWith("blocked/") && !p.startsWith("infra/");
+    });
+    const storedAfterConclude = graph.getPossibility(options.possibility.id);
+    const hasPassedVerdict = options.pendingJudgments?.some((v) => v.passed) ?? false;
+    if (
+      isResumableInterruption &&
+      storedAfterConclude?.toFactId &&
+      positiveCommitted.length > 0 &&
+      options.result.newPossibilities.length === 0 &&
+      !hasPassedVerdict &&
+      !this.areAllTaskGoalsCovered(options.possibility.taskId)
+    ) {
+      const contMatch = /^\[断点续接(?:#(\d+))?\]\s*(.*)$/s.exec(
+        options.possibility.description.trim(),
+      );
+      const prevDepth = contMatch ? Number(contMatch[1] ?? "1") || 1 : 0;
+      if (prevDepth < 3) {
+        const nextDepth = prevDepth + 1;
+        const baseDesc = (contMatch?.[2] ?? options.possibility.description).trim();
+        const latestFactSummary = positiveCommitted
+          .slice(-2)
+          .map((f) => `[${f.id.slice(0, 8)}] ${f.content.slice(0, 80)}`)
+          .join("；");
+        const existingSources =
+          Array.isArray(options.possibility.sources) && options.possibility.sources.length > 0
+            ? options.possibility.sources
+            : repos.possibilities.listSources(options.possibility.id);
+        const contSources = Array.from(
+          new Set([...existingSources, ...positiveCommitted.map((f) => f.id)]),
+        );
+        const contDesc = `[断点续接#${nextDepth}] ${baseDesc}（前序已获事实：${latestFactSummary}，请直接从断点继续验证）`;
+        try {
+          const contPos = graph.declarePossibility({
+            taskId: options.possibility.taskId,
+            description: contDesc,
+            from: contSources,
+            path: options.possibility.path,
+            creator: options.agentKey,
+            ...(options.possibility.costProfile
+              ? { costProfile: options.possibility.costProfile }
+              : {}),
+          });
+          options.result.newPossibilities.push(contPos);
+        } catch {
+          // Best-effort: duplicate or deleted task must not fail finalization.
+        }
+      }
+    }
 
     const factIds = options.result.committed.map((f) => f.id);
     const spawnedPossibilityIds = options.result.newPossibilities.map((p) => p.id);
@@ -4529,6 +5138,7 @@ export class Orchestrator {
     handle: { abort(): Promise<void>; lastText(): string | undefined },
     entry: { controller: AbortController; stopReason?: TaskStopReason | "timeout" },
     result: { timedOut: boolean },
+    onTimeoutCheckMercy?: () => number,
   ): Promise<string> {
     // Prevent unhandled rejections if the underlying prompt rejects after timeout/abort wins.
     promise.catch(() => undefined);
@@ -4537,10 +5147,20 @@ export class Orchestrator {
     let onAbort: (() => void) | undefined;
 
     const timeout = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => {
-        result.timedOut = true;
-        reject(new Error("timeout"));
-      }, timeoutMs);
+      const armTimer = (waitMs: number): void => {
+        timer = setTimeout(() => {
+          if (typeof onTimeoutCheckMercy === "function") {
+            const extraMs = Math.max(0, Math.floor(onTimeoutCheckMercy()));
+            if (extraMs > 0) {
+              armTimer(extraMs);
+              return;
+            }
+          }
+          result.timedOut = true;
+          reject(new Error("timeout"));
+        }, waitMs);
+      };
+      armTimer(timeoutMs);
     });
 
     const aborted = new Promise<string>((resolve) => {

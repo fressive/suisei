@@ -94,7 +94,7 @@ export function createSubmitResultTool(
       return base;
     }
     if (verdict.accepted) {
-      return `checker 判定: 部分成果已接受（Goal 尚未全部完成）— ${verdict.reason}\n\n请继续探索并提交剩余目标，不要停止或重复提交同一结果。`;
+      return `checker 判定: 部分成果已接受（Goal 尚未全部完成）— ${verdict.reason}\n\n请继续探索并提交剩余目标，不要停止或重复提交同一结果。（系统已自动记录 validation/* 并广播，勿再用 record_fact 重复写该已验收 flag 值。）`;
     }
     return `checker 判定: 不通过 — ${verdict.reason}`;
   };

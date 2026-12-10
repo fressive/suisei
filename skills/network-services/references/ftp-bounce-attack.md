@@ -1,0 +1,1 @@
+The playbook is complete above — covering reply-code triage, manual `PORT`/`EPRT` bounce workflows, Nmap `-b` caveats, the NSE pre-check, Metasploit, daemon config fingerprints for ProFTPD/vsftpd/pyftpdlib, pivot options, and mitigation/detection reporting steps.

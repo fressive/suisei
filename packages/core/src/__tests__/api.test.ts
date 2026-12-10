@@ -989,7 +989,7 @@ describe("api server", () => {
         timeoutMs: 600_000,
         maxSubagents: 15,
         maxDispatchPerRound: 4,
-        softTimeBudgetMinutes: 0,
+        softTimeBudgetMinutes: 15,
         hardTimeBudgetMinutes: 0,
         softCostBudgetUsd: 0,
         hardCostBudgetUsd: 0,
@@ -1000,6 +1000,7 @@ describe("api server", () => {
         autoScheduleEnabled: false,
         requeueOnMaxSubagents: true,
         schedulePolicy: "difficulty_asc",
+        restingAfterRounds: 0,
         platformMaxContainers: 6,
         maxConcurrentTasks: 5,
         maxConcurrentRemoteTasks: 3,
@@ -1031,7 +1032,7 @@ describe("api server", () => {
         importedKeys: string[];
         runtime: { maxConcurrentSubagents: number; agentModel: string; maxConcurrentRemoteTasks: number };
       };
-      expect(importConcJson.importedKeys).toHaveLength(30);
+      expect(importConcJson.importedKeys).toHaveLength(31);
       expect(importConcJson.runtime.maxConcurrentSubagents).toBe(12);
       expect(importConcJson.runtime.maxConcurrentRemoteTasks).toBe(3);
       expect(importConcJson.runtime.agentModel).toBe("corp-gateway/corp-gpt");
@@ -2960,10 +2961,16 @@ describe("api server", () => {
       });
       expect(notModified.status).toBe(304);
 
-      // HTML entry uses no-cache.
+      // HTML entry uses no-cache; SPA routes fallback to index.html, while missing /assets/*.js return 404.
       const htmlRes = await rawGet(`${base}/`, { "Accept-Encoding": "gzip" });
       expect(htmlRes.status).toBe(200);
       expect(htmlRes.headers["cache-control"]).toBe("no-cache");
+      const spaFallbackRes = await rawGet(`${base}/projects/prj_1/tasks`, {});
+      expect(spaFallbackRes.status).toBe(200);
+      expect(String(spaFallbackRes.headers["content-type"])).toContain("text/html");
+      const staleChunkRes = await rawGet(`${base}/assets/ReportTab-STALE123.js`, {});
+      expect(staleChunkRes.status).toBe(404);
+      expect(String(staleChunkRes.headers["content-type"])).toContain("application/json");
 
       // Large JSON endpoint is gzip-compressed on the wire when client accepts gzip.
       const project = graph.createProject("Perf Project");

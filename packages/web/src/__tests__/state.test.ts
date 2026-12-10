@@ -13,6 +13,7 @@ import {
   selectTaskSortField,
   sortSidebarTasks,
   sortTaskItems,
+  summarizeMultiFactPaths,
   touchTaskActivityInList,
   UNCATEGORIZED_TASK_CATEGORY,
 } from "../state.ts";
@@ -630,5 +631,28 @@ describe("project task filtering", () => {
     const touched = touchTaskActivityInList(items, "t-old", "2026-12-02T15:00:00Z");
     expect(touched[0]?.lastActivityAt).toBe("2026-12-02T15:00:00Z");
     expect(touchTaskActivityInList(touched, "t-old", "2026-12-02T14:00:00Z")).toBe(touched);
+  });
+
+  it("summarizes merged causal paths and shared ancestor facts for multiple selected facts", () => {
+    const graph = emptyGraph();
+    graph.facts = [
+      { id: "f1", taskId: "t1", content: "origin", path: "__origin__", assetId: null, origin: "system", discoveredBy: null, createdAt: "2026-01-01T00:00:00Z", seq: 1 },
+      { id: "f2", taskId: "t1", content: "shared pivot", path: "recon/api", assetId: null, origin: "agent", discoveredBy: "a1", createdAt: "2026-01-01T00:01:00Z", seq: 2 },
+      { id: "f3", taskId: "t1", content: "vuln A", path: "vuln/a", assetId: null, origin: "agent", discoveredBy: "a2", createdAt: "2026-01-01T00:02:00Z", seq: 3 },
+      { id: "f4", taskId: "t1", content: "vuln B", path: "vuln/b", assetId: null, origin: "agent", discoveredBy: "a3", createdAt: "2026-01-01T00:03:00Z", seq: 4 },
+      { id: "f5", taskId: "t1", content: "unrelated", path: "negative/xss", assetId: null, origin: "agent", discoveredBy: "a4", createdAt: "2026-01-01T00:04:00Z", seq: 5 },
+    ];
+    graph.possibilities = [
+      { id: "p1", taskId: "t1", description: "probe api", creator: "planner", owner: "a1", claimedAt: null, lastSeenAt: null, toFactId: "f2", targets: ["f2"], sources: ["f1"], toGoalId: null, path: "recon/api", createdAt: "2026-01-01T00:00:30Z", concludedAt: "2026-01-01T00:01:00Z", seq: 1 },
+      { id: "p2", taskId: "t1", description: "exploit A", creator: "planner", owner: "a2", claimedAt: null, lastSeenAt: null, toFactId: "f3", targets: ["f3"], sources: ["f2"], toGoalId: null, path: "vuln/a", createdAt: "2026-01-01T00:01:30Z", concludedAt: "2026-01-01T00:02:00Z", seq: 2 },
+      { id: "p3", taskId: "t1", description: "exploit B", creator: "planner", owner: "a3", claimedAt: null, lastSeenAt: null, toFactId: "f4", targets: ["f4"], sources: ["f2"], toGoalId: null, path: "vuln/b", createdAt: "2026-01-01T00:02:30Z", concludedAt: "2026-01-01T00:03:00Z", seq: 3 },
+      { id: "p4", taskId: "t1", description: "dead check", creator: "planner", owner: "a4", claimedAt: null, lastSeenAt: null, toFactId: "f5", targets: ["f5"], sources: ["f1"], toGoalId: null, path: "negative/xss", createdAt: "2026-01-01T00:03:30Z", concludedAt: "2026-01-01T00:04:00Z", seq: 4 },
+    ];
+
+    const summary = summarizeMultiFactPaths(graph, ["f3", "f4", "f3", "missing"]);
+    expect(summary.targetFacts.map((f) => f.id)).toEqual(["f3", "f4"]);
+    expect(summary.allFacts.map((f) => f.id)).toEqual(["f1", "f2", "f3", "f4"]);
+    expect(summary.sharedAncestorFacts.map((f) => f.id)).toEqual(["f1", "f2"]);
+    expect(summary.possibilities.map((p) => p.id)).toEqual(["p1", "p2", "p3"]);
   });
 });

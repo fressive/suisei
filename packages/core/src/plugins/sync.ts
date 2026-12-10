@@ -597,8 +597,9 @@ export function markContainerAssetsStopped(graph: GraphService, task: Task): num
     const isOwnedContainer =
       asset.taskId === task.id && typeof asset.meta["container_status"] === "string";
     const matchesCode = Boolean(code && asset.meta["unique_code"] === code);
-    if ((isOwnedContainer || matchesCode) && asset.meta["container_status"] !== "stopped") {
+    if ((isOwnedContainer || matchesCode) && (asset.meta["container_status"] !== "stopped" || asset.state === "alive")) {
       graph.updateAsset(asset.id, {
+        ...(asset.state === "alive" ? { state: "unknown" } : {}),
         meta: { ...asset.meta, container_status: "stopped" },
       });
       updated += 1;

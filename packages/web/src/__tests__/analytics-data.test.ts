@@ -4,8 +4,11 @@ import {
   buildCrossProjectTaskMatrix,
   buildLineSegments,
   buildProjectAnalyticsPoints,
+  buildSingleTaskBarItems,
+  buildTaskScheduleTimeline,
   computeYAxisTicks,
   extractProjectMetricValue,
+  stepFocusedTaskMatchKey,
   taskMatchKey,
 } from "../components/analyticsData.ts";
 
@@ -342,6 +345,41 @@ describe("analyticsData helpers", () => {
     expect(allRows).toHaveLength(2);
     expect(allRows[0]!.title).toBe("Legacy Only");
     expect(taskMatchKey({ externalId: "  ", title: " Some Task " })).toBe("title:some task");
+
+    const points = buildProjectAnalyticsPoints([p1, p2], metricsById);
+    const barItems = buildSingleTaskBarItems(allRows[0]!, points, "totalTokens");
+    expect(barItems).toHaveLength(2);
+    expect(barItems[0]!.value).toBe(300_000);
+    expect(barItems[0]!.taskId).toBe("p1-b");
+    expect(barItems[1]!.value).toBeNull();
+    expect(barItems[1]!.taskId).toBeNull();
+
+    expect(stepFocusedTaskMatchKey(allRows, allRows[0]!.matchKey, -1)).toBe(allRows[0]!.matchKey);
+    expect(stepFocusedTaskMatchKey(allRows, allRows[0]!.matchKey, 1)).toBe(allRows[1]!.matchKey);
+    expect(stepFocusedTaskMatchKey(allRows, allRows[1]!.matchKey, 1)).toBe(allRows[1]!.matchKey);
+    expect(stepFocusedTaskMatchKey([], null, 1)).toBeNull();
+
+    // Verify pairwise meanDiff sorting distinguishes broad multi-project shift from a single outlier
+    const p3 = makeProject("p3", "R3", "2026-11-03T00:00:00Z");
+    const p4 = makeProject("p4", "R4", "2026-11-04T00:00:00Z");
+    const mkRow = (pid: string, tid: string, title: string, tok: number) =>
+      makeTaskMetrics({ taskId: tid, projectId: pid, title, externalId: title, totalTokens: tok });
+    const mMap = new Map<string, ProjectMetrics>([
+      ["p1", makeProjectMetrics(p1, [mkRow("p1", "a1", "Single Spike", 100_000), mkRow("p1", "b1", "Broad Shift", 100_000)])],
+      ["p2", makeProjectMetrics(p2, [mkRow("p2", "a2", "Single Spike", 100_000), mkRow("p2", "b2", "Broad Shift", 100_000)])],
+      ["p3", makeProjectMetrics(p3, [mkRow("p3", "a3", "Single Spike", 100_000), mkRow("p3", "b3", "Broad Shift", 400_000)])],
+      ["p4", makeProjectMetrics(p4, [mkRow("p4", "a4", "Single Spike", 400_000), mkRow("p4", "b4", "Broad Shift", 400_000)])],
+    ]);
+    const sortedByMeanDiff = buildCrossProjectTaskMatrix([p1, p2, p3, p4], mMap, {
+      metricKey: "totalTokens",
+      sortBy: "meanDiff",
+    });
+    expect(sortedByMeanDiff[0]!.title).toBe("Broad Shift");
+    expect(sortedByMeanDiff[0]!.spread).toBe(300_000);
+    expect(sortedByMeanDiff[0]!.meanDiff).toBe(200_000);
+    expect(sortedByMeanDiff[1]!.title).toBe("Single Spike");
+    expect(sortedByMeanDiff[1]!.spread).toBe(300_000);
+    expect(sortedByMeanDiff[1]!.meanDiff).toBe(150_000);
   });
 
   it("splits line chart segments across null gaps and computes readable Y-axis bounds", () => {
@@ -366,5 +404,76 @@ describe("analyticsData helpers", () => {
     ]);
     expect(emptyY.max).toBe(1);
     expect(emptyY.ticks).toEqual([0, 0.25, 0.5, 0.75, 1]);
+  });
+
+  it("builds task scheduling sequence timeline sorted by firstRunAt and preserves #orderIndex across sorts", () => {
+    const tLate = {
+      ...makeTaskMetrics({ taskId: "t2", projectId: "p1", title: "Task Late", wallClockMs: 300_000 }),
+      firstRunAt: "2026-12-08T01:15:00.000Z",
+      lastRunAt: "2026-12-08T01:20:00.000Z",
+      scheduleWindows: [
+        {
+          startedAt: "2026-12-08T01:15:00.000Z",
+          endedAt: "2026-12-08T01:20:00.000Z",
+          running: false,
+          runCount: 2,
+          subagentCount: 1,
+          tokens: 1000,
+          outcome: "solved" as const,
+        },
+      ],
+    };
+    const tEarlyRotated = {
+      ...makeTaskMetrics({ taskId: "t1", projectId: "p1", title: "Task Early", wallClockMs: 900_000, solved: false }),
+      firstRunAt: "2026-12-08T01:00:00.000Z",
+      lastRunAt: "2026-12-08T01:30:00.000Z",
+      scheduleWindows: [
+        {
+          startedAt: "2026-12-08T01:00:00.000Z",
+          endedAt: "2026-12-08T01:10:00.000Z",
+          running: false,
+          runCount: 3,
+          subagentCount: 2,
+          tokens: 2000,
+          outcome: "timeout" as const,
+        },
+        {
+          startedAt: "2026-12-08T01:22:00.000Z",
+          endedAt: "2026-12-08T01:30:00.000Z",
+          running: true,
+          runCount: 2,
+          subagentCount: 1,
+          tokens: 1500,
+          outcome: "running" as const,
+        },
+      ],
+    };
+    const tUnscheduled = {
+      ...makeTaskMetrics({ taskId: "t3", projectId: "p1", title: "Task Pending", wallClockMs: 0, solved: false }),
+      firstRunAt: null,
+      lastRunAt: null,
+      scheduleWindows: [],
+    };
+
+    const byFirstRun = buildTaskScheduleTimeline([tLate, tUnscheduled, tEarlyRotated]);
+    expect(byFirstRun.scheduledCount).toBe(2);
+    expect(byFirstRun.unscheduledCount).toBe(1);
+    expect(byFirstRun.rows.map((r) => [r.orderIndex, r.task.taskId])).toEqual([
+      [1, "t1"],
+      [2, "t2"],
+    ]);
+    expect(byFirstRun.minStartMs).toBe(Date.parse("2026-12-08T01:00:00.000Z"));
+    expect(byFirstRun.maxEndMs).toBe(Date.parse("2026-12-08T01:30:00.000Z"));
+    expect(byFirstRun.ticks.length).toBe(6);
+
+    const byTitleWithPending = buildTaskScheduleTimeline([tLate, tUnscheduled, tEarlyRotated], {
+      sortBy: "title",
+      includeUnscheduled: true,
+    });
+    expect(byTitleWithPending.rows.map((r) => [r.orderIndex, r.task.taskId])).toEqual([
+      [1, "t1"],
+      [2, "t2"],
+      [null, "t3"],
+    ]);
   });
 });

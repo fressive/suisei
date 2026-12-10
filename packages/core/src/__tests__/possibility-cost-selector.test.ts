@@ -1890,4 +1890,459 @@ describe("TaskRunner mode switch (llm vs programmatic_cost) and Task Cost/Token 
     });
     expect(ranked.orderedIds).toEqual([isolatedContext.id, destructiveRoot.id]);
   });
+
+  it("isolates failure saturation to 3-segment mechanism paths and ignores budget/pause/API non-technical stops", () => {
+    const { graph, repos } = createEnv();
+    const project = graph.createProject("Mechanism Scope Isolation");
+    const task = graph.createTask({ projectId: project.id, title: "scope", origin: "http://target" });
+    const origin = graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+    const now = () => "2026-12-07T00:00:00.000Z";
+
+    // 3 failed runs on mechanism A (`exploit/service/mech-a`)
+    for (let i = 0; i < 3; i += 1) {
+      const pFail = graph.declarePossibility({
+        taskId: task.id,
+        description: `Try mechanism A attempt ${i}`,
+        from: [origin.id],
+        path: "exploit/service/mech-a",
+      });
+      const agentId = `ag_fail_a_${i}`;
+      repos.possibilities.claim(pFail.id, agentId, now());
+      repos.agentRuns.create({
+        id: agentId,
+        taskId: task.id,
+        kind: "subagent",
+        possibilityId: pFail.id,
+        status: "failed",
+        error: "timeout",
+        startedAt: now(),
+      });
+    }
+
+    // 1 non-technical stop on mechanism B (`exploit/service/mech-b`) must NOT count as technical failure
+    const pBudgetStop = graph.declarePossibility({
+      taskId: task.id,
+      description: "Mechanism B truncated by task time budget",
+      from: [origin.id],
+      path: "exploit/service/mech-b",
+    });
+    repos.possibilities.claim(pBudgetStop.id, "ag_budget_b", now());
+    repos.agentRuns.create({
+      id: "ag_budget_b",
+      taskId: task.id,
+      kind: "subagent",
+      possibilityId: pBudgetStop.id,
+      status: "failed",
+      error: "task_time_budget_exhausted",
+      startedAt: now(),
+    });
+
+    const openMechA = graph.declarePossibility({
+      taskId: task.id,
+      description: "Another attempt on mechanism A",
+      from: [origin.id],
+      path: "exploit/service/mech-a",
+    });
+    const openMechB = graph.declarePossibility({
+      taskId: task.id,
+      description: "Fresh mechanism B candidate",
+      from: [origin.id],
+      path: "exploit/service/mech-b",
+    });
+
+    const ranked = rankOpenPossibilitiesByCost({
+      possibilities: graph.listPossibilities(task.id),
+      facts: graph.listFacts(task.id),
+      goals: graph.listGoals(task.id),
+      agentRuns: repos.agentRuns.listByTask(task.id),
+    });
+
+    const rowA = ranked.ranked.find((r) => r.possibilityId === openMechA.id)!;
+    const rowB = ranked.ranked.find((r) => r.possibilityId === openMechB.id)!;
+    expect(rowA.failureCount).toBe(3);
+    expect(rowA.saturated).toBe(true);
+    expect(rowB.failureCount).toBe(0);
+    expect(rowB.saturated).toBe(false);
+    expect(ranked.readyOrderedIds).toContain(openMechB.id);
+    expect(ranked.readyOrderedIds).not.toContain(openMechA.id);
+  });
+
+  it("wakes Planner from fast programmatic pool when newly landed negative/* fact invalidates a shared non-origin premise", async () => {
+    const env = createEnv();
+    const project = env.graph.createProject("Negative Premise Wake", {
+      settings: { possibilitySelectionMode: "programmatic_cost" },
+    });
+    const task = env.graph.createTask({
+      projectId: project.id,
+      title: "neg wake",
+      origin: "http://target",
+      goals: [{ description: "Find flag", checkerKind: "manual", criteria: "flag" }],
+    });
+    const origin = env.graph.listFacts(task.id).find((f) => f.path === "__origin__")!;
+
+    let pivotFactId = "";
+    let plannerCalls = 0;
+    const dispatchedPaths: string[] = [];
+
+    const planner: Planner = {
+      async plan(input): Promise<Plan> {
+        plannerCalls += 1;
+        if (plannerCalls === 1) {
+          const pivot = env.graph.addFact({
+            taskId: task.id,
+            content: "Exposed service endpoint /svc",
+            path: "surface/svc",
+            origin: "agent",
+          })!;
+          pivotFactId = pivot.id;
+          return {
+            declare: [
+              {
+                description: "Probe /svc outbound callback mechanism",
+                from: [pivot.id],
+                path: "exploit/svc/probe",
+                costProfile: {
+                  expectedCost: "easy",
+                  preconditionsMet: true,
+                  directSignalStrength: "strong",
+                  goalProximity: "pivot",
+                },
+              },
+              {
+                description: "Stale sibling depending on outbound callback from /svc",
+                from: [pivot.id],
+                path: "exploit/svc/sibling",
+                costProfile: {
+                  expectedCost: "easy",
+                  preconditionsMet: true,
+                  directSignalStrength: "medium",
+                  goalProximity: "pivot",
+                },
+              },
+            ],
+            dispatch: ["@new:0"],
+            reasoning: "initial batch",
+          };
+        }
+        // Second Planner wakeup triggered by negative/* invalidating shared premise: supersede stale sibling and switch
+        const staleSibling = input.possibilities.find((p) => p.path === "exploit/svc/sibling");
+        if (staleSibling && staleSibling.supersededAt === null) {
+          env.graph.supersedePossibility(staleSibling.id, "negative premise invalidates sibling");
+        }
+        return {
+          declare: [
+            {
+              description: "Use local non-callback path",
+              from: [pivotFactId || origin.id],
+              path: "harvest/local",
+              costProfile: {
+                expectedCost: "easy",
+                preconditionsMet: true,
+                directSignalStrength: "strong",
+                goalProximity: "direct_goal",
+              },
+            },
+          ],
+          dispatch: ["@new:0"],
+          reasoning: "adapted after negative/* fact",
+        };
+      },
+    };
+
+    const dispatchSpy = vi
+      .spyOn(env.orchestrator, "dispatch")
+      .mockImplementation(async ({ possibility }) => {
+        dispatchedPaths.push(possibility.path);
+        env.repos.possibilities.claim(possibility.id, "ag_neg_wake", now());
+        if (possibility.path === "exploit/svc/probe") {
+          const neg = env.graph.addFact({
+            taskId: task.id,
+            content: "Outbound callback from /svc blocked by sandbox NAT",
+            path: "negative/exploit/svc/callback",
+            origin: "agent",
+            basedOn: [pivotFactId],
+          })!;
+          env.repos.possibilities.conclude(possibility.id, { factId: neg.id }, now());
+          return {
+            agentKey: "ag_neg_wake",
+            possibilityId: possibility.id,
+            committed: [neg],
+            newPossibilities: [],
+            claimedGoalIds: [],
+          };
+        }
+        const goal = env.graph.listGoals(task.id)[0]!;
+        const fWin = env.graph.addFact({
+          taskId: task.id,
+          content: "flag{woke_planner_on_negative}",
+          path: "harvest/flag",
+          origin: "agent",
+        })!;
+        env.repos.possibilities.conclude(possibility.id, { factId: fWin.id }, now());
+        env.repos.goals.markSatisfied(goal.id, fWin.id);
+        return {
+          agentKey: "ag_neg_wake",
+          possibilityId: possibility.id,
+          committed: [fWin],
+          newPossibilities: [],
+          claimedGoalIds: [goal.id],
+        };
+      });
+
+    const runner = new TaskRunner({
+      graph: env.graph,
+      repos: env.repos,
+      checker: env.checker,
+      orchestrator: env.orchestrator,
+      planner,
+      maxSubagents: 5,
+      maxDispatchPerRound: 1,
+      maxConcurrentPerTask: 1,
+      watchdogIntervalMs: 0,
+      resolvePossibilitySelectionMode: () => "programmatic_cost",
+    });
+
+    try {
+      await runner.run(task.id);
+    } finally {
+      dispatchSpy.mockRestore();
+    }
+    expect(plannerCalls).toBeGreaterThanOrEqual(2);
+    expect(dispatchedPaths).toEqual(["exploit/svc/probe", "harvest/local"]);
+    expect(dispatchedPaths).not.toContain("exploit/svc/sibling");
+  });
+
+  it("penalizes repeated fruitless shallow probes off the same non-root Fact and ages waiting direct_goal lines out of starvation", async () => {
+    const env = createEnv();
+    const project = env.graph.createProject("Anti-Starvation Fanout");
+    const task = env.graph.createTask({
+      projectId: project.id,
+      title: "fanout-aging",
+      origin: "http://target",
+      goals: [{ description: "Find flag", checkerKind: "manual", criteria: "flag" }],
+    });
+
+    // Non-root gate Fact (not __origin__/recon/*).
+    const gateFact = env.graph.addFact({
+      taskId: task.id,
+      content: "Service endpoint requires step verification token before checkout",
+      path: "surface/web/gate",
+      origin: "agent",
+    })!;
+
+    // Genuine direct_goal multi-step execution chain declared early.
+    const pDirectChain = env.graph.declarePossibility({
+      taskId: task.id,
+      description: "Solve prerequisite verification step and execute full checkout flow",
+      from: [gateFact.id],
+      path: "exploit/gate/direct-solve",
+      costProfile: {
+        expectedCost: "hard",
+        scope: "multi_step",
+        needBruteforce: false,
+        needHeavyAnalysis: true,
+        estimatedTurns: "many",
+        preconditionsMet: true,
+        requiresStateMutation: true,
+        requiresExternalDependency: false,
+        reproducibility: "medium",
+        directSignalStrength: "medium",
+        goalProximity: "direct_goal",
+        searchMode: "dfs",
+      },
+    });
+
+    // Simulate 3 concluded shallow bfs probes under different subpaths off the same gateFact
+    // that produced no strong positive progress.
+    for (let i = 1; i <= 3; i += 1) {
+      const pProbe = env.graph.declarePossibility({
+        taskId: task.id,
+        description: `Probe shortcut variant ${i}`,
+        from: [gateFact.id],
+        path: `surface/web/bypass-variant-${i}`,
+        costProfile: {
+          expectedCost: "easy",
+          scope: "single_target",
+          needBruteforce: false,
+          needHeavyAnalysis: false,
+          estimatedTurns: "few",
+          preconditionsMet: true,
+          requiresStateMutation: false,
+          requiresExternalDependency: false,
+          reproducibility: "high",
+          directSignalStrength: "medium",
+          goalProximity: "pivot",
+          searchMode: "bfs",
+        },
+      });
+      const probeFact = env.graph.addFact({
+        taskId: task.id,
+        content: `Variant ${i} still enforces gate`,
+        path: `surface/web/gate-check-${i}`,
+        origin: "agent",
+      })!;
+      env.repos.possibilities.claim(pProbe.id, `ag_probe_${i}`, now());
+      env.repos.possibilities.conclude(pProbe.id, { factId: probeFact.id }, now());
+    }
+
+    // Planner coins yet another renamed easy bypass probe off gateFact.
+    const pNewBypass = env.graph.declarePossibility({
+      taskId: task.id,
+      description: "Another newly named shallow bypass probe off gate",
+      from: [gateFact.id],
+      path: "surface/web/brand-new-bypass-name",
+      costProfile: {
+        expectedCost: "easy",
+        scope: "single_target",
+        needBruteforce: false,
+        needHeavyAnalysis: false,
+        estimatedTurns: "few",
+        preconditionsMet: true,
+        requiresStateMutation: false,
+        requiresExternalDependency: false,
+        reproducibility: "high",
+        directSignalStrength: "medium",
+        goalProximity: "pivot",
+        searchMode: "bfs",
+      },
+    });
+
+    const ranked = rankOpenPossibilitiesByCost({
+      possibilities: env.graph.listPossibilities(task.id),
+      facts: env.graph.listFacts(task.id),
+      goals: env.graph.listGoals(task.id),
+    });
+
+    // Waiting direct_goal chain must outrank the 4th renamed shallow probe thanks to
+    // sibling fruitless fanout penalty + wait-age credit.
+    expect(ranked.readyOrderedIds[0]).toBe(pDirectChain.id);
+    const directScore = ranked.ranked.find((r) => r.possibilityId === pDirectChain.id)!;
+    const bypassScore = ranked.ranked.find((r) => r.possibilityId === pNewBypass.id)!;
+    expect(directScore.totalScore).toBeLessThan(bypassScore.totalScore);
+
+    // Also verify TaskRunner's focusedReadyIds does not drop waiting totalScore > 12 direct_goal
+    // lines even when Planner declares a fresh easy probe in the same round.
+    const task2 = env.graph.createTask({
+      projectId: project.id,
+      title: "focused-ready-preserves-direct-goal",
+      origin: "http://target",
+      goals: [{ description: "Find flag", checkerKind: "manual", criteria: "flag" }],
+    });
+    const gate2 = env.graph.addFact({
+      taskId: task2.id,
+      content: "Gate requires sequential handling",
+      path: "surface/api/gate",
+      origin: "agent",
+    })!;
+    const pWaitingDirect = env.graph.declarePossibility({
+      taskId: task2.id,
+      description: "Full direct_goal execution chain",
+      from: [gate2.id],
+      path: "exploit/gate/full-chain",
+      costProfile: {
+        expectedCost: "hard",
+        scope: "multi_step",
+        needBruteforce: false,
+        needHeavyAnalysis: true,
+        estimatedTurns: "many",
+        preconditionsMet: true,
+        requiresStateMutation: true,
+        requiresExternalDependency: false,
+        reproducibility: "medium",
+        directSignalStrength: "medium",
+        goalProximity: "direct_goal",
+        searchMode: "dfs",
+      },
+    });
+    // Record 4 ended shallow probes off gate2 so pWaitingDirect ages + bypass gets fanout penalty.
+    for (let i = 1; i <= 4; i += 1) {
+      const pOld = env.graph.declarePossibility({
+        taskId: task2.id,
+        description: `Old probe ${i}`,
+        from: [gate2.id],
+        path: `surface/api/old-bypass-${i}`,
+      });
+      const fOld = env.graph.addFact({
+        taskId: task2.id,
+        content: `No shortcut ${i}`,
+        path: `negative/surface/api/old-bypass-${i}`,
+        origin: "agent",
+      })!;
+      env.repos.possibilities.claim(pOld.id, `ag_old_${i}`, now());
+      env.repos.possibilities.conclude(pOld.id, { factId: fOld.id }, now());
+    }
+
+    const dispatched: string[] = [];
+    const planner2: Planner = {
+      async plan(): Promise<Plan> {
+        return {
+          declare: [
+            {
+              description: "Fresh easy bypass attempt",
+              from: [gate2.id.slice(0, 8)],
+              path: "surface/api/fresh-bypass",
+              costProfile: {
+                expectedCost: "easy",
+                scope: "single_target",
+                needBruteforce: false,
+                needHeavyAnalysis: false,
+                estimatedTurns: "few",
+                preconditionsMet: true,
+                requiresStateMutation: false,
+                requiresExternalDependency: false,
+                reproducibility: "high",
+                directSignalStrength: "medium",
+                goalProximity: "pivot",
+                searchMode: "bfs",
+              },
+            },
+          ],
+          dispatch: [],
+          reasoning: "test focus preservation",
+        };
+      },
+    };
+
+    const dispatchSpy = vi
+      .spyOn(env.orchestrator, "dispatch")
+      .mockImplementation(async ({ possibility }) => {
+        dispatched.push(possibility.id);
+        const goal = env.graph.listGoals(task2.id)[0]!;
+        const fWin = env.graph.addFact({
+          taskId: task2.id,
+          content: "flag{solved_via_direct_goal}",
+          path: "harvest/flag",
+          origin: "agent",
+        })!;
+        env.repos.possibilities.conclude(possibility.id, { factId: fWin.id }, now());
+        env.repos.goals.markSatisfied(goal.id, fWin.id);
+        return {
+          agentKey: "ag_direct_win",
+          possibilityId: possibility.id,
+          committed: [fWin],
+          newPossibilities: [],
+          claimedGoalIds: [goal.id],
+        };
+      });
+
+    const runner2 = new TaskRunner({
+      graph: env.graph,
+      repos: env.repos,
+      checker: env.checker,
+      orchestrator: env.orchestrator,
+      planner: planner2,
+      maxSubagents: 3,
+      maxDispatchPerRound: 1,
+      maxConcurrentPerTask: 1,
+      watchdogIntervalMs: 0,
+      resolvePossibilitySelectionMode: () => "programmatic_cost",
+    });
+
+    try {
+      await runner2.run(task2.id);
+    } finally {
+      dispatchSpy.mockRestore();
+    }
+    expect(dispatched[0]).toBe(pWaitingDirect.id);
+  });
 });

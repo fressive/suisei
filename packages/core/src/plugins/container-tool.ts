@@ -2,6 +2,8 @@ import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { GraphService } from "../graph/graph-service.ts";
 import type { Fact } from "../types.ts";
+import { now } from "../ids.ts";
+import { hasAttemptedPlatformHint, withTaskHintLock } from "./auto-hint.ts";
 import { isPlatformRunFinishedError, markContainerAssetsStopped } from "./sync.ts";
 import type { Repositories } from "../repositories/interfaces.ts";
 import { evaluateHintGate, type HintPolicy } from "./hint-policy.ts";
@@ -287,52 +289,76 @@ export function createContainerTool(
             isError: true,
           };
         }
-        if (options.repos) {
-          const gate = evaluateHintGate({
-            graph: options.graph,
-            repos: options.repos,
-            taskId,
-            ...(options.hintPolicy ? { policy: options.hintPolicy } : {}),
-          });
-          if (!gate.allowed) {
+        return await withTaskHintLock(taskId, async () => {
+          const currentTask = options.graph.getTask(taskId);
+          const currentFacts = options.graph.listFacts(taskId);
+          if (hasAttemptedPlatformHint(currentFacts, currentTask?.meta)) {
             return {
               content: [
                 {
                   type: "text" as const,
                   text:
-                    `提示暂不可取：${gate.reason}\n\n` +
+                    "提示暂不可取：本题的提示已经取过了，不会重复扣分再取一次。请把现有提示当作已知事实使用。\n\n" +
                     "取提示会按比例扣分且不可撤销，所以它被设计成最后手段。",
                 },
               ],
-              details: { ok: false, reason: "hint gate closed", gate: gate.reason },
+              details: { ok: false, reason: "hint gate closed", gate: "already_fetched" },
               isError: true,
             };
           }
-        }
-        const result = await plugin.getHint(externalId);
-        if (result && result.trim()) {
-          const facts = options.graph.listFacts(taskId);
-          if (!facts.some((f) => f.path.startsWith("hint/"))) {
-            options.graph.addFact({
+          if (options.repos) {
+            const gate = evaluateHintGate({
+              graph: options.graph,
+              repos: options.repos,
               taskId,
-              content: `平台提示 (${externalId}): ${result.trim()}`,
-              path: `hint/${externalId}`,
-              origin: "external",
-              discoveredBy: "agent",
+              ...(options.hintPolicy ? { policy: options.hintPolicy } : {}),
             });
+            if (!gate.allowed) {
+              return {
+                content: [
+                  {
+                    type: "text" as const,
+                    text:
+                      `提示暂不可取：${gate.reason}\n\n` +
+                      "取提示会按比例扣分且不可撤销，所以它被设计成最后手段。",
+                  },
+                ],
+                details: { ok: false, reason: "hint gate closed", gate: gate.reason },
+                isError: true,
+              };
+            }
           }
-        }
-        return {
-          content: [
-            {
-              type: "text",
-              text: result
-                ? `提示: ${result}\n\n注意：查看提示后提交会按比例扣分。`
-                : "该题目没有提示。",
-            },
-          ],
-          details: { ok: true, hint: result },
-        };
+          const result = await plugin.getHint!(externalId);
+          const timestamp = now();
+          const trimmedHint = result?.trim() ?? "";
+          options.graph.updateTaskMeta(taskId, {
+            platformHintAttemptedAt: timestamp,
+            ...(trimmedHint ? { platformHintFetchedAt: timestamp } : {}),
+          });
+          if (trimmedHint) {
+            const facts = options.graph.listFacts(taskId);
+            if (!facts.some((f) => f.path.startsWith("hint/"))) {
+              options.graph.addFact({
+                taskId,
+                content: `平台提示 (${externalId}): ${trimmedHint}`,
+                path: `hint/${externalId}`,
+                origin: "external",
+                discoveredBy: "agent",
+              });
+            }
+          }
+          return {
+            content: [
+              {
+                type: "text",
+                text: result
+                  ? `提示: ${result}\n\n注意：查看提示后提交会按比例扣分。`
+                  : "该题目没有提示。",
+              },
+            ],
+            details: { ok: true, hint: result },
+          };
+        });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (params.action === "start" && isPlatformRunFinishedError(error)) {

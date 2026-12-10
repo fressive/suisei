@@ -256,6 +256,8 @@ export interface TaskMeta {
   lastContainerAddresses?: string[];
   /** ISO timestamp of the latest container restart/reset. */
   containerRestartedAt?: string;
+  /** Completed scheduling rounds/slices for round-fair queueing & progressive soft time budgets. */
+  scheduleRound?: number;
   /** ISO timestamp resetting the active soft time-budget window after soft-budget rotation. */
   timeBudgetResetAt?: string;
   /** ISO timestamp resetting the soft cost/token-budget window after soft-budget rotation. */
@@ -264,8 +266,31 @@ export interface TaskMeta {
   softCostBaselineUsd?: number;
   /** Cumulative token snapshot at the latest soft-budget reset. */
   softTokenBaseline?: number;
-  /**
-   * Optional per-task override controlling automatic ReportAgent generation
+  /** Total number of Subagent-initiated `container(action="recreate")` calls across runs. */
+  containerRecreateCount?: number;
+  /** Highest Fact seq recorded when the most recent `recreate` completed. */
+  lastRecreateFactSeq?: number;
+  /** Persisted IDs of breakthrough Facts whose one-time bonus was already handled in prior runs. */
+  breakthroughBonusFactIds?: string[];
+  /** Persisted IDs of breakthrough Facts already adjudicated by supervisor/unfreeze tracking. */
+  adjudicatedBreakthroughFactIds?: string[];
+  /** Persisted IDs of breakthrough Facts exhausted in prior runs. */
+  exhaustedBreakthroughFactIds?: string[];
+  /** ISO timestamp recorded once a platform hint was fetched for this Task. */
+  platformHintFetchedAt?: string;
+  /** ISO timestamp recorded once an automatic/agent platform hint check ran (even if empty). */
+  platformHintAttemptedAt?: string;
+  /** Whether this Task is currently in the resting ("小黑屋") pool after repeated unsolved dispatches. */
+  resting?: boolean;
+  /** ISO timestamp when this Task entered resting. */
+  restingEnteredAt?: string;
+  /** `scheduleRound` snapshot at the latest resting wake-up, so the next resting cycle counts rounds from there. */
+  restingAnchorRound?: number;
+  /** Number of times this Task has been woken up from resting when the active queue drained. */
+  restingWakeCount?: number;
+  /** True while this Task is in an active post-resting progress-sorted wake wave. */
+  restingWakePriority?: boolean;
+  /** Optional per-task override controlling automatic ReportAgent generation
    * when this Task reaches `finished` (`undefined` inherits Project's `autoReportEnabled`).
    */
   generateReport?: boolean;
@@ -306,6 +331,8 @@ export interface SchedulerState {
     TaskQueueEntry & {
       taskTitle: string;
       taskStatus: TaskStatus;
+      resting?: boolean;
+      progressScore?: number;
       meta?: TaskMeta;
     }
   >;
@@ -314,6 +341,9 @@ export interface SchedulerState {
 /** Project-level defaults and scope settings. */
 export interface ProjectSettings {
   agentModel?: string;
+  agentModelLow?: string;
+  agentModelMedium?: string;
+  agentModelHigh?: string;
   plannerModel?: string;
   judgeModel?: string;
   supervisorModel?: string;
@@ -410,6 +440,12 @@ export interface PossibilityCostProfile {
 /** Global runtime and execution settings, editable via API/WebUI. */
 export interface RuntimeSettings {
   agentModel: string;
+  /** Optional low-tier Subagent model for simple (`low` actual difficulty) Tasks. */
+  agentModelLow?: string;
+  /** Optional medium-tier Subagent model for moderate (`medium` actual difficulty) Tasks. */
+  agentModelMedium?: string;
+  /** Optional high-tier Subagent model for hard (`high` actual difficulty) or escalated Tasks. */
+  agentModelHigh?: string;
   plannerModel: string;
   judgeModel: string;
   supervisorModel: string;
@@ -458,6 +494,8 @@ export interface RuntimeSettings {
   requeueOnMaxRounds?: boolean;
   /** Enable pure-LLM semantic deduplication for non-reserved Facts. */
   factDedupEnabled: boolean;
+  /** Enable LLM Fact summarization before Planner turns (`true` by default). */
+  factSummaryEnabled?: boolean;
   /** Enable the bundled `pi-web-access` Pi extension (`web_search`, `fetch_content`, etc.) on DiscoverAgents. */
   webAccessEnabled?: boolean;
   /** Enable runtime causal-complexity-driven dynamic Subagent concurrency allocation. */
@@ -476,6 +514,8 @@ export interface RuntimeSettings {
   nekozukiMode?: NekozukiLookupMode;
   /** Task selection policy for queued Tasks ("fifo" initially; extensible for solves/difficulty). */
   schedulePolicy: SchedulePolicy;
+  /** Enter the resting ("小黑屋") pool after this many unsolved scheduled rounds (`0` disables). */
+  restingAfterRounds?: number;
   /** Maximum simultaneous containers permitted by the platform environment. */
   platformMaxContainers: number;
   /** Hard ceiling on total Tasks scheduled concurrently across remote and local queues. */
@@ -490,8 +530,8 @@ export interface RuntimeSettings {
   autoHintAfterRounds: number;
   /** Auto-fetch platform hint once cumulative task tokens reach this many millions (`M`, `0` disables). */
   autoHintAfterTokensM: number;
-  /** Execution sandbox backend (`"local"` = bwrap/landlock, `"docker"` = one isolated Docker container per Task). */
-  sandboxBackend?: "local" | "docker";
+  /** Execution sandbox backend (`"local"` = bwrap/landlock, `"docker"` = one isolated Docker container per Task, `"host"` = explicit unconfined host runner). */
+  sandboxBackend?: "local" | "docker" | "host";
   /** Container image used when `sandboxBackend === "docker"` (default `"suisei-sandbox:latest"`). */
   sandboxDockerImage?: string;
   /** Optional Docker `--network` attached to per-Task sandbox containers. */

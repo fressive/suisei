@@ -1,30 +1,29 @@
 ---
 name: password-spray-fuzz
-description: Context-driven Password Spraying & Credential Fuzzing methodology and generator (`人名+Password1k`, `产品名@xxx`, `人名变形`, template transfer, and multi-user horizontal spraying across Web, SSH, DB, and internal pivot services).
+description: Contextual password spraying and credential fuzzing — seed harvesting, template-derived candidate generation, and horizontal spraying across Web, SSH, DB and pivot services.
 ---
 
-# Password Spray & Contextual Credential Fuzzing Skill (`password-spray-fuzz`)
+# Password Spraying & Credential Fuzzing
 
-在 Web 登录、管理后台、SSH 跳板、数据库与内网横向场景中，**切忌盲目拿 10 万级通用字典死磕单一账号**，优先基于上下文生成「场景组合口令」并按 **「种子采集 → 规则合成 → 横向喷洒 → 梯度扩容」** 推进。
+For a Web login, admin panel, SSH pivot, database or internal move, do not start with a 100k-entry generic wordlist against a single account. Derive candidates from context and spray horizontally.
 
-配套脚本（位于本 Skill 目录下 `scripts/`）：
-- `scripts/cred_fuzz_gen.py`：合成定制密码表与横向喷洒 `user:pass` 对；
-- `scripts/ssh_spray.py`：SSH/SFTP 喷洒执行器（单连接复用、banner/EOF 自动退避、`admin`、`root` 永远排在喷洒第一顺位、默认 `--threads 2`）。
+- `scripts/cred_fuzz_gen.py` — builds the custom password list and `user:pass` spray pairs.
+- `scripts/ssh_spray.py` — SSH/SFTP spray executor: single-connection reuse, automatic backoff on banner/EOF, `admin` and `root` always ordered first, `--threads 2` by default.
 
----
+Progress: harvest seeds → synthesize rules → spray horizontally → expand by tier.
 
-## 一、种子采集铁律（发包前先提取 4 类上下文种子）
+## 1. Harvest four kinds of seed before sending a byte
 
-1. **人名 / 账号**：页面人员、评论区、`/api/users`、`git log`、`/etc/passwd` 等；已发现少量用户名（`<= 15` 个）时**全量纳入喷洒**（防 `admin` 诱饵）。
-2. **产品 / 组件 / 品牌词**：`<title>`、Banner、组件名（`dify`, `ofbiz`, `gitlab` 等）；**即使现场指纹不同，仍须把题干 `__origin__` 中的原始品牌词一并传入 `--products`**。
-3. **年份与后缀**：默认近 10 年（`2026..2017`）与 `123/1234/123456/888/666/01`。
-4. **已知口令模板**：已获任一口令（如 `Alice@2025!`）时提取大小写+分隔符+后缀骨架，平移给其他账号。
+1. **Names / accounts** — staff pages, comments, `/api/users`, `git log`, `/etc/passwd`. When you already hold a small user set (≤ 15), spray **all** of them; this stops `admin` from acting as a decoy.
+2. **Product / component / brand words** — `<title>`, banner, component names (`dify`, `ofbiz`, `gitlab`). Even when the live fingerprint differs, still pass the original brand word from the task `__origin__` into `--products`.
+3. **Year and suffix** — last 10 years (`2026..2017`) plus `123/1234/123456/888/666/01`.
+4. **Known password templates** — from any recovered password (e.g. `Alice@2025!`), extract the case + separator + suffix skeleton and transfer it to other accounts.
 
----
+Two logins worth checking before any spray: usernames enumerated from an error message that distinguishes `User does not exist` from `Invalid password` let you harvest valid users with a single-password spray first.
 
-## 二、合成规则（`cred_fuzz_gen.py`）
+## 2. Synthesis priority
 
-核心优先级：**P0 同构模板迁移** → **P1 `产品名/组件名@xxx`** → **P2 人名变形** → **P3 企业复杂度/键盘轨迹** → **P4 原厂默认凭据**（`/usr/share/wordlists/default-creds/all.txt`）→ **P5 `人名 × Password1k` 常用词表**。
+`P0` same-structure template transfer → `P1` `product@xxx` → `P2` name mutations → `P3` corporate complexity / keyboard walks → `P4` vendor default credentials (`/usr/share/wordlists/default-creds/all.txt`) → `P5` `name × Password1k`.
 
 ```bash
 SKILL_DIR="$(find /opt/suisei-skills ./skills -maxdepth 2 -name password-spray-fuzz -type d 2>/dev/null | head -n 1)"
@@ -39,40 +38,40 @@ python3 "$SKILL_DIR/scripts/cred_fuzz_gen.py" \
   --out-pairs ./artifacts/spray_pairs.txt
 ```
 
-- `--tier 1k` 自动交错加载 `common-1k.txt` / `chinese-top1k.txt` / `pwdb-top1k.txt` / `corporate.txt` 并保留一半配额给基础词表。
-- `--out-pairs` 按 **Password-Outer, User-Inner** 横向排序，避免死磕单一账号。
+`--tier 1k` interleaves `common-1k.txt` / `chinese-top1k.txt` / `pwdb-top1k.txt` / `corporate.txt` and keeps half the quota for base wordlists. `--out-pairs` orders Password-Outer, User-Inner so the first candidates already spread across users.
 
----
-
-## 三、先横向喷洒（Spray）再纵向扩容（Tiered Fuzz）
-
-1. **快速横向（<15s）**：先用 `--tier 100` 生成高优 `spray_pairs.txt` 扫全量用户，再试 `/usr/share/wordlists/default-creds/all.txt`（未知用户名时也可补充 `/usr/share/wordlists/ctf-micro/usernames.txt`）。
-2. **梯度扩容（禁止跳级）**：
-   - **Tier 1 (`1k`)**：`/usr/share/wordlists/passwords/pwdb-top1k.txt`、`chinese-top1k.txt`、`common-1k.txt`、`/usr/share/wordlists/ctf-micro/passwords.txt`
-   - **Tier 2 (`10k`)**：`common-10k.txt`、`chinese-top10k.txt`、`darkweb-top10k.txt`
-   - **Tier 3 (`100k`，仅限无其他入口且目标无惩罚时)**：`common-100k.txt`、`chinese-top100k.txt`、`ncsc-100k.txt`
-3. **换梯度 = 换配速**：进入下一梯度前必须回看上一轮 `[SUMMARY]` 与 `probe/cred/<service>` 事实，若延迟增长或接近惩罚窗口先降档/休整。
-
----
-
-## 四、协议执行与按需参考文档
-
-- **Web 登录接口（JSON/Form/CSRF）**：先测 1 次基准失败响应，脚本静默只打 `[HIT]` 与 `[SUMMARY]`。完整 Python 并发模板按需 `read`：`references/web-spray.md`。
-- **SSH / FTP / DB / 内网跳板**：
-  - 首选 `scripts/ssh_spray.py`（`--threads 2`、`admin`/`root` 永远排在喷洒第一顺位、遇到 banner/EOF/超时自动退避重入队，**绝不把网络拥塞当作「密码错误」计数**）。
-  - **喷洒前先探测目标的限速特征，再动态定档**（如先用 `ssh-keyscan` + 20~30 对小样本测速，**宁慢勿封**）。
-  - 详细采样命令、信号诊断调参表、跳板中继流与 `hydra` 备选按需 `read`：`references/ssh-pacing.md`。
+## 3. Spray wide first, then deepen
 
 ```bash
+# fast horizontal pass (<15s): high-value pairs across all users
+python3 "$SKILL_DIR/scripts/cred_fuzz_gen.py" --users <...> --tier 100 --out-pairs ./artifacts/spray_pairs.txt
+```
+
+Tiers, never skip one:
+
+| Tier | Wordlists |
+|---|---|
+| 1 (`1k`) | `pwdb-top1k.txt`, `chinese-top1k.txt`, `common-1k.txt`, `ctf-micro/passwords.txt` |
+| 2 (`10k`) | `common-10k.txt`, `chinese-top10k.txt`, `darkweb-top10k.txt` |
+| 3 (`100k`, only with no other entry point and no lockout) | `common-100k.txt`, `chinese-top100k.txt`, `ncsc-100k.txt` |
+
+Changing tier means changing pace: before the next tier, reread the previous `[SUMMARY]` and the `probe/cred/<service>` facts. If latency rose or you are near a penalty window, drop a tier or pause.
+
+## 4. Per protocol
+
+```bash
+# Web login (JSON/Form/CSRF): measure one baseline failure first; silent output only
+# full concurrent template: references/web-spray.md
+
 python3 "$SKILL_DIR/scripts/ssh_spray.py" 10.0.0.5 --pairs ./artifacts/spray_pairs.txt
 python3 "$SKILL_DIR/scripts/ssh_spray.py" 10.0.0.5:2222 --service ftp \
   --users admin,root,zhangsan --password Dify@2025 --stop-on-hit --out-hits ./artifacts/ssh_hits.txt
 ```
 
----
+For SSH / FTP / DB / pivot: prefer `scripts/ssh_spray.py` — `admin`/`root` first, and banner/EOF/timeouts back off and requeue rather than counting as a wrong password. **Probe the target's rate-limit characteristics before committing to a tier** (e.g. `ssh-keyscan` plus a 20–30 pair timing sample); slow is better than banned. Sampling commands, signal diagnostics and `hydra` fallback: `references/ssh-pacing.md`.
 
-## 五、结果实时沉淀（`record_fact`）
+## 5. Record
 
-- **探测特征**：写入 `path: "probe/cred/<service>"`（记录单密码耗时、限速/惩罚特征、稳定并发档位），供后续轮次直接复用。
-- **命中凭据**：写入 `path: "cred/<service>"`（目标、用户、密码、验证结果），并第一时间跨服务横向复用。
-- **梯度未命中**：写入 `path: "negative/cred/<service>"`（写明已测接口、用户集、词表与范围；`UNANSWERED` 条目不得计入已排除边界）。
+- Probe characteristics → `probe/cred/<service>` (single-pair latency, rate-limit/penalty signature, stable concurrency) so later rounds reuse it directly.
+- Hit → `cred/<service>` (target, user, password, verification) and reuse it across services immediately.
+- Tier exhausted → `negative/cred/<service>` stating tested interface, user set, wordlists and range. `UNANSWERED` entries do not count as excluded.

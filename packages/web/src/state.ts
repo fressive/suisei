@@ -4,6 +4,7 @@ import type {
   FactSourceLink,
   FactSourceToolKind,
   GraphEvent,
+  Possibility,
   Task,
   TaskGraph,
   TaskStatus,
@@ -723,4 +724,91 @@ export function filterTaskItems<T>(
   criteria: TaskFilterCriteria,
 ): T[] {
   return items.filter((item) => matchesTaskFilter(toCandidate(item), criteria));
+}
+
+export interface MultiFactPathSummary {
+  targetFacts: Fact[];
+  allFacts: Fact[];
+  sharedAncestorFacts: Fact[];
+  possibilities: Possibility[];
+}
+
+/**
+ * Summarize the merged causal derivation paths for multiple selected Facts,
+ * including shared upstream Facts that branch into 2+ selected targets.
+ */
+export function summarizeMultiFactPaths(
+  graph: TaskGraph,
+  selectedFactIds: readonly string[],
+): MultiFactPathSummary {
+  const factsById = new Map<string, Fact>();
+  for (const fact of graph.facts) {
+    factsById.set(fact.id, fact);
+  }
+
+  const producingByFactId = new Map<string, Possibility[]>();
+  for (const p of graph.possibilities) {
+    const outIds = new Set<string>();
+    if (p.toFactId) outIds.add(p.toFactId);
+    for (const tid of p.targets ?? []) {
+      outIds.add(tid);
+    }
+    for (const outId of outIds) {
+      const list = producingByFactId.get(outId);
+      if (list) list.push(p);
+      else producingByFactId.set(outId, [p]);
+    }
+  }
+
+  const uniqueTargetIds: string[] = [];
+  const targetSeen = new Set<string>();
+  for (const rawId of selectedFactIds) {
+    if (!targetSeen.has(rawId) && factsById.has(rawId)) {
+      targetSeen.add(rawId);
+      uniqueTargetIds.push(rawId);
+    }
+  }
+
+  const targetFacts = uniqueTargetIds.map((id) => factsById.get(id)!);
+  const allFactIds = new Set<string>();
+  const allPossibilityIds = new Set<string>();
+  const factReachCount = new Map<string, number>();
+
+  for (const targetId of uniqueTargetIds) {
+    const visitedFacts = new Set<string>([targetId]);
+    const queue = [targetId];
+    for (let head = 0; head < queue.length; head += 1) {
+      const curId = queue[head]!;
+      allFactIds.add(curId);
+      for (const p of producingByFactId.get(curId) ?? []) {
+        allPossibilityIds.add(p.id);
+        for (const srcId of p.sources ?? []) {
+          if (factsById.has(srcId) && !visitedFacts.has(srcId)) {
+            visitedFacts.add(srcId);
+            queue.push(srcId);
+          }
+        }
+      }
+    }
+    for (const fid of visitedFacts) {
+      factReachCount.set(fid, (factReachCount.get(fid) ?? 0) + 1);
+    }
+  }
+
+  const bySeq = <T extends { seq: number }>(a: T, b: T): number => a.seq - b.seq;
+  const allFacts = [...allFactIds]
+    .map((id) => factsById.get(id)!)
+    .filter(Boolean)
+    .sort(bySeq);
+  const sharedAncestorFacts = allFacts.filter((f) => (factReachCount.get(f.id) ?? 0) >= 2);
+  const possibilities = graph.possibilities
+    .filter((p) => allPossibilityIds.has(p.id))
+    .sort(bySeq);
+
+  return {
+    targetFacts,
+    allFacts,
+    sharedAncestorFacts,
+    possibilities,
+  };
 }

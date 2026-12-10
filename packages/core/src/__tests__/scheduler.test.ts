@@ -713,6 +713,132 @@ describe("TaskScheduler dispatching & constraints", () => {
     }
   });
 
+  it("nominates queued remote reservations for reclaim only while capacity is saturated and others wait", async () => {
+    const { db, repos, graph } = setupGraph();
+    try {
+      const proj = graph.createProject("Queued Reservation Reclaim");
+      const mkTask = (title: string) =>
+        graph.createTask({
+          projectId: proj.id,
+          title,
+          origin: title,
+          meta: { requiresContainer: true },
+          goals: [],
+        });
+      const r1 = mkTask("r1");
+      const r2 = mkTask("r2");
+      const r3 = mkTask("r3");
+
+      const settings = {
+        ...loadRuntimeSettings(repos.settings),
+        autoScheduleEnabled: true,
+        platformMaxContainers: 3,
+        maxConcurrentTasks: 3,
+        maxConcurrentRemoteTasks: 1,
+        maxConcurrentLocalTasks: 2,
+      };
+
+      let platformFull = true;
+      const nominations: Array<readonly string[] | undefined> = [];
+      const running = new Set<string>();
+
+      const scheduler = new TaskScheduler({
+        graph,
+        repos,
+        getSettings: () => settings,
+        isTaskRunning: (id) => running.has(id),
+        listRunningTaskIds: () => Array.from(running),
+        remoteCapacityRetryMs: 10,
+        reconcileRemoteContainers: async (options) => {
+          nominations.push(options?.reclaimQueuedTaskIds);
+          platformFull = false;
+          return 0;
+        },
+        prepareTask: async (_taskId, requiresRemote) => {
+          if (requiresRemote && platformFull) {
+            throw new Error("max active challenge instances reached (3)");
+          }
+        },
+        startTask: () => undefined,
+      });
+
+      // Three queued remote tasks: the first dispatch saturates the platform and
+      // leaves the other two waiting on a slot.
+      scheduler.enqueue([r1.id, r2.id, r3.id]);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+
+      // At least one reconciliation ran while the platform was saturated, and it
+      // was told which queued tasks hold an idle reservation.
+      expect(nominations.length).toBeGreaterThan(0);
+      const nominated = new Set(nominations.at(-1));
+      expect(nominated.size).toBeGreaterThan(0);
+      // r2/r3 never got to run, and r1 was returned to the queue after its
+      // failed start — all three are queued, idle and hold a reservation.
+      expect(nominated).toContain(r2.id);
+      expect(nominated).toContain(r3.id);
+      expect(nominated).toContain(r1.id);
+      scheduler.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("does not nominate a lone queued remote task for reclaim", async () => {
+    const { db, repos, graph } = setupGraph();
+    try {
+      const proj = graph.createProject("Lone Waiter");
+      const r1 = graph.createTask({
+        projectId: proj.id,
+        title: "r1",
+        origin: "r1",
+        meta: { requiresContainer: true },
+        goals: [],
+      });
+
+      const settings = {
+        ...loadRuntimeSettings(repos.settings),
+        autoScheduleEnabled: true,
+        platformMaxContainers: 3,
+        maxConcurrentTasks: 3,
+        maxConcurrentRemoteTasks: 1,
+        maxConcurrentLocalTasks: 2,
+      };
+
+      let platformFull = true;
+      const nominations: Array<readonly string[] | undefined> = [];
+
+      const scheduler = new TaskScheduler({
+        graph,
+        repos,
+        getSettings: () => settings,
+        isTaskRunning: () => false,
+        listRunningTaskIds: () => [],
+        remoteCapacityRetryMs: 10,
+        reconcileRemoteContainers: async (options) => {
+          nominations.push(options?.reclaimQueuedTaskIds);
+          platformFull = false;
+          return 0;
+        },
+        prepareTask: async (_taskId, requiresRemote) => {
+          if (requiresRemote && platformFull) {
+            throw new Error("max active challenge instances reached (3)");
+          }
+        },
+        startTask: () => undefined,
+      });
+
+      scheduler.enqueue([r1.id]);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+
+      // Releasing the only waiter's slot would just make it start over.
+      expect(nominations.length).toBeGreaterThan(0);
+      expect(nominations.at(-1)).toEqual([]);
+      scheduler.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
   it("waits for async reconcileRemoteContainers to settle before pumping the queue again", async () => {
     const db = new Database(":memory:");
     try {
@@ -1558,6 +1684,139 @@ describe("TaskScheduler dispatching & constraints", () => {
       expect(startedTasks).toEqual([]);
       expect(cleanedTasks).toContain(task.id);
       expect(errors).toEqual([]);
+      scheduler.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("sends unsolved tasks into resting after N rounds and wakes them ordered by solving progress once no active tasks remain", async () => {
+    const { db, repos, graph } = setupGraph();
+    try {
+      const proj = graph.createProject("resting-proj");
+      const tLowProgress = graph.createTask({
+        projectId: proj.id,
+        title: "t-low-progress",
+        origin: "low",
+        meta: { requiresContainer: false },
+        goals: [{ description: "flag", checkerKind: "manual" }],
+      });
+      const tMidProgress = graph.createTask({
+        projectId: proj.id,
+        title: "t-mid-progress",
+        origin: "mid",
+        meta: { requiresContainer: false },
+        goals: [{ description: "flag", checkerKind: "manual" }],
+      });
+      const tHighProgress = graph.createTask({
+        projectId: proj.id,
+        title: "t-high-progress",
+        origin: "high",
+        meta: { requiresContainer: false, flagCount: 2 },
+        goals: [
+          { description: "flag 1", checkerKind: "manual" },
+          { description: "flag 2", checkerKind: "manual" },
+        ],
+      });
+
+      // Seed distinct solving progress across the three tasks:
+      // tHighProgress: 1/2 flags sealed; tMidProgress: verified exploit Fact; tLowProgress: zero progress.
+      const gHigh1 = graph.listGoals(tHighProgress.id)[0]!;
+      const highOrigin = graph.listFacts(tHighProgress.id).find((f) => f.path === "__origin__")!;
+      const highFlag = graph.addAnchoredFact({
+        taskId: tHighProgress.id,
+        content: "平台已接受 flag{1}; 当前已解 1 / 2 个",
+        path: "validation/flag-1",
+        from: [highOrigin.id],
+        origin: "external",
+      })!;
+      graph.sealGoal({ goalId: gHigh1.id, factId: highFlag.id });
+
+      const midOrigin = graph.listFacts(tMidProgress.id).find((f) => f.path === "__origin__")!;
+      const midBreakthrough = graph.addAnchoredFact({
+        taskId: tMidProgress.id,
+        content: "Confirmed RCE exploit chain",
+        path: "exploit/rce",
+        from: [midOrigin.id],
+        origin: "agent",
+      })!;
+      graph.declarePossibility({
+        taskId: tMidProgress.id,
+        description: "Extract flag",
+        path: "exploit/rce/read",
+        from: [midBreakthrough.id],
+      });
+
+      const settings = {
+        ...loadRuntimeSettings(repos.settings),
+        autoScheduleEnabled: true,
+        schedulePolicy: "fifo" as const,
+        restingAfterRounds: 2,
+        requeueOnMaxSubagents: true,
+        maxConcurrentTasks: 1,
+        maxConcurrentLocalTasks: 1,
+        maxConcurrentRemoteTasks: 1,
+      };
+      const running = new Set<string>();
+      const launchLog: string[] = [];
+
+      const scheduler = new TaskScheduler({
+        graph,
+        repos,
+        getSettings: () => settings,
+        isTaskRunning: (id) => running.has(id),
+        listRunningTaskIds: () => Array.from(running),
+        startTask: (id) => {
+          running.add(id);
+          launchLog.push(id);
+        },
+      });
+
+      // Enqueue in reverse-progress FIFO order: low -> mid -> high
+      scheduler.enqueue([tLowProgress.id, tMidProgress.id, tHighProgress.id]);
+      expect(launchLog).toEqual([tLowProgress.id]);
+
+      // Run 1 & Run 2 across all 3 tasks under FIFO (2 rounds each before entering resting):
+      // Round 1 finishes:
+      for (const expectedId of [tLowProgress.id, tMidProgress.id, tHighProgress.id]) {
+        expect(launchLog[launchLog.length - 1]).toBe(expectedId);
+        running.delete(expectedId);
+        scheduler.onTaskRunFinished(expectedId, { requeueOnSoftBudget: true });
+      }
+      // Round 2 starts with tLowProgress; when tLowProgress finishes Round 2 (rounds=2 >= 2), it enters resting!
+      expect(launchLog[launchLog.length - 1]).toBe(tLowProgress.id);
+      running.delete(tLowProgress.id);
+      scheduler.onTaskRunFinished(tLowProgress.id, { requeueOnSoftBudget: true });
+      expect(graph.getTask(tLowProgress.id)?.meta?.resting).toBe(true);
+
+      // Next is tMidProgress (NOT tLowProgress, because tLowProgress is resting!).
+      expect(launchLog[launchLog.length - 1]).toBe(tMidProgress.id);
+      running.delete(tMidProgress.id);
+      scheduler.onTaskRunFinished(tMidProgress.id, { requeueOnSoftBudget: true });
+      expect(graph.getTask(tMidProgress.id)?.meta?.resting).toBe(true);
+
+      // Next is tHighProgress; once tHighProgress finishes Round 2, ALL 3 tasks are resting ->
+      // scheduler immediately wakes the resting wave and re-dispatches by DESCENDING solving progress!
+      expect(launchLog[launchLog.length - 1]).toBe(tHighProgress.id);
+      running.delete(tHighProgress.id);
+      scheduler.onTaskRunFinished(tHighProgress.id, { requeueOnSoftBudget: true });
+
+      // Woken wave must pick tHighProgress FIRST (1/2 flags > RCE > zero progress)!
+      expect(launchLog[launchLog.length - 1]).toBe(tHighProgress.id);
+      expect(graph.getTask(tHighProgress.id)?.meta?.restingWakeCount).toBe(1);
+      expect(graph.getTask(tMidProgress.id)?.meta?.restingWakePriority).toBe(true);
+      expect(graph.getTask(tLowProgress.id)?.meta?.restingWakePriority).toBe(true);
+
+      // Finish tHighProgress's woken run -> next woken slot must go to tMidProgress BEFORE tLowProgress!
+      running.delete(tHighProgress.id);
+      scheduler.onTaskRunFinished(tHighProgress.id, { requeueOnSoftBudget: true });
+      expect(launchLog[launchLog.length - 1]).toBe(tMidProgress.id);
+
+      // Finish tMidProgress's woken run -> finally tLowProgress runs!
+      running.delete(tMidProgress.id);
+      scheduler.onTaskRunFinished(tMidProgress.id, { requeueOnSoftBudget: true });
+      expect(launchLog[launchLog.length - 1]).toBe(tLowProgress.id);
+
       scheduler.dispose();
     } finally {
       db.close();

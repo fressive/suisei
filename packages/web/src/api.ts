@@ -21,6 +21,12 @@ export interface TaskMeta {
   score?: number;
   solveCount?: number;
   category?: string;
+  scheduleRound?: number;
+  resting?: boolean;
+  restingEnteredAt?: string;
+  restingAnchorRound?: number;
+  restingWakeCount?: number;
+  restingWakePriority?: boolean;
   generateReport?: boolean;
 }
 
@@ -59,6 +65,8 @@ export interface SchedulerState {
     TaskQueueEntry & {
       taskTitle: string;
       taskStatus: TaskStatus;
+      resting?: boolean;
+      progressScore?: number;
       meta?: TaskMeta;
     }
   >;
@@ -78,6 +86,9 @@ export type PossibilitySelectionMode = "llm" | "programmatic_cost";
 
 export interface ProjectSettings {
   agentModel?: string;
+  agentModelLow?: string;
+  agentModelMedium?: string;
+  agentModelHigh?: string;
   plannerModel?: string;
   supervisorModel?: string;
   judgeModel?: string;
@@ -666,6 +677,9 @@ export interface TaskGraph {
 
 export interface RuntimeSettings {
   agentModel: string;
+  agentModelLow?: string;
+  agentModelMedium?: string;
+  agentModelHigh?: string;
   plannerModel: string;
   supervisorModel: string;
   judgeModel: string;
@@ -694,6 +708,7 @@ export interface RuntimeSettings {
   requeueOnMaxSubagents?: boolean;
   requeueOnMaxRounds?: boolean;
   factDedupEnabled: boolean;
+  factSummaryEnabled?: boolean;
   webAccessEnabled?: boolean;
   dynamicSubagentBudget?: boolean;
   vollectionEnabled?: boolean;
@@ -703,6 +718,7 @@ export interface RuntimeSettings {
   nekozukiBaseUrl?: string;
   nekozukiMode?: NekozukiLookupMode;
   schedulePolicy: SchedulePolicy;
+  restingAfterRounds?: number;
   platformMaxContainers: number;
   maxConcurrentTasks: number;
   maxConcurrentRemoteTasks: number;
@@ -710,7 +726,7 @@ export interface RuntimeSettings {
   autoHintAfterMinutes: number;
   autoHintAfterRounds: number;
   autoHintAfterTokensM: number;
-  sandboxBackend?: "local" | "docker";
+  sandboxBackend?: "local" | "docker" | "host";
   sandboxDockerImage?: string;
   sandboxDockerNetwork?: string;
   sandboxDockerMemory?: string;
@@ -885,11 +901,12 @@ export interface SettingsResponse {
     listen?: { host: string; port: number };
   };
   sandbox?: {
-    sandboxBackend?: "local" | "docker";
+    sandboxBackend?: "local" | "docker" | "host";
     isolationLayer?: string;
     bwrapAvailable?: boolean;
     landlockAvailable?: boolean;
     dockerAvailable?: boolean;
+    hostSandboxAllowed?: boolean;
   };
 }
 
@@ -1166,6 +1183,16 @@ export type TaskOutlierReason =
   | "high_overhead"
   | "low_goodput";
 
+export interface TaskScheduleWindow {
+  startedAt: string;
+  endedAt: string;
+  running: boolean;
+  runCount: number;
+  subagentCount: number;
+  tokens: number;
+  outcome: "solved" | "running" | "timeout" | "ended";
+}
+
 export interface TaskMetrics {
   taskId: string;
   projectId: string;
@@ -1187,6 +1214,10 @@ export interface TaskMetrics {
   costBreakdown: TaskCostBreakdown;
   wallClockMs: number;
   ttffMs: number | null;
+  firstRunAt?: string | null;
+  lastRunAt?: string | null;
+  firstFlagAt?: string | null;
+  scheduleWindows?: TaskScheduleWindow[];
   rounds: number;
   subagentRuns: number;
   effectiveSubagentRuns: number;
@@ -2361,6 +2392,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify(projectId ? { projectId } : {}),
     }),
+
+  wakeRestingQueue: (projectId?: string) =>
+    request<{ wokenCount: number; state: SchedulerState }>(
+      "/api/scheduler/queue/wake-resting",
+      {
+        method: "POST",
+        body: JSON.stringify(projectId ? { projectId } : {}),
+      },
+    ),
 
   stopAllProjectTasks: (projectId: string) =>
     request<{

@@ -1852,6 +1852,55 @@ describe("SupervisorRuntime & TaskRunner integration", () => {
       expect(roundRes.decision.terminate).toEqual([]);
       expect(roundRes.droppedDuplicates.map((d) => d.id)).toEqual([pCandidateDup.id]);
       expect(roundRes.candidates.map((p) => p.id)).toEqual([pCandidateFresh.id]);
+
+      // Deep exploitation lines targeting the same asset/endpoint are staggered (deferred, not dropped)
+      // while another deep exploit targeting a different service dispatches concurrently.
+      const pgAsset = graph.createAsset({
+        projectId: task.projectId,
+        taskId: task.id,
+        kind: "url",
+        name: "http://10.0.177.241:5050",
+      });
+      const pgAuthFact = graph.addFact({
+        taskId: task.id,
+        content: "admin session obtained on 10.0.177.241:5050",
+        path: "exploit/auth/session",
+        assetId: pgAsset.id,
+        origin: "agent",
+      })!;
+      const pPgLine1 = graph.declarePossibility({
+        taskId: task.id,
+        description: "利用 pgAdmin Postgres server 创建流程尝试 RCE",
+        from: [pgAuthFact.id],
+        path: "exploit/pgadmin/10.0.177.241:5050/server-create",
+      });
+      const pPgLine2 = graph.declarePossibility({
+        taskId: task.id,
+        description: "深挖 pgAdmin 导入导出与文件管理 RCE 面",
+        from: [pgAuthFact.id],
+        path: "exploit/rce/10.0.177.241/pgadmin",
+      });
+      const pNexusLine = graph.declarePossibility({
+        taskId: task.id,
+        description: "验证 10.0.177.240:8081 目录穿越读取敏感文件",
+        from: [origin.id],
+        path: "exploit/lfi/10.0.177.240:8081",
+      });
+
+      const staggerRes = await supervisor.inspect(task.id, {
+        trigger: "round",
+        round: 2,
+        preferredDispatch: [pPgLine1.id, pPgLine2.id, pNexusLine.id],
+        maxDispatch: 3,
+        nowMs: Date.now() + 30_000,
+      });
+      // Even with a free 3rd slot (filled by unrelated open pCandidateFresh), pPgLine2 is deferred rather than colliding on 10.0.177.241.
+      expect(staggerRes.candidates.map((p) => p.id)).toEqual([
+        pPgLine1.id,
+        pNexusLine.id,
+        pCandidateFresh.id,
+      ]);
+      expect(staggerRes.droppedDuplicates.some((d) => d.id === pPgLine2.id)).toBe(false);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

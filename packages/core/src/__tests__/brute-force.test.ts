@@ -156,8 +156,8 @@ describe("brute-force discipline", () => {
     expect(skillDir).toBeDefined();
     const skillDoc = readFileSync(join(skillDir!, "SKILL.md"), "utf-8");
     expect(skillDoc).toContain("name: password-spray-fuzz");
-    expect(skillDoc).toContain("产品名/组件名@xxx");
-    expect(skillDoc).toContain("人名 × Password1k");
+    expect(skillDoc).toContain("`product@xxx`");
+    expect(skillDoc).toContain("`name × Password1k`");
 
     const scriptPath = join(skillDir!, "scripts", "cred_fuzz_gen.py");
     const tempDir = mkdtempSync(join(tmpdir(), "suisei-spray-gen-"));
@@ -291,15 +291,15 @@ describe("ssh_spray executor", () => {
 
     const skillDoc = readFileSync(join(skillDir!, "SKILL.md"), "utf-8");
     expect(skillDoc).toContain("ssh_spray.py");
-    expect(skillDoc).toContain("绝不把网络拥塞当作「密码错误」计数");
-    expect(skillDoc).toContain("admin`、`root` 永远排在喷洒第一顺位");
+    expect(skillDoc).toContain("back off and requeue rather than counting as a wrong password");
+    expect(skillDoc).toContain("`admin`/`root` first");
 
     // Probe-before-spray loop is agent-controlled methodology, not baked into the script
-    expect(skillDoc).toContain("喷洒前先探测目标的限速特征");
+    expect(skillDoc).toContain("Probe the target's rate-limit characteristics before committing to a tier");
     expect(skillDoc).toContain("ssh-keyscan");
-    expect(skillDoc).toContain("宁慢勿封");
+    expect(skillDoc).toContain("slow is better than banned");
     expect(skillDoc).toContain("probe/cred/<service>");
-    expect(skillDoc).toContain("换梯度 = 换配速");
+    expect(skillDoc).toContain("Changing tier means changing pace");
 
     const toolsRef = readFileSync(
       resolve(dirname(fileURLToPath(import.meta.url)), "../../../../tools.txt"),

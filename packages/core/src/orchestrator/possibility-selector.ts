@@ -42,8 +42,7 @@ export interface AStarSelectorConfig {
   /** Consecutive fruitless `(asset, family)` attempts before marking `SATURATED`. */
   saturationThreshold: number;
   /** Penalty applied to `SATURATED` `(asset, family)` lines lacking newer positive facts. */
-  saturationPenalty: number;
-  /** Weight per DAG ancestor hop along `p.sources`. */
+  saturationPenalty: number;  /** Weight per DAG ancestor hop along `p.sources`. */
   ancestorDepthWeight: number;
   /** Weight per USD spent in ancestor `agent_runs` along `p.sources`. */
   ancestorUsdWeight: number;
@@ -100,6 +99,7 @@ export type SelectorAgentRunLike = Pick<
   AgentRunRecord,
   "id" | "possibilityId" | "kind" | "status" | "factIds" | "tokenUsage" | "model"
 > & {
+  error?: string | null;
   messages?: AgentRunRecord["messages"];
 };
 
@@ -201,29 +201,64 @@ function resolveRunUsage(run: SelectorAgentRunLike): { costUsd: number; totalTok
 }
 
 /**
+ * Detect whether a run ended due to task scheduling, budget cutoffs, operator pause,
+ * LLM provider outage, or target circuit-breaker rather than a technical failure
+ * of the target mechanism itself.
+ */
+function isNonTechnicalStopError(error?: string | null): boolean {
+  if (!error) return false;
+  return /(?:任务已停止|程序停止|任务已暂停|软时间预算|硬时间预算|软费用|硬费用|Token 预算|task_time_budget|task_hard_time_budget|task_soft_cost_budget|task_cost_budget|task_stopped|task_paused|靶机熔断|target_unavailable|platform_finished|LLM API|LLM 配额|LLM 鉴权)/i.test(
+    error,
+  );
+}
+
+/**
  * Resolve a failure-tracking scope key for a Possibility path.
- * Uses the normalized 2-segment sub-path (e.g. `auth/login`, `file/upload`) when present
- * so repeated failures on one technique saturate that technique without blocking untried
- * sibling paths in the same coarse surface family; falls back to `resolveSurfaceFamilyId`
- * for single-segment paths.
+ * Preserves up to 3 normalized path segments (`<phase>/<component>/<mechanism>`) when
+ * present so repeated failures on one specific mechanism saturate that mechanism without
+ * blocking untried sibling mechanisms under the same component or protocol family;
+ * falls back to 2 segments or `resolveSurfaceFamilyId` for shallower paths.
  */
 export function resolveFailureScopeKey(path: string, category?: string): string {
   const normalized = path.trim().toLowerCase().replace(/^negative\//, "");
   const segments = normalized.split("/").filter(Boolean);
-  if (segments.length >= 2) {
+  if (segments.length >= 3) {
+    return `${segments[0]}/${segments[1]}/${segments[2]}`;
+  }
+  if (segments.length === 2) {
     return `${segments[0]}/${segments[1]}`;
   }
   return resolveSurfaceFamilyId(path || "general", category);
 }
 
-function buildFailureHistory(input: {
+const ROOT_OR_ENTRY_FACT_PREFIXES = ["challenge/", "recon/", "asset/"];
+
+function isRootOrEntryFactPath(path: string): boolean {
+  const normalized = path.trim().toLowerCase();
+  return (
+    normalized === "__origin__" ||
+    normalized === "__goal__" ||
+    ROOT_OR_ENTRY_FACT_PREFIXES.some((prefix) => normalized.startsWith(prefix))
+  );
+}
+
+interface SourceFanoutHistoryEntry {
+  count: number;
+  maxSeq: number;
+}
+
+function buildEndedPossibilityHistory(input: {
   possibilities: readonly PossibilityWithSources[];
   factsById: ReadonlyMap<string, Fact>;
   retractedFactIds?: ReadonlySet<string>;
   runsByPossibilityId: ReadonlyMap<string, SelectorAgentRunLike[]>;
   category?: string;
-}): Map<string, FailureHistoryEntry> {
-  const history = new Map<string, FailureHistoryEntry>();
+}): {
+  failureHistory: Map<string, FailureHistoryEntry>;
+  fruitlessShallowBySource: Map<string, SourceFanoutHistoryEntry>;
+} {
+  const failureHistory = new Map<string, FailureHistoryEntry>();
+  const fruitlessShallowBySource = new Map<string, SourceFanoutHistoryEntry>();
 
   for (const p of input.possibilities) {
     if (p.supersededAt !== null) continue;
@@ -245,16 +280,13 @@ function buildFailureHistory(input: {
       if (fact) activeProducedFacts.push(fact);
     }
 
-    // A concluding attempt is fruitless if it sealed no Goal and either wrote
-    // zero active non-retracted Facts or only wrote negative/blocked/infra boundaries.
-    const producedPositive =
-      p.toGoalId !== null ||
-      activeProducedFacts.some((fact) => !isNegativeOrBlockedPath(fact.path));
-    if (producedPositive) continue;
-
     // Infra/edge blocks don't prove the target surface itself failed, unless no
     // positive progress occurred; skip pure `blocked/edge` / `infra/` stops so
     // transient gateway glitches don't permanently saturate target families.
+    //
+    // The same reasoning covers limiter-swallowed batches: an attempt whose
+    // Facts state that every response was `429` established no technical
+    // boundary, so counting it would saturate a family that was never tested.
     const pureInfraOrEdge =
       activeProducedFacts.length > 0 &&
       activeProducedFacts.every(
@@ -264,18 +296,63 @@ function buildFailureHistory(input: {
       );
     if (pureInfraOrEdge) continue;
 
+    // Skip runs aborted by task-wide budget cutoffs, operator pause, LLM outage, or
+    // target circuit-breaker when no technical negative boundary was proven.
+    if (
+      activeProducedFacts.length === 0 &&
+      runs.length > 0 &&
+      runs.every((r) => isNonTechnicalStopError(r.error))
+    ) {
+      continue;
+    }
+
+    const maxProducedSeq = activeProducedFacts.reduce((max, f) => Math.max(max, f.seq), p.seq);
+
+    // Track shallow/exploratory attempts from non-root anchor Facts that ended without
+    // sealing a Goal or yielding a breakthrough / strong-positive Fact so repeatedly
+    // renaming probes off the same gate cannot bypass saturation indefinitely.
+    const pSearchMode = resolvePossibilitySearchMode(
+      { path: p.path, description: p.description, costProfile: p.costProfile },
+      input.category,
+    );
+    const producedStrongAdvance =
+      p.toGoalId !== null ||
+      activeProducedFacts.some((fact) => {
+        if (isBreakthroughFact(fact)) return true;
+        const lower = fact.path.trim().toLowerCase();
+        return STRONG_POSITIVE_FACT_PREFIXES.some((prefix) => lower.startsWith(prefix));
+      });
+    if (!producedStrongAdvance && (pSearchMode === "bfs" || p.costProfile?.goalProximity !== "direct_goal")) {
+      for (const sid of p.sources) {
+        if (input.retractedFactIds?.has(sid)) continue;
+        const sf = input.factsById.get(sid);
+        if (!sf || isNegativeOrBlockedPath(sf.path) || isRootOrEntryFactPath(sf.path)) continue;
+        const prev = fruitlessShallowBySource.get(sid) ?? { count: 0, maxSeq: 0 };
+        fruitlessShallowBySource.set(sid, {
+          count: prev.count + 1,
+          maxSeq: Math.max(prev.maxSeq, maxProducedSeq),
+        });
+      }
+    }
+
+    // A concluding attempt is fruitless if it sealed no Goal and either wrote
+    // zero active non-retracted Facts or only wrote negative/blocked/infra boundaries.
+    const producedPositive =
+      p.toGoalId !== null ||
+      activeProducedFacts.some((fact) => !isNegativeOrBlockedPath(fact.path));
+    if (producedPositive) continue;
+
     const assetKey = resolvePossibilityAssetKey(p, input.factsById);
     const scopeKey = resolveFailureScopeKey(p.path || "general", input.category);
     const key = `${assetKey}\0${scopeKey}`;
-    const maxProducedSeq = activeProducedFacts.reduce((max, f) => Math.max(max, f.seq), p.seq);
-    const current = history.get(key) ?? { failureCount: 0, lastFailureSeq: 0 };
-    history.set(key, {
+    const current = failureHistory.get(key) ?? { failureCount: 0, lastFailureSeq: 0 };
+    failureHistory.set(key, {
       failureCount: current.failureCount + 1,
       lastFailureSeq: Math.max(current.lastFailureSeq, maxProducedSeq),
     });
   }
 
-  return history;
+  return { failureHistory, fruitlessShallowBySource };
 }
 
 interface AncestorCostSummary {
@@ -541,7 +618,19 @@ export function rankOpenPossibilitiesByCost(
     }
   }
 
-  const failureHistory = buildFailureHistory({
+  const taskMaxBreakthroughSeq = activeFacts.reduce(
+    (max, f) => (isBreakthroughFact(f) ? Math.max(max, f.seq) : max),
+    0,
+  );
+  const dispatchedOrEndedSeqs: number[] = [];
+  for (const p of input.possibilities) {
+    if (p.supersededAt !== null) continue;
+    if (p.owner !== null || p.concludedAt !== null) {
+      dispatchedOrEndedSeqs.push(p.seq);
+    }
+  }
+
+  const { failureHistory, fruitlessShallowBySource } = buildEndedPossibilityHistory({
     possibilities: input.possibilities,
     factsById,
     retractedFactIds: input.retractedFactIds,
@@ -725,16 +814,69 @@ export function rankOpenPossibilitiesByCost(
       }
     }
 
-    const g =
+    let sourceFanoutPenalty = 0;
+    const isShallowCandidate =
+      searchMode === "bfs" ||
+      (checklist.normalizedProfile.goalProximity !== "direct_goal" &&
+        checklist.normalizedProfile.directSignalStrength !== "strong");
+    if (isShallowCandidate) {
+      let maxFruitlessSiblings = 0;
+      for (const sid of candidate.sources) {
+        const entry = fruitlessShallowBySource.get(sid);
+        if (!entry || entry.count < 2) continue;
+        const hasNewerPositiveSource = candidate.sources.some((otherSid) => {
+          const sf = factsById.get(otherSid);
+          return sf !== undefined && sf.seq > entry.maxSeq && isPositiveSourceFact(sf, input.retractedFactIds);
+        });
+        if (!hasNewerPositiveSource && ancestor.maxBreakthroughSeq <= entry.maxSeq) {
+          if (entry.count > maxFruitlessSiblings) {
+            maxFruitlessSiblings = entry.count;
+          }
+        }
+      }
+      if (maxFruitlessSiblings >= 2) {
+        sourceFanoutPenalty = Math.min(16.0, 4.5 * (maxFruitlessSiblings - 1));
+      }
+    }
+
+    let waitAgeCredit = 0;
+    const isWeakBrute =
+      checklist.normalizedProfile.needBruteforce &&
+      checklist.normalizedProfile.directSignalStrength === "weak";
+    const stalePreBreakthrough =
+      taskMaxBreakthroughSeq > 0 &&
+      candidate.seq < taskMaxBreakthroughSeq &&
+      !ancestor.inheritsBreakthrough;
+    if (!saturated && !preconditionsUnmet && !isWeakBrute && !stalePreBreakthrough) {
+      let laterDispatchedCount = 0;
+      for (const seq of dispatchedOrEndedSeqs) {
+        if (seq > candidate.seq) laterDispatchedCount += 1;
+      }
+      if (laterDispatchedCount >= 2) {
+        const isHighIntentLine =
+          checklist.normalizedProfile.goalProximity === "direct_goal" ||
+          checklist.normalizedProfile.directSignalStrength === "strong" ||
+          searchMode === "dfs";
+        waitAgeCredit = isHighIntentLine
+          ? Math.min(9.0, laterDispatchedCount * 1.5)
+          : Math.min(3.0, laterDispatchedCount * 0.75);
+      }
+    }
+
+    const g = Math.max(
+      0,
       checklist.checklistG +
-      gAncestors +
-      gRetry +
-      gSaturation +
-      subPathNegativePenalty +
-      preHintStalePenalty +
-      subagentBrutePenalty +
-      sharedDisruptionPenalty +
-      Math.max(0, horizonAdjustment);
+        gAncestors +
+        gRetry +
+        gSaturation +
+        subPathNegativePenalty +
+        sourceFanoutPenalty +
+        preHintStalePenalty +
+        subagentBrutePenalty +
+        sharedDisruptionPenalty +
+        Math.max(0, horizonAdjustment) -
+        waitAgeCredit,
+    );
     const h = Math.max(0, cfg.baseHeuristic + checklist.checklistHAdjustment + hGraph + Math.min(0, horizonAdjustment));
     const totalScore = g + cfg.omega * h;
 

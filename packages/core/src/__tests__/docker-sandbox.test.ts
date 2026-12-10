@@ -6,6 +6,7 @@ import {
   DockerSandboxManager,
   buildDockerExecShellCommand,
   dockerSandboxContainerName,
+  resolveDirectTunnelCallbackHost,
   type DockerExecRunner,
 } from "../agent/docker-sandbox.ts";
 import { buildDiscoveryPrompt, buildDiscoverySystemPrompt } from "../agent/prompts.ts";
@@ -572,5 +573,129 @@ describe("docker sandbox backend", () => {
     expect(res.runtime.sandboxBackend).toBe("docker");
     expect(res.sandbox.dockerAvailable).toBe(false);
     expect(res.sandbox.isolationLayer).not.toBe("docker");
+  });
+
+  it("gates sandboxBackend='host' behind explicit allowHostSandbox in settings and ApiServer", async () => {
+    const db = new Database(":memory:");
+    cleanups.push(() => db.close());
+    const repos = createSqliteRepositories(db);
+
+    // Without allowHostSandbox=true, saving "host" fails and loading stored "host" degrades to "local".
+    expect(() =>
+      saveRuntimeSettings(repos.settings, { sandboxBackend: "host" }),
+    ).toThrow(/SUISEI_ALLOW_HOST_SANDBOX/);
+    saveRuntimeSettings(
+      repos.settings,
+      { sandboxBackend: "host" },
+      {},
+      { allowHostSandbox: true },
+    );
+    expect(loadRuntimeSettings(repos.settings).sandboxBackend).toBe("local");
+    expect(
+      loadRuntimeSettings(repos.settings, {}, { allowHostSandbox: true }).sandboxBackend,
+    ).toBe("host");
+
+    let hostAllowed = false;
+    const graph = new GraphService(repos);
+    const checker = new CheckerService(graph, repos, new CheckerRegistry());
+    const api = new ApiServer({
+      graph,
+      repos,
+      checker,
+      runtime: {
+        getSettings: () =>
+          loadRuntimeSettings(repos.settings, {}, { allowHostSandbox: hostAllowed }),
+        updateSettings: (patch) =>
+          saveRuntimeSettings(repos.settings, patch, {}, { allowHostSandbox: hostAllowed }),
+        getEnvironment: () => ({}),
+        getConcurrencyStats: () => ({ global: 0, perTask: {}, perProvider: {} }),
+        startTaskRun: () => undefined,
+        isTaskRunning: () => false,
+        getDockerSandboxAvailable: async () => false,
+        isHostSandboxAllowed: () => hostAllowed,
+      },
+    });
+    const { port } = await api.listen({ port: 0, host: "127.0.0.1" });
+    cleanups.push(() => api.close());
+
+    const denyPatch = await fetch(`http://127.0.0.1:${port}/api/settings`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sandboxBackend: "host" }),
+    });
+    expect(denyPatch.status).toBe(400);
+
+    hostAllowed = true;
+    const allowPatch = await fetch(`http://127.0.0.1:${port}/api/settings`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sandboxBackend: "host" }),
+    });
+    expect(allowPatch.status).toBe(200);
+
+    const statusRes = (await fetch(`http://127.0.0.1:${port}/api/settings`).then(
+      (r) => r.json(),
+    )) as {
+      runtime: { sandboxBackend: string };
+      sandbox: {
+        sandboxBackend: string;
+        isolationLayer: string;
+        hostSandboxAllowed: boolean;
+      };
+    };
+    expect(statusRes.runtime.sandboxBackend).toBe("host");
+    expect(statusRes.sandbox.sandboxBackend).toBe("host");
+    expect(statusRes.sandbox.isolationLayer).toBe("host");
+    expect(statusRes.sandbox.hostSandboxAllowed).toBe(true);
+  });
+
+  it("detects tun0 callback host for host/bwrap sandboxes and renders callbackHost prompt instructions", async () => {
+    const rwDir = makeTmp("suisei-direct-cb-");
+    const tunHost = await resolveDirectTunnelCallbackHost("http://10.0.167.138:80", async () => ({
+      stdout: "10.0.167.138 via 10.254.1.1 dev tun0 src 10.254.1.13 uid 0 \n    cache \n",
+    }));
+    expect(tunHost).toBe("10.254.1.13");
+
+    // Non-tunnel eth0 route must NOT be misidentified as a tunnel callback host.
+    const ethHost = await resolveDirectTunnelCallbackHost("http://192.168.50.10:80", async () => ({
+      stdout: "192.168.50.10 via 192.168.50.1 dev eth0 src 192.168.50.2 uid 0 \n",
+    }));
+    expect(ethHost).toBeUndefined();
+
+    const prompt = buildDiscoveryPrompt({
+      task: {
+        id: "task_direct_cb",
+        projectId: "proj_1",
+        title: "Test",
+        status: "running",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        origin: "http://10.0.167.138:80",
+      },
+      possibility: {
+        id: "p1",
+        taskId: "task_direct_cb",
+        description: "Test direct tun0 callback",
+        creator: "main-agent",
+        owner: "agent_1",
+        claimedAt: "2026-01-01T00:00:00.000Z",
+        lastSeenAt: "2026-01-01T00:00:00.000Z",
+        toFactId: null,
+        toGoalId: null,
+        path: "surface/callback",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        concludedAt: null,
+        supersededAt: null,
+        seq: 1,
+        sources: [],
+      },
+      context: { scope: [], delta: [], filteredIds: [] },
+      goals: [],
+      assets: [],
+      workspace: rwDir,
+      callbackHost: tunHost!,
+    });
+    expect(prompt).toContain("10.254.1.13");
+    expect(prompt).toContain("$SUISEI_CALLBACK_HOST");
+    expect(prompt).toContain("0.0.0.0:<随机空闲高端口>");
   });
 });

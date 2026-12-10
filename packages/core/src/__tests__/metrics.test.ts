@@ -1091,4 +1091,98 @@ describe("metrics engine (causal difficulty, cost breakdown, outliers, compariso
       other: 0,
     });
   });
+
+  it("extracts chronological scheduling windows across pauses/rotations and running tasks", () => {
+    const { repos, graph } = setupDb();
+    const project = graph.createProject("SchedProj");
+    const task = graph.createTask({
+      projectId: project.id,
+      title: "rotated-task",
+      origin: "target http://10.0.0.2:80",
+      goals: [{ description: "get flag", checkerKind: "manual" }],
+    });
+    const goal = graph.listGoals(task.id)[0]!;
+    const p1 = graph.declarePossibility({
+      taskId: task.id,
+      description: "slice 1",
+      from: [graph.listFacts(task.id)[0]!.id],
+      path: "recon/s1",
+    });
+
+    // Slice 1: two contiguous runs within 10s, ending in soft-budget timeout
+    repos.agentRuns.create({
+      id: "run-s1-plan",
+      taskId: task.id,
+      kind: "planner",
+      parentAgentId: null,
+      possibilityId: null,
+      round: 1,
+      model: "openai/gpt-5",
+      status: "completed",
+      startedAt: "2026-12-08T01:00:00.000Z",
+      finishedAt: "2026-12-08T01:00:10.000Z",
+      factIds: [],
+      spawnedPossibilityIds: [p1.id],
+      claimedGoalIds: [],
+      messages: [makeUsageMsg({ input: 200, output: 100, cost: 0.01 })],
+    });
+    repos.agentRuns.create({
+      id: "run-s1-sub",
+      taskId: task.id,
+      kind: "subagent",
+      parentAgentId: "run-s1-plan",
+      possibilityId: p1.id,
+      round: 1,
+      model: "openai/gpt-5",
+      status: "timeout",
+      startedAt: "2026-12-08T01:00:12.000Z",
+      finishedAt: "2026-12-08T01:10:00.000Z",
+      error: "软时间预算到期",
+      factIds: [],
+      spawnedPossibilityIds: [],
+      claimedGoalIds: [],
+      messages: [makeUsageMsg({ input: 500, output: 200, cost: 0.02 })],
+    });
+
+    // Slice 2: resumed 20 minutes later and solved goal
+    repos.agentRuns.create({
+      id: "run-s2-sub",
+      taskId: task.id,
+      kind: "subagent",
+      parentAgentId: null,
+      possibilityId: p1.id,
+      round: 1,
+      model: "openai/gpt-5",
+      status: "completed",
+      startedAt: "2026-12-08T01:30:00.000Z",
+      finishedAt: "2026-12-08T01:35:00.000Z",
+      factIds: [],
+      spawnedPossibilityIds: [],
+      claimedGoalIds: [goal.id],
+      messages: [makeUsageMsg({ input: 300, output: 150, cost: 0.01 })],
+    });
+
+    const metrics = buildTaskMetrics(repos, task.id)!;
+    expect(metrics.firstRunAt).toBe("2026-12-08T01:00:00.000Z");
+    expect(metrics.lastRunAt).toBe("2026-12-08T01:35:00.000Z");
+    expect(metrics.scheduleWindows).toHaveLength(2);
+    expect(metrics.scheduleWindows![0]).toMatchObject({
+      startedAt: "2026-12-08T01:00:00.000Z",
+      endedAt: "2026-12-08T01:10:00.000Z",
+      running: false,
+      runCount: 2,
+      subagentCount: 1,
+      tokens: 1000,
+      outcome: "timeout",
+    });
+    expect(metrics.scheduleWindows![1]).toMatchObject({
+      startedAt: "2026-12-08T01:30:00.000Z",
+      endedAt: "2026-12-08T01:35:00.000Z",
+      running: false,
+      runCount: 1,
+      subagentCount: 1,
+      tokens: 450,
+      outcome: "solved",
+    });
+  });
 });

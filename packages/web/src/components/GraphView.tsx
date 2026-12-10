@@ -33,7 +33,10 @@ interface GraphViewProps {
   taskId?: string | null;
   graph: TaskGraph;
   selectedNode: SelectedNode;
+  selectedFactIds?: readonly string[];
   onSelectNode: (node: SelectedNode) => void;
+  onToggleFactSelection?: (factId: string) => void;
+  onClearSelection?: () => void;
   onOpenInspector?: () => void;
   uiPrefs: UiPreferences;
   onUpdateUiPrefs: (next: UiPreferences) => void;
@@ -289,15 +292,17 @@ export function buildPossibilityElements(params: {
 type GraphElement = GraphNode | GraphEdge;
 
 /**
- * Collect the full ancestor derivation path (all upstream nodes and incoming
- * derivation edges) that leads to `targetCyId` within the visible graph.
+ * Collect the merged ancestor derivation paths (all upstream nodes and incoming
+ * derivation edges) that lead to any node in `targetCyIds` within the visible graph.
  */
-export function collectAncestorDerivationPath(
+export function collectAncestorDerivationPaths(
   elements: readonly GraphElement[],
-  targetCyId: string,
+  targetCyIds: readonly string[],
 ): { nodeIds: Set<string>; edgeIds: Set<string> } {
   const nodeIds = new Set<string>();
   const edgeIds = new Set<string>();
+  if (targetCyIds.length === 0) return { nodeIds, edgeIds };
+
   const visibleNodeIds = new Set<string>();
   const incomingByTarget = new Map<string, Array<{ id: string; source: string }>>();
 
@@ -315,12 +320,16 @@ export function collectAncestorDerivationPath(
     }
   }
 
-  if (!visibleNodeIds.has(targetCyId)) {
+  const queue: string[] = [];
+  for (const targetCyId of targetCyIds) {
+    if (!visibleNodeIds.has(targetCyId) || nodeIds.has(targetCyId)) continue;
+    nodeIds.add(targetCyId);
+    queue.push(targetCyId);
+  }
+  if (queue.length === 0) {
     return { nodeIds, edgeIds };
   }
 
-  nodeIds.add(targetCyId);
-  const queue = [targetCyId];
   for (let head = 0; head < queue.length; head += 1) {
     const current = queue[head]!;
     const incoming = incomingByTarget.get(current);
@@ -335,6 +344,17 @@ export function collectAncestorDerivationPath(
   }
 
   return { nodeIds, edgeIds };
+}
+
+/**
+ * Collect the full ancestor derivation path (all upstream nodes and incoming
+ * derivation edges) that leads to `targetCyId` within the visible graph.
+ */
+export function collectAncestorDerivationPath(
+  elements: readonly GraphElement[],
+  targetCyId: string,
+): { nodeIds: Set<string>; edgeIds: Set<string> } {
+  return collectAncestorDerivationPaths(elements, [targetCyId]);
 }
 
 /**
@@ -1434,11 +1454,16 @@ function truncateLabel(text: string, maxLen = 28): string {
   return `${clean.slice(0, maxLen - 1)}…`;
 }
 
+const EMPTY_SELECTED_FACT_IDS: readonly string[] = [];
+
 export function GraphView({
   taskId,
   graph,
   selectedNode,
+  selectedFactIds = EMPTY_SELECTED_FACT_IDS,
   onSelectNode,
+  onToggleFactSelection,
+  onClearSelection,
   onOpenInspector,
   uiPrefs,
   onUpdateUiPrefs,
@@ -1449,13 +1474,21 @@ export function GraphView({
   const cyRef = useRef<Core | null>(null);
   const onSelectRef = useRef(onSelectNode);
   onSelectRef.current = onSelectNode;
+  const onToggleFactRef = useRef(onToggleFactSelection);
+  onToggleFactRef.current = onToggleFactSelection;
+  const onClearSelectionRef = useRef(onClearSelection);
+  onClearSelectionRef.current = onClearSelection;
 
   const [cyReady, setCyReady] = useState(false);
   const [relayoutTick, setRelayoutTick] = useState(0);
   const [mobileFilterOpen, setMobileFilterOpen] = useState(false);
   const [mobileLegendOpen, setMobileLegendOpen] = useState(false);
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const multiSelectModeRef = useRef(multiSelectMode);
+  multiSelectModeRef.current = multiSelectMode;
   const lastLayoutSignatureRef = useRef<string>("");
   const savedPositionsRef = useRef<Map<string, { x: number; y: number }> | null>(null);
+  const selectedFactIdsKey = selectedFactIds.join(",");
 
   const availablePaths = useMemo(() => {
     const set = new Set<string>();
@@ -1628,11 +1661,25 @@ export function GraphView({
 
       cy.on("tap", (event) => {
         if (event.target === cy) {
-          onSelectRef.current(null);
+          if (onClearSelectionRef.current) {
+            onClearSelectionRef.current();
+          } else {
+            onSelectRef.current(null);
+          }
         }
       });
       cy.on("tap", "node", (event) => {
         const parsed = parseCyId(event.target.id());
+        const orig = event.originalEvent as
+          | { shiftKey?: boolean; ctrlKey?: boolean; metaKey?: boolean }
+          | undefined;
+        const isMultiGesture = Boolean(
+          orig?.shiftKey || orig?.ctrlKey || orig?.metaKey || multiSelectModeRef.current,
+        );
+        if (parsed?.kind === "fact" && isMultiGesture && onToggleFactRef.current) {
+          onToggleFactRef.current(parsed.id);
+          return;
+        }
         onSelectRef.current(parsed);
       });
 
@@ -1716,8 +1763,8 @@ export function GraphView({
     };
   }, [cyReady, elements, relayoutTick, topologySignature, uiPrefs.autoFit, uiPrefs.layout]);
 
-  // Highlight the full ancestor derivation path leading to the selected node,
-  // arrange the path in causal node order (top-to-bottom or left-to-right), and
+  // Highlight the full ancestor derivation paths leading to the selected node(s),
+  // arrange the path DAG in causal node order (top-to-bottom or left-to-right), and
   // restore baseline positions when selection is cleared.
   useEffect(() => {
     const cy = cyRef.current;
@@ -1738,8 +1785,14 @@ export function GraphView({
       return true;
     };
 
-    const cyId = selectedNode ? toCyId(selectedNode) : null;
-    if (!cyId) {
+    const rawTargetCyIds =
+      selectedFactIds.length > 0
+        ? selectedFactIds.map((id) => `fact:${id}`)
+        : selectedNode
+          ? [toCyId(selectedNode)]
+          : [];
+    const targetCyIds = [...new Set(rawTargetCyIds)];
+    if (targetCyIds.length === 0) {
       cy.batch(() => {
         cy.elements().removeClass("dimmed path-highlight path-skip");
         cy.edges().removeData("curveDistance");
@@ -1751,8 +1804,16 @@ export function GraphView({
       return;
     }
 
-    const target = cy.getElementById(cyId);
-    if (target.length === 0) {
+    const targetNodes: cytoscape.NodeSingular[] = [];
+    const visibleTargetCyIds: string[] = [];
+    for (const id of targetCyIds) {
+      const el = cy.getElementById(id);
+      if (el.length > 0 && el.isNode()) {
+        targetNodes.push(el);
+        visibleTargetCyIds.push(id);
+      }
+    }
+    if (visibleTargetCyIds.length === 0) {
       cy.batch(() => {
         cy.elements().removeClass("dimmed path-highlight path-skip");
         cy.edges().removeData("curveDistance");
@@ -1764,25 +1825,32 @@ export function GraphView({
       return;
     }
 
-    const { nodeIds, edgeIds } = collectAncestorDerivationPath(elements, cyId);
+    const { nodeIds, edgeIds } = collectAncestorDerivationPaths(elements, visibleTargetCyIds);
     if (nodeIds.size === 0) return;
 
-    if (nodeIds.size === 1) {
+    let targets = cy.collection();
+    for (const node of targetNodes) {
+      targets = targets.union(node);
+    }
+
+    if (nodeIds.size === 1 || edgeIds.size === 0) {
       const restored = restoreSavedPositions();
       cy.batch(() => {
         cy.elements().removeClass("dimmed path-highlight path-skip");
         cy.edges().removeData("curveDistance");
         cy.elements(":selected").unselect();
-        target.select();
+        targets.select();
         cy.elements().forEach((el) => {
-          if (el.id() === cyId) {
+          if (el.isNode() && nodeIds.has(el.id())) {
             el.addClass("path-highlight");
           } else {
             el.addClass("dimmed");
           }
         });
       });
-      if (restored && uiPrefs.autoFit) {
+      if (targets.length > 1) {
+        cy.fit(targets, 56);
+      } else if (restored && uiPrefs.autoFit) {
         cy.fit(undefined, 52);
       }
       return;
@@ -1846,7 +1914,7 @@ export function GraphView({
       cy.elements().removeClass("dimmed path-highlight path-skip");
       cy.edges().removeData("curveDistance");
       cy.elements(":selected").unselect();
-      target.select();
+      targets.select();
 
       cy.nodes().forEach((node) => {
         const id = node.id();
@@ -1903,7 +1971,8 @@ export function GraphView({
         const vw = cy.width();
         const vh = cy.height();
         const bb = highlighted.boundingBox({ includeLabels: true });
-        const targetPos = target.position();
+        const focusTarget = targetNodes[targetNodes.length - 1]!;
+        const targetPos = focusTarget.position();
         const midX = (bb.x1 + bb.x2) / 2;
         const midY = (bb.y1 + bb.y2) / 2;
         const fitsW = bb.w * zoom <= vw - 96;
@@ -1921,7 +1990,16 @@ export function GraphView({
         }
       }
     }
-  }, [cyReady, elements, relayoutTick, selectedNode, uiPrefs.autoFit, uiPrefs.pathDirection]);
+  }, [
+    cyReady,
+    elements,
+    relayoutTick,
+    selectedFactIds,
+    selectedFactIdsKey,
+    selectedNode,
+    uiPrefs.autoFit,
+    uiPrefs.pathDirection,
+  ]);
 
   const handleFit = (): void => {
     const cy = cyRef.current;
@@ -1945,8 +2023,10 @@ export function GraphView({
 
   const visibleNodeCount = elements.filter((el) => el.group === "nodes").length;
 
+  const hasSelection = Boolean(selectedNode) || selectedFactIds.length > 0;
   const hasActiveMobileFilters =
     Boolean(pathFilter) ||
+    multiSelectMode ||
     uiPrefs.pathDirection !== "tb" ||
     uiPrefs.onlyBreakthroughPaths ||
     !uiPrefs.showAssets ||
@@ -2066,6 +2146,12 @@ export function GraphView({
                 label="未认领方向"
               />
               <TogglePill
+                active={multiSelectMode}
+                title="开启后点击 Fact 节点可叠加多条推导路径（也可按住 Ctrl/Cmd/Shift 点击）"
+                onClick={() => setMultiSelectMode((value) => !value)}
+                label={selectedFactIds.length > 1 ? `多选路径 (${selectedFactIds.length})` : "多选 Fact"}
+              />
+              <TogglePill
                 active={uiPrefs.autoFit}
                 onClick={() => onUpdateUiPrefs({ ...uiPrefs, autoFit: !uiPrefs.autoFit })}
                 label="自动适配"
@@ -2141,6 +2227,12 @@ export function GraphView({
                       onUpdateUiPrefs({ ...uiPrefs, showUnclaimed: !uiPrefs.showUnclaimed })
                     }
                     label="未认领方向"
+                  />
+                  <TogglePill
+                    active={multiSelectMode}
+                    title="开启后点击 Fact 节点可叠加多条推导路径"
+                    onClick={() => setMultiSelectMode((value) => !value)}
+                    label={selectedFactIds.length > 1 ? `多选路径 (${selectedFactIds.length})` : "多选 Fact"}
                   />
                   <TogglePill
                     active={uiPrefs.autoFit}
@@ -2272,8 +2364,13 @@ export function GraphView({
             {uiPrefs.showAssets && <LegendItem color={COLORS.asset} label="资产" shape="diamond" />}
           </div>
 
-          {selectedNode && (
+          {hasSelection && (
             <div className="pointer-events-auto flex items-center gap-2 border-l border-[var(--color-border)] pl-2 sm:ml-1 sm:pl-2.5">
+              {selectedFactIds.length > 1 && (
+                <span className="font-mono text-[10px] font-medium text-[var(--color-accent)]">
+                  已选 {selectedFactIds.length} 条路径
+                </span>
+              )}
               {onOpenInspector && (
                 <button
                   type="button"
@@ -2285,7 +2382,7 @@ export function GraphView({
               )}
               <button
                 type="button"
-                onClick={() => onSelectNode(null)}
+                onClick={() => (onClearSelection ? onClearSelection() : onSelectNode(null))}
                 className="cursor-pointer font-mono text-[10px] text-[var(--color-accent)] hover:underline"
               >
                 清除选中
@@ -2301,11 +2398,13 @@ export function GraphView({
 function TogglePill({
   active,
   label,
+  title,
   tone = "accent",
   onClick,
 }: {
   active: boolean;
   label: string;
+  title?: string;
   tone?: "accent" | "warn";
   onClick: () => void;
 }): React.ReactElement {
@@ -2317,6 +2416,7 @@ function TogglePill({
   return (
     <button
       type="button"
+      title={title}
       onClick={onClick}
       className={`inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2 text-[10px] font-medium transition-all ${
         active

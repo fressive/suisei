@@ -23,10 +23,23 @@ export interface EndpointProbeResult {
   error?: string;
 }
 
+export interface HttpEndpointProbeResult {
+  endpoint: TargetEndpoint;
+  /** True when the endpoint returned HTTP 502/503 (proxy live, upstream dead). */
+  badGateway: boolean;
+  status?: number;
+  error?: string;
+}
+
 export type ProbeTargetEndpointsFn = (
   endpoints: readonly TargetEndpoint[],
   timeoutMs?: number,
 ) => Promise<EndpointProbeResult[]>;
+
+export type ProbeHttpEndpointsFn = (
+  endpoints: readonly TargetEndpoint[],
+  timeoutMs?: number,
+) => Promise<HttpEndpointProbeResult[]>;
 
 export interface TripCircuitBreakerInput {
   graph: GraphService;
@@ -63,6 +76,9 @@ export const TARGET_CIRCUIT_BREAKER_FACT_PATH = "negative/infra/target-circuit-b
 
 const OUTAGE_SIGNAL_RE =
   /(?:完全失联|彻底失联|100%\s*丢包|packet\s+loss|全部?\s*timed?\s*out|connection\s+timed\s+out|connection\s+refused|network\s+is\s+unreachable|host\s+is\s+unreachable|no\s+route\s+to\s+host|靶机不可达|目标不可达|容器不可达|入口.*失联|already\s+finished|already\s+ended|task_finished|run\s+finished|entry-revival|entry-recovery|entry-relocate)/i;
+
+const BAD_GATEWAY_SIGNAL_RE =
+  /(?:upstream\s+connect\s+refused|backend[- ]dead|backend[- ]down|recreate[- ]route[- ]exhausted|502\s*Bad\s*Gateway|后端.*(?:未监听|僵死|不可用)|(?:返回|持续|全|均)\s*(?:nginx\s*)?50[23])/i;
 
 const CAPACITY_ERROR_RE =
   /(?:容器(?:数量|配额)?(?:已达)?上限|max.?containers|too\s+many\s+containers|capacity|quota\s+exceeded|resource\s+limit|rate.?limit|429)/i;
@@ -201,6 +217,66 @@ export async function probeContainerEndpoints(
   return Promise.all(endpoints.map((ep) => probeTcpEndpoint(ep, timeoutMs)));
 }
 
+/** Probe a single TCP endpoint via HTTP `GET /` to detect persistent proxy 502/503 bad-gateway states. */
+export async function probeHttpEndpointBadGateway(
+  endpoint: TargetEndpoint,
+  timeoutMs = 3_000,
+): Promise<HttpEndpointProbeResult> {
+  const scheme = endpoint.raw.startsWith("https://") || endpoint.port === 443 ? "https" : "http";
+  const url = `${scheme}://${endpoint.host}:${endpoint.port}/`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(200, timeoutMs));
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      redirect: "manual",
+      signal: controller.signal,
+    });
+    const badGateway = res.status === 502 || res.status === 503;
+    return { endpoint, badGateway, status: res.status };
+  } catch (err) {
+    return {
+      endpoint,
+      badGateway: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function probeHttpContainerEndpoints(
+  endpoints: readonly TargetEndpoint[],
+  timeoutMs = 3_000,
+): Promise<HttpEndpointProbeResult[]> {
+  if (endpoints.length === 0) return [];
+  return Promise.all(endpoints.map((ep) => probeHttpEndpointBadGateway(ep, timeoutMs)));
+}
+
+/** Detect whether recent Facts or Subagent runs explicitly report HTTP 502/503 upstream failure. */
+export function hasRoundBadGatewaySignals(
+  recentFacts: readonly Fact[],
+  recentRuns: readonly AgentRunRecord[],
+): boolean {
+  for (const fact of recentFacts) {
+    if (fact.path === TARGET_CIRCUIT_BREAKER_FACT_PATH) continue;
+    if (BAD_GATEWAY_SIGNAL_RE.test(fact.content) || BAD_GATEWAY_SIGNAL_RE.test(fact.path)) {
+      return true;
+    }
+  }
+  for (const run of recentRuns) {
+    if (run.kind !== "subagent") continue;
+    if (
+      (run.possibilityPath && BAD_GATEWAY_SIGNAL_RE.test(run.possibilityPath)) ||
+      (run.possibilityDescription && BAD_GATEWAY_SIGNAL_RE.test(run.possibilityDescription)) ||
+      (run.error && BAD_GATEWAY_SIGNAL_RE.test(run.error))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Detect whether the latest round exhibited target/network outage signals. */
 export function hasRoundOutageSignals(input: {
   previousRoundEffectiveRuns: number;
@@ -268,8 +344,10 @@ export interface TargetHealthCheckerOptions {
   plugins?: PluginRegistry;
   workspaces?: WorkspaceManager;
   probeEndpoints?: ProbeTargetEndpointsFn;
+  probeHttpEndpoints?: ProbeHttpEndpointsFn;
   maxAutoRestarts?: number;
   maxUnreachableRounds?: number;
+  maxBadGatewayRounds?: number;
   probeTimeoutMs?: number;
   /** Skip health checks / auto-recovery once goals are satisfied or shutdown begins. */
   shouldSkipHealthCheck?: (taskId: string) => boolean;
@@ -287,8 +365,10 @@ export function createTaskTargetHealthChecker(
   options: TargetHealthCheckerOptions,
 ): (input: TargetHealthCheckInput) => Promise<TargetHealthCheckResult> {
   const probe = options.probeEndpoints ?? probeContainerEndpoints;
+  const probeHttp = options.probeHttpEndpoints ?? probeHttpContainerEndpoints;
   const maxAutoRestarts = Math.max(0, options.maxAutoRestarts ?? 2);
   const maxUnreachableRounds = Math.max(1, options.maxUnreachableRounds ?? 2);
+  const maxBadGatewayRounds = Math.max(1, options.maxBadGatewayRounds ?? 3);
   const probeTimeoutMs = Math.max(200, options.probeTimeoutMs ?? 3_000);
 
   const perTaskState = new Map<
@@ -296,6 +376,7 @@ export function createTaskTargetHealthChecker(
     {
       autoRestarts: number;
       outageStreak: number;
+      badGatewayStreak: number;
       startFailureStreak: number;
     }
   >();
@@ -303,7 +384,7 @@ export function createTaskTargetHealthChecker(
   const getState = (taskId: string) => {
     let state = perTaskState.get(taskId);
     if (!state) {
-      state = { autoRestarts: 0, outageStreak: 0, startFailureStreak: 0 };
+      state = { autoRestarts: 0, outageStreak: 0, badGatewayStreak: 0, startFailureStreak: 0 };
       perTaskState.set(taskId, state);
     }
     return state;
@@ -452,6 +533,7 @@ export function createTaskTargetHealthChecker(
 
     // 2. When recent activity reports outage/unreachable signals (or we are already in an outage streak),
     // verify actual TCP reachability of active endpoints before spending another planning/exploration round.
+    const badGatewaySignaled = hasRoundBadGatewaySignals(input.recentFacts, input.recentRuns);
     const outageSignaled = hasRoundOutageSignals({
       previousRoundEffectiveRuns: input.previousRoundEffectiveRuns,
       previousRoundTimeoutRuns: input.previousRoundTimeoutRuns,
@@ -459,7 +541,7 @@ export function createTaskTargetHealthChecker(
       recentFacts: input.recentFacts,
       recentRuns: input.recentRuns,
     });
-    if (!outageSignaled && state.outageStreak === 0) {
+    if (!outageSignaled && state.outageStreak === 0 && !badGatewaySignaled && state.badGatewayStreak === 0) {
       return { healthy: true };
     }
 
@@ -489,9 +571,62 @@ export function createTaskTargetHealthChecker(
     }
 
     const probeResults = await probe(endpoints, probeTimeoutMs);
-    if (probeResults.some((r) => r.reachable)) {
+    const reachableEndpoints = probeResults.filter((r) => r.reachable).map((r) => r.endpoint);
+    if (reachableEndpoints.length > 0) {
       state.outageStreak = 0;
-      return { healthy: true };
+      if (!badGatewaySignaled && state.badGatewayStreak === 0) {
+        return { healthy: true };
+      }
+      const httpResults = await probeHttp(reachableEndpoints, probeTimeoutMs);
+      const allBadGateway =
+        httpResults.length > 0 && httpResults.every((r) => r.badGateway);
+      if (!allBadGateway) {
+        state.badGatewayStreak = 0;
+        return { healthy: true };
+      }
+
+      state.badGatewayStreak += 1;
+      const httpDetail = httpResults
+        .map((r) => `${r.endpoint.raw}(HTTP ${r.status ?? r.error ?? "502/503"})`)
+        .join(", ");
+      const subagentRecreates = latestTask.meta?.containerRecreateCount ?? 0;
+      const effectiveThreshold = subagentRecreates >= 2 ? Math.min(2, maxBadGatewayRounds) : maxBadGatewayRounds;
+      options.log?.(
+        "warn",
+        `task ${input.taskId} 靶机 HTTP 入口持续上游不可用 (${state.badGatewayStreak}/${effectiveThreshold}): ${httpDetail}`,
+      );
+
+      if (state.badGatewayStreak < effectiveThreshold) {
+        return { healthy: true };
+      }
+
+      if (plugin?.startContainer && task.externalId && subagentRecreates < 2) {
+        const recovered = await tryRecoverContainer(`靶机上游持续不可用 (${httpDetail})`);
+        if (recovered.tripped) return recovered;
+        if (recovered.recovered) {
+          const postAssets = options.graph.listTaskAssets(input.taskId);
+          const postTask = options.graph.getTask(input.taskId) ?? latestTask;
+          const postEndpoints = extractActiveContainerEndpoints(postTask, postAssets);
+          if (postEndpoints.length > 0) {
+            const postHttp = await probeHttp(postEndpoints, probeTimeoutMs);
+            if (postHttp.some((r) => !r.badGateway)) {
+              state.badGatewayStreak = 0;
+              return { healthy: true, recovered: true };
+            }
+          }
+          return { healthy: true };
+        }
+      }
+
+      const msg = `连续 ${state.badGatewayStreak} 轮靶机入口返回上游不可用 (${httpDetail})，后端服务无法启动`;
+      tripTargetCircuitBreaker({
+        graph: options.graph,
+        taskId: input.taskId,
+        reason: msg,
+        kind: "target_unreachable",
+        ...(options.log ? { log: options.log } : {}),
+      });
+      return { healthy: false, tripped: true, reason: msg };
     }
 
     state.outageStreak += 1;

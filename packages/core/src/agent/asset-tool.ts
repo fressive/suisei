@@ -69,6 +69,19 @@ export interface AssetUpdateToolOptions {
   onBroadcastFlush?: () => void;
 }
 
+function isDisallowedUnregisteredProbeTarget(reference: string): boolean {
+  if (/^https?:\/\//i.test(reference)) {
+    try {
+      const parsed = new URL(reference);
+      const hasSubpath = parsed.pathname !== "" && parsed.pathname !== "/";
+      return hasSubpath || parsed.search.length > 0 || parsed.hash.length > 0;
+    } catch {
+      return true;
+    }
+  }
+  return /^[a-z0-9.-]+:\d+[/?#]/i.test(reference);
+}
+
 function summarizeComponentsText(asset: Asset): string {
   const comps = normalizeAssetComponents(asset.meta["components"]);
   if (comps.length === 0) return "（无）";
@@ -136,6 +149,38 @@ export function createAssetUpdateTool(
       const incomingComps = Array.isArray(params.components)
         ? (params.components as AssetComponent[])
         : [];
+      const hasProduct = typeof params.product === "string" && params.product.trim().length > 0;
+      const hasVersion = typeof params.version === "string" && params.version.trim().length > 0;
+      const hasBanner = typeof params.banner === "string" && params.banner.trim().length > 0;
+      const hasComponents = incomingComps.some(
+        (c) => typeof c.name === "string" && c.name.trim().length > 0,
+      );
+      if (!hasProduct && !hasVersion && !hasBanner && !hasComponents) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "资产更新被拒: asset_update 仅用于补充或更新主产品、版本、Banner 或组件指纹，请至少提供 product、version、banner 或 components 中的一项。",
+            },
+          ],
+          details: { ok: false, reason: "missing_fingerprint_fields" },
+        };
+      }
+
+      const existing =
+        options.graph.listTaskAssets(options.taskId).find((a) => a.id === assetRef || a.name === assetRef);
+      if (!existing && isDisallowedUnregisteredProbeTarget(assetRef)) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `资产更新被拒: asset_update 不能对未注册的子路径或带查询参数的探测 URL（${assetRef}）新建资产或发起 HTTP 探测；请传入已有资产 ID/host:port/根 URL 更新指纹，端点路由请通过 bash 验证后使用 record_fact 记录。`,
+            },
+          ],
+          details: { ok: false, reason: "disallowed_probe_url_asset" },
+        };
+      }
+
       const summaryParts = [
         params.product ? `${params.product}${params.version ? ` ${params.version}` : ""}` : "",
         ...incomingComps.map((c) => `${c.name}${c.version ? ` ${c.version}` : ""}`),
@@ -152,8 +197,6 @@ export function createAssetUpdateTool(
         }
       }
 
-      const existing =
-        options.graph.listTaskAssets(options.taskId).find((a) => a.id === assetRef || a.name === assetRef);
       const sanitized = sanitizeFactAssetDetails({
         assetName: existing?.name ?? assetRef,
         ...(existing ? { assetKind: existing.kind, existingMeta: existing.meta } : {}),

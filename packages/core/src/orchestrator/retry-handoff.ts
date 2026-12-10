@@ -8,7 +8,17 @@ export interface RetryHandoffInput {
   agentRuns: readonly (AgentRunRecord | AgentRunSummary)[];
 }
 
-const SKIP_POSITIVE_PREFIXES = ["__origin__", "__goal__", "challenge/", "negative/"];
+const SKIP_POSITIVE_PREFIXES = [
+  "__origin__",
+  "__goal__",
+  "challenge/",
+  "negative/",
+  "blocked/",
+  "infra/",
+  "state/",
+  "meta/",
+  "intel/",
+];
 const MAX_HIGHLIGHTS = 6;
 const MAX_NEGATIVES = 6;
 const MAX_OPEN_POSSIBILITIES = 5;
@@ -67,6 +77,7 @@ export function compileRetryHandoffDigest(input: RetryHandoffInput): string | un
   const positiveBreakthroughs = input.facts
     .filter(
       (fact) =>
+        fact.origin !== "external" &&
         !SKIP_POSITIVE_PREFIXES.some(
           (prefix) => fact.path === prefix || fact.path.startsWith(prefix),
         ),

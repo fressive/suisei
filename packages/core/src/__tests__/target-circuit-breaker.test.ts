@@ -22,6 +22,7 @@ import { Orchestrator } from "../orchestrator/orchestrator.ts";
 import { WorkspaceManager } from "../orchestrator/workspace.ts";
 import type { Planner } from "../orchestrator/planner.ts";
 import { DEFAULT_RUNTIME_SETTINGS } from "../settings.ts";
+import type { Fact } from "../types.ts";
 
 function setupGraph(requiresContainer = true) {
   const db = new Database(":memory:");
@@ -506,6 +507,118 @@ describe("target circuit breaker (靶机熔断)", () => {
 
       expect(result).toEqual({ healthy: true });
       expect(startContainer).not.toHaveBeenCalled();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("trips target_unreachable when HTTP GET / persists in 502/503 bad-gateway despite open TCP port", async () => {
+    const { db, repos, graph } = setupGraph(true);
+    try {
+      const project = graph.createProject("HTTP 502 Breaker");
+      const task = graph.createTask({
+        projectId: project.id,
+        title: "bctf-502",
+        origin: "http://10.0.175.122:80",
+        externalId: "bctf-502",
+        meta: {
+          requiresContainer: true,
+          containerRecreateCount: 2,
+        },
+        goals: [{ description: "get flag", checkerKind: "manual" }],
+      });
+      graph.createAsset({
+        projectId: project.id,
+        taskId: task.id,
+        kind: "host",
+        name: "10.0.175.122:80",
+        state: "alive",
+        meta: { unique_code: "bctf-502", container_status: "available" },
+      });
+
+      const plugins = createPluginRegistry();
+      let httpStatus = 502;
+      const check = createTaskTargetHealthChecker({
+        graph,
+        repos,
+        plugins,
+        maxBadGatewayRounds: 2,
+        probeEndpoints: async (endpoints) => endpoints.map((endpoint) => ({ endpoint, reachable: true })),
+        probeHttpEndpoints: async (endpoints) =>
+          endpoints.map((endpoint) => ({
+            endpoint,
+            badGateway: httpStatus === 502 || httpStatus === 503,
+            status: httpStatus,
+          })),
+        log: () => undefined,
+      });
+
+      const outageFact: Fact = {
+        id: "f_502",
+        taskId: task.id,
+        path: "infra/atlas/backend-dead",
+        content: "GET / 与 /health 均持续返回 nginx 502（upstream connect refused）",
+        assetId: null,
+        origin: "agent",
+        discoveredBy: "a1",
+        createdAt: new Date().toISOString(),
+        seq: 1,
+      };
+
+      // Round 1: first confirmed 502 keeps running (streak 1/2)
+      const first = await check({
+        taskId: task.id,
+        round: 1,
+        previousRoundFactCount: 1,
+        previousRoundEffectiveRuns: 1,
+        previousRoundTimeoutRuns: 0,
+        previousRoundNetworkOutages: 0,
+        recentFacts: [outageFact],
+        recentRuns: [],
+      });
+      expect(first).toEqual({ healthy: true });
+
+      // Transient recovery clears bad-gateway streak
+      httpStatus = 200;
+      const recovered = await check({
+        taskId: task.id,
+        round: 2,
+        previousRoundFactCount: 1,
+        previousRoundEffectiveRuns: 1,
+        previousRoundTimeoutRuns: 0,
+        previousRoundNetworkOutages: 0,
+        recentFacts: [],
+        recentRuns: [],
+      });
+      expect(recovered).toEqual({ healthy: true });
+
+      // Persistent 502 across 2 rounds after recreate >= 2 trips breaker cleanly
+      httpStatus = 502;
+      const s1 = await check({
+        taskId: task.id,
+        round: 3,
+        previousRoundFactCount: 1,
+        previousRoundEffectiveRuns: 1,
+        previousRoundTimeoutRuns: 0,
+        previousRoundNetworkOutages: 0,
+        recentFacts: [outageFact],
+        recentRuns: [],
+      });
+      expect(s1).toEqual({ healthy: true });
+
+      const s2 = await check({
+        taskId: task.id,
+        round: 4,
+        previousRoundFactCount: 1,
+        previousRoundEffectiveRuns: 1,
+        previousRoundTimeoutRuns: 0,
+        previousRoundNetworkOutages: 0,
+        recentFacts: [outageFact],
+        recentRuns: [],
+      });
+      expect(s2.tripped).toBe(true);
+      expect(s2.reason).toContain("HTTP 502");
+      expect(graph.getTask(task.id)?.status).toBe("stopped");
     } finally {
       db.close();
     }

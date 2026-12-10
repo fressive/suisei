@@ -66,8 +66,10 @@ export interface Config {
   nekozukiBaseUrl?: string;
   /** Default Nekozuki lookup mode (`SUISEI_NEKOZUKI_MODE` / `--nekozuki-mode`). */
   nekozukiMode?: NekozukiLookupMode;
-  /** Execution sandbox backend (`SUISEI_SANDBOX_BACKEND`: `"local"` | `"docker"`). */
+  /** Execution sandbox backend (`SUISEI_SANDBOX_BACKEND`: `"local"` | `"docker"` | `"host"`). */
   sandboxBackend?: SandboxBackend;
+  /** Explicit activation flag required before `"host"` unconfined runner can be used (`SUISEI_ALLOW_HOST_SANDBOX`). */
+  allowHostSandbox?: boolean;
   /** Docker image for per-Task sandboxes (`SUISEI_SANDBOX_IMAGE`). */
   sandboxDockerImage?: string;
   /** Optional Docker `--network` (`SUISEI_SANDBOX_NETWORK`). */
@@ -176,6 +178,10 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
           ),
         }
       : {}),
+    ...(isTruthyEnvFlag(process.env["SUISEI_ALLOW_HOST_SANDBOX"]) ||
+    process.argv.includes("--allow-host-sandbox")
+      ? { allowHostSandbox: true }
+      : {}),
     ...((resolveCliFlag("sandbox-image") ?? process.env["SUISEI_SANDBOX_IMAGE"])?.trim()
       ? {
           sandboxDockerImage: (
@@ -243,9 +249,14 @@ function parseLookupMode(raw: string | undefined): "auto" | "online" | "offline"
   return undefined;
 }
 
+function isTruthyEnvFlag(raw: string | undefined): boolean {
+  const trimmed = raw?.trim().toLowerCase();
+  return trimmed === "1" || trimmed === "true" || trimmed === "yes";
+}
+
 function parseSandboxBackend(raw: string | undefined): SandboxBackend | undefined {
   const trimmed = raw?.trim().toLowerCase();
-  if (trimmed === "local" || trimmed === "docker") return trimmed;
+  if (trimmed === "local" || trimmed === "docker" || trimmed === "host") return trimmed;
   return undefined;
 }
 

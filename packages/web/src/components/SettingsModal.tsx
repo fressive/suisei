@@ -73,6 +73,7 @@ type RuntimeIntFieldKey =
   | "maxSubagents"
   | "maxDispatchPerRound"
   | "plannerIntervalSubagents"
+  | "restingAfterRounds"
   | "platformMaxContainers"
   | "maxConcurrentTasks"
   | "maxConcurrentRemoteTasks"
@@ -89,6 +90,7 @@ export const RUNTIME_INT_FIELDS: ReadonlyArray<{
   { key: "maxSubagents", label: "单次运行最大 Subagent 数", min: 1 },
   { key: "maxDispatchPerRound", label: "单任务调度并发上限", min: 1 },
   { key: "plannerIntervalSubagents", label: "Planner 唤醒间隔 (Subagent 数)", min: 0 },
+  { key: "restingAfterRounds", label: "Resting 轮数阈值", min: 0 },
   { key: "platformMaxContainers", label: "平台最大容器数", min: 1 },
   { key: "maxConcurrentTasks", label: "同时调度任务总量上限", min: 1 },
   { key: "maxConcurrentRemoteTasks", label: "含远程并发上限", min: 0 },
@@ -185,6 +187,9 @@ export function SettingsModal({
           ? {
               ...prev,
               agentModel: r.agentModel,
+              agentModelLow: r.agentModelLow ?? "",
+              agentModelMedium: r.agentModelMedium ?? "",
+              agentModelHigh: r.agentModelHigh ?? "",
               plannerModel: r.plannerModel,
               supervisorModel: r.supervisorModel,
               judgeModel: r.judgeModel,
@@ -243,6 +248,7 @@ export function SettingsModal({
               autoScheduleEnabled: r.autoScheduleEnabled,
               requeueOnMaxSubagents: r.requeueOnMaxSubagents,
               schedulePolicy: r.schedulePolicy,
+              restingAfterRounds: r.restingAfterRounds ?? 0,
               platformMaxContainers: r.platformMaxContainers,
               maxConcurrentTasks: r.maxConcurrentTasks,
               maxConcurrentRemoteTasks: r.maxConcurrentRemoteTasks,
@@ -847,6 +853,42 @@ export function SettingsModal({
                 </div>
               </div>
 
+              <div className="mt-3 rounded border border-[var(--color-border)] bg-[var(--color-panel-2)]/35 p-3">
+                <div className="mb-1 text-[11px] font-medium text-[var(--color-text)]">
+                  多级解题模型配置（低级 → 高级，按实际难度自动分发）
+                </div>
+                <p className="mb-2.5 text-[10px] leading-relaxed text-[var(--color-muted)]">
+                  按题目先验难度、图谱因果深度/多 Flag 进度及重排受阻轮次评估实际难度；留空档位自动回退至上方{" "}
+                  <code>agentModel</code>。
+                </p>
+                <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
+                  <Field label="低级模型 (Low / 简单)" hint="low 难度首轮快扫">
+                    <ModelInput
+                      value={form.agentModelLow ?? ""}
+                      onChange={(next) => setForm({ ...form, agentModelLow: next })}
+                      catalog={modelCatalog}
+                      placeholder="留空回退至 agentModel"
+                    />
+                  </Field>
+                  <Field label="中级模型 (Medium / 中等)" hint="medium 难度或首轮受阻升级">
+                    <ModelInput
+                      value={form.agentModelMedium ?? ""}
+                      onChange={(next) => setForm({ ...form, agentModelMedium: next })}
+                      catalog={modelCatalog}
+                      placeholder="留空回退至 agentModel"
+                    />
+                  </Field>
+                  <Field label="高级模型 (High / 困难与升级)" hint="high 难度、多 Flag 或 Resting 唤醒">
+                    <ModelInput
+                      value={form.agentModelHigh ?? ""}
+                      onChange={(next) => setForm({ ...form, agentModelHigh: next })}
+                      catalog={modelCatalog}
+                      placeholder="留空回退至 agentModel"
+                    />
+                  </Field>
+                </div>
+              </div>
+
               {(() => {
                 const agentProv = extractProviderFromModelRef(form.agentModel, modelCatalog);
                 const judgeProv = extractProviderFromModelRef(form.judgeModel, modelCatalog);
@@ -879,6 +921,9 @@ export function SettingsModal({
                         ? {
                             ...prev,
                             agentModel: r.agentModel,
+                            agentModelLow: r.agentModelLow ?? "",
+                            agentModelMedium: r.agentModelMedium ?? "",
+                            agentModelHigh: r.agentModelHigh ?? "",
                             plannerModel: r.plannerModel,
                             supervisorModel: r.supervisorModel,
                             judgeModel: r.judgeModel,
@@ -1075,6 +1120,12 @@ export function SettingsModal({
                     onChange={(checked) => setForm({ ...form, factDedupEnabled: checked })}
                   />
                   <ToggleRow
+                    label="Planner 事实摘要压缩"
+                    description="Fact >= 12 条后由摘要模型精简注入 Planner（关闭则直接传原始事实）"
+                    checked={form.factSummaryEnabled ?? true}
+                    onChange={(checked) => setForm({ ...form, factSummaryEnabled: checked })}
+                  />
+                  <ToggleRow
                     label="动态 Subagent 并发配额"
                     description="第 1 轮单线探路，后续按分支数与有效产出自动扩缩容"
                     checked={form.dynamicSubagentBudget ?? true}
@@ -1267,6 +1318,19 @@ export function SettingsModal({
                   </Select>
                 </Field>
 
+                <Field
+                  label="Resting 轮数阈值"
+                  hint="第 n 轮后仍未解决进入小黑屋，无非 resting 任务后按解题进度重排（0=关闭）"
+                >
+                  <TextInput
+                    type="number"
+                    min={0}
+                    step={1}
+                    value={getIntDraftValue("restingAfterRounds")}
+                    onChange={(e) => handleIntDraftChange("restingAfterRounds", e.target.value, 0)}
+                  />
+                </Field>
+
                 <Field label="平台最大容器数" hint="物理/平台可同时存活容器总上限">
                   <TextInput
                     type="number"
@@ -1371,12 +1435,18 @@ export function SettingsModal({
                     onChange={(e) =>
                       setForm({
                         ...form,
-                        sandboxBackend: e.target.value as "local" | "docker",
+                        sandboxBackend: e.target.value as "local" | "docker" | "host",
                       })
                     }
                   >
                     <option value="local">本机内核隔离（bubblewrap / Landlock，默认）</option>
                     <option value="docker">每任务独立 Docker 容器（Docker Sandbox）</option>
+                    <option
+                      value="host"
+                      disabled={!settingsMeta?.sandbox?.hostSandboxAllowed && form.sandboxBackend !== "host"}
+                    >
+                      显式放开宿主直跑（Host Unconfined · 需 SUISEI_ALLOW_HOST_SANDBOX=true）
+                    </option>
                   </Select>
                 </Field>
                 <Field label="Docker 沙盒镜像" hint="建议构建 --target sandbox 精简镜像">

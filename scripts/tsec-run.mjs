@@ -36,6 +36,7 @@ const DEFAULT_OUT_DIR = join(DEFAULT_SUISEI_DIR, "tsec-runs");
 const DEFAULT_ACCOUNT_NAME = "default";
 const ACCOUNT_NAME_RE = /^[A-Za-z0-9._-]+$/;
 const DEFAULT_REMOTE_OVPN = "/tmp/tsec-active.ovpn";
+const DEFAULT_CONTAINER_OVPN = "/data/tsec-active.ovpn";
 const CREATION_PENDING_STATUSES = new Set(["queued", "dispatching", "retrying", "creating"]);
 
 function printHelp() {
@@ -64,8 +65,9 @@ function printHelp() {
   --ssh <user@host>       远程部署 Suisei 的主机（支持 ~/.ssh/config 别名）
   --ssh-port <port>       SSH 端口
   --ssh-key <path>        SSH 私钥路径 (-i)
-  --remote-port <port>    远程主机上 Suisei 监听的端口 (默认: 4317)
-  --remote-ovpn <path>    远程主机存放 active ovpn 的路径 (默认: ${DEFAULT_REMOTE_OVPN})
+  --remote-port <port>       远程主机上 Suisei 监听的端口 (默认: 4317)
+  --remote-ovpn <path>       远程主机/容器存放 active ovpn 的路径 (主机默认: ${DEFAULT_REMOTE_OVPN}; 指定 --remote-container 时默认: ${DEFAULT_CONTAINER_OVPN})
+  --remote-container <name>  通过 docker exec 将 .ovpn 上传并启动在远程 Docker 容器内（如 suisei），使沙盒直接共享 tun0 接收靶机回调
   --vpn                   无 --ssh 时也在本机自动连接 OpenVPN
   --no-vpn                跳过自动连接 OpenVPN（即使传了 --ssh）
   --suisei-url <url>      显式指定 Suisei API 地址（传入后不走临时 SSH 隧道，直接访问该地址）
@@ -99,6 +101,8 @@ function parseArgs(argv) {
     sshKey: process.env.SUISEI_SSH_KEY || "",
     remotePort: Number(process.env.SUISEI_REMOTE_PORT || 4317),
     remoteOvpn: process.env.SUISEI_REMOTE_OVPN || DEFAULT_REMOTE_OVPN,
+    explicitRemoteOvpn: Boolean(process.env.SUISEI_REMOTE_OVPN),
+    remoteContainer: process.env.SUISEI_REMOTE_CONTAINER || "",
     vpnMode: "auto",
     suiseiUrl: process.env.SUISEI_URL || "",
     explicitSuiseiUrl: Boolean(process.env.SUISEI_URL),
@@ -195,6 +199,13 @@ function parseArgs(argv) {
     } else if (arg === "--remote-ovpn") {
       opts.hasRunFlag = true;
       opts.remoteOvpn = next().trim();
+      opts.explicitRemoteOvpn = true;
+    } else if (arg === "--remote-container") {
+      opts.hasRunFlag = true;
+      opts.remoteContainer = next().trim();
+    } else if (arg.startsWith("--remote-container=")) {
+      opts.hasRunFlag = true;
+      opts.remoteContainer = arg.slice("--remote-container=".length).trim();
     } else if (arg === "--vpn") {
       opts.hasRunFlag = true;
       opts.vpnMode = "on";
@@ -383,6 +394,43 @@ exit 1`;
 
 function connectRemoteOpenVpn(opts, ovpnContent) {
   const base = sshBaseArgs(opts);
+  const containerName = opts.remoteContainer?.trim();
+  if (containerName) {
+    const targetOvpnPath = opts.explicitRemoteOvpn ? opts.remoteOvpn : DEFAULT_CONTAINER_OVPN;
+    const qContainer = shellQuote(containerName);
+    const qPath = shellQuote(targetOvpnPath);
+    const qDir = shellQuote(dirname(targetOvpnPath));
+    console.log(
+      `[vpn] 正在上传 .ovpn 到远程容器 ${opts.sshTarget}:${containerName}:${targetOvpnPath} ...`,
+    );
+    runCommandOrThrow(
+      "ssh",
+      [
+        ...base,
+        opts.sshTarget,
+        `docker exec -i ${qContainer} sh -c ${shellQuote(`mkdir -p ${qDir} && cat > ${qPath} && chmod 600 ${qPath}`)}`,
+      ],
+      { input: ovpnContent, label: "上传 .ovpn 到远程容器" },
+    );
+
+    console.log(`[vpn] 正在远程容器 ${containerName} 内启动 OpenVPN...`);
+    const script = buildOpenVpnStartScript(targetOvpnPath);
+    runCommandOrThrow(
+      "ssh",
+      [
+        ...base,
+        "-t",
+        opts.sshTarget,
+        `docker exec -i ${qContainer} bash -c ${shellQuote(script)}`,
+      ],
+      {
+        inheritStdio: true,
+        label: "远程容器启动 OpenVPN",
+      },
+    );
+    return;
+  }
+
   const qPath = shellQuote(opts.remoteOvpn);
   const qDir = shellQuote(dirname(opts.remoteOvpn));
   console.log(`[vpn] 正在上传 .ovpn 到远程主机 ${opts.sshTarget}:${opts.remoteOvpn} ...`);
@@ -1569,7 +1617,10 @@ async function main() {
     console.log(`BENCHMARK_TOKEN: ${benchmarkToken}`);
     console.log(`本地 OVPN:       ${ovpnPath}`);
     if (opts.sshTarget && shouldConnectVpn) {
-      console.log(`远程 OVPN:       ${opts.sshTarget}:${opts.remoteOvpn} (已连接)`);
+      const ovpnLoc = opts.remoteContainer
+        ? `${opts.sshTarget}:${opts.remoteContainer}:${opts.explicitRemoteOvpn ? opts.remoteOvpn : DEFAULT_CONTAINER_OVPN}`
+        : `${opts.sshTarget}:${opts.remoteOvpn}`;
+      console.log(`远程 OVPN:       ${ovpnLoc} (已连接)`);
     }
     console.log(`Suisei 项目:     ${suisei.project.title} (${suisei.project.id})`);
     console.log(

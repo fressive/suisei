@@ -49,6 +49,9 @@ export function ProjectModal({
   const [defaultCheckerName, setDefaultCheckerName] = useState("");
   const [defaultCriteria, setDefaultCriteria] = useState("");
   const [agentModel, setAgentModel] = useState("");
+  const [agentModelLow, setAgentModelLow] = useState("");
+  const [agentModelMedium, setAgentModelMedium] = useState("");
+  const [agentModelHigh, setAgentModelHigh] = useState("");
   const [plannerModel, setPlannerModel] = useState("");
   const [supervisorModel, setSupervisorModel] = useState("");
   const [judgeModel, setJudgeModel] = useState("");
@@ -102,6 +105,9 @@ export function ProjectModal({
       setDefaultCheckerName(project.settings.defaultCheckerName ?? "");
       setDefaultCriteria(project.settings.defaultCriteria ?? "");
       setAgentModel(project.settings.agentModel ?? "");
+      setAgentModelLow(project.settings.agentModelLow ?? "");
+      setAgentModelMedium(project.settings.agentModelMedium ?? "");
+      setAgentModelHigh(project.settings.agentModelHigh ?? "");
       setPlannerModel(project.settings.plannerModel ?? "");
       setSupervisorModel(project.settings.supervisorModel ?? "");
       setJudgeModel(project.settings.judgeModel ?? "");
@@ -177,6 +183,9 @@ export function ProjectModal({
       setDefaultCheckerName("");
       setDefaultCriteria("");
       setAgentModel("");
+      setAgentModelLow("");
+      setAgentModelMedium("");
+      setAgentModelHigh("");
       setPlannerModel("");
       setSupervisorModel("");
       setJudgeModel("");
@@ -239,6 +248,9 @@ export function ProjectModal({
       defaultCheckerName: defaultCheckerKind === "manual" ? "" : defaultCheckerName.trim(),
       defaultCriteria: defaultCriteria.trim(),
       agentModel: agentModel.trim(),
+      agentModelLow: agentModelLow.trim(),
+      agentModelMedium: agentModelMedium.trim(),
+      agentModelHigh: agentModelHigh.trim(),
       plannerModel: plannerModel.trim(),
       supervisorModel: supervisorModel.trim(),
       judgeModel: judgeModel.trim(),
@@ -1032,6 +1044,9 @@ export function ProjectModal({
                   }}
                   onClearAll={() => {
                     setAgentModel("");
+                    setAgentModelLow("");
+                    setAgentModelMedium("");
+                    setAgentModelHigh("");
                     setPlannerModel("");
                     setSupervisorModel("");
                     setJudgeModel("");
@@ -1048,6 +1063,42 @@ export function ProjectModal({
                         settingsMeta?.runtime.agentModel
                           ? `继承全局: ${settingsMeta.runtime.agentModel}`
                           : "继承全局配置"
+                      }
+                    />
+                  </Field>
+                  <Field label="低级探索模型 (agentModelLow)" hint="按实际难度分级覆盖">
+                    <ModelInput
+                      value={agentModelLow}
+                      onChange={setAgentModelLow}
+                      catalog={modelCatalog}
+                      placeholder={
+                        settingsMeta?.runtime.agentModelLow
+                          ? `继承全局: ${settingsMeta.runtime.agentModelLow}`
+                          : "继承全局 / agentModel"
+                      }
+                    />
+                  </Field>
+                  <Field label="中级探索模型 (agentModelMedium)" hint="按实际难度分级覆盖">
+                    <ModelInput
+                      value={agentModelMedium}
+                      onChange={setAgentModelMedium}
+                      catalog={modelCatalog}
+                      placeholder={
+                        settingsMeta?.runtime.agentModelMedium
+                          ? `继承全局: ${settingsMeta.runtime.agentModelMedium}`
+                          : "继承全局 / agentModel"
+                      }
+                    />
+                  </Field>
+                  <Field label="高级探索模型 (agentModelHigh)" hint="按实际难度分级覆盖">
+                    <ModelInput
+                      value={agentModelHigh}
+                      onChange={setAgentModelHigh}
+                      catalog={modelCatalog}
+                      placeholder={
+                        settingsMeta?.runtime.agentModelHigh
+                          ? `继承全局: ${settingsMeta.runtime.agentModelHigh}`
+                          : "继承全局 / agentModel"
                       }
                     />
                   </Field>

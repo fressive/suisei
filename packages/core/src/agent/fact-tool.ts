@@ -211,7 +211,9 @@ function isNonBreakthroughPath(path: string): boolean {
     low.startsWith("__") ||
     low.startsWith("asset/") ||
     low.startsWith("container/") ||
-    low.startsWith("state/")
+    low.startsWith("state/") ||
+    low.startsWith("recon/") ||
+    low.startsWith("challenge/")
   );
 }
 

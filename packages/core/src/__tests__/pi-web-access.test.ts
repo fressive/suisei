@@ -28,6 +28,10 @@ describe("pi-web-access extension integration", () => {
         expect(activeTools).toContain("get_search_content");
         expect(activeTools).toContain("bash");
         expect(activeTools).toContain("read");
+        expect(subagentHandle.session.systemPrompt).not.toContain("Pi documentation");
+        expect(subagentHandle.session.systemPrompt).not.toContain(
+          "coding assistant running inside pi",
+        );
       } finally {
         subagentHandle.dispose();
       }

@@ -116,6 +116,7 @@ describe("SUISEI_CONFIG & unified global config export/import", () => {
       autoHintAfterRounds: 3,
       autoHintAfterTokensM: 10,
       factDedupEnabled: false,
+      factSummaryEnabled: false,
       webAccessEnabled: false,
       vollectionEnabled: false,
       vollectionBaseUrl: "http://127.0.0.1:8090",
@@ -144,6 +145,7 @@ describe("SUISEI_CONFIG & unified global config export/import", () => {
     expect(exported.models.providers.some((p) => p.id === "customgw")).toBe(true);
     expect(exported.concurrency.possibilitySelectionMode).toBe("programmatic_cost");
     expect(exported.runtime.factDedupEnabled).toBe(false);
+    expect(exported.runtime.factSummaryEnabled).toBe(false);
     expect(exported.runtime.vollectionEnabled).toBe(false);
     expect(exported.runtime.vollectionBaseUrl).toBe("http://127.0.0.1:8090");
     expect(exported.runtime.nekozukiEnabled).toBe(false);
@@ -166,6 +168,7 @@ describe("SUISEI_CONFIG & unified global config export/import", () => {
     expect(destRuntime.maxSubagents).toBe(24);
     expect(destRuntime.hardTokenBudgetM).toBe(12);
     expect(destRuntime.factDedupEnabled).toBe(false);
+    expect(destRuntime.factSummaryEnabled).toBe(false);
     expect(destRuntime.webAccessEnabled).toBe(false);
     expect(destRuntime.vollectionEnabled).toBe(false);
     expect(destRuntime.vollectionBaseUrl).toBe("http://127.0.0.1:8090");
@@ -213,16 +216,24 @@ describe("SUISEI_CONFIG & unified global config export/import", () => {
         models: modelB64,
         concurrency: concB64,
         factDedupEnabled: false,
+        factSummaryEnabled: false,
         vollectionMode: "offline",
       }),
     });
     expect(importRes.status).toBe(200);
     const importBody = (await importRes.json()) as {
-      runtime: { agentModel: string; maxSubagents: number; factDedupEnabled: boolean; vollectionMode: string };
+      runtime: {
+        agentModel: string;
+        maxSubagents: number;
+        factDedupEnabled: boolean;
+        factSummaryEnabled: boolean;
+        vollectionMode: string;
+      };
     };
     expect(importBody.runtime.agentModel).toBe("openai/gpt-4o");
     expect(importBody.runtime.maxSubagents).toBe(18);
     expect(importBody.runtime.factDedupEnabled).toBe(false);
+    expect(importBody.runtime.factSummaryEnabled).toBe(false);
     expect(importBody.runtime.vollectionMode).toBe("offline");
 
     const exportJsonRes = await fetch(`${baseUrl}/api/settings/export?format=json&includeSecrets=0`);
@@ -274,6 +285,7 @@ describe("SUISEI_CONFIG & unified global config export/import", () => {
         },
         runtime: {
           factDedupEnabled: false,
+      factSummaryEnabled: false,
           vollectionBaseUrl: "http://127.0.0.1:8090",
         },
         webAccess: {
@@ -440,6 +452,7 @@ describe("SUISEI_CONFIG & unified global config export/import", () => {
       taskCostBudgetUsd: 1.5,
       taskTokenBudgetM: 25,
       factDedupEnabled: false,
+      factSummaryEnabled: false,
       dynamicSubagentBudget: true,
       autoHintAfterMinutes: 12,
       autoHintAfterRounds: 4,
@@ -507,6 +520,7 @@ describe("SUISEI_CONFIG & unified global config export/import", () => {
     expect(dest.getRuntimeSettings().hardCostBudgetUsd).toBe(1.5);
     expect(dest.getRuntimeSettings().hardTokenBudgetM).toBe(25);
     expect(dest.getRuntimeSettings().factDedupEnabled).toBe(false);
+    expect(dest.getRuntimeSettings().factSummaryEnabled).toBe(false);
 
     // Full .env import via POST /api/settings/import
     const envImportRes = await fetch(`${baseUrl}/api/settings/import`, {

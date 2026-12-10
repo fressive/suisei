@@ -1180,7 +1180,11 @@ export class AssetAutoEnricher {
         httpReachable.length > 0 ||
         nucleiTechReports.some((r) => (r.findings?.length ?? 0) > 0);
       updatedAsset = this.options.graph.updateAsset(latestAsset.id, {
-        ...(reachableAny && latestAsset.state === "unknown" ? { state: "alive" } : {}),
+        ...(reachableAny &&
+        latestAsset.state === "unknown" &&
+        latestAsset.meta["container_status"] !== "stopped"
+          ? { state: "alive" }
+          : {}),
         meta: nextMeta,
         ...(sanitized.product ? { product: sanitized.product } : {}),
         ...(sanitized.version ? { version: sanitized.version } : {}),
@@ -1319,7 +1323,11 @@ export class AssetAutoEnricher {
       }
 
       updatedAsset = this.options.graph.updateAsset(latestForCve.id, {
-        ...(verifiedEntries.length > 0 && latestForCve.state === "unknown" ? { state: "alive" } : {}),
+        ...(verifiedEntries.length > 0 &&
+        latestForCve.state === "unknown" &&
+        latestForCve.meta["container_status"] !== "stopped"
+          ? { state: "alive" }
+          : {}),
         meta: {
           ...latestForCve.meta,
           auto_nuclei_cve_sig: cveSig,

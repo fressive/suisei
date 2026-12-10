@@ -309,6 +309,88 @@ describe("remote container release: close retry & orphan reconciliation", () => 
     expect(closedIds).toEqual(["done-1"]);
   });
 
+  it("releases a queued task's idle platform reservation when the caller nominates it", async () => {
+    const { app } = makeApp();
+    const closedIds: string[] = [];
+    app.registerPlatformProvider(
+      makeProvider({
+        closeContainer: async (externalId) => {
+          closedIds.push(externalId);
+          return { closed: true };
+        },
+        listChallengeStatuses: async () => [
+          { externalId: "queued-1", containerStatus: "available", addresses: ["10.0.0.7:9090"] },
+          { externalId: "waiting-2", containerStatus: "available", addresses: ["10.0.0.8:9090"] },
+        ],
+      }),
+    );
+
+    const project = app.graph.createProject("QueuedReservation", {
+      settings: {
+        platform: { kind: "reclaim-mock", baseUrl: "https://bench.example.com", token: "tok" },
+      },
+    });
+    const makeTask = (title: string) =>
+      app.graph.createTask({
+        projectId: project.id,
+        title,
+        origin: title,
+        externalId: title,
+        meta: { requiresContainer: true },
+        goals: [],
+      });
+    const queued = makeTask("queued-1");
+    const waiting = makeTask("waiting-2");
+    app.graph.setTaskStatus(queued.id, "active");
+    app.graph.setTaskStatus(waiting.id, "active");
+
+    // Only the nominated task is released; the other queued task keeps its slot.
+    const released = await app.reconcileRemoteContainers({
+      reclaimQueuedTaskIds: [queued.id],
+    });
+
+    expect(released).toBe(1);
+    expect(closedIds).toEqual(["queued-1"]);
+  });
+
+  it("never releases a nominated task that is running or preparing", async () => {
+    const { app } = makeApp();
+    const closedIds: string[] = [];
+    app.registerPlatformProvider(
+      makeProvider({
+        closeContainer: async (externalId) => {
+          closedIds.push(externalId);
+          return { closed: true };
+        },
+        listChallengeStatuses: async () => [
+          { externalId: "busy-1", containerStatus: "available", addresses: ["10.0.0.9:9090"] },
+        ],
+      }),
+    );
+
+    const project = app.graph.createProject("BusyReservation", {
+      settings: {
+        platform: { kind: "reclaim-mock", baseUrl: "https://bench.example.com", token: "tok" },
+      },
+    });
+    const busy = app.graph.createTask({
+      projectId: project.id,
+      title: "busy-1",
+      origin: "busy-1",
+      externalId: "busy-1",
+      meta: { requiresContainer: true },
+      goals: [],
+    });
+    app.graph.setTaskStatus(busy.id, "running");
+
+    const released = await app.reconcileRemoteContainers({
+      reclaimQueuedTaskIds: [busy.id],
+    });
+
+    expect(released).toBe(0);
+    expect(closedIds).toEqual([]);
+  });
+
   it("issues an unconditional close when upgrading force:false to force:true even after a prior soft close", async () => {
     const { app } = makeApp();
     try {

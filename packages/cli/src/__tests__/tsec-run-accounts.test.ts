@@ -212,4 +212,21 @@ describe("tsec-run multi-account management", () => {
       rmSync(tsecHome, { recursive: true, force: true });
     }
   });
+
+  it("parses --remote-container and --remote-ovpn options cleanly", () => {
+    const parsedDefault = parseArgs(["--ssh", "debian@host", "--remote-container", "suisei"]);
+    expect(parsedDefault.sshTarget).toBe("debian@host");
+    expect(parsedDefault.remoteContainer).toBe("suisei");
+    expect(parsedDefault.explicitRemoteOvpn).toBe(false);
+
+    const parsedExplicit = parseArgs([
+      "--ssh=debian@host",
+      "--remote-container=suisei",
+      "--remote-ovpn",
+      "/data/custom.ovpn",
+    ]);
+    expect(parsedExplicit.remoteContainer).toBe("suisei");
+    expect(parsedExplicit.remoteOvpn).toBe("/data/custom.ovpn");
+    expect(parsedExplicit.explicitRemoteOvpn).toBe(true);
+  });
 });

@@ -1,3 +1,4 @@
+import { isBreakthroughFact } from "../agent/fact-tool.ts";
 import {
   computeCausalDifficulty,
   isAcceptedValidationFact,
@@ -21,6 +22,8 @@ export interface TaskScheduleCostEstimate {
   tier: TaskScheduleTier;
   /** Composite priority score (lower = schedule sooner). */
   score: number;
+  /** Solving progress score (higher = further along toward solving). */
+  progressScore: number;
   hasPriorExecution: boolean;
   hasVerifiedCapability: boolean;
   stalled: boolean;
@@ -168,6 +171,7 @@ export function estimateTaskScheduleCost(
       taskId: task.id,
       tier: "cold",
       score,
+      progressScore: 0,
       hasPriorExecution: false,
       hasVerifiedCapability: false,
       stalled: false,
@@ -259,28 +263,35 @@ export function estimateTaskScheduleCost(
       (allSaturatedOrUnmet ? 12 : 0);
   }
 
-  // Repeated epoch requeues without solving decay priority so even a deceptive
-  // "near-goal" decoy branch cannot monopolize queue slots across many epochs.
-  let sunkRequeuePenalty = requeueCount * 7;
-  if (bestReady && bestReady.failureCount > 0 && !bestReadyVerifiedNearGoal) {
-    sunkRequeuePenalty += 6;
-  }
-
   const partialFlagHarvest =
     causal.acceptedFlagCount > 0 &&
     causal.acceptedFlagCount < causal.expectedFlagCount;
 
+  // Repeated epoch requeues without solving decay priority so even a deceptive
+  // "near-goal" decoy branch cannot monopolize queue slots across many epochs.
+  // Active multi-flag harvest tasks only pay a light anti-monopoly decay so
+  // remaining high-yield flags are harvested ahead of zero-yield stalled lines.
+  let sunkRequeuePenalty = partialFlagHarvest
+    ? requeueCount * 2
+    : requeueCount * 7;
+  if (stalled) {
+    sunkRequeuePenalty += Math.min(12, requeueCount * 3);
+  }
+  if (bestReady && bestReady.failureCount > 0 && !bestReadyVerifiedNearGoal) {
+    sunkRequeuePenalty += 6;
+  }
+
   let momentumBonus = 0;
   if (partialFlagHarvest) {
-    momentumBonus = 14;
+    momentumBonus = 18;
   } else if (!stalled && hasVerifiedCapability && bestReadyVerifiedNearGoal) {
-    momentumBonus = 9;
+    momentumBonus = 10;
   } else if (
     !stalled &&
     causal.currentMaxCausalDepth >= 2 &&
     metrics.effectiveSubagentRate >= 0.45
   ) {
-    momentumBonus = 5;
+    momentumBonus = 6;
   }
 
   const infraPenalty = metrics.infraAffected
@@ -306,10 +317,31 @@ export function estimateTaskScheduleCost(
     momentumBonus -
     waitAgeBonus;
 
+  const flagRatio =
+    causal.expectedFlagCount > 0
+      ? Math.min(1, causal.acceptedFlagCount / causal.expectedFlagCount)
+      : 0;
+  const breakthroughCount = activePositiveAgentFacts.filter((f) =>
+    isBreakthroughFact(f),
+  ).length;
+  const progressScore = roundScore(
+    flagRatio * 10_000 +
+      causal.acceptedFlagCount * 500 +
+      (hasVerifiedCapability ? 2_000 : 0) +
+      Math.min(8, breakthroughCount) * 250 +
+      Math.min(10, verifiedFactIds.size) * 100 +
+      causal.currentMaxCausalDepth * 150 +
+      causal.criticalPathHops * 100 +
+      metrics.effectiveSubagentRate * 100 +
+      Math.min(10, activePositiveAgentFacts.length) * 15 -
+      metrics.costBreakdown.wasteRatio * 50,
+  );
+
   return {
     taskId: task.id,
     tier,
     score: roundScore(totalScore),
+    progressScore,
     hasPriorExecution: true,
     hasVerifiedCapability,
     stalled,

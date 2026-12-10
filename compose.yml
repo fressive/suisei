@@ -54,6 +54,7 @@ services:
       SUISEI_SANDBOX_PIDS_LIMIT: ${SUISEI_SANDBOX_PIDS_LIMIT:-}
       SUISEI_SANDBOX_HOST_DATA_DIR: ${SUISEI_SANDBOX_HOST_DATA_DIR:-}
       SUISEI_CALLBACK_HOST: ${SUISEI_CALLBACK_HOST:-}
+      SUISEI_OVPN_FILE: ${SUISEI_OVPN_FILE:-/data/tsec-active.ovpn}
       TSEC_PROJECT_TITLE: ${TSEC_PROJECT_TITLE:-}
       NEKOZUKI_DISABLE: ${NEKOZUKI_DISABLE:-}
     ports:
@@ -65,6 +66,12 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     tmpfs:
       - /tmp:rw,nosuid,size=512m
+    # Allow OpenVPN inside the control container so tun0 shares the same
+    # network namespace as bwrap/host Subagent sandboxes for target callbacks.
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
     # Required for the Subagent sandbox's bubblewrap layer. Without these the
     # container cannot create the user/mount namespace bwrap needs, and the
     # kernel isolation layer silently degrades (see packages/core/src/agent/

@@ -9,7 +9,12 @@ import { CheckerService } from "./checker/checker-service.ts";
 import { CheckerRegistry } from "./checker/types.ts";
 import { LlmJudgeChecker, type LlmJudgeOptions } from "./checker/llm-judge.ts";
 import { Orchestrator } from "./orchestrator/orchestrator.ts";
-import { classifyRemoteTask, TaskScheduler } from "./orchestrator/scheduler.ts";
+import {
+  classifyRemoteTask,
+  isRunnableTaskStatus,
+  type RemoteContainerReconcileOptions,
+  TaskScheduler,
+} from "./orchestrator/scheduler.ts";
 import { TaskRunner, type RunSummary } from "./orchestrator/task-runner.ts";
 import { LlmPlanner } from "./orchestrator/planner.ts";
 import { LlmFactSummarizer } from "./orchestrator/fact-summarizer.ts";
@@ -209,8 +214,10 @@ export interface SuiseiOptions {
   nekozukiBaseUrl?: string;
   /** Default Nekozuki lookup mode (`"auto" | "online" | "offline"`). */
   nekozukiMode?: NekozukiLookupMode;
-  /** Execution sandbox backend (`"local"` = bwrap/landlock, `"docker"` = per-Task Docker container). */
+  /** Execution sandbox backend (`"local"` = bwrap/landlock, `"docker"` = per-Task Docker container, `"host"` = explicit unconfined host runner). */
   sandboxBackend?: SandboxBackend;
+  /** Explicit activation flag required before `"host"` unconfined execution can be used (`SUISEI_ALLOW_HOST_SANDBOX=true`). */
+  allowHostSandbox?: boolean;
   /** Docker image for per-Task sandboxes (default `"suisei-sandbox:latest"`). */
   sandboxDockerImage?: string;
   /** Optional Docker `--network` attached to per-Task sandbox containers. */
@@ -264,6 +271,7 @@ export class Suisei {
   private readonly autoHintEmptyTasks = new Set<string>();
 
   private readonly options: SuiseiOptions;
+  private readonly allowHostSandbox: boolean;
   private readonly initialSettings: Partial<RuntimeSettings>;
   private runtimeSettings: RuntimeSettings;
   private runtimeLock: RuntimeLockHandle | null = null;
@@ -273,6 +281,10 @@ export class Suisei {
 
   constructor(options: SuiseiOptions) {
     this.options = options;
+    const rawHostAllow = process.env["SUISEI_ALLOW_HOST_SANDBOX"]?.trim().toLowerCase();
+    this.allowHostSandbox =
+      options.allowHostSandbox ??
+      (rawHostAllow === "true" || rawHostAllow === "1" || rawHostAllow === "yes");
     this.db = new Database(options.databasePath);
     this.repos = createSqliteRepositories(this.db);
     this.workspaces = new WorkspaceManager(options.dataRoot);
@@ -321,7 +333,9 @@ export class Suisei {
         ? { sandboxDockerPidsLimit: options.sandboxDockerPidsLimit }
         : {}),
     };
-    this.runtimeSettings = loadRuntimeSettings(this.repos.settings, this.initialSettings);
+    this.runtimeSettings = loadRuntimeSettings(this.repos.settings, this.initialSettings, {
+      allowHostSandbox: this.allowHostSandbox,
+    });
     this.dockerSandbox = new DockerSandboxManager(() => ({
       ...(this.runtimeSettings.sandboxDockerImage
         ? { image: this.runtimeSettings.sandboxDockerImage }
@@ -517,6 +531,7 @@ export class Suisei {
       onAgentUpdate: emitAgentUpdate,
       dockerSandbox: this.dockerSandbox,
       getSandboxBackend: () => this.runtimeSettings.sandboxBackend ?? "local",
+      allowHostSandbox: this.allowHostSandbox,
       onAllGoalsPassed: (taskId) => {
         const runInfo = this.activeRuns.get(taskId);
         if (runInfo) {
@@ -557,6 +572,7 @@ export class Suisei {
 
     this.factSummarizer = new LlmFactSummarizer({
       ...(this.runtimeSettings.plannerModel ? { model: this.runtimeSettings.plannerModel } : {}),
+      isEnabled: () => this.runtimeSettings.factSummaryEnabled ?? true,
       getModelRuntime: () => this.models.getRuntime(),
       repos: this.repos,
       onAgentUpdate: emitAgentUpdate,
@@ -697,6 +713,7 @@ export class Suisei {
       maxConcurrentPerTask: this.runtimeSettings.maxConcurrentPerTask,
       maxDispatchPerRound: this.runtimeSettings.maxDispatchPerRound,
       dynamicSubagentBudget: this.runtimeSettings.dynamicSubagentBudget ?? true,
+      getRuntimeSettings: () => this.getRuntimeSettings(),
       onAgentUpdate: emitAgentUpdate,
       log: emitLog,
     });
@@ -741,7 +758,7 @@ export class Suisei {
       onDisposedLaunch: async (taskId) => {
         await this.closeTaskContainer(taskId, { force: false });
       },
-      reconcileRemoteContainers: () => this.reconcileRemoteContainers(),
+      reconcileRemoteContainers: (options) => this.reconcileRemoteContainers(options),
       startTask: (taskId) => this.startTaskRun(taskId),
       onQueuePressureChanged: () => this.taskRunner.recheckBudgets(),
       onStateChange: (state) => {
@@ -827,6 +844,7 @@ export class Suisei {
         reorderSchedulerQueue: (orderedTaskIds, projectId) =>
           this.scheduler.reorder(orderedTaskIds, projectId),
         clearSchedulerQueue: (projectId) => this.scheduler.clear(projectId),
+        wakeRestingSchedulerTasks: (projectId) => this.scheduler.wakeRestingTasks(projectId),
         notifySchedulerConfigChanged: () => this.scheduler.notifyConfigChanged(),
         closeTaskContainer: (taskId, opts) => this.closeTaskContainer(taskId, opts),
         notifyContainerReleased: (taskId, released) =>
@@ -835,9 +853,10 @@ export class Suisei {
         getBroadcastStats: (taskId) => this.orchestrator.getBroadcastStats(taskId),
         stopProjectTasks: (projectId) => this.stopAllProjectTasks(projectId),
         deleteProject: (projectId) => this.deleteProject(projectId),
-        reconcileRemoteContainers: () => this.reconcileRemoteContainers(),
+        reconcileRemoteContainers: (options) => this.reconcileRemoteContainers(options),
         generateTaskReport: (taskId, opts) => this.triggerTaskReport(taskId, opts),
         getDockerSandboxAvailable: async () => (await this.dockerSandbox.probeAvailable()).available,
+        isHostSandboxAllowed: () => this.allowHostSandbox,
       },
       ...(options.webRoot ? { webRoot: options.webRoot } : {}),
       ...(options.webAccessConfigPath ? { webAccessConfigPath: options.webAccessConfigPath } : {}),
@@ -856,7 +875,9 @@ export class Suisei {
 
   /** Persist runtime settings in SQLite and apply them immediately. */
   updateRuntimeSettings(patch: Partial<RuntimeSettings>): RuntimeSettings {
-    const updated = saveRuntimeSettings(this.repos.settings, patch, this.initialSettings);
+    const updated = saveRuntimeSettings(this.repos.settings, patch, this.initialSettings, {
+      allowHostSandbox: this.allowHostSandbox,
+    });
     this.runtimeSettings = updated;
 
     this.orchestrator.updateOptions({
@@ -1052,7 +1073,6 @@ export class Suisei {
       ...(manualControl ? { manualControl: true } : {}),
     };
     this.terminalCloseStates.delete(taskId);
-    this.autoHintEmptyTasks.delete(taskId);
     this.activeRuns.set(taskId, initialRunInfo);
     const queuedEntry = this.repos.schedulerQueue.get(taskId);
     if (queuedEntry?.status === "queued") {
@@ -1723,7 +1743,10 @@ export class Suisei {
    *
    * Returns how many instances were actually released.
    */
-  async reconcileRemoteContainers(): Promise<number> {
+  async reconcileRemoteContainers(
+    options?: RemoteContainerReconcileOptions,
+  ): Promise<number> {
+    const reclaimQueued = new Set(options?.reclaimQueuedTaskIds ?? []);
     let closedCount = 0;
     const projects = this.graph.listProjects();
     for (const project of projects) {
@@ -1733,7 +1756,8 @@ export class Suisei {
       const hasCandidateTask = this.graph.listTasks(project.id).some(
         (task) =>
           Boolean(task.externalId) &&
-          RECONCILABLE_TERMINAL_STATUSES.has(task.status) &&
+          (RECONCILABLE_TERMINAL_STATUSES.has(task.status) ||
+            this.isReclaimableQueuedTask(task.id, reclaimQueued)) &&
           !this.isTaskRunning(task.id) &&
           !this.activeRuns.has(task.id),
       );
@@ -1755,7 +1779,9 @@ export class Suisei {
 
         const task = this.findProjectTask(project.id, status.externalId);
         if (!task) continue;
-        if (!RECONCILABLE_TERMINAL_STATUSES.has(task.status)) continue;
+        const isTerminal = RECONCILABLE_TERMINAL_STATUSES.has(task.status);
+        const isIdleReservation = this.isReclaimableQueuedTask(task.id, reclaimQueued);
+        if (!isTerminal && !isIdleReservation) continue;
         if (this.isTaskRunning(task.id) || this.activeRuns.has(task.id)) continue;
 
         try {
@@ -1769,7 +1795,9 @@ export class Suisei {
               level: "info",
               taskId: task.id,
               projectId: project.id,
-              message: `任务 "${task.title}" 本地已终结但平台实例仍在运行，已回收并释放并发槽位`,
+              message: isTerminal
+                ? `任务 "${task.title}" 本地已终结但平台实例仍在运行，已回收并释放并发槽位`
+                : `任务 "${task.title}" 仍在排队待发，其占用的平台实例为空闲预留，已回收以释放并发槽位`,
             });
           }
         } catch {
@@ -1778,6 +1806,29 @@ export class Suisei {
       }
     }
     return closedCount;
+  }
+
+  /**
+   * Whether a queued Task's platform container may be released as an idle
+   * reservation.
+   *
+   * The scheduler only nominates Tasks while the platform is saturated and
+   * other remote Tasks are waiting, but the runtime re-checks the Task state
+   * itself: a Task that started running (or is mid-`prepareTask`) is using its
+   * container and must keep it.
+   */
+  private isReclaimableQueuedTask(
+    taskId: string,
+    reclaimQueued: ReadonlySet<string>,
+  ): boolean {
+    if (!reclaimQueued.has(taskId)) return false;
+    if (this.isTaskRunning(taskId) || this.activeRuns.has(taskId)) return false;
+    if (this.scheduler?.isPreparingTask(taskId)) return false;
+    const task = this.graph.getTask(taskId);
+    // Only a Task that is queued for work may have its reservation released.
+    // A Task still marked "running" is using its container.
+    if (!task || !isRunnableTaskStatus(task.status)) return false;
+    return true;
   }
 
   private findProjectTask(projectId: string, externalId: string): Task | undefined {

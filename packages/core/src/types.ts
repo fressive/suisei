@@ -196,6 +196,35 @@ export interface TaskRunInfo {
   budget?: TaskRunBudget;
 }
 
+/**
+ * A background task as persisted across process restarts.
+ *
+ * The in-memory manager is authoritative while the process lives; these rows
+ * exist so a restart does not erase what was already run. A row with
+ * `interruptedAt` set was still alive when the previous process died, which is
+ * the signal that tells a resuming agent the job did not finish.
+ */
+export interface PersistedBackgroundTask {
+  id: string;
+  taskId: string;
+  kind: string;
+  status: string;
+  label: string | null;
+  command: string;
+  pid: number | null;
+  exitCode: number | null;
+  signal: string | null;
+  logPath: string;
+  outputPath: string | null;
+  resultSummary: string | null;
+  createdByAgentKey: string | null;
+  possibilityId: string | null;
+  startedAtMs: number;
+  endedAtMs: number | null;
+  /** Set when the owning process ended while this task was still running. */
+  interruptedAt: string | null;
+}
+
 /** Live time-budget snapshot for a running Task. */
 export interface TaskRunBudget {
   /** Soft budget granted for this round, in ms, or `null` when unenforced. */

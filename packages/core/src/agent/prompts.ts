@@ -39,7 +39,7 @@ export interface PromptAsset {
 export interface PromptBackgroundProcess {
   id: string;
   kind?: "startup" | "agent";
-  status?: "running" | "completed" | "failed" | "stopped";
+  status?: "running" | "completed" | "failed" | "stopped" | "interrupted";
   label?: string;
   command: string;
   pid: number | null;
@@ -48,6 +48,16 @@ export interface PromptBackgroundProcess {
   resultSummary?: string;
   exitCode?: number | null;
   durationMs?: number;
+  /**
+   * Set when the process that owned this job ended while it was still running.
+   *
+   * This is the only signal that distinguishes "finished" from "was killed
+   * mid-flight", and it is what tells a resumed agent the job still needs to be
+   * picked up rather than assumed done.
+   */
+  interrupted?: boolean;
+  /** Progress line the script printed before it died, when one can be recovered. */
+  lastProgress?: string;
 }
 
 /**
@@ -72,7 +82,12 @@ export function renderBackgroundTasksSection(
     const meta = `pid=${proc.pid ?? "n/a"} | ${kindTag}${statusTag}${exitTag}${durTag}`;
     const outPart = proc.outputPath ? ` | out: \`${proc.outputPath}\`` : "";
     const sumPart = proc.resultSummary ? ` | summary: ${proc.resultSummary}` : "";
-    return `- [${proc.id}]${proc.label ? ` (${proc.label})` : ""} ${meta} | cmd: \`${proc.command}\` | log: \`${proc.logPath}\`${outPart}${sumPart}`;
+    const base = `- [${proc.id}]${proc.label ? ` (${proc.label})` : ""} ${meta} | cmd: \`${proc.command}\` | log: \`${proc.logPath}\`${outPart}${sumPart}`;
+    if (!proc.interrupted) return base;
+    const progressNote = proc.lastProgress
+      ? `从日志末尾读到的最后进度：\`${proc.lastProgress}\``
+      : "日志中未找到结构化进度行，先从日志尾部与 artifact/输出文件自行判定完成到哪一步";
+    return `${base}\n  ⚠ 未完成（所属进程已中断，不是正常结束）：${progressNote}。先核对日志尾部与输出产物确认实际进度，再从断点续跑，不要从头重跑也不要当成已完成。`;
   });
   return [header, ...lines].join("\n");
 }
@@ -178,6 +193,7 @@ export function buildDiscoverySystemPrompt(input: DiscoverySystemPromptInput): s
     "- 围绕当前分支开展探索，不越权发散无关高耗时试错；脚本保持有限并发、显式超时与精简输出，报错或超时须先排查原因再下结论。",
     "- 遇到专项攻击面或受限操作原语（如无目录枚举时的盲探或批量测试）时，必须按两步履行约定：(1) 先用 `read` 读取 `<available_skills>` 中匹配的 `SKILL.md` 定位当前 primitive 对应的章节；(2) 若该章节指向 `references/<x>.md` 或 `scripts/<y>`，**必须继续 `read`／执行该 reference 或脚本**，再动手写自己的脚本。`SKILL.md` 只是索引，`references/` 才是完整命令、参数与判据 —— 只读了 `SKILL.md` 不等于履行了约定。严禁仅凭几十个手工猜测用例即下 `negative/*` 结论。",
     "- 仅对长期耗时任务（如大词表 Fuzz/爆破、全量模板扫描、耗时编译或长驻中继/监听）使用 `background_process(action=\"start\", ...)` 挂起（相当于 `nohup` 跨 Agent 运行，计入任务成本）以免阻塞当前 Agent；挂起后勿死等，继续其他检查或结束交由后续 Agent 读取日志与产物；快速命令直接用 `bash`，高负载试错避免拖垮跳板与共享节点。",
+    "- **长耗时脚本必须可断点续跑且必须打印进度**：任何预期超过单轮预算、或支持断点恢复的脚本（喷洒、目录/参数爆破、批量探针、扫描器封装），一律 (1) 接受 `--offset` / `--resume` 等续跑参数并把已处理游标落盘（如 `artifacts/<name>.progress`），(2) **在正常结束、捕获到 SIGTERM/SIGINT、以及每隔固定批次时都向 stdout 打印一行结构化进度**（形如 `[progress] processed=10234/27644 next_offset=10234 hits=1`）。停止任务时框架先发 SIGTERM 并等待最多 10s 让你输出进度，超时才 SIGKILL；不打印进度的脚本被杀后无人知道跑到哪，只能从头重跑，等于白烧预算。",
     "- 未经实测证实服务端真正拦截前，严禁在本地预过滤候选输入；外层网关/限流拦截（`blocked/edge`、`infra/rate-limit`）须与目标本体否定结论（`negative/*`）严格区分。",
     "- 目标行为突变或失联时优先核查实例变更与漂移，勿反复消耗基础设施/网关节点。",
     `- 仅将经输出明确证实的新结论通过 \`record_fact\` 逐条落库（含准确组件/版本指纹，禁写猜测或重复前情）；大文件先检索定位再局部读取，大输出存 \`artifacts/\`。`,

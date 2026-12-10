@@ -287,6 +287,20 @@ export class Suisei {
       (rawHostAllow === "true" || rawHostAllow === "1" || rawHostAllow === "yes");
     this.db = new Database(options.databasePath);
     this.repos = createSqliteRepositories(this.db);
+    // Any background task the previous process left "running" cannot actually be
+    // alive: its sandbox is gone. Reconcile before anything reads the list, or a
+    // resumed agent would wait on a job that no longer exists.
+    try {
+      const interrupted = this.repos.backgroundTasks.markRunningAsInterrupted(
+        "所属进程已退出，任务在运行中被中断",
+        now(),
+      );
+      if (interrupted > 0) {
+        console.warn(`[suisei] ${interrupted} 个后台任务在上次进程退出时被中断，已标记为 interrupted`);
+      }
+    } catch (error) {
+      console.warn("[suisei] 后台任务中断标记失败（不影响启动）:", error);
+    }
     this.workspaces = new WorkspaceManager(options.dataRoot);
 
     this.initialSettings = {

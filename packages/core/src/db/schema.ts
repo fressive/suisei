@@ -8,7 +8,7 @@
  * Never edit an applied migration in place.
  */
 
-export const SCHEMA_VERSION = 21;
+export const SCHEMA_VERSION = 22;
 
 export const MIGRATIONS: string[] = [
   // --- v1: initial schema -------------------------------------------------
@@ -465,5 +465,34 @@ CREATE TABLE task_budget_events (
     created_at         TEXT NOT NULL
 );
 CREATE INDEX idx_task_budget_events_task ON task_budget_events(task_id, created_at);
+`,
+  // --- v22: persisted background tasks ---------------------------------------
+  //
+  // Background task state lived only in per-process Maps, so a restart erased
+  // both the task list and its cost contribution: the scheduler then under-counted
+  // historical spend and could re-dispatch a direction whose background job had
+  // already been burned. Rows survive a restart so the UI can show the previous
+  // run's jobs and an agent can be told which ones to resume.
+  `
+CREATE TABLE background_tasks (
+    id                  TEXT PRIMARY KEY,
+    task_id             TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    kind                TEXT NOT NULL,
+    status              TEXT NOT NULL,
+    label               TEXT,
+    command             TEXT NOT NULL DEFAULT '',
+    pid                 INTEGER,
+    exit_code           INTEGER,
+    signal              TEXT,
+    log_path            TEXT NOT NULL DEFAULT '',
+    output_path         TEXT,
+    result_summary      TEXT,
+    created_by_agent_key TEXT,
+    possibility_id      TEXT,
+    started_at_ms       INTEGER NOT NULL,
+    ended_at_ms         INTEGER,
+    interrupted_at      TEXT
+);
+CREATE INDEX idx_background_tasks_task ON background_tasks(task_id, started_at_ms);
 `,
 ];

@@ -19,6 +19,7 @@ import type {
   Ref,
   ReflogEntry,
   Task,
+  PersistedBackgroundTask,
   TaskBudgetEvent,
   TaskMeta,
   TaskReport,
@@ -296,6 +297,21 @@ export interface TaskBudgetEventRepository {
   deleteByTask(taskId: string): number;
 }
 
+export interface BackgroundTaskRepository {
+  /** Insert or replace one row. Called on start and on every state transition. */
+  upsert(record: PersistedBackgroundTask): void;
+  listByTask(taskId: string): PersistedBackgroundTask[];
+  /**
+   * Mark every still-running row of a Task as interrupted.
+   *
+   * Called on startup: any row the previous process left "running" cannot
+   * actually be alive, and silently leaving it as running would make a resumed
+   * agent wait on a job that no longer exists.
+   */
+  markRunningAsInterrupted(reason: string, at: string): number;
+  deleteByTask(taskId: string): number;
+}
+
 export interface TaskReportRepository {
   get(taskId: string): TaskReport | undefined;
   listByProject(projectId: string): TaskReport[];
@@ -322,6 +338,7 @@ export interface Repositories {
   schedulerQueue: SchedulerQueueRepository;
   taskReports: TaskReportRepository;
   taskBudgetEvents: TaskBudgetEventRepository;
+  backgroundTasks: BackgroundTaskRepository;
   /** Run multiple repository mutations inside a single atomic transaction when supported. */
   transaction?: <T>(fn: () => T) => T;
 }

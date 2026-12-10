@@ -76,6 +76,15 @@ export function computeBackgroundTaskCost(
 export interface BackgroundProcessSummary {
   id: string;
   taskId: string;
+  /**
+   * True when the owning process ended while this job was still running.
+   *
+   * Distinguishes "finished" from "was killed mid-flight" so a resumed agent
+   * knows the job still needs picking up.
+   */
+  interrupted?: boolean;
+  /** Recovered progress line from the log tail, for resume prompts. */
+  lastProgress?: string;
   kind: BackgroundTaskKind;
   status: BackgroundTaskStatus;
   label?: string;
@@ -105,6 +114,9 @@ interface TrackedProcess {
   resolveCompletion: () => void;
 }
 
+import type { BackgroundTaskRepository } from "../repositories/interfaces.ts";
+import type { PersistedBackgroundTask } from "../types.ts";
+
 const DEFAULT_MAX_PER_TASK = 6;
 const MAX_HISTORY_PER_TASK = 24;
 const MAX_ARCHIVED_SUMMARIES_PER_TASK = 64;
@@ -115,7 +127,26 @@ const MAX_WAIT_TIMEOUT_SEC = 45;
 const SAFE_BG_ID_RE = /^(startup|bg)_[a-zA-Z0-9_-]+$/;
 const SAFE_BG_LOG_FILE_RE = /^((?:startup|bg)_[a-zA-Z0-9_-]+)\.log$/;
 
-function terminateProcessGroup(child: ChildProcess): void {
+/**
+ * Grace period between the soft interrupt and the hard kill.
+ *
+ * Long-running resumable scripts are required to print a progress line before
+ * exiting, so the job must actually get a chance to run its handler. 300ms was
+ * short enough that almost nothing but a signal-unaware process would be caught
+ * mid-handler; 10s lets a real script write its checkpoint before SIGKILL.
+ */
+const DEFAULT_SOFT_STOP_GRACE_MS = 10_000;
+
+/**
+ * Ask a process group to stop, then force it if it does not.
+ *
+ * SIGTERM first so the script can flush a progress line; SIGKILL after
+ * `graceMs`. Idempotent enough to be called on an already-dead group.
+ */
+function terminateProcessGroup(
+  child: ChildProcess,
+  graceMs: number = DEFAULT_SOFT_STOP_GRACE_MS,
+): void {
   const pid = child.pid;
   if (!pid) return;
   try {
@@ -137,7 +168,7 @@ function terminateProcessGroup(child: ChildProcess): void {
         // Already exited.
       }
     }
-  }, 300);
+  }, Math.max(0, graceMs));
   timer.unref?.();
 }
 
@@ -192,14 +223,52 @@ export class TaskBackgroundProcessManager {
   private readonly archivedSummaryByTask = new Map<string, Map<string, TrackedProcess["summary"]>>();
   private readonly maxPerTask: number;
   private readonly resolveLogDir?: (taskId: string) => string | undefined;
+  /**
+   * Durable mirror of the in-memory state.
+   *
+   * The Maps stay authoritative while the process lives; this only exists so a
+   * restart does not erase what was already run. Writes are best-effort and
+   * never throw — losing audit rows must not fail the background task itself.
+   */
+  private readonly repo?: BackgroundTaskRepository;
 
   constructor(options?: {
     maxPerTask?: number;
     resolveLogDir?: (taskId: string) => string | undefined;
+    repo?: BackgroundTaskRepository;
   }) {
     this.maxPerTask = Math.max(1, options?.maxPerTask ?? DEFAULT_MAX_PER_TASK);
     if (options?.resolveLogDir) {
       this.resolveLogDir = options.resolveLogDir;
+    }
+    if (options?.repo) this.repo = options.repo;
+  }
+
+  /** Mirror one summary into durable storage. Best-effort. */
+  private persist(summary: TrackedProcess["summary"]): void {
+    if (!this.repo) return;
+    try {
+      this.repo.upsert({
+        id: summary.id,
+        taskId: summary.taskId,
+        kind: String(summary.kind),
+        status: String(summary.status),
+        label: summary.label ?? null,
+        command: summary.command ?? "",
+        pid: summary.pid ?? null,
+        exitCode: summary.exitCode ?? null,
+        signal: summary.signal ?? null,
+        logPath: summary.logPath ?? "",
+        outputPath: summary.outputPath ?? null,
+        resultSummary: summary.resultSummary ?? null,
+        createdByAgentKey: summary.createdByAgentKey ?? null,
+        possibilityId: summary.possibilityId ?? null,
+        startedAtMs: summary.startedAtMs,
+        endedAtMs: summary.endedAtMs ?? null,
+        interruptedAt: null,
+      });
+    } catch {
+      /* audit only */
     }
   }
 
@@ -459,6 +528,7 @@ export class TaskBackgroundProcessManager {
       resolveCompletion,
     };
     taskMap.set(id, tracked);
+    this.persist(summary);
     this.pruneHistoryIfNeeded(params.taskId, taskMap);
 
     let finalized = false;
@@ -471,6 +541,9 @@ export class TaskBackgroundProcessManager {
         summary.exitCode = code;
         summary.signal = sig;
         summary.endedAtMs = Date.now();
+        // Persist after the terminal fields are set, or the durable row records
+        // a finished task with no exit code and no end time.
+        this.persist(summary);
       }
       resolveCompletion();
       if (nextStatus !== "stopped") {
@@ -597,6 +670,7 @@ export class TaskBackgroundProcessManager {
         if (summary.alive) {
           summary.alive = false;
           summary.status = controller.signal.aborted ? "stopped" : "completed";
+          this.persist(summary);
           summary.exitCode = controller.signal.aborted ? null : 0;
           summary.endedAtMs = Date.now();
           writeLog(
@@ -608,6 +682,7 @@ export class TaskBackgroundProcessManager {
         if (summary.alive) {
           summary.alive = false;
           summary.status = controller.signal.aborted ? "stopped" : "failed";
+          this.persist(summary);
           summary.exitCode = controller.signal.aborted ? null : 1;
           summary.endedAtMs = Date.now();
           if (!summary.resultSummary && msg) {
@@ -782,6 +857,7 @@ export class TaskBackgroundProcessManager {
       found.summary.status = "stopped";
       found.summary.alive = false;
       found.summary.endedAtMs = Date.now();
+      this.persist(found.summary);
       if (found.summary.kind === "startup") {
         try {
           appendFileSync(
@@ -804,7 +880,13 @@ export class TaskBackgroundProcessManager {
     return { ok: true, summary: snapshotSummary(found.summary), wasAlive };
   }
 
-  stopAllForTask(taskId: string): number {
+  /**
+   * Soft-interrupt every live background task of a Task.
+   *
+   * Each process is sent SIGTERM and given `graceMs` to print its progress
+   * line before SIGKILL. Returns immediately; the kills land on timers.
+   */
+  stopAllForTask(taskId: string, graceMs: number = DEFAULT_SOFT_STOP_GRACE_MS): number {
     const taskMap = this.processesByTask.get(taskId);
     if (!taskMap) return 0;
     let stopped = 0;
@@ -813,6 +895,7 @@ export class TaskBackgroundProcessManager {
         tracked.summary.status = "stopped";
         tracked.summary.alive = false;
         tracked.summary.endedAtMs = Date.now();
+        this.persist(tracked.summary);
         if (tracked.summary.kind === "startup") {
           try {
             appendFileSync(
@@ -825,7 +908,7 @@ export class TaskBackgroundProcessManager {
           }
         }
         if (tracked.child) {
-          terminateProcessGroup(tracked.child);
+          terminateProcessGroup(tracked.child, graceMs);
           delete tracked.child;
         }
         tracked.abortController?.abort("task_stopped");

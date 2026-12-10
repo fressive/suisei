@@ -24,6 +24,7 @@ import type {
   ReflogEntry,
   Task,
   TaskMeta,
+  PersistedBackgroundTask,
   TaskBudgetEvent,
   TaskBudgetEventKind,
   TaskReport,
@@ -42,6 +43,7 @@ import type {
   Repositories,
   SchedulerQueueRepository,
   SeenFactRepository,
+  BackgroundTaskRepository,
   TaskBudgetEventRepository,
   TaskReportRepository,
   SettingsRepository,
@@ -1654,6 +1656,104 @@ class SqliteSchedulerQueueRepository implements SchedulerQueueRepository {
   }
 }
 
+class SqliteBackgroundTaskRepository implements BackgroundTaskRepository {
+  private readonly db: Database;
+
+  constructor(db: Database) {
+    this.db = db;
+  }
+
+  upsert(record: PersistedBackgroundTask): void {
+    this.db.run(
+      `INSERT INTO background_tasks (
+        id, task_id, kind, status, label, command, pid, exit_code, signal,
+        log_path, output_path, result_summary, created_by_agent_key,
+        possibility_id, started_at_ms, ended_at_ms, interrupted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        status = excluded.status,
+        pid = excluded.pid,
+        exit_code = excluded.exit_code,
+        signal = excluded.signal,
+        log_path = excluded.log_path,
+        output_path = excluded.output_path,
+        result_summary = excluded.result_summary,
+        ended_at_ms = excluded.ended_at_ms,
+        interrupted_at = excluded.interrupted_at`,
+      record.id,
+      record.taskId,
+      record.kind,
+      record.status,
+      record.label,
+      record.command,
+      record.pid,
+      record.exitCode,
+      record.signal,
+      record.logPath,
+      record.outputPath,
+      record.resultSummary,
+      record.createdByAgentKey,
+      record.possibilityId,
+      record.startedAtMs,
+      record.endedAtMs,
+      record.interruptedAt,
+    );
+  }
+
+  listByTask(taskId: string): PersistedBackgroundTask[] {
+    return this.db
+      .all(
+        "SELECT * FROM background_tasks WHERE task_id = ? ORDER BY started_at_ms ASC",
+        taskId,
+      )
+      .map(toPersistedBackgroundTask);
+  }
+
+  markRunningAsInterrupted(reason: string, at: string): number {
+    return this.db.run(
+      `UPDATE background_tasks
+         SET status = 'interrupted',
+             interrupted_at = ?,
+             ended_at_ms = COALESCE(ended_at_ms, CAST(strftime('%s', ?) AS INTEGER) * 1000),
+             result_summary = COALESCE(result_summary, ?)
+       WHERE status = 'running'`,
+      at,
+      at,
+      reason,
+    );
+  }
+
+  deleteByTask(taskId: string): number {
+    return this.db.run("DELETE FROM background_tasks WHERE task_id = ?", taskId);
+  }
+}
+
+function toPersistedBackgroundTask(row: Record<string, unknown>): PersistedBackgroundTask {
+  const str = (v: unknown): string | null =>
+    v === null || v === undefined ? null : String(v);
+  const num = (v: unknown): number | null =>
+    v === null || v === undefined ? null : Number(v);
+  return {
+    id: String(row.id),
+    taskId: String(row.task_id),
+    kind: String(row.kind),
+    status: String(row.status),
+    label: str(row.label),
+    command: String(row.command ?? ""),
+    pid: num(row.pid),
+    exitCode: num(row.exit_code),
+    signal: str(row.signal),
+    logPath: String(row.log_path ?? ""),
+    outputPath: str(row.output_path),
+    resultSummary: str(row.result_summary),
+    createdByAgentKey: str(row.created_by_agent_key),
+    possibilityId: str(row.possibility_id),
+    startedAtMs: Number(row.started_at_ms ?? 0),
+    endedAtMs: num(row.ended_at_ms),
+    interruptedAt: str(row.interrupted_at),
+  };
+}
+
 class SqliteTaskBudgetEventRepository implements TaskBudgetEventRepository {
   private readonly db: Database;
 
@@ -1779,6 +1879,7 @@ export function createSqliteRepositories(db: Database): Repositories {
     schedulerQueue: new SqliteSchedulerQueueRepository(db),
     taskReports: new SqliteTaskReportRepository(db),
     taskBudgetEvents: new SqliteTaskBudgetEventRepository(db),
+    backgroundTasks: new SqliteBackgroundTaskRepository(db),
     transaction: <T>(fn: () => T) => db.transaction(fn),
   };
 }

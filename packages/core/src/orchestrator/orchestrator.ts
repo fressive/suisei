@@ -541,6 +541,7 @@ export class Orchestrator {
     this.options = { ...options };
     this.backgroundProcesses = new TaskBackgroundProcessManager({
       resolveLogDir: (taskId) => options.workspaces.artifacts(taskId),
+      repo: options.repos.backgroundTasks,
     });
     this.limiter = new ConcurrencyLimiter(options.concurrency);
     this.log =
@@ -721,11 +722,94 @@ export class Orchestrator {
 
   /** List active and recently finished Task-scoped background tasks (`startup` + `agent`). */
   listBackgroundTasks(taskId: string): BackgroundProcessSummary[] {
-    const all = this.backgroundProcesses.status(taskId);
+    const live = this.backgroundProcesses.status(taskId);
+    const seen = new Set(live.map((s) => s.id));
+    // Fold in rows from previous process lifetimes so a restart does not erase
+    // the task list. Anything the in-memory manager still knows wins, because
+    // it carries the authoritative live status.
+    const historical: BackgroundProcessSummary[] = [];
+    try {
+      for (const row of this.options.repos.backgroundTasks.listByTask(taskId)) {
+        if (seen.has(row.id)) continue;
+        const endedAtMs = row.endedAtMs ?? undefined;
+        // Recover the last progress line the script printed, so a resume prompt
+        // can say where it stopped instead of "figure it out yourself".
+        const recoveredProgress = row.interruptedAt
+          ? this.readLastProgressLine(row.logPath)
+          : undefined;
+        historical.push({
+          id: row.id,
+          taskId: row.taskId,
+          kind: row.kind as BackgroundProcessSummary["kind"],
+          status: row.status as BackgroundProcessSummary["status"],
+          ...(row.label ? { label: row.label } : {}),
+          command: row.command,
+          pid: row.pid,
+          alive: false,
+          exitCode: row.exitCode,
+          signal: row.signal,
+          logPath: row.logPath,
+          ...(row.outputPath ? { outputPath: row.outputPath } : {}),
+          ...(row.resultSummary ? { resultSummary: row.resultSummary } : {}),
+          ...(row.interruptedAt ? { interrupted: true } : {}),
+          ...(recoveredProgress ? { lastProgress: recoveredProgress } : {}),
+          ...(row.createdByAgentKey ? { createdByAgentKey: row.createdByAgentKey } : {}),
+          possibilityId: row.possibilityId,
+          startedAtMs: row.startedAtMs,
+          ...(endedAtMs !== undefined ? { endedAtMs } : {}),
+          durationMs:
+            endedAtMs !== undefined ? Math.max(0, endedAtMs - row.startedAtMs) : 0,
+          costUsd: 0,
+          equivalentTokens: 0,
+        });
+      }
+    } catch {
+      /* historical rows are advisory */
+    }
+    const all = [...live, ...historical];
     return all.sort((a, b) => {
       if (a.alive !== b.alive) return a.alive ? -1 : 1;
       return b.startedAtMs - a.startedAtMs;
     });
+  }
+
+  /**
+   * Recover the last structured progress line from a background task log.
+   *
+   * Long-running resumable scripts are required to print a progress line before
+   * they exit; this reads the most recent one so a resumed agent can be told
+   * where the previous run stopped. Best-effort: a missing or unreadable log
+   * yields `undefined` rather than an error.
+   */
+  private readLastProgressLine(logPath: string): string | undefined {
+    if (!logPath) return undefined;
+    try {
+      if (!existsSync(logPath)) return undefined;
+      const stat = statSync(logPath);
+      // Only the tail matters, and logs here can be large.
+      const size = stat.size;
+      const readFrom = Math.max(0, size - 64 * 1024);
+      const fd = openSync(logPath, "r");
+      try {
+        const buf = Buffer.alloc(size - readFrom);
+        readSync(fd, buf, 0, buf.length, readFrom);
+        const lines = buf
+          .toString("utf-8")
+          .split(/\r?\n/)
+          .filter((line) => line.trim().length > 0);
+        for (let i = lines.length - 1; i >= 0; i -= 1) {
+          const line = lines[i]!.trim();
+          if (/(?:progress|进度|processed|done|completed|\d+\s*\/\s*\d+|offset|next)/i.test(line)) {
+            return line.slice(0, 300);
+          }
+        }
+        return undefined;
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      return undefined;
+    }
   }
 
   /** Fetch tail logs for a Task-scoped background task. */
@@ -2702,7 +2786,16 @@ export class Orchestrator {
         .listFacts(possibility.taskId)
         .filter((fact) => fact.path.startsWith("validation/"));
       const activeBackgroundProcesses = this.listBackgroundTasks(possibility.taskId)
-        .filter((proc) => proc.alive || proc.status === "completed" || proc.status === "failed")
+        .filter(
+          (proc) =>
+            // Interrupted jobs must survive this filter: they are the ones a
+            // resumed agent has to pick up, and they are neither alive nor
+            // completed/failed.
+            proc.interrupted ||
+            proc.alive ||
+            proc.status === "completed" ||
+            proc.status === "failed",
+        )
         .slice(0, 10);
       if (sandboxOptions.docker?.ensureContainer) {
         try {

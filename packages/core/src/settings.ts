@@ -76,6 +76,13 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   sandboxBackend: "local",
   sandboxDockerImage: "suisei-sandbox:latest",
   sandboxDockerNetwork: "",
+  /**
+   * Comma/space separated candidate callback IPs advertised to agents (target-reachable addresses).
+   * Empty means auto-detect: host-netns VPN/LAN addresses are enumerated and ordered best-first.
+   * Set this when the platform's reachable address is not discoverable from the host (custom
+   * routing, NAT, jump host), or to pin a specific address per environment.
+   */
+  callbackHosts: "",
   sandboxDockerMemory: "2g",
   sandboxDockerCpus: 2,
   sandboxDockerPidsLimit: 256,
@@ -376,6 +383,7 @@ export function loadRuntimeSettings(
       stored[keyFor("sandboxDockerNetwork")]?.trim() ??
       base.sandboxDockerNetwork ??
       "",
+    callbackHosts: stored[keyFor("callbackHosts")]?.trim() ?? base.callbackHosts ?? "",
     sandboxDockerMemory:
       stored[keyFor("sandboxDockerMemory")]?.trim() ||
       base.sandboxDockerMemory ||
@@ -659,6 +667,21 @@ export function saveRuntimeSettings(
     candidate.sandboxDockerNetwork = net;
     writes.push([keyFor("sandboxDockerNetwork"), net]);
   }
+  if (patch.callbackHosts !== undefined) {
+    if (typeof patch.callbackHosts !== "string") {
+      throw new Error("callbackHosts must be a string");
+    }
+    const raw = patch.callbackHosts.trim();
+    const entries = raw.split(/[\s,]+/).filter(Boolean);
+    const invalid = entries.filter((ip) => !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip));
+    if (invalid.length > 0) {
+      throw new Error(`callbackHosts contains invalid IPv4 entries: ${invalid.join(", ")}`);
+    }
+    // Normalize to a stable comma-separated form so ordering is explicit and diffable.
+    const normalized = entries.join(",");
+    candidate.callbackHosts = normalized;
+    writes.push([keyFor("callbackHosts"), normalized]);
+  }
   if (patch.sandboxDockerMemory !== undefined) {
     if (typeof patch.sandboxDockerMemory !== "string") {
       throw new Error("sandboxDockerMemory must be a string");
@@ -740,6 +763,7 @@ export const SCHEDULER_SETTING_KEYS = [
   "sandboxBackend",
   "sandboxDockerImage",
   "sandboxDockerNetwork",
+  "callbackHosts",
   "sandboxDockerMemory",
   "sandboxDockerCpus",
   "sandboxDockerPidsLimit",

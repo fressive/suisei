@@ -141,6 +141,8 @@ export interface SubagentSandboxOptions {
   docker?: DockerSandboxBinding;
   /** Optional target-reachable callback IP injected into sandbox shell env (`SUISEI_CALLBACK_HOST`). */
   callbackHost?: string;
+  /** Ordered fallback callback IPs to rotate through when `callbackHost` is unreachable from the target. */
+  callbackCandidates?: string[];
   /** Exploration mode (`bfs` tightens repeated-command loop detection to 2 streaks). */
   searchMode?: PossibilitySearchMode;
 }

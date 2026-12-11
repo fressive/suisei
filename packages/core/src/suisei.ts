@@ -545,6 +545,7 @@ export class Suisei {
       onAgentUpdate: emitAgentUpdate,
       dockerSandbox: this.dockerSandbox,
       getSandboxBackend: () => this.runtimeSettings.sandboxBackend ?? "local",
+      getCallbackHosts: () => this.runtimeSettings.callbackHosts ?? "",
       allowHostSandbox: this.allowHostSandbox,
       onAllGoalsPassed: (taskId) => {
         const runInfo = this.activeRuns.get(taskId);

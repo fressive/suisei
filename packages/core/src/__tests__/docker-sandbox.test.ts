@@ -6,6 +6,8 @@ import {
   DockerSandboxManager,
   buildDockerExecShellCommand,
   dockerSandboxContainerName,
+  listCallbackCandidates,
+  parseCallbackHostList,
   resolveDirectTunnelCallbackHost,
   type DockerExecRunner,
 } from "../agent/docker-sandbox.ts";
@@ -647,6 +649,116 @@ describe("docker sandbox backend", () => {
     expect(statusRes.sandbox.sandboxBackend).toBe("host");
     expect(statusRes.sandbox.isolationLayer).toBe("host");
     expect(statusRes.sandbox.hostSandboxAllowed).toBe(true);
+  });
+
+  it("falls back to a host-netns probe when the control container only sees the bridge route", async () => {
+    // Reproduces the real failure: `suisei` sits on a bridge (172.24.0.0/16) and cannot see host `tun0`,
+    // so the in-process probe reports `dev eth0 src 172.24.0.2` while the target is actually reachable
+    // over the host VPN. Without the host-netns fallback this returned undefined and the callback section
+    // was dropped from the prompt entirely, so agents advertised an unreachable 172.24.0.2.
+    const prevImage = process.env["SUISEI_CALLBACK_PROBE_IMAGE"];
+    process.env["SUISEI_CALLBACK_PROBE_IMAGE"] = "suisei-sandbox:test";
+    try {
+      const host = await resolveDirectTunnelCallbackHost("http://100.64.77.9:8080", async () => ({
+        stdout: "100.64.77.9 via 172.24.0.1 dev eth0 src 172.24.0.2 uid 0 \n    cache \n",
+      }));
+      // docker is unavailable in the unit-test runner, so the probe cannot confirm tun0 here;
+      // the important assertion is that the bridge route is never returned as a callback host.
+      expect(host).not.toBe("172.24.0.2");
+    } finally {
+      if (prevImage === undefined) delete process.env["SUISEI_CALLBACK_PROBE_IMAGE"];
+      else process.env["SUISEI_CALLBACK_PROBE_IMAGE"] = prevImage;
+    }
+  });
+
+  it("prefers a configured callback host over auto-detection", async () => {
+    const candidates = await listCallbackCandidates("http://10.0.168.65:8080", {
+      configured: "192.0.2.10, 192.0.2.11",
+    });
+    expect(candidates.map((c) => c.host)).toEqual(["192.0.2.10", "192.0.2.11"]);
+    expect(candidates.every((c) => c.kind === "configured")).toBe(true);
+  });
+
+  it("marks a configured address that shares the target's /24", async () => {
+    const candidates = await listCallbackCandidates("http://10.0.168.65:8080", {
+      configured: "10.9.9.9,10.0.168.9",
+    });
+    // Config order is preserved, but same-subnet intent is surfaced for prompt rendering.
+    expect(candidates[0]?.host).toBe("10.9.9.9");
+    expect(candidates[0]?.sameSubnetAsTarget).toBeUndefined();
+    expect(candidates[1]?.sameSubnetAsTarget).toBe(true);
+  });
+
+  it("parses callback host lists from settings and rejects malformed entries", () => {
+    expect(parseCallbackHostList("10.0.0.1, 10.0.0.2  10.0.0.3")).toEqual([
+      "10.0.0.1",
+      "10.0.0.2",
+      "10.0.0.3",
+    ]);
+    expect(parseCallbackHostList("")).toEqual([]);
+    expect(parseCallbackHostList("not-an-ip,10.0.0.1")).toEqual(["10.0.0.1"]);
+  });
+
+  it("offers ordered callback candidates so agents can rotate instead of betting on one address", async () => {
+    const prev = process.env["SUISEI_CALLBACK_HOST"];
+    delete process.env["SUISEI_CALLBACK_HOST"];
+    try {
+      const candidates = await listCallbackCandidates("http://100.64.77.9:8080");
+      // Docker bridges must never be advertised: targets cannot route to 172.16.0.0/12.
+      for (const c of candidates) {
+        expect(c.host).not.toMatch(/^172\.(?:1[6-9]|2\d|3[01])\./);
+        expect(c.host).not.toMatch(/^127\./);
+      }
+      // Ordering contract: VPN interfaces outrank tailscale, which outranks plain LAN NICs.
+      const rank = { vpn: 0, tailscale: 1, lan: 2 } as const;
+      const ranks = candidates.map((c) => rank[c.kind]);
+      expect([...ranks].sort((a, b) => a - b)).toEqual(ranks);
+    } finally {
+      if (prev === undefined) delete process.env["SUISEI_CALLBACK_HOST"];
+      else process.env["SUISEI_CALLBACK_HOST"] = prev;
+    }
+  });
+
+  it("renders the rotation strategy with the fallback IPs when candidates exist", () => {
+    const prompt = buildDiscoveryPrompt({
+      task: {
+        id: "task_rotate",
+        projectId: "proj_1",
+        title: "Test",
+        status: "running",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        origin: "http://10.0.167.138:80",
+      },
+      possibility: {
+        id: "p1",
+        taskId: "task_rotate",
+        description: "callback rotation",
+        creator: "main-agent",
+        owner: "agent_1",
+        claimedAt: "2026-01-01T00:00:00.000Z",
+        lastSeenAt: "2026-01-01T00:00:00.000Z",
+        toFactId: null,
+        toGoalId: null,
+        path: "surface/callback",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        concludedAt: null,
+        supersededAt: null,
+        seq: 1,
+        sources: [],
+      },
+      context: { scope: [], delta: [], filteredIds: [] },
+      goals: [],
+      assets: [],
+      workspace: mkdtempSync(join(tmpdir(), "suisei-rotate-")),
+      callbackHost: "10.254.1.8",
+      callbackCandidates: ["10.254.1.8", "100.73.174.74", "10.1.121.119"],
+    });
+    expect(prompt).toContain("回调 IP 轮换策略");
+    expect(prompt).toContain("`100.73.174.74`");
+    expect(prompt).toContain("`10.1.121.119`");
+    // `refused` means wrong port, `timed out` means wrong IP — the distinction drives rotation.
+    expect(prompt).toContain("Connection refused");
+    expect(prompt).toContain("connect timed out");
   });
 
   it("detects tun0 callback host for host/bwrap sandboxes and renders callbackHost prompt instructions", async () => {

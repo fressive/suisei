@@ -636,6 +636,13 @@ export interface RuntimeSettings {
   sandboxDockerImage?: string;
   /** Optional Docker `--network` attached to per-Task sandbox containers. */
   sandboxDockerNetwork?: string;
+  /**
+   * Comma/space separated candidate callback IPv4s advertised to agents (target-reachable addresses).
+   * Empty means auto-detect: host-netns VPN/LAN addresses are enumerated and ordered best-first,
+   * preferring an address inside the target's own /24. Set this when the reachable address is not
+   * discoverable from the host (custom routing, NAT, jump host) or to pin it per environment.
+   */
+  callbackHosts?: string;
   /** Docker `--memory` limit per Task container (default `"2g"`). */
   sandboxDockerMemory?: string;
   /** Docker `--cpus` limit per Task container (default `2`). */

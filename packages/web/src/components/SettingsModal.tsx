@@ -263,6 +263,7 @@ export function SettingsModal({
               ...(r.sandboxDockerNetwork !== undefined
                 ? { sandboxDockerNetwork: r.sandboxDockerNetwork }
                 : {}),
+              ...(r.callbackHosts !== undefined ? { callbackHosts: r.callbackHosts } : {}),
               ...(r.sandboxDockerMemory !== undefined
                 ? { sandboxDockerMemory: r.sandboxDockerMemory }
                 : {}),
@@ -430,6 +431,7 @@ export function SettingsModal({
         ...(form.sandboxDockerNetwork !== undefined
           ? { sandboxDockerNetwork: form.sandboxDockerNetwork }
           : {}),
+        ...(form.callbackHosts !== undefined ? { callbackHosts: form.callbackHosts } : {}),
         ...(form.sandboxDockerMemory !== undefined
           ? { sandboxDockerMemory: form.sandboxDockerMemory }
           : {}),
@@ -1456,6 +1458,16 @@ export function SettingsModal({
                       setForm({ ...form, sandboxDockerImage: e.target.value })
                     }
                     placeholder="suisei-sandbox:latest"
+                  />
+                </Field>
+                <Field
+                  label="回调 IP 候选"
+                  hint="留空自动探测（优先与靶机同网段）；填写时逗号分隔，如 10.0.168.9,10.254.1.8"
+                >
+                  <TextInput
+                    value={form.callbackHosts ?? ""}
+                    onChange={(e) => setForm({ ...form, callbackHosts: e.target.value })}
+                    placeholder="自动探测"
                   />
                 </Field>
               </div>

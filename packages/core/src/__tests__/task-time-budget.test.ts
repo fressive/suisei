@@ -1140,6 +1140,9 @@ describe("task time budget", () => {
       projectId: project.id,
       title: "soft-budget-session-resume",
       origin: "target.local",
+      // Container restarted while the Subagent was asleep: the resumed session must be told that its
+      // in-history addresses/cookies belong to a dead instance.
+      meta: { containerEpoch: 2 },
       goals: [
         {
           description: "Find flag",
@@ -1277,6 +1280,9 @@ describe("task time budget", () => {
     expect(secondResumeFlag).toBe(true);
     expect(secondWorkspace).toBe(firstWorkspace);
     expect(secondPromptText).toContain("Session Resume");
+    // The resumed prompt replaces the discovery prompt, so it has to restate container coordinates.
+    expect(secondPromptText).toContain("容器实例变更警示");
+    expect(secondPromptText).toContain("第 2 次容器实例");
     expect(
       Object.values(seenPlannerAnnotations[1] ?? {}).some((v) => v.includes("RESUMABLE_SESSION")),
     ).toBe(true);

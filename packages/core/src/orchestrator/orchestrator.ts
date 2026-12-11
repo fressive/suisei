@@ -3029,9 +3029,27 @@ export class Orchestrator {
                 .map((f) => `- \`${f.id.slice(0, 8)}\` (${f.path}): ${f.content}`)
                 .join("\n")
             : "（挂起期间图谱无新增外部事实）";
+        // The resumed turn prompt replaces the freshly built discovery prompt, so the container
+        // epoch warning that `buildDiscoveryPrompt` renders would be lost here. A session that slept
+        // across a container restart still holds the old entrypoint, cookies and in-container
+        // addresses in its history, so the current coordinates must be restated explicitly.
+        const resumedEpoch = taskRecord?.meta?.containerEpoch ?? 1;
+        const liveEntrypoints = containerScope?.entrypoints ?? [];
+        const stoppedEntrypoints = containerScope?.stoppedEntrypoints ?? [];
+        const containerShiftLines: string[] =
+          resumedEpoch > 1 || stoppedEntrypoints.length > 0
+            ? [
+                "## 容器实例变更警示",
+                `当前为第 ${resumedEpoch} 次容器实例` +
+                  `${liveEntrypoints.length > 0 ? `（可用入口: ${liveEntrypoints.join(", ")}）` : ""}` +
+                  `${stoppedEntrypoints.length > 0 ? `；旧入口 ${stoppedEntrypoints.join(", ")} 已停用` : ""}。` +
+                  "你的对话历史是在旧实例上产生的，其中的动态地址、已登录 Cookie/Session/Token、临时上传物与容器内路径可能全部失效。恢复工作前**先按上述当前入口复验一次基线**，确认仍然有效再沿用；镜像固有逻辑与已证伪方向不因重启改变，不要重复测试已排除方向。",
+              ]
+            : [];
         turnPrompt = [
           "【软上限/中断恢复原会话 (Session Resume)】",
           `此前执行因「${resumeCheckpoint.prevRun.error ?? "软预算轮转"}」暂挂让出调度队列，现已原地恢复你的完整 Pi 对话历史（保留 ${handle.resumedMessageCount} 条历史记录）及原工作目录 \`${workspace}\`（所有临时脚本、PoC 与中间件均保留）。`,
+          ...containerShiftLines,
           "## 挂起期间新增图谱上下文 (Delta)",
           deltaFactsLines,
           "## 本轮进展租约节奏",

@@ -57,6 +57,17 @@ Tiers, never skip one:
 
 Changing tier means changing pace: before the next tier, reread the previous `[SUMMARY]` and the `probe/cred/<service>` facts. If latency rose or you are near a penalty window, drop a tier or pause.
 
+### Do not stop early when a verified sink is blocked on this credential
+
+A few hundred pairs returning 401 is **not** evidence that the spray failed — it only proves that tier. Before recording `negative/cred/<service>`, answer all four:
+
+1. **Is every account covered?** Spray the *whole* known user set, never just the high-privilege ones you happened to enumerate first. Low-privilege or default-created accounts are frequently the ones left with stale credentials, and a tier-1 pass over one account says nothing about the others — track coverage per user, not as a global count.
+2. **Did any account get a tier change?** A real hit may sit at tier 2–3 for one specific user. Track pairs-per-user, not just a global count.
+3. **Is the credential the actual blocker?** If a confirmed, reachable sink (an unauthenticated password-change endpoint, a signed-token issuer, an admin-only renderer) is waiting on *any* valid session, then the session is the critical path and the spray budget is justified. Escalate the tier instead of closing the line.
+4. **Are other acquisition routes open?** Self-registration, invitation codes, default/vendor credentials, password reset, remembered tokens in JS or source. Route around rather than giving up.
+
+Only record `negative/cred/<service>` once the user set is fully covered *and* the tiers you were allowed to run are exhausted. State explicitly which users and which tier range were covered, so a later round can resume instead of redoing it.
+
 ## 4. Per protocol
 
 ```bash

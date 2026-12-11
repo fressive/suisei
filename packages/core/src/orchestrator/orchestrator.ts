@@ -46,6 +46,7 @@ import {
   type CompleteVisionPromptFn,
 } from "../agent/inspect-image-tool.ts";
 import {
+  listCallbackCandidates,
   resolveDirectTunnelCallbackHost,
   type DockerSandboxManager,
   type SandboxBackend,
@@ -169,6 +170,14 @@ interface ActiveSubagent {
   stopReason?: TaskStopReason;
   stopDetail?: string;
   pendingForceStopReason?: TaskStopReason;
+  /**
+   * Soft-budget sleep: the Subagent must finish its in-flight tool call, then stop
+   * cooperatively (instead of being aborted mid-work) so its Pi session can be resumed
+   * verbatim on the next dispatch of the same Task. Unlike `pendingForceStopReason` this
+   * does NOT abort the run; it only asks the agent to wrap up after the current tool result.
+   */
+  sleepRequested?: boolean;
+  sleepReason?: string;
   forceStopTimer?: NodeJS.Timeout;
   wrapUpTimer?: NodeJS.Timeout;
   finalizing?: boolean;
@@ -308,6 +317,8 @@ export interface OrchestratorOptions {
   dockerSandbox?: DockerSandboxManager;
   /** Resolve the active sandbox execution backend (`"local"` | `"docker"` | `"host"`). */
   getSandboxBackend?: () => SandboxBackend;
+  /** Resolve configured target-reachable callback IPs (settings `callbackHosts`); empty means auto-detect. */
+  getCallbackHosts?: () => string;
   /** Explicit activation flag required before `"host"` unconfined execution can be used. */
   allowHostSandbox?: boolean;
 }
@@ -356,6 +367,8 @@ export interface DispatchResult {
   error?: string;
   /** Terminal interruption / abort reason when the Subagent did not finish normally. */
   stopReason?: TaskStopReason | "timeout";
+  /** Set when the agent stopped cooperatively at a turn boundary because of a soft-budget sleep. */
+  sleepReason?: string;
   /** True when the Subagent failed because an LLM API call exhausted consecutive retries or quota. */
   llmRetryExhausted?: boolean;
   /** Number of consecutive auto/transient retries attempted inside Pi/Orchestrator before failing. */
@@ -418,6 +431,12 @@ export function isPositiveExplorationFact(fact: Pick<Fact, "path">): boolean {
 function shouldNotifyBeforeForceStop(reason: TaskStopReason): boolean {
   return (
     reason !== "goal_satisfied" &&
+    // Budget exhaustion now uses the cooperative sleep path: the agent is flagged and stops at its
+    // next turn boundary with a resumable session. Injecting a "you will be killed in N seconds"
+    // warning made agents abandon in-flight verification and dump half-finished work, which is
+    // exactly the churn we want to avoid.
+    reason !== "task_time_budget_exhausted" &&
+    reason !== "task_soft_cost_budget_exhausted" &&
     reason !== "llm_quota_exhausted" &&
     reason !== "llm_auth_error" &&
     reason !== "llm_retry_exhausted" &&
@@ -633,8 +652,7 @@ export class Orchestrator {
     targetHostHint?: string;
   }): Promise<SubagentSandboxOptions> {
     const { workspaces, dockerSandbox, getSandboxBackend } = this.options;
-    const requestedBackend = getSandboxBackend?.() ?? "local";
-    let useHostUnconfined = false;
+    const requestedBackend = getSandboxBackend?.() ?? "local";    let useHostUnconfined = false;
     if (requestedBackend === "host") {
       if (this.options.allowHostSandbox === true) {
         useHostUnconfined = true;
@@ -678,6 +696,16 @@ export class Orchestrator {
     const directCallbackHost = !activeDockerSandbox
       ? await resolveDirectTunnelCallbackHost(input.targetHostHint)
       : undefined;
+    // Offer the agent an ordered fallback list: the primary may be unreachable from this particular
+    // target (wrong VPN route, firewall), and betting on one address was the root cause of a stalled
+    // reverse-callback chain. Ordering prefers an address inside the target's own /24.
+    const callbackCandidates = !activeDockerSandbox
+      ? (
+          await listCallbackCandidates(input.targetHostHint, {
+            configured: this.options.getCallbackHosts?.() ?? "",
+          })
+        ).map((c) => c.host)
+      : [];
     return {
       dataRoot: workspaces.getDataRoot(),
       taskRoot: input.taskRoot,
@@ -699,6 +727,7 @@ export class Orchestrator {
         ? { isolationLayer: "host" as const, allowHostSandbox: true }
         : {}),
       ...(directCallbackHost ? { callbackHost: directCallbackHost } : {}),
+      ...(callbackCandidates.length > 1 ? { callbackCandidates } : {}),
       ...(activeDockerSandbox
         ? {
             docker: {
@@ -1186,6 +1215,38 @@ export class Orchestrator {
   }
 
   /**
+   * Ask every active Subagent on `taskId` to finish its current tool call and then sleep,
+   * instead of being aborted.
+   *
+   * Soft-budget rotation used to abort agents mid-turn, so a run that was 90% through a long
+   * enumeration came back with zero Facts and had to be redone from scratch. Here the agent is
+   * only flagged: it stops at the next turn boundary, its Pi session stays on disk, and the next
+   * dispatch of the same Task resumes that exact session rather than starting a new agent.
+   *
+   * Returns the agent keys that were flagged, so the caller can record them for resumption.
+   */
+  sleepTaskAgents(taskId: string, reason: string): { agentKeys: string[]; notified: number } {
+    const active = this.activeByTask.get(taskId);
+    const agentKeys: string[] = [];
+    if (!active || active.size === 0) return { agentKeys, notified: 0 };
+    let notified = 0;
+    // Intentionally no `steer`: the agent simply stops starting new exploration (gated by
+    // `shouldStopExploring`) and finishes its current tool call. Injecting a message here made
+    // agents abandon whatever they were verifying to go flush partial notes.
+    for (const [key, entry] of active) {
+      if (entry.stopReason || entry.pendingForceStopReason || entry.controller.signal.aborted) {
+        continue;
+      }
+      if (entry.finalizing) continue;
+      entry.sleepRequested = true;
+      entry.sleepReason = reason;
+      agentKeys.push(key);
+      notified += 1;
+    }
+    return { agentKeys, notified };
+  }
+
+  /**
    * Steer active Subagents that a task-level soft budget expired and they have a
    * cooperative Mercy Timeout window to finish critical verification & commit Facts.
    * Unlike `stopTaskAgents`, this does NOT set `pendingForceStopReason`, so active
@@ -1198,19 +1259,19 @@ export class Orchestrator {
   ): number {
     const active = this.activeByTask.get(taskId);
     if (!active || active.size === 0) return 0;
-    const mercySec = Math.max(1, Math.round(mercyMs / 1000));
-    const why =
-      reason === "task_soft_cost_budget_exhausted" ? "软费用/Token 预算" : "软时间预算";
-    const prompt = `【软预算 Mercy Timeout 宽限 ${mercySec}s】当前任务已触发${why}并停止新开分支；调度器为正在执行的 Agent 保留约 ${mercySec} 秒宽限完成当前关键验证。请立即收敛并在宽限内调用 \`record_fact\` / \`submit_result\` 落盘收尾，宽限到期将强制回收并重入调度队列。`;
+    // No prompt is injected: soft-budget rotation now sleeps agents cooperatively at their next
+    // turn boundary (see `sleepTaskAgents`). Telling a running agent "you have N seconds left" only
+    // makes it abandon verification mid-way and lose the work it was about to commit.
     let notified = 0;
     for (const entry of active.values()) {
       if (entry.stopReason || entry.pendingForceStopReason || entry.controller.signal.aborted) {
         continue;
       }
-      if (typeof entry.steer !== "function") continue;
+      if (entry.sleepRequested) continue;
       notified += 1;
-      void Promise.resolve(entry.steer(prompt)).catch(() => undefined);
     }
+    void reason;
+    void mercyMs;
     return notified;
   }
 
@@ -2506,12 +2567,18 @@ export class Orchestrator {
         shouldStopExploring: () =>
           Boolean(entry.stopReason) ||
           Boolean(entry.pendingForceStopReason) ||
+          // A sleeping agent must not start new exploration, but its turn is allowed to finish so
+          // the session ends at a clean boundary and can be resumed verbatim.
+          Boolean(entry.sleepRequested) ||
           this.areAllTaskGoalsCovered(possibility.taskId) ||
           this.isTaskHalted(possibility.taskId) ||
           Date.now() >= deadlineMs,
         stopExploringReason: () => {
           if (this.areAllTaskGoalsCovered(possibility.taskId)) {
             return "全部 Goal 已达成，请立即停止执行新命令并直接输出最终 JSON 总结。";
+          }
+          if (entry.sleepRequested) {
+            return "当前任务达到软预算并进入休眠，本轮不再发起新探索；请直接输出已确认事实的 JSON 总结，完整会话与工作目录将被保留供下次调度续接。";
           }
           const reason = entry.stopReason ?? entry.pendingForceStopReason;
           if (
@@ -2808,6 +2875,8 @@ export class Orchestrator {
         ? this.options.dockerSandbox?.getTaskCallbackEndpoint(possibility.taskId)
         : undefined;
       const callbackHost = !callbackEndpoint ? sandboxOptions.callbackHost : undefined;
+      const callbackCandidates =
+        !callbackEndpoint && callbackHost ? (sandboxOptions.callbackCandidates ?? []) : [];
       const assetsById = new Map(assets.map((a) => [a.id, a]));
       const factsById = new Map(taskFactsForScope.map((f) => [f.id, f]));
       const siblingPossibilities = graph
@@ -2875,6 +2944,7 @@ export class Orchestrator {
         ...(activeBackgroundProcesses.length > 0 ? { activeBackgroundProcesses } : {}),
         ...(callbackEndpoint ? { callbackEndpoint } : {}),
         ...(callbackHost ? { callbackHost } : {}),
+        ...(callbackCandidates.length > 1 ? { callbackCandidates } : {}),
         ...(skillSelection.recommendedSkills.length > 0
           ? { recommendedSkills: skillSelection.recommendedSkills }
           : {}),
@@ -3321,41 +3391,10 @@ export class Orchestrator {
           ? configuredLease > 0
           : configuredMercy === undefined && agentTimeoutMs >= 30_000;
 
-      let preTimeoutTimer: ReturnType<typeof setTimeout> | undefined;
       const rawGraceMs = Math.max(
         0,
         this.options.forceStopFactGraceMs ?? DEFAULT_FORCE_STOP_FACT_GRACE_MS,
       );
-      const preTimeoutWarnMs = Math.min(20_000, rawGraceMs);
-      if (
-        !leaseEnabled &&
-        preTimeoutWarnMs > 0 &&
-        agentTimeoutMs >= Math.max(40_000, preTimeoutWarnMs * 2)
-      ) {
-        const warnDelayMs = Math.max(1_000, turnDeadline - preTimeoutWarnMs - Date.now());
-        preTimeoutTimer = setTimeout(() => {
-          preTimeoutTimer = undefined;
-          if (
-            entry.stopReason ||
-            entry.pendingForceStopReason ||
-            entry.controller.signal.aborted ||
-            this.areAllTaskGoalsCovered(possibility.taskId) ||
-            this.isTaskHalted(possibility.taskId) ||
-            typeof entry.steer !== "function"
-          ) {
-            return;
-          }
-          const graceSec = Math.max(1, Math.round(preTimeoutWarnMs / 1000));
-          this.log(
-            "info",
-            `agent ${agentKey}: 即将达到单 Agent 超时上限，已通知其先调用 record_fact 写入已确认事实（约 ${graceSec}s 后超时）`,
-          );
-          void Promise.resolve(
-            entry.steer(buildForceStopFactPrompt("timeout", graceSec)),
-          ).catch(() => undefined);
-        }, warnDelayMs);
-        preTimeoutTimer.unref?.();
-      }
       let text: string;
       try {
         for (;;) {
@@ -3513,13 +3552,9 @@ export class Orchestrator {
                     : `基础超时已到但仍有活跃操作（未落盘的工作会丢失），给予一次性宽限收尾`,
                   agentKey,
                 });
-                if (typeof entry.steer === "function") {
-                  void Promise.resolve(
-                    entry.steer(
-                      `【Mercy Timeout 宽限 +${mercySec}s】基础超时已到但检测到你在推进关键操作，额外授予 ${mercySec} 秒完成收尾。请尽快结束当前命令、调用 \`record_fact\` / \`submit_result\` 落盘并输出最终 JSON，宽限到期将立即终止。`,
-                    ),
-                  ).catch(() => undefined);
-                }
+                // Intentionally silent: the extra time is granted so the in-flight work can finish,
+                // not so the agent can stop and dump partial results. A "you have N seconds" steer
+                // makes agents abandon the verification they were about to commit.
                 return grantMs;
               },
             );
@@ -3589,13 +3624,47 @@ export class Orchestrator {
       } finally {
         steerUnsub?.();
         if (steerTimer) clearTimeout(steerTimer);
-        if (preTimeoutTimer) clearTimeout(preTimeoutTimer);
       }
       lastText = text;
       this.clearWrapUpTimer(entry);
       this.clearForceStopTimer(entry);
       if (!entry.stopReason && entry.pendingForceStopReason) {
         entry.stopReason = entry.pendingForceStopReason;
+      }
+
+      // Soft-budget sleep: the turn boundary was reached without being aborted, so the Pi session
+      // is complete and resumable. Persist it as a cooperative stop instead of an aborted run, so
+      // `resolveResumableSession` can pick it up and the next dispatch continues from here rather
+      // than restarting the exploration from scratch.
+      if (entry.sleepRequested && !result.timedOut && !entry.stopReason) {
+        result.sleepReason = entry.sleepReason ?? "soft_budget";
+        this.log(
+          "info",
+          `agent ${agentKey}: 已在当前工具调用完成后进入休眠，保留完整会话供下次调度续接（${entry.sleepReason ?? "软预算"}）`,
+        );
+        return await this.finalizeInterruptedRun({
+          reason: "task_time_budget_exhausted",
+          entry,
+          possibility,
+          agentKey,
+          result,
+          shouldPersistRun: runPersisted,
+          handle,
+          untrack,
+          runStarted,
+          progressEntries: ownProgressEntries,
+          pendingJudgments,
+          fallbackConfirmedFactIds: Array.from(fallbackConfirmedFactIds),
+          lastText: text,
+          context,
+          goals,
+          assets,
+          workspace,
+          model,
+          modelRuntime,
+          thinkingLevel,
+          emitAgentUpdate,
+        });
       }
 
       const hasPassedVerdict = pendingJudgments.some((v) => v.passed);

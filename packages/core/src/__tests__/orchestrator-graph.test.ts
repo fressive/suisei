@@ -3123,7 +3123,7 @@ describe("causal graph connectivity & multi-target integration", () => {
     }
   });
 
-  it("steers an active Subagent to call record_fact before forcibly stopping it on budget/supervisor stop", async () => {
+  it("sleeps an active Subagent silently on soft-budget stop and keeps record_fact usable", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "suisei-orch-force-stop-fact-"));
     try {
       const db = new Database(":memory:");
@@ -3164,7 +3164,6 @@ describe("causal graph connectivity & multi-target integration", () => {
       });
       let summaryInvoked = false;
       let steeredNotices: string[] = [];
-      let bgToolBlockedAfterNotice = false;
 
       runPromptHook = async (tools, _prompt, ctx) => {
         if (ctx.sessionTools !== undefined) {
@@ -3172,21 +3171,13 @@ describe("causal graph connectivity & multi-target integration", () => {
           return JSON.stringify({ facts: [], possibilities: [] });
         }
         notifyReady();
-        // Poll briefly for the force-stop steer notification before calling record_fact.
+        // No steer arrives on a soft-budget stop any more; the agent keeps its turn and only stops
+        // at the next boundary. Wait long enough for the stop signal to land.
         for (let i = 0; i < 40; i += 1) {
-          if ((ctx.steeredMessages?.length ?? 0) > 0 || ctx.isAborted()) break;
+          if (ctx.isAborted()) break;
           await new Promise((r) => setTimeout(r, 10));
         }
         steeredNotices = [...(ctx.steeredMessages ?? [])];
-
-        // During the grace window, new exploration tools (shouldStopExploring) are refused while record_fact succeeds.
-        const bgTool = tools.find((t) => t.name === "background_process")!;
-        const bgRes = await bgTool.execute(
-          "call_bg_blocked",
-          { action: "start", command: "echo hi" },
-          new AbortController().signal,
-        );
-        bgToolBlockedAfterNotice = bgRes.isError === true;
 
         const recordFact = tools.find((t) => t.name === "record_fact")!;
         const factRes = await recordFact.execute(
@@ -3207,11 +3198,15 @@ describe("causal graph connectivity & multi-target integration", () => {
         agentKey: "agent-grace-fact",
       });
       await ready;
-      expect(orchestrator.stopTaskAgents(task.id, "task_time_budget_exhausted")).toBe(1);
+      // Soft-budget rotation goes through the cooperative sleep path, not an abort.
+      const slept = orchestrator.sleepTaskAgents(task.id, "测试软预算休眠");
+      expect(slept.notified).toBe(1);
+      expect(slept.agentKeys).toContain("agent-grace-fact");
 
       const res = await dispatchPromise;
-      expect(steeredNotices.some((msg) => msg.includes("record_fact"))).toBe(true);
-      expect(bgToolBlockedAfterNotice).toBe(true);
+      // Soft-budget stops are silent now: the agent finishes its turn and its session is kept for
+      // resumption, so there is no "flush your facts, N seconds left" steer.
+      expect(steeredNotices.some((msg) => msg.includes("record_fact"))).toBe(false);
       expect(summaryInvoked).toBe(false);
       expect(res.stopReason).toBe("task_time_budget_exhausted");
       expect(res.committed.map((f) => f.content)).toContain(
@@ -3468,7 +3463,9 @@ describe("causal graph connectivity & multi-target integration", () => {
       expect(activeRes.timedOut).toBe(false);
       expect(activeRes.stopReason).toBeUndefined();
       expect(activeRes.committed.length).toBe(1);
-      expect(steeredSnapshot.some((m) => m.includes("Mercy Timeout"))).toBe(true);
+      // The grace window is granted silently: a "you have N seconds" steer makes agents abandon
+      // the verification they were about to commit.
+      expect(steeredSnapshot.some((m) => m.includes("Mercy Timeout"))).toBe(false);
       expect(repos.agentRuns.get("agent-mercy-active")?.status).toBe("completed");
 
       // 2) Idle agent with zero facts/tool activity does NOT receive mercy and times out at ~1100ms.

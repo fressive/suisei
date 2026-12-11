@@ -138,6 +138,12 @@ export interface TaskRunnerOptions {
   softBudgetMercyMs?: number;
   /** Maximum task-level soft-budget mercy renewals while positive progress arrives (`default: 2`; `<= 0` = unlimited). */
   softBudgetMercyMaxRenewals?: number;
+  /**
+   * Window (ms) in which sleeping Subagents may reach their next turn boundary before being
+   * force-reclaimed. Their Pi sessions persist either way; this only decides whether the current
+   * tool call is allowed to finish cleanly (`default: 90_000`; `0` = reclaim immediately).
+   */
+  softBudgetSleepGraceMs?: number;
   /** @deprecated Legacy alias for `resolveSoftTimeBudgetMinutes`. */
   resolveTimeBudgetMinutes?: (taskId: string) => number;
   /** @deprecated Legacy alias for `resolveHardCostBudgetUsd`. */
@@ -973,6 +979,27 @@ export class TaskRunner {
           remainingHardMs: hardRemainingTimeMs() ?? null,
           reason: `软${kind === "cost" ? "费用/Token" : "时间"}预算耗尽：${reasonText}；Mercy 宽限期内未再产生新进展，不再续期`,
         });
+        // Sleep the in-flight Subagents instead of aborting them: each one finishes its current
+        // tool call, persists its Pi session, and is resumed verbatim when this Task is dispatched
+        // again. Aborting here discarded minutes of work and forced the branch to restart from zero.
+        const sleeping = orchestrator.sleepTaskAgents?.(taskId, reasonText);
+        if (sleeping && sleeping.notified > 0) {
+          this.log(
+            "info",
+            `task ${taskId}: ${sleeping.notified} 个在途 Subagent 将在当前工具调用完成后休眠，会话保留供下次调度续接`,
+          );
+        }
+        // Give sleeping agents a bounded window to reach their next turn boundary. Agents that do
+        // not comply in time are still reclaimed so the slot is not held forever.
+        const sleepGraceMs = Math.max(0, Math.floor(this.options.softBudgetSleepGraceMs ?? 90_000));
+        if (sleeping && sleeping.notified > 0 && sleepGraceMs > 0) {
+          const sleepTimer = setTimeout(() => {
+            orchestrator.stopTaskAgents(taskId, stopReason);
+            runController.abort(stopReason);
+          }, sleepGraceMs);
+          sleepTimer.unref?.();
+          return;
+        }
         orchestrator.stopTaskAgents(taskId, stopReason);
         runController.abort(stopReason);
       };

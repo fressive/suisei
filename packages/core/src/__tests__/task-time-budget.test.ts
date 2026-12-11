@@ -320,6 +320,9 @@ describe("task time budget", () => {
       orchestrator,
       workspaces,
       watchdogIntervalMs: 0,
+      // Reclaim sleeping Subagents immediately so soft-budget tests assert the rotation outcome
+      // without waiting out the cooperative sleep window.
+      softBudgetSleepGraceMs: 0,
       resolveTimeBudgetMinutes: () => 0.002, // ~120ms
       log: (_level, msg) => logs.push(msg),
       planner: {
@@ -932,6 +935,9 @@ describe("task time budget", () => {
       orchestrator,
       workspaces,
       watchdogIntervalMs: 0,
+      // Reclaim sleeping Subagents immediately so soft-budget tests assert the rotation outcome
+      // without waiting out the cooperative sleep window.
+      softBudgetSleepGraceMs: 0,
       resolveSoftTimeBudgetMinutes: () => 0.002, // ~120ms
       softBudgetMercyMs: 800,
       log: (_level, msg) => logs.push(msg),
@@ -1005,6 +1011,9 @@ describe("task time budget", () => {
       orchestrator,
       workspaces,
       watchdogIntervalMs: 0,
+      // Reclaim sleeping Subagents immediately so soft-budget tests assert the rotation outcome
+      // without waiting out the cooperative sleep window.
+      softBudgetSleepGraceMs: 0,
       resolveSoftTimeBudgetMinutes: () => 0.002, // ~120ms
       softBudgetMercyMs: 180,
       log: (_level, msg) => logs.push(msg),
@@ -1101,6 +1110,9 @@ describe("task time budget", () => {
       orchestrator,
       workspaces,
       watchdogIntervalMs: 0,
+      // Reclaim sleeping Subagents immediately so soft-budget tests assert the rotation outcome
+      // without waiting out the cooperative sleep window.
+      softBudgetSleepGraceMs: 0,
       resolveSoftTimeBudgetMinutes: () => 0.002, // ~120ms
       softBudgetMercyMs: 220,
       log: (_level, msg) => logs.push(msg),
@@ -1226,6 +1238,9 @@ describe("task time budget", () => {
       orchestrator,
       workspaces,
       watchdogIntervalMs: 0,
+      // Reclaim sleeping Subagents immediately so soft-budget tests assert the rotation outcome
+      // without waiting out the cooperative sleep window.
+      softBudgetSleepGraceMs: 0,
       resolveSoftTimeBudgetMinutes: () => 0.002, // ~120ms for Slice 1
       softBudgetMercyMs: 0,
       log: (_level, msg) => logs.push(msg),
@@ -1327,6 +1342,9 @@ describe("task time budget", () => {
       orchestrator,
       workspaces,
       watchdogIntervalMs: 0,
+      // Reclaim sleeping Subagents immediately so soft-budget tests assert the rotation outcome
+      // without waiting out the cooperative sleep window.
+      softBudgetSleepGraceMs: 0,
       resolveSoftTimeBudgetMinutes: () => 15,
       softBudgetMercyMs: 0,
       log: (_level, msg) => logs.push(msg),
@@ -1379,6 +1397,9 @@ describe("task time budget", () => {
       orchestrator,
       workspaces,
       watchdogIntervalMs: 0,
+      // Reclaim sleeping Subagents immediately so soft-budget tests assert the rotation outcome
+      // without waiting out the cooperative sleep window.
+      softBudgetSleepGraceMs: 0,
       resolveSoftTimeBudgetMinutes: () => 15,
       softBudgetMercyMs: 0,
       log: (_level, msg) => logs.push(msg),
@@ -1554,6 +1575,9 @@ describe("task time budget", () => {
       orchestrator,
       workspaces,
       watchdogIntervalMs: 0,
+      // Reclaim sleeping Subagents immediately so soft-budget tests assert the rotation outcome
+      // without waiting out the cooperative sleep window.
+      softBudgetSleepGraceMs: 0,
       log: (_level, msg) => logs.push(msg),
       planner: {
         async plan() {
@@ -1661,6 +1685,9 @@ describe("task time budget", () => {
       orchestrator,
       workspaces,
       watchdogIntervalMs: 0,
+      // Reclaim sleeping Subagents immediately so soft-budget tests assert the rotation outcome
+      // without waiting out the cooperative sleep window.
+      softBudgetSleepGraceMs: 0,
       resolveSoftTimeBudgetMinutes: () => 15,
       softBudgetMercyMs: 0,
       log: (_level, msg) => logs.push(msg),
@@ -1723,6 +1750,9 @@ describe("task time budget", () => {
       orchestrator,
       workspaces,
       watchdogIntervalMs: 0,
+      // Reclaim sleeping Subagents immediately so soft-budget tests assert the rotation outcome
+      // without waiting out the cooperative sleep window.
+      softBudgetSleepGraceMs: 0,
       resolveSoftTimeBudgetMinutes: () => 0.001, // ~60ms
       softBudgetMercyMs: 90,
       log: (_level, msg) => mercyLogs.push(msg),
